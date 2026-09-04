@@ -35,16 +35,24 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
-    JournalEvent, MetricSample, ScannedRootRecord, Seq, SessionId, ShadowReplacement, SkillRecord,
-    SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId,
-    ToolOutcome, TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
+    HookDecision, HookPoint, JournalEvent, MetricSample, ScannedRootRecord, Seq, SessionEndReason,
+    SessionId, ShadowReplacement, SkillRecord, SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange,
+    SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId, TurnTrigger, UserMessage,
+    UserOrigin, todo_reinjection,
 };
+// `HookOutcome` is named only by this module's own `#[cfg(test)]` code
+// (`a_detached_observer_leaves_no_zombie`'s `HookSettled { outcome: HookOutcome::Detached, .. }`
+// pattern) — production code reaches every `HookOutcome` value through `hephaestus_hooks`
+// instead, so this import is `cfg(test)`-gated to avoid warning as unused in a non-test build,
+// the same treatment `HiddenFilter`/`RecordingApprover` already get below.
+#[cfg(test)]
+use hephaestus_events::HookOutcome;
 use hephaestus_protocol::{
     Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
@@ -1308,6 +1316,24 @@ pub struct Server {
     /// exactly: `None` on every constructor here (no IO in a constructor), set once, after
     /// construction, by [`Server::set_build_id`].
     build_id: Option<String>,
+    /// The loaded `hooks.json` (hooks-plan.md Task 10; loaded by `cli` in Task 11).
+    /// `HookConfig::empty()` on every constructor here — no IO in a constructor, and every
+    /// build that never calls [`Server::set_hooks`] behaves byte-identically to one built
+    /// before this task: every point's handler list is empty, so `ServerToolHooks` and the
+    /// direct `UserPromptSubmit`/`SessionStart`/`SessionEnd` dispatch sites all append nothing
+    /// (hooks.md §9's own "a `Server` with no `hooks.json` behaves byte-identically" claim,
+    /// Task 10's own test). `Rc`, not a plain value: cheap to clone into each turn's
+    /// `ServerToolHooks` and into the temporary `StoreSink`-backed dispatch at `session/create`/
+    /// `session/resume`/`session/close`, matching `AgentConfig`'s own no-IO-here doctrine.
+    hooks: Arc<hephaestus_hooks::config::HookConfig>,
+    /// Every detached hook child spawned so far in this daemon's lifetime, not yet reaped
+    /// (hooks.md §6.2): tracked by `ServerToolHooks`'s and the direct dispatch sites' own
+    /// observer/`SessionEnd` calls, and `try_wait`n at every subsequent hook dispatch and at
+    /// session close — never awaited indefinitely, never merely `kill()`ed without a `wait()`
+    /// (hooks-plan.md Global Constraint 21). `Rc<RefCell<_>>`, not `Option`-taken like
+    /// `store`/`subs`/`connections`: nothing else in this crate ever needs exclusive access to
+    /// it, so the take/share/restore dance those three fields carry buys nothing here.
+    hook_reaper: Arc<Mutex<hephaestus_hooks::runner::DetachedReaper>>,
 }
 
 impl Server {
@@ -1341,6 +1367,8 @@ impl Server {
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
             build_id: None,
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
         }
     }
 
@@ -1376,6 +1404,8 @@ impl Server {
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
             build_id: None,
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
         }
     }
 
@@ -1427,6 +1457,16 @@ impl Server {
     pub fn set_build_id(&mut self, build_id: String) {
         self.controls.set_build_id(build_id.clone());
         self.build_id = Some(build_id);
+    }
+
+    /// Wires the loaded `hooks.json` (hooks-plan.md Task 11: `cli`'s loader calls this once, at
+    /// startup, exactly the way `server_for` wires MCP config into `LiveIngredients`). No IO
+    /// here — `hooks` is already resolved; this only replaces `self.hooks`'s `Rc`, cheap
+    /// regardless of how many turns have already cloned the previous one. Never called at all
+    /// leaves every point's handler list empty, which is `HookConfig::empty()`'s own byte-
+    /// identical-to-before-this-task guarantee (this field's own doc).
+    pub fn set_hooks(&mut self, hooks: hephaestus_hooks::config::HookConfig) {
+        self.hooks = Arc::new(hooks);
     }
 
     /// Overrides this server's advertised capabilities — a TEST/fixture seam, the same style
@@ -1907,6 +1947,16 @@ impl Server {
                             summary.context_window = self
                                 .ingredients
                                 .context_window(Path::new(&summary.cwd), &summary.model);
+                            // hooks-plan.md Task 10 (hooks.md §3.1): SessionStart on
+                            // `session/resume` too — after `resume` (and its repair) has
+                            // succeeded, before the response, mirroring `session/create`'s own
+                            // ordering (`finish_create_session`).
+                            self.dispatch_session_start_hook(
+                                &session,
+                                &summary.cwd,
+                                hephaestus_hooks::payload::SessionStartSource::Resume,
+                                emit,
+                            );
                             emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                         }
                         Err(e) => emit(store_error(Some(id), e, Some(&session))),
@@ -1936,11 +1986,21 @@ impl Server {
             }
 
             Request::CloseSession { session, reason } => {
+                // hooks-plan.md Task 10: read the cwd BEFORE closing, for the SessionEnd
+                // payload below — `close_session` itself already re-checks residency, so a
+                // failed lookup here just means the close below fails identically and the hook
+                // never fires (the `Ok(cwd) =>` arm is the only path that reaches it).
+                let cwd = self.store_mut().session_summary(&session).map(|s| s.cwd);
                 match self.store_mut().close_session(&session, reason) {
                     Ok(seq) => {
                         // `close_session` appends `SessionEnded` — a real mint, so a watching
                         // subscriber must see it before the response (spec amendment 39f6d6e).
                         self.notify_subscribers(&session, &[seq], emit);
+                        // hooks-plan.md Task 10 (hooks.md §3.1): SessionEnd, detached, after
+                        // SessionEnded.
+                        if let Ok(cwd) = &cwd {
+                            self.dispatch_session_end_hook(&session, cwd, reason, emit);
+                        }
                         emit(ok(Some(id), Response::SessionClosed { session }));
                     }
                     Err(e) => emit(store_error(Some(id), e, Some(&session))),
@@ -2307,6 +2367,17 @@ impl Server {
             return;
         }
 
+        // hooks-plan.md Task 10 (hooks.md §3.1, §10): SessionStart, after the Preamble is
+        // authored. Awaited but its output is discarded except for the log — §3.2's cache-
+        // prefix refusal means it structurally cannot reach the Preamble, already frozen by the
+        // time this runs — so nothing but `HookInvoked`/`HookSettled` comes of it.
+        self.dispatch_session_start_hook(
+            &session,
+            cwd,
+            hephaestus_hooks::payload::SessionStartSource::Create,
+            emit,
+        );
+
         // skills-plan.md Task 10, docs/design/skills.md §4.5 Ruling S9: scan ONCE, here, at
         // `session/create` — never again for this session's life. `ingredients.skills()` is
         // `None` on every build that serves no skills (the trait's own no-op default, kept by
@@ -2348,6 +2419,241 @@ impl Server {
             }
             Err(e) => emit(store_error(Some(id), e, Some(&session))),
         }
+    }
+
+    /// `SessionStart` (hooks.md §3.1, Task 10), fired from `session/create`
+    /// ([`Server::finish_create_session`]) and `session/resume` (`route`'s own `ResumeSession`
+    /// arm) alike — `source` is the one difference between the two calls. Awaited, over a
+    /// temporary [`StoreSink`] built and torn down for exactly this one call (the same take/
+    /// share/restore dance [`Server::finish_create_session`]'s own preamble block uses, off any
+    /// actual turn) — cheaper to duplicate than to thread a second sink through the preamble
+    /// block's own scope. No-ops entirely, with no IO at all, when no `SessionStart` handler is
+    /// configured (hooks.md §9's "byte-identical with no `hooks.json`" claim, made concrete
+    /// here rather than merely asserted).
+    fn dispatch_session_start_hook(
+        &mut self,
+        session: &SessionId,
+        cwd: &str,
+        source: hephaestus_hooks::payload::SessionStartSource,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        if self.hooks.handlers_for(HookPoint::SessionStart).is_empty() {
+            return;
+        }
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
+        let emit_share = Rc::new(RefCell::new(emit));
+        {
+            let clock = self.clock.as_ref();
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                self.local_writer.clone(),
+                Rc::clone(&emit_share),
+                session.clone(),
+            );
+            let payload = hephaestus_hooks::payload::session_start(session.as_str(), cwd, source);
+            // The verdicts are deliberately dropped: `SessionStart` can neither block nor
+            // inject (hooks.md §3.1's table), so only the `HookInvoked`/`HookSettled` pairs
+            // `crate::hooks::dispatch_awaited` already appended matter. A `SinkError` here means
+            // the log itself could not take the append — the same terminal condition every
+            // other `EventSink` caller in this file treats as "stop, do not retry" — but
+            // `session/create`/`session/resume` have already succeeded and responded to by the
+            // time this runs, so there is no response left to fail; the error is swallowed
+            // rather than surfaced a second time.
+            let _ = crate::hooks::dispatch_awaited(
+                &mut sink,
+                clock,
+                &self.hooks,
+                HookPoint::SessionStart,
+                None,
+                None,
+                &payload,
+            );
+        }
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
+    }
+
+    /// `SessionEnd` (hooks.md §3.1, Task 10), fired from `session/close`, detached — mirrors
+    /// [`Server::dispatch_session_start_hook`]'s own temporary-`StoreSink` shape, over
+    /// [`crate::hooks::dispatch_detached`] instead of `dispatch_awaited`. No-ops entirely, with
+    /// no IO at all, when no `SessionEnd` handler is configured.
+    fn dispatch_session_end_hook(
+        &mut self,
+        session: &SessionId,
+        cwd: &str,
+        reason: SessionEndReason,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        if self.hooks.handlers_for(HookPoint::SessionEnd).is_empty() {
+            return;
+        }
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
+        let emit_share = Rc::new(RefCell::new(emit));
+        {
+            let clock = self.clock.as_ref();
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                self.local_writer.clone(),
+                Rc::clone(&emit_share),
+                session.clone(),
+            );
+            let payload = hephaestus_hooks::payload::session_end(
+                session.as_str(),
+                cwd,
+                session_end_reason_text(reason),
+            );
+            let _ = crate::hooks::dispatch_detached(
+                &mut sink,
+                clock,
+                &self.hooks,
+                HookPoint::SessionEnd,
+                None,
+                &payload,
+                &self.hook_reaper,
+            );
+        }
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
+    }
+
+    /// `UserPromptSubmit` (hooks.md §3.1, §10, Task 10), called from `dispatch_submit_turn`
+    /// before the `Agent` is built. Mirrors [`Server::dispatch_session_start_hook`]'s own
+    /// temporary-`StoreSink` shape (a SEPARATE method, rather than inlined into
+    /// `dispatch_submit_turn` itself, precisely so the ordinary call-site auto-reborrow of
+    /// `emit: &mut dyn FnMut(ServerMessage)` applies — inlining this dance directly into
+    /// `dispatch_submit_turn`'s own body, which still needs `emit` for the rest of the
+    /// function, hits `E0499`/`E0505`: a `Rc<RefCell<&'a mut dyn FnMut(_)>>` built from a
+    /// nested scope cannot be proven to release its borrow before the enclosing function's own
+    /// later uses of `emit`, because the borrow checker cannot shrink a lifetime buried inside
+    /// a heap-allocated `Rc`. A function boundary is what makes the reborrow provably scoped).
+    ///
+    /// Returns `Err(reason)` when the fold says the turn must be refused (hooks.md §3.1: "May
+    /// block? Yes — refuse the turn" — `Deny` and `Ask` are folded identically here, because
+    /// there is no approver wired yet at this point in `dispatch_submit_turn` to route an `Ask`
+    /// to a human: the turn has not started, so `ChannelApprover` does not exist for it. Both
+    /// fold outcomes therefore refuse, fail-closed — the same reading `ChannelApprover`'s own
+    /// no-one-to-hear-it fallback applies one seam over, hooks.md §6.1's "fail-closed to Ask,
+    /// never to Allow" restated where there is nobody to ask at all). Returns `Ok(None)` when
+    /// no handler is configured, or none answered `additionalContext`; `Ok(Some(injection))`
+    /// otherwise, for the caller to push onto its own `injections` vec AFTER the skills ones
+    /// already there (hooks.md §10's fixed order).
+    fn dispatch_user_prompt_submit_hook(
+        &mut self,
+        session: &SessionId,
+        cwd: &str,
+        turn: TurnId,
+        content: &[ContentBlock],
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<Option<PreludeInjection>, ErrorData> {
+        if self
+            .hooks
+            .handlers_for(HookPoint::UserPromptSubmit)
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let prompt_text = crate::hooks::prompt_text_of(content);
+        let store_share = Rc::new(RefCell::new(
+            self.store
+                .take()
+                .expect("store is Some outside a turn (plan Task 5)"),
+        ));
+        let subs_share = Rc::new(RefCell::new(
+            self.subs
+                .take()
+                .expect("subs is Some outside a turn (plan Task 5)"),
+        ));
+        let connections_share = Rc::new(RefCell::new(
+            self.connections
+                .take()
+                .expect("connections is Some outside a turn (plan Task 5)"),
+        ));
+        let emit_share = Rc::new(RefCell::new(emit));
+        let verdicts = {
+            let clock = self.clock.as_ref();
+            let mut sink = StoreSink::new(
+                Rc::clone(&store_share),
+                Rc::clone(&subs_share),
+                Rc::clone(&connections_share),
+                self.local_writer.clone(),
+                Rc::clone(&emit_share),
+                session.clone(),
+            );
+            let payload =
+                hephaestus_hooks::payload::user_prompt_submit(session.as_str(), cwd, &prompt_text);
+            crate::hooks::dispatch_awaited(
+                &mut sink,
+                clock,
+                &self.hooks,
+                HookPoint::UserPromptSubmit,
+                Some(turn),
+                None,
+                &payload,
+            )
+        };
+        self.store = Some(unwrap_turn_share(store_share));
+        self.subs = Some(unwrap_turn_share(subs_share));
+        self.connections = Some(unwrap_turn_share(connections_share));
+        let _ = unwrap_turn_share(emit_share);
+
+        let verdicts = verdicts.map_err(|e| map_sink_error(e, session.clone()))?;
+        match hephaestus_hooks::verdict::fold(&verdicts) {
+            hephaestus_hooks::verdict::Fold::NoOpinion => {}
+            hephaestus_hooks::verdict::Fold::Deny { reason }
+            | hephaestus_hooks::verdict::Fold::Ask { summary: reason } => {
+                return Err(ErrorData::Storage {
+                    detail: reason,
+                    io_kind: None,
+                });
+            }
+        }
+        let context: Vec<ContentBlock> = verdicts
+            .into_iter()
+            .filter(|v| v.decision == HookDecision::Context)
+            .map(|v| ContentBlock::Text { text: v.stderr_summary })
+            .collect();
+        Ok(if context.is_empty() {
+            None
+        } else {
+            Some(PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: context,
+            })
+        })
     }
 
     /// `turn/submit` (Task 10; streaming per the §6.4 split): builds a `core::Agent` over a
@@ -2511,6 +2817,15 @@ impl Server {
                     Err(e) => return emit(store_error(Some(id), e, Some(&session))),
                 }
             }
+        }
+
+        // hooks-plan.md Task 10 (hooks.md §3.1, §10): `UserPromptSubmit`, before the `Agent` is
+        // built, its own `additionalContext` (if any) pushed to `injections` AFTER the skills
+        // ones already pushed above — hooks.md §10's fixed order.
+        match self.dispatch_user_prompt_submit_hook(&session, &summary.cwd, turn, &content, emit) {
+            Ok(Some(injection)) => injections.push(injection),
+            Ok(None) => {}
+            Err(data) => return emit(error_data(Some(id), data)),
         }
 
         let (providers, tools, policy, approver, cfg) = match self
@@ -2724,6 +3039,24 @@ impl Server {
                 // rather than leaning on that coincidence).
                 catalog: frozen_skills_catalog,
                 calls: RefCell::new(Vec::new()),
+                // hooks-plan.md Task 10: real shares, so `PostCompact` fires for this
+                // (turn-scoped, parent-session) compaction pass exactly as the other ten points
+                // do — see `ServerCompactionHooks::new`'s doc for the one caller that still
+                // defaults these (a child session's own pass, out of this task's file list).
+                hooks: Arc::clone(&self.hooks),
+                reaper: Arc::clone(&self.hook_reaper),
+                cwd: summary.cwd.clone(),
+            };
+            // hooks-plan.md Task 10 (hooks.md §4.2, §9): built beside `compaction_hooks` above,
+            // for the identical reason — it must outlive the `Agent` borrow `set_tool_hooks`
+            // takes below. Holds `Rc` shares of this daemon's whole-lifetime hook config and
+            // detached-child reaper (`self.hooks`/`self.hook_reaper`, never turn-scoped
+            // themselves) plus this turn's own session id and cwd, which never change mid-turn.
+            let mut tool_hooks = crate::hooks::ServerToolHooks {
+                config: Arc::clone(&self.hooks),
+                session: session.clone(),
+                cwd: summary.cwd.clone(),
+                reaper: Arc::clone(&self.hook_reaper),
             };
             // subagents-plan.md Task 8 (subagents.md §8.4(c)-(d)): built beside `live`/
             // `compaction_hooks` above, for the identical reason — it must outlive the `Agent`
@@ -2773,6 +3106,9 @@ impl Server {
                         agent.set_mcp(observing);
                     }
                     agent.set_compaction_hooks(&mut compaction_hooks);
+                    // hooks-plan.md Task 10 (hooks.md §4.2): beside `set_compaction_hooks`
+                    // above, the identical shape.
+                    agent.set_tool_hooks(&mut tool_hooks);
                     // subagents-plan.md Task 8 (subagents.md §8.4(d)): beside the existing
                     // `agent.set_controls(live)` above. On a bare `Server::new` there is no
                     // `AgentIngredients::subagents().enabled`, so `task` is never in `tools` in
@@ -3572,12 +3908,39 @@ pub(crate) struct ServerCompactionHooks {
         reason = "read only by this struct's own #[cfg(test)] assertions"
     )]
     calls: RefCell<Vec<(StepId, u16)>>,
+    /// The daemon's loaded `hooks.json` (hooks-plan.md Task 10) — `PostCompact`'s own config,
+    /// read the same way `ToolHooks`'s does. `ServerCompactionHooks::new` defaults this to
+    /// `HookConfig::empty()` (below): the ONE caller of that constructor,
+    /// `server::delegate::TurnDelegate::run`, has no `Server` to read a real config off, so a
+    /// child session's own compaction pass never fires `PostCompact` — a recorded scope
+    /// boundary of this task (`delegate.rs` is not in its file list), not a silent gap: no
+    /// handler configured means [`crate::hooks::dispatch_awaited`] does nothing at all, so this
+    /// is inert rather than wrong.
+    hooks: Arc<hephaestus_hooks::config::HookConfig>,
+    /// This daemon's whole-lifetime detached-child reaper (hooks.md §6.2) — `PostCompact` is
+    /// awaited, not detached, so `after` never tracks a child here; the field exists only so a
+    /// future detached use of this struct would not need a second one threaded in. Defaulted by
+    /// `new` for the identical reason `hooks` is.
+    #[allow(
+        dead_code,
+        reason = "PostCompact is awaited; this field is future-proofing, not yet read"
+    )]
+    reaper: Arc<Mutex<hephaestus_hooks::runner::DetachedReaper>>,
+    /// The session's cwd, for `PostCompact`'s stdin payload (hooks.md §5.2 — every payload
+    /// carries `cwd`). `String::new()` under `new`'s default: never read, because `hooks` is
+    /// also empty there, so `handlers_for` short-circuits before this field would matter.
+    cwd: String,
 }
 
 impl ServerCompactionHooks {
     /// subagents-plan.md Task 8: the constructor `server::delegate::TurnDelegate::run` calls
     /// for the child session's own hooks — `calls` starts empty, same as every literal
-    /// construction in `dispatch_submit_turn`/this module's own tests.
+    /// construction in `dispatch_submit_turn`/this module's own tests. Signature UNCHANGED by
+    /// hooks-plan.md Task 10 (`delegate.rs` is not in that task's file list): `hooks`/`reaper`/
+    /// `cwd` default to inert values here rather than becoming new parameters, so this
+    /// constructor's one external caller compiles unchanged and `PostCompact` simply never
+    /// fires for a child session's own compaction pass (this struct's own field docs record
+    /// why).
     pub(crate) fn new(
         store: Rc<RefCell<SessionStore>>,
         session: SessionId,
@@ -3588,6 +3951,9 @@ impl ServerCompactionHooks {
             session,
             catalog,
             calls: RefCell::new(Vec::new()),
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: String::new(),
         }
     }
 }
@@ -3644,7 +4010,47 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
 
         // skills.md §11.2: the second consumer of this same `after`, composing at whatever
         // slot todo's own append left free.
-        reappend_skills_catalog(&self.catalog, sink, clock, at, slot_after_todo)
+        let slot_after_skills = reappend_skills_catalog(&self.catalog, sink, clock, at, slot_after_todo)?;
+
+        // hooks-plan.md Task 10 (hooks.md §3.1, §5.2): `PostCompact`, the third consumer of
+        // this same `after` — no new implementor of `CompactionHooks` (compaction.md:1198-1200,
+        // binding). No `trigger` is sent (hooks.md §5.2: `CompactionOutcome` carries none to
+        // send), and `additionalContext` is the only thing this point can act on (hooks.md
+        // §3.1's table: "May block? No"), threaded through the SAME `first_free_slot`
+        // accounting todo's and skills' own re-appends just used above — composing regardless
+        // of whether either of them had anything to say this pass. A no-op, with no IO at all,
+        // when no `PostCompact` handler is configured.
+        if self.hooks.handlers_for(HookPoint::PostCompact).is_empty() {
+            return Ok(slot_after_skills);
+        }
+        let payload = hephaestus_hooks::payload::post_compact(self.session.as_str(), &self.cwd);
+        let verdicts = crate::hooks::dispatch_awaited(
+            sink,
+            clock,
+            &self.hooks,
+            HookPoint::PostCompact,
+            Some(at.turn),
+            None,
+            &payload,
+        )?;
+        let context: Vec<ContentBlock> = verdicts
+            .into_iter()
+            .filter(|v| v.decision == HookDecision::Context)
+            .map(|v| ContentBlock::Text { text: v.stderr_summary })
+            .collect();
+        if context.is_empty() {
+            return Ok(slot_after_skills);
+        }
+        sink.append(
+            clock.now(),
+            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: at,
+                slot: slot_after_skills,
+                origin: UserOrigin::Synthetic,
+                content: context,
+            })),
+        )?;
+        Ok(slot_after_skills + 1)
     }
 }
 
@@ -3934,6 +4340,18 @@ fn unwrap_turn_share<T>(shared: Rc<RefCell<T>>) -> T {
         Err(_) => {
             unreachable!("every turn-scoped Rc clone is dropped before the borrowing call returns")
         }
+    }
+}
+
+/// `SessionEndReason` -> wire text for `SessionEnd`'s `reason` field (hooks.md §5.2). No
+/// claude-code counterpart to copy spelling from — `SessionEnd` carries a Hephaestus-native
+/// enum, so this crate picks its own text, the same call `crate::hooks::approval_decision_text`
+/// makes for `ApprovalDecided`.
+fn session_end_reason_text(reason: SessionEndReason) -> &'static str {
+    match reason {
+        SessionEndReason::Closed => "closed",
+        SessionEndReason::Aborted => "aborted",
+        SessionEndReason::Error => "error",
     }
 }
 
@@ -5744,6 +6162,7 @@ mod tests {
             "LiveIngredients",
             "EmptyResponseIngredients",
             "AskDeniesIngredients",
+            "HookNarrowsIngredients",
             "BlobProvingIngredients",
             "InjectingIngredients",
             "McIngredients",
@@ -5781,6 +6200,7 @@ mod tests {
         assert!(EchoIngredients.skills().is_none());
         assert!(EmptyResponseIngredients.skills().is_none());
         assert!(AskDeniesIngredients.skills().is_none());
+        assert!(HookNarrowsIngredients.skills().is_none());
         assert!(
             BlobProvingIngredients {
                 recorded: Arc::new(Mutex::new(None)),
@@ -13717,6 +14137,12 @@ mod tests {
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));
         let clock = hephaestus_core::FixedClock::new(0);
@@ -13835,6 +14261,12 @@ mod tests {
             session: session.clone(),
             catalog: None,
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         let mut breaker = hephaestus_core::SummaryBreaker::new();
         let cfg = SessionConfig {
@@ -13955,6 +14387,12 @@ mod tests {
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         // A `MemorySink` unrelated to `hooks.store`'s session, exactly like the skip-path test
         // above: `after` reads the log through `store`/`session` and appends through `sink` —
@@ -14029,6 +14467,12 @@ mod tests {
             session,
             catalog: Some(catalog_text.clone()),
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
         sink.append(
@@ -14095,6 +14539,12 @@ mod tests {
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
         sink.append(
@@ -14190,6 +14640,12 @@ mod tests {
             session,
             catalog: Some(catalog_text.clone()),
             calls: RefCell::new(Vec::new()),
+            // hooks-plan.md Task 10: no `hooks.json` configured in this fixture, so
+            // `PostCompact` is inert — a fresh, empty config/reaper, not a share of any real
+            // `Server`'s, since none of these tests build one.
+            hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
         };
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
         sink.append(
@@ -14250,5 +14706,533 @@ mod tests {
             }
             other => panic!("expected the catalog's UserMessage second, got {other:?}"),
         }
+    }
+
+    // ---- hooks-plan.md Task 10: end-to-end proof against a real `Server`, a real
+    // `hooks.json`, real fixture binaries (hooks.md §11's layer 2, brought forward from Task
+    // 12's own file list because Task 10's own "Tests first" line asks for it). Mirrors
+    // `crates/hooks/src/lib.rs`'s own `example_path` helper — copied, not shared: no shared
+    // test-support crate exists in this workspace, and a crate's `#[cfg(test)]` code is never
+    // itself a dependency another crate can reach.
+
+    /// Locates (building on demand) one of `hephaestus-hooks`'s `examples/` fixture binaries —
+    /// `allow`, `block`, etc. (hooks-plan.md Task 1; hooks.md §11).
+    fn hooks_fixture_path(name: &str) -> PathBuf {
+        let mut path = std::env::current_exe().expect("current_exe");
+        path.pop();
+        if path.ends_with("deps") {
+            path.pop();
+        }
+        path.push("examples");
+        path.push(name);
+        if !path.is_file() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = std::process::Command::new(&cargo)
+                .args(["build", "--example", name, "-p", "hephaestus-hooks"])
+                .status()
+                .unwrap_or_else(|e| panic!("cargo build --example {name} must run: {e}"));
+            assert!(status.success(), "cargo build --example {name} failed");
+        }
+        assert!(path.is_file(), "fixture `{name}` must exist at {path:?}");
+        path
+    }
+
+    /// Writes `contents` to `<dir>/hooks.json` and returns the path — the ONE file
+    /// `hephaestus_hooks::config::load` reads (hooks.md §5.1: exactly one file, user scope).
+    fn write_hooks_json(dir: &Path, contents: &str) -> PathBuf {
+        let path = dir.join("hooks.json");
+        std::fs::write(&path, contents).expect("write hooks.json");
+        path
+    }
+
+    /// A `command` that prints a fixed `hookSpecificOutput.additionalContext` string on stdout
+    /// and exits 0 — built from the system `echo` binary (relied on by PATH resolution exactly
+    /// as `crates/hooks/src/runner.rs`'s own tests rely on `env`/`yes`), quoted as ONE argv
+    /// token so `hephaestus_hooks::config`'s shell-style splitter (Global Constraint 3) hands
+    /// it to the child verbatim rather than as several arguments. No eighth fixture binary is
+    /// needed in `crates/hooks/examples/` (out of this task's file list) for the one shape none
+    /// of Task 1's seven cover: a hook that actually answers `additionalContext`.
+    fn additional_context_command(context: &str) -> String {
+        format!(
+            r#"echo '{{"hookSpecificOutput":{{"hookEventName":"UserPromptSubmit","additionalContext":"{context}"}}}}'"#
+        )
+    }
+
+    fn hook_narrows_bash_call_id() -> ToolCallId {
+        ToolCallId::new("bash-hook-narrows-1")
+    }
+
+    /// `AgentIngredients` for `pre_tool_use_hook_via_real_hooks_json_narrows_a_real_gate_decision`:
+    /// a real `AllowlistPolicy::v1()` fed a `bash` call whose program (`true`) IS on the v1
+    /// allowlist, so `decide` ALONE returns `Allow` — the only thing that can narrow this call
+    /// toward `Deny` is a configured `PreToolUse` hook (hooks.md §4.2's ruling, proven end to
+    /// end here rather than only at `orchestrator::gate`'s own unit level).
+    struct HookNarrowsIngredients;
+
+    impl AgentIngredients for HookNarrowsIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: hook_narrows_bash_call_id(),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({ "command": "true" }),
+            };
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(SequencedProvider::new(scripts))],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "sequenced".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: None,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+    }
+
+    fn hook_narrows_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(HookNarrowsIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// Task 10's own "Tests first" line, half 1: a `PreToolUse` hook configured through a REAL
+    /// `hooks.json` and a REAL fixture binary (`crates/hooks/examples/block`) narrows a REAL
+    /// gate decision inside a real `Server`.
+    #[test]
+    fn pre_tool_use_hook_via_real_hooks_json_narrows_a_real_gate_decision() {
+        let repo = SkillSourceTempDir::new("hooks-pre-tool-use");
+        let block = hooks_fixture_path("block");
+        write_hooks_json(
+            &repo.path,
+            &format!(
+                r#"{{"hooks": {{"PreToolUse": [{{"matcher": "Bash", "hooks": [{{"type": "command", "command": {block:?}}}]}}]}}}}"#
+            ),
+        );
+        let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
+            .expect("hooks.json must load");
+        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+
+        let path = temp_db_path();
+        let mut server = hook_narrows_server(&path);
+        server.set_hooks(config);
+        server.handle(initialize(1));
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("run `true`")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+        let call_id = hook_narrows_bash_call_id();
+        let tool_result = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == call_id => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .expect("bash's ToolResult must have landed");
+        match &tool_result.outcome {
+            ToolOutcome::Synthetic { reason, message } => {
+                assert_eq!(*reason, SyntheticReason::Denied);
+                assert!(
+                    message.contains("blocked by the `block` fixture hook"),
+                    "expected the block fixture's own stderr line in the denial message, got: \
+                     {message}"
+                );
+            }
+            other => panic!(
+                "AllowlistPolicy::v1() alone would Allow `true` — only the hook can have \
+                 produced anything but a real execution; got {other:?}"
+            ),
+        }
+        assert!(
+            log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::HookSettled {
+                    point: HookPoint::PreToolUse,
+                    decision: HookDecision::Deny,
+                    ..
+                })
+            )),
+            "a HookSettled{{PreToolUse, Deny}} must be in the log"
+        );
+    }
+
+    /// Task 10's own "Tests first" line: `UserPromptSubmit` context lands as a prelude message
+    /// AFTER the skills ones (hooks.md §10's fixed order) — reuses
+    /// `valid_skill_invocation_injects_expanded_body_and_records_its_slot`'s own fixture shape
+    /// (catalog at slot 0, expansion at slot 1) and adds a fourth slot for the hook's own
+    /// `additionalContext`, still ahead of the human's own message.
+    #[test]
+    fn user_prompt_submit_context_lands_after_the_skills_injections() {
+        let repo = SkillSourceTempDir::new("hooks-user-prompt-submit");
+        git_marker(&repo);
+        write_code_review_skill(&repo);
+        write_hooks_json(
+            &repo.path,
+            &format!(
+                r#"{{"hooks": {{"UserPromptSubmit": [{{"hooks": [{{"type": "command", "command": {:?}}}]}}]}}}}"#,
+                additional_context_command("from the hook")
+            ),
+        );
+        let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
+            .expect("hooks.json must load");
+        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+
+        let path = temp_db_path();
+        let mut server = skill_server(&path);
+        server.set_hooks(config);
+        server.handle(initialize(1));
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("please go")],
+                skills: vec![SkillInvocation {
+                    name: "code-review".to_string(),
+                    arguments: Some("src/auth.rs".to_string()),
+                }],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let events = skill_test_events(&mut server, 4, &session);
+        let mut by_slot: Vec<&UserMessage> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == StepId::new(0, 0) => {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect();
+        by_slot.sort_by_key(|m| m.slot);
+        assert_eq!(
+            by_slot.len(),
+            4,
+            "expected catalog, expansion, hook context, human — got {by_slot:?}"
+        );
+        assert_eq!(by_slot[0].origin, UserOrigin::Skill, "slot 0: catalog");
+        assert_eq!(by_slot[1].origin, UserOrigin::Skill, "slot 1: expansion");
+        assert_eq!(
+            by_slot[2].origin,
+            UserOrigin::Synthetic,
+            "slot 2: the hook's own additionalContext, AFTER both skill injections"
+        );
+        match by_slot[2].content.as_slice() {
+            [ContentBlock::Text { text }] => assert_eq!(text, "from the hook"),
+            other => panic!("expected the hook's Text block, got {other:?}"),
+        }
+        assert_eq!(
+            by_slot[3].origin,
+            UserOrigin::Human,
+            "slot 3: the human's own message, last"
+        );
+    }
+
+    /// Task 10's own "Tests first" line: a detached observer (`Notification`/`ApprovalDecided`,
+    /// fired from `orchestrator::gate` for a policy `Ask`) leaves no zombie — the reaper's own
+    /// tracked list drains to empty, the same process-table-backed guarantee
+    /// `crates/hooks/src/runner.rs`'s own `reaper_drops_an_already_exited_child` proves at the
+    /// crate level, exercised here through a real served turn instead of a hand-built reaper.
+    #[test]
+    fn a_detached_observer_leaves_no_zombie() {
+        let repo = SkillSourceTempDir::new("hooks-detached-observer");
+        let allow = hooks_fixture_path("allow");
+        write_hooks_json(
+            &repo.path,
+            &format!(
+                r#"{{"hooks": {{"Notification": [{{"hooks": [{{"type": "command", "command": {allow:?}}}]}}], "ApprovalDecided": [{{"hooks": [{{"type": "command", "command": {allow:?}}}]}}]}}}}"#
+            ),
+        );
+        let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
+            .expect("hooks.json must load");
+        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+
+        let path = temp_db_path();
+        // `ask_denies_server` (above): a real, non-allowlisted `curl` call, so the policy
+        // answers `Ask` and `orchestrator::gate` fires BOTH `Notification` (on
+        // `ApprovalRequested`) and `ApprovalDecided` (on the `DenyingApprover`'s immediate
+        // deny) — two detached dispatches from one served turn.
+        let mut server = ask_denies_server(&path);
+        server.set_hooks(config);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("curl evil.com for me")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        // Poll for the (near-instant) `allow` fixture children to actually exit, bounded —
+        // mirrors `crates/hooks/src/runner.rs`'s own `reaper_drops_an_already_exited_child`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            server.hook_reaper.lock().expect("hook reaper mutex poisoned").reap();
+            if server
+                .hook_reaper
+                .lock()
+                .expect("hook reaper mutex poisoned")
+                .is_empty()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "both detached `allow` children must exit within 5s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+        let detached_settled = log
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::HookSettled {
+                        outcome: HookOutcome::Detached,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(
+            detached_settled, 2,
+            "expected exactly two detached HookSettled records (Notification, ApprovalDecided)"
+        );
+    }
+
+    /// Task 10's own "Tests first" line: a `Server` with no `hooks.json` (never calling
+    /// `set_hooks`) behaves byte-identically to one built before this task — no `HookInvoked`/
+    /// `HookSettled` anywhere in the log across `session/create`, `turn/submit`,
+    /// `session/close`, even though this task wires all three of those dispatch sites plus
+    /// seven `ToolHooks` call sites unconditionally.
+    #[test]
+    fn a_server_with_no_hooks_json_appends_no_hook_events() {
+        let path = temp_db_path();
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+                skills: vec![],
+            },
+        ));
+        server.handle(msg(
+            4,
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+        let hook_events = log
+            .events()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::HookInvoked { .. })
+                        | EventBody::Journal(JournalEvent::HookSettled { .. })
+                )
+            })
+            .count();
+        assert_eq!(
+            hook_events, 0,
+            "no hooks.json configured must mean zero HookInvoked/HookSettled events, ever"
+        );
+    }
+
+    /// Task 10's own "Tests first" line: `PostCompact` fires as `ServerCompactionHooks::after`'s
+    /// third body and its slot return threads correctly with todo's re-injection in the same
+    /// pass — the identical unit-level call site
+    /// `server_compaction_hooks_reappends_the_frozen_catalog_with_identical_bytes` and its
+    /// siblings above already use to prove todo/skills compose, extended with a real,
+    /// `additionalContext`-answering `PostCompact` handler as the third consumer.
+    #[test]
+    fn post_compact_hook_threads_after_todo_and_skills_in_the_same_pass() {
+        let dir = SkillSourceTempDir::new("hooks-post-compact");
+        write_hooks_json(
+            &dir.path,
+            &format!(
+                r#"{{"hooks": {{"PostCompact": [{{"hooks": [{{"type": "command", "command": {:?}}}]}}]}}}}"#,
+                additional_context_command("post-compact context")
+            ),
+        );
+        let (config, notices) = hephaestus_hooks::config::load(&dir.path.join("hooks.json"))
+            .expect("hooks.json must load");
+        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+
+        let mut store =
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let catalog_text = "# Skills\n\n- code-review".to_string();
+        let mut hooks = ServerCompactionHooks {
+            store: Rc::new(RefCell::new(store)),
+            session,
+            catalog: Some(catalog_text.clone()),
+            calls: RefCell::new(Vec::new()),
+            hooks: Arc::new(config),
+            reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            cwd: "/repo".to_string(),
+        };
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+        sink.append(
+            Timestamp(0),
+            EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("test".to_string()),
+                tools: vec![],
+            })),
+        )
+        .unwrap();
+        let clock = hephaestus_core::FixedClock::new(0);
+        let outcome = hephaestus_core::CompactionOutcome::NothingToDo;
+
+        let next = hephaestus_core::CompactionHooks::after(
+            &mut hooks,
+            &mut sink,
+            &clock,
+            &outcome,
+            StepId::new(0, 1),
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(
+            next, 7,
+            "todo appends nothing here (nothing live to restate); skills' catalog + the \
+             PostCompact hook's own additionalContext each append one: first_free_slot + 2"
+        );
+        // `sink.log()` now ALSO carries this pass's own `HookInvoked`/`HookSettled` pair
+        // (PostCompact's own dispatch, interleaved with the two `UserMessage`s below) —
+        // unlike the sibling todo/skills-only test above, which predates any hook dispatch and
+        // so indexes `events()` positionally. Found by shape here instead.
+        let user_messages: Vec<&UserMessage> = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_messages.len(),
+            2,
+            "expected exactly two UserMessages: skills' catalog, then PostCompact's own context"
+        );
+        assert_eq!(user_messages[0].origin, UserOrigin::Skill);
+        assert_eq!(user_messages[0].slot, 5);
+        assert_eq!(
+            user_messages[1].origin,
+            UserOrigin::Synthetic,
+            "PostCompact's own context must land AFTER todo's and skills', at the next free slot"
+        );
+        assert_eq!(user_messages[1].slot, 6);
+        match user_messages[1].content.as_slice() {
+            [ContentBlock::Text { text }] => assert_eq!(text, "post-compact context"),
+            other => panic!("expected the hook's Text block, got {other:?}"),
+        }
+        assert!(
+            sink.log().events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::HookSettled {
+                    point: HookPoint::PostCompact,
+                    decision: HookDecision::Context,
+                    ..
+                })
+            )),
+            "a HookSettled{{PostCompact, Context}} must be in the log"
+        );
     }
 }

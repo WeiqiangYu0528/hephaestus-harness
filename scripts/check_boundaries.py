@@ -76,7 +76,13 @@ ALLOWED: dict[str, set[str]] = {
     # vcs row above just made for git integration: server drives `mcp::Pool::roster`/`call`, it
     # does not absorb the JSON-RPC transport into itself. No other row changes (Global
     # Constraint 5): core, tools, providers, sandbox, gateway, tui and cli gain nothing.
-    "server": {"core", "protocol", "events", "vcs", "mcp"},
+    # server gained hooks in hooks-plan.md Task 10 (hooks.md §1.1's ruling): server is the ONLY
+    # internal consumer of `hephaestus-hooks` (Global Constraint 5) -- `ServerToolHooks`
+    # (crates/server/src/hooks.rs) drives the runner's process/logging primitives, and
+    # dispatch.rs dispatches UserPromptSubmit/SessionStart/SessionEnd directly through the same
+    # module. cli reaches the config surface only through server's re-export (Task 11), never
+    # by naming hephaestus_hooks itself.
+    "server": {"core", "protocol", "events", "vcs", "mcp", "hooks"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
     "tui": {"protocol", "events"},
     # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,

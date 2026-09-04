@@ -231,6 +231,10 @@ production type and its date:
 3. MCP pool IO on `turn/submit` (`McpAdapter` / `mcp::Pool`, 2026-09-03) — a configured MCP
    server's child-process spawn and NDJSON round trip, or a `ureq` POST, both **inside a
    `Tool::execute` the dispatch thread is already blocked on** (mcp.md §2.5, §3).
+4. Hook subprocess IO on `session/create`, `session/resume`, `turn/submit` and `session/close`
+   (`HookRunner` / `ServerToolHooks`, 2026-09-04) — a configured hook's child-process spawn,
+   stdin write and bounded wait, on the same standing `SessionStore`'s SQLite calls, `vcs`'s
+   `git` child and `mcp`'s pool already have.
 
 Every ingredients type in this crate's own tests keeps each trait's default no-op, so every
 existing `handle` test stays exactly as pure as the first sentence claims. The list is open for

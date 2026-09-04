@@ -20,6 +20,12 @@ hephaestus-vcs.workspace = true
 # split the `vcs` row above already uses for git integration. `mcp` itself owns the protocol
 # (transports, the JSON-RPC envelope, the fingerprint canonicalization) and stays ignorant of
 # both `tools` and `core` (`ALLOWED["mcp"] = {"events"}`, unchanged by this task).
+# hooks-plan.md Task 10 (docs/design/hooks.md §1.1, §9): `server` is the ONLY internal
+# consumer of `hephaestus-hooks` (Global Constraint 5) — it holds the loaded `hooks.json` and
+# drives `ServerToolHooks`/the direct `UserPromptSubmit`/`SessionStart`/`SessionEnd` dispatch
+# sites, the same caller/owner split the `vcs`/`mcp` rows above already have for their own
+# subprocess/RPC mechanisms.
+hephaestus-hooks.workspace = true
 hephaestus-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

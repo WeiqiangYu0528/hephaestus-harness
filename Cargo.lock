@@ -419,6 +419,7 @@ dependencies = [
  "base64",
  "hephaestus-core",
  "hephaestus-events",
+ "hephaestus-hooks",
  "hephaestus-mcp",
  "hephaestus-protocol",
  "hephaestus-vcs",

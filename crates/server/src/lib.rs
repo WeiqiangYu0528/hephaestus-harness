@@ -14,6 +14,11 @@ pub mod controls;
 // needs to name it, the same visibility `compaction_map` above already has.
 mod delegate;
 pub mod dispatch;
+// hooks-plan.md Task 10 (hooks.md §4.2, §9): `ServerToolHooks` and the two shared
+// execution/logging functions every hook point runs through — `pub(crate)` throughout, the
+// same visibility `delegate`/`compaction_map` above have, since `dispatch.rs` is this module's
+// only external caller and nothing outside this crate needs to name `ServerToolHooks` itself.
+mod hooks;
 pub mod mcp_ops;
 pub mod mcp_pins;
 pub mod recovery;
