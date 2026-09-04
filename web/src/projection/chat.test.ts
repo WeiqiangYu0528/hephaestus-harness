@@ -7,6 +7,10 @@ import type { ChildOutcome } from "../wire/generated/ChildOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
 import type { FileChange } from "../wire/generated/FileChange";
+import type { HookDecision } from "../wire/generated/HookDecision";
+import type { HookHandlerId } from "../wire/generated/HookHandlerId";
+import type { HookOutcome } from "../wire/generated/HookOutcome";
+import type { HookPoint } from "../wire/generated/HookPoint";
 import type { McpFingerprint } from "../wire/generated/McpFingerprint";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { McpToolDigest } from "../wire/generated/McpToolDigest";
@@ -227,6 +231,52 @@ function mcpServerObserved(
   seqNum = 0,
 ): Event {
   return evt({ journal: { type: "mcp_server_observed", server, status, observed, pinned, tools } }, seqNum);
+}
+
+function handlerId(raw: string): HookHandlerId {
+  return raw as HookHandlerId;
+}
+
+/** `JournalEvent::HookInvoked` (hooks-plan.md Task 9, hooks.md §7.1) -- hidden from the chat view
+ * exactly like `toolCallDispatched`/`skillIndexed` above (no `ChatItem` renders for it): the
+ * paired `HookSettled` says everything it says, once the handler answers. `turn`/`point`/
+ * `matcher` are irrelevant to the "pushes nothing" test below, so they default to fixed
+ * placeholders. */
+function hookInvoked(handler: string, seqNum = 0): Event {
+  return evt(
+    { journal: { type: "hook_invoked", turn: 0 as never, point: "pre_tool_use" as HookPoint, handler: handlerId(handler), matcher: "*" } },
+    seqNum,
+  );
+}
+
+/** `JournalEvent::HookSettled` (hooks-plan.md Task 9, hooks.md §7.1) -- `outcome`/`decision`
+ * default to the silent-allow case (`Exited { code: 0 }` / `NoOpinion`), the same "the common case
+ * is the default" convention `mcpServerObserved`'s own defaults follow; `stderrSummary` defaults
+ * to empty, the honest "nothing was said" case. */
+function hookSettled(
+  handler: string,
+  outcome: HookOutcome = { outcome: "exited", code: 0 },
+  decision: HookDecision = "no_opinion",
+  stderrSummary = "",
+  seqNum = 0,
+): Event {
+  return evt(
+    {
+      journal: {
+        type: "hook_settled",
+        turn: 0 as never,
+        point: "pre_tool_use" as HookPoint,
+        handler: handlerId(handler),
+        outcome,
+        decision,
+        exit_code: outcome.outcome === "exited" ? outcome.code : null,
+        stderr_summary: stderrSummary,
+        updated_input_ignored: false,
+        duration_ms: 5n,
+      },
+    },
+    seqNum,
+  );
 }
 
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
@@ -1033,6 +1083,63 @@ describe("McpServerObserved projection (mcp-plan.md Task 15, mcp.md §5.3/§8.3)
   });
 });
 
+describe("HookInvoked / HookSettled projection (hooks-plan.md Task 9, hooks.md §7.1/§7.3)", () => {
+  it("hook_invoked pushes nothing -- the paired hook_settled says everything it says", () => {
+    const log = new ChatLog();
+    log.pushEvent(hookInvoked("user:PreToolUse:0:0"));
+    expect(log.items()).toEqual([]);
+  });
+
+  it("every HookOutcome variant projects to a distinct, distinguishable hook_settled item", () => {
+    const outcomes: HookOutcome[] = [
+      { outcome: "exited", code: 0 },
+      { outcome: "missing_binary" },
+      { outcome: "spawn_failed" },
+      { outcome: "timed_out" },
+      { outcome: "detached" },
+    ];
+
+    const rendered = outcomes.map((outcome, i) => {
+      const log = new ChatLog();
+      log.pushEvent(hookSettled("user:PreToolUse:0:0", outcome, "no_opinion", "", i));
+      return log.items()[0];
+    });
+
+    for (const [i, item] of rendered.entries()) {
+      expect(item).toMatchObject({ kind: "hook_settled", outcome: outcomes[i] });
+    }
+    const distinctOutcomeTags = new Set(rendered.map((item) => (item?.kind === "hook_settled" ? item.outcome.outcome : undefined)));
+    expect(distinctOutcomeTags.size).toBe(5);
+  });
+
+  it("every HookDecision variant projects to a distinct, distinguishable hook_settled item", () => {
+    const decisions: HookDecision[] = ["no_opinion", "ask", "deny", "context", "halt", "unparseable"];
+    const exited: HookOutcome = { outcome: "exited", code: 0 };
+
+    const rendered = decisions.map((decision, i) => {
+      const log = new ChatLog();
+      log.pushEvent(hookSettled("user:PreToolUse:0:0", exited, decision, "", i));
+      return log.items()[0];
+    });
+
+    for (const [i, item] of rendered.entries()) {
+      expect(item).toMatchObject({ kind: "hook_settled", decision: decisions[i] });
+    }
+    const distinctDecisions = new Set(rendered.map((item) => (item?.kind === "hook_settled" ? item.decision : undefined)));
+    expect(distinctDecisions.size).toBe(6);
+  });
+
+  it("carries handler and reason (HookSettled.stderr_summary) through verbatim, never collapsed here", () => {
+    const log = new ChatLog();
+    log.pushEvent(hookSettled("user:PreToolUse:0:0", { outcome: "exited", code: 2 }, "deny", "blocked: writes to .env are not allowed"));
+    expect(log.items()[0]).toMatchObject({
+      kind: "hook_settled",
+      handler: "user:PreToolUse:0:0",
+      reason: "blocked: writes to .env are not allowed",
+    });
+  });
+});
+
 describe("test 8: the JournalEvent census", () => {
   // diffs-plan.md Task 11: `WorkspaceSnapshotted` is the 30th `JournalEvent` variant
   // (`JournalEvent::VARIANTS` 29 -> 30, diffs.md §4.2) and an EIGHTH non-hidden arm -- 30 - 8 = 22
@@ -1048,11 +1155,13 @@ describe("test 8: the JournalEvent census", () => {
   // stays 33 (both variants were already reserved), so this is a pure 2-count shift:
   // 23 - 2 = 21 hidden, 10 + 2 = 12 shown. mcp-plan.md Task 15 (mcp.md §5.3, §8.3) adds
   // `mcp_server_observed` as a FOURTEENTH non-hidden arm (`JournalEvent::VARIANTS` 33 -> 34) --
-  // 21 hidden unchanged, 12 + 1 = 13 shown.
-  it("JOURNAL_KINDS has 34 entries and this module's own table matches it exactly, 21 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(34);
-    expect(HIDDEN_JOURNAL_COUNT).toBe(21);
-    expect(SHOWN_JOURNAL_COUNT).toBe(13);
+  // 21 hidden unchanged, 12 + 1 = 13 shown. hooks-plan.md Task 9 (hooks.md §7.3) adds
+  // `hook_invoked` as a TWENTY-SECOND hidden entry and `hook_settled` as a FOURTEENTH non-hidden
+  // arm (`JournalEvent::VARIANTS` 34 -> 36) -- 22 hidden, 14 shown.
+  it("JOURNAL_KINDS has 36 entries and this module's own table matches it exactly, 22 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(36);
+    expect(HIDDEN_JOURNAL_COUNT).toBe(22);
+    expect(SHOWN_JOURNAL_COUNT).toBe(14);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });

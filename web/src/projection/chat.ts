@@ -21,6 +21,9 @@ import type { CompactionStrategy } from "../wire/generated/CompactionStrategy";
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { FileChange } from "../wire/generated/FileChange";
+import type { HookDecision } from "../wire/generated/HookDecision";
+import type { HookHandlerId } from "../wire/generated/HookHandlerId";
+import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { RpcError } from "../wire/generated/RpcError";
@@ -278,6 +281,27 @@ export type ChatItem = Stamped<
       readonly definitionChanged: boolean;
       readonly toolNames: readonly string[];
     }
+  /** `JournalEvent::HookSettled` (hooks-plan.md Task 9, hooks.md §7.3): one row per settled
+   * hook, form copied from `mcp_server_observed` immediately above -- `handler`/`outcome`/
+   * `decision` are carried through verbatim (never collapsed into a pre-built string here --
+   * Global Constraint 14's `projection/` row bans presentation, so the `HookOutcome`/
+   * `HookDecision` -> sentence mapping is `ui/Transcript.tsx`'s job, exactly where
+   * `mcpStatusText` already lives for the identical reason). `reason` is `HookSettled`'s own
+   * `stderr_summary`, renamed at the projection boundary the same way this file already renames
+   * other wire fields for its `ChatItem` shapes -- it is the ONLY textual explanation the wire
+   * carries for why a hook's answer read `Deny` or `Ask` (hooks.md §6.3's honesty-states table:
+   * a missing binary's summary names the path, a timeout's summary is empty, a `deny`'s summary
+   * is the generated reason naming the handler id, a parse failure's summary names the parse
+   * failure), so it is carried through unconditionally rather than only when `decision` warrants
+   * it -- `ui/` is the layer that decides whether to render it (hooks.md §7.3's own "only when
+   * decision is Deny or Ask" ruling is about the SECOND LINE, not about what this item carries). */
+  | {
+      readonly kind: "hook_settled";
+      readonly handler: HookHandlerId;
+      readonly outcome: HookOutcome;
+      readonly decision: HookDecision;
+      readonly reason: string;
+    }
 >;
 
 /** `WorkspaceSnapshotted.files` -> one `+A -R` pair (diffs.md §6.1 item 1's "N files changed,
@@ -455,6 +479,10 @@ function descriptionOf(args: unknown): string {
 // `McpStatus` as one sentence (mirrored off §5.3's own table, `ui/Transcript.tsx`'s
 // `mcpStatusText`), and one further line when `pinned` is `Some` and differs from `observed`
 // (§2.7's re-ask evidence). 21 hidden (unchanged), 12 + 1 = 13 shown.
+//
+// hooks-plan.md Task 9 (hooks.md §7.3) adds `hook_invoked` as a TWENTY-SECOND hidden entry and
+// `hook_settled` as a FOURTEENTH non-hidden arm (`JournalEvent::VARIANTS` 34 -> 36) -- 22 hidden,
+// 14 shown.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -512,6 +540,14 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // mcp-plan.md Task 15 (mcp.md §5.3, §8.3): pushes one row per event -- see this table's own
   // header comment (the paragraph starting "mcp-plan.md Task 15") for the accounting.
   mcp_server_observed: "shown",
+  // hooks-plan.md Task 9 (hooks.md §7.3): the same "logged but not re-rendered" bucket
+  // `tool_call_dispatched`, `todo_updated`, `skill_indexed` and `skill_expanded` are in above --
+  // everything `hook_invoked` says is said again by its paired `hook_settled` once the handler
+  // answers, so a row here would duplicate that row.
+  hook_invoked: "hidden",
+  // hooks-plan.md Task 9 (hooks.md §7.3): one row per settled hook -- see this table's own
+  // header comment (the paragraph starting "hooks-plan.md Task 9") for the accounting.
+  hook_settled: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -1257,11 +1293,30 @@ export class ChatLog {
           toolNames: journal.tools.map((tool) => tool.name),
         });
         return;
+      // hooks-plan.md Task 9 (hooks.md §7.3): a named no-op, beside `skill_indexed`/
+      // `skill_expanded` above -- everything this event says is said again by the paired
+      // `HookSettled` once the handler answers, so a second item here would duplicate that row.
+      case "hook_invoked":
+        return;
+      // hooks-plan.md Task 9 (hooks.md §7.3, Global Constraint 22): one row per settled hook.
+      // `reason` is carried through unconditionally (this `ChatItem` variant's own doc, just
+      // above) -- `ui/Transcript.tsx` decides whether the second line renders, matching
+      // `mcp_server_observed`'s own split of "the projection carries every field, the render
+      // surface decides what to show and runs the sanitizer" (Global Constraint 14/20).
+      case "hook_settled":
+        this.push({
+          kind: "hook_settled",
+          handler: journal.handler,
+          outcome: journal.outcome,
+          decision: journal.decision,
+          reason: journal.stderr_summary,
+        });
+        return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
-      // `todo_updated`, `skill_indexed` and `skill_expanded` above, is exactly `HIDDEN_JOURNAL_COUNT`
-      // entries, and this switch names every one of them explicitly so a 35th variant is a
-      // compile error here too).
+      // `todo_updated`, `skill_indexed`, `skill_expanded` and `hook_invoked` above, is exactly
+      // `HIDDEN_JOURNAL_COUNT` entries, and this switch names every one of them explicitly so a
+      // 37th variant is a compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":

@@ -14,9 +14,25 @@ import { isValidElement } from "react";
 import { describe, expect, it } from "vitest";
 
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
-import { TranscriptList, causeText, isInFlight, latestSeq, mcpDefinitionChangedText, mcpStatusText, skillNoteLabel } from "./Transcript";
+import {
+  Transcript,
+  TranscriptList,
+  causeText,
+  hookDecisionText,
+  hookOutcomeSentence,
+  hookOutcomeText,
+  hookReasonText,
+  isInFlight,
+  latestSeq,
+  mcpDefinitionChangedText,
+  mcpStatusText,
+  skillNoteLabel,
+} from "./Transcript";
 import type { ChatItem } from "../runtime/store";
 import { sanitize } from "../runtime/store";
+import type { HookDecision } from "../wire/generated/HookDecision";
+import type { HookHandlerId } from "../wire/generated/HookHandlerId";
+import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { Seq } from "../wire/generated/Seq";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
@@ -165,6 +181,75 @@ describe("mcpDefinitionChangedText -- the mcp_server_observed row's second line 
   // Constraint 20: tool names are server-supplied text reaching a review surface too.
   it("the sanitizer fires on a bidi override (U+202E) inside a tool name", () => {
     const { flags } = sanitize(mcpDefinitionChangedText(["search‮gpj.exe"]), "strict");
+    expect(flags.bidi).toBe(true);
+  });
+});
+
+// hooks-plan.md Task 9 (hooks.md §6.3, §7.1, §7.3): `hookOutcomeText`/`hookDecisionText`/
+// `hookOutcomeSentence`/`hookReasonText`, tested the same "no DOM, no renderer" way
+// `mcpStatusText`'s own suite above is (`vitest.config.ts`'s `environment: "node"` ruling, Global
+// Constraint 13).
+describe("hookOutcomeText -- one sentence per HookOutcome variant (hooks.md §6.3, §7.1)", () => {
+  it("names the exit code for Exited", () => {
+    expect(hookOutcomeText({ outcome: "exited", code: 2 })).toBe("exited 2");
+    expect(hookOutcomeText({ outcome: "exited", code: 0 })).toBe("exited 0");
+  });
+
+  it("missing_binary, spawn_failed, timed_out, and detached each get their own sentence", () => {
+    expect(hookOutcomeText({ outcome: "missing_binary" })).toContain("binary not found");
+    expect(hookOutcomeText({ outcome: "spawn_failed" })).toContain("failed to spawn");
+    expect(hookOutcomeText({ outcome: "timed_out" })).toContain("timed out");
+    expect(hookOutcomeText({ outcome: "detached" })).toContain("detached");
+  });
+
+  it("all five variants render distinct text -- the projection never collapses two outcomes into the same sentence", () => {
+    const outcomes: HookOutcome[] = [
+      { outcome: "exited", code: 0 },
+      { outcome: "missing_binary" },
+      { outcome: "spawn_failed" },
+      { outcome: "timed_out" },
+      { outcome: "detached" },
+    ];
+    expect(new Set(outcomes.map(hookOutcomeText)).size).toBe(5);
+  });
+});
+
+describe("hookDecisionText -- one sentence per HookDecision variant (hooks.md §4.3, §7.1)", () => {
+  it("all six variants render distinct text -- the fold's own vocabulary, never collapsed", () => {
+    const decisions: HookDecision[] = ["no_opinion", "ask", "deny", "context", "halt", "unparseable"];
+    expect(new Set(decisions.map(hookDecisionText)).size).toBe(6);
+  });
+});
+
+describe("hookOutcomeSentence -- the hook_settled row's first line (hooks.md §7.3)", () => {
+  it("varying the outcome alone changes the sentence", () => {
+    const a = hookOutcomeSentence({ outcome: "exited", code: 0 }, "no_opinion");
+    const b = hookOutcomeSentence({ outcome: "timed_out" }, "no_opinion");
+    expect(a).not.toBe(b);
+  });
+
+  it("varying the decision alone changes the sentence", () => {
+    const a = hookOutcomeSentence({ outcome: "exited", code: 2 }, "deny");
+    const b = hookOutcomeSentence({ outcome: "exited", code: 2 }, "ask");
+    expect(a).not.toBe(b);
+  });
+});
+
+describe("hookReasonText -- the hook_settled row's second line (hooks.md §6.3, §7.3)", () => {
+  it("returns the trimmed stderr_summary verbatim when it is non-empty", () => {
+    expect(hookReasonText("  blocked: writes to .env are not allowed  ")).toBe("blocked: writes to .env are not allowed");
+  });
+
+  it("says so honestly, rather than rendering a blank line, when stderr_summary is empty", () => {
+    expect(hookReasonText("")).toBe("no reason given");
+    expect(hookReasonText("   ")).toBe("no reason given");
+  });
+
+  // Constraint 20/22: stderr is the hook's own untrusted, third-party text reaching a review
+  // surface -- the sanitizer applies to it exactly as it does to `mcpStatusText`'s `detail`
+  // (the case immediately above's own comment).
+  it("the sanitizer fires on a bidi override (U+202E) inside the reason", () => {
+    const { flags } = sanitize(hookReasonText("blocked ‮gpj.exe"), "strict");
     expect(flags.bidi).toBe(true);
   });
 });
@@ -384,5 +469,53 @@ describe("TranscriptList wires the scroll ref/handler to the element that actual
     // attached to any nested element instead of the root.
     expect(props.ref).toBe(scrollContainerRef);
     expect(props.onScroll).toBe(onScroll);
+  });
+});
+
+// hooks-plan.md Task 9 (hooks.md §7.3): the `hook_settled` row's markup, tested the same way U3's
+// seq rail markup immediately above is -- `Transcript` called directly, no DOM (Global
+// Constraint 13), walking the returned element tree with `collectByAttr`.
+describe("hook_settled row's markup (hooks-plan.md Task 9, hooks.md §7.3, form copied from mcp_server_observed)", () => {
+  const exited: HookOutcome = { outcome: "exited", code: 2 };
+
+  function hookItem(decision: HookDecision, reason = "blocked: writes to .env are not allowed"): ChatItem {
+    return {
+      kind: "hook_settled",
+      handler: "user:PreToolUse:0:0" as HookHandlerId,
+      outcome: exited,
+      decision,
+      reason,
+    };
+  }
+
+  function tree(item: ChatItem) {
+    return Transcript({ items: [item], imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+  }
+
+  it("renders one META listitem carrying data-chat-kind and a data-hook-decision status attribute", () => {
+    const [row] = collectByAttr(tree(hookItem("no_opinion")), "data-chat-kind").filter((props) => props["data-chat-kind"] === "hook_settled");
+    expect(row).toBeDefined();
+    expect(row?.["data-hook-decision"]).toBe("no_opinion");
+  });
+
+  // hooks.md §7.3's own ruling: the second, role="alert" line appears ONLY when the hook actually
+  // changed the outcome -- `decision` is `Deny` or `Ask` -- and not for any of the other four.
+  it("shows the second role=alert line only for Deny and Ask, never for no_opinion/context/halt/unparseable", () => {
+    const withoutAlert: HookDecision[] = ["no_opinion", "context", "halt", "unparseable"];
+    for (const decision of withoutAlert) {
+      const alerts = collectByAttr(tree(hookItem(decision)), "role").filter((props) => props.role === "alert");
+      expect(alerts, decision).toHaveLength(0);
+    }
+
+    const withAlert: HookDecision[] = ["deny", "ask"];
+    for (const decision of withAlert) {
+      const alerts = collectByAttr(tree(hookItem(decision)), "role").filter((props) => props.role === "alert");
+      expect(alerts, decision).toHaveLength(1);
+    }
+  });
+
+  it("keeps exactly one role=listitem per hook_settled item -- the alert line is a child, never a second item", () => {
+    const listitems = collectByAttr(tree(hookItem("deny")), "role").filter((props) => props.role === "listitem");
+    expect(listitems).toHaveLength(1);
   });
 });

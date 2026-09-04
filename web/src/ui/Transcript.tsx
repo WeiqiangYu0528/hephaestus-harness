@@ -33,6 +33,8 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
 import { escapedNoticeFor, renderAnsi, sanitize, turnNoteText } from "../runtime/store";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { HookDecision } from "../wire/generated/HookDecision";
+import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -292,6 +294,72 @@ export function mcpStatusText(status: McpStatus): string {
 export function mcpDefinitionChangedText(toolNames: readonly string[]): string {
   const suffix = toolNames.length > 0 ? ` (now advertises: ${toolNames.join(", ")})` : "";
   return `definition changed since it was approved${suffix}`;
+}
+
+/** `HookOutcome` -> what the handler's process actually did (hooks.md §6.3, §7.1), mirroring
+ * `causeText`/`mcpStatusText`'s own shape immediately above: a pure, exported, DOM-free mapping
+ * over a closed wire enum, tested the same way (`Transcript.test.ts`). No `assertNever` for the
+ * same reason `mcpStatusText`'s own doc gives (this file's header doc: `ui/` may import
+ * `wire/generated/*` for TYPES only, and `wire/assertNever` is a VALUE) -- a `default` arm is the
+ * honest substitute. */
+export function hookOutcomeText(outcome: HookOutcome): string {
+  switch (outcome.outcome) {
+    case "exited":
+      return `exited ${outcome.code}`;
+    case "missing_binary":
+      return "binary not found";
+    case "spawn_failed":
+      return "failed to spawn";
+    case "timed_out":
+      return "timed out";
+    case "detached":
+      return "detached";
+    default:
+      return "unknown outcome";
+  }
+}
+
+/** `HookDecision` -> what the harness took from a hook's answer (hooks.md §4.3, §5.3, §7.1) --
+ * the fold's OWN vocabulary (`Deny > Ask > Allow`, Global Constraint 9's "no `ToAllow` variant"),
+ * rendered plainly. Same shape as `hookOutcomeText` immediately above. */
+export function hookDecisionText(decision: HookDecision): string {
+  switch (decision) {
+    case "no_opinion":
+      return "no opinion";
+    case "ask":
+      return "asked for approval";
+    case "deny":
+      return "denied";
+    case "context":
+      return "added context";
+    case "halt":
+      return "halted the session";
+    case "unparseable":
+      return "unparseable answer";
+    default:
+      return "unknown decision";
+  }
+}
+
+/** The `hook_settled` row's first line, `<handler>: <outcome sentence>` (hooks.md §7.3): composes
+ * `hookOutcomeText`/`hookDecisionText` above rather than collapsing them into one switch, so
+ * varying EITHER `HookOutcome` or `HookDecision` alone still changes the rendered sentence --
+ * which is exactly the "every outcome and every decision projects to a distinct item" property
+ * `Transcript.test.ts` asserts. */
+export function hookOutcomeSentence(outcome: HookOutcome, decision: HookDecision): string {
+  return `${hookOutcomeText(outcome)} — ${hookDecisionText(decision)}`;
+}
+
+/** The `hook_settled` row's second line (hooks.md §7.3, §6.3): `reason` is `HookSettled`'s own
+ * `stderr_summary`, carried through the projection unconditionally
+ * (`projection/chat.ts`'s `hook_settled` `ChatItem` doc) -- this function only decides what to
+ * SAY when it is empty, honestly ("no reason given" rather than a blank line a reader could
+ * mistake for a rendering bug), never whether to render at all (that is `buildRenderers`' own
+ * `decision === "deny" || decision === "ask"` check, mirroring `mcp_server_observed`'s
+ * `definitionChanged` gate immediately above it). */
+export function hookReasonText(reason: string): string {
+  const trimmed = reason.trim();
+  return trimmed.length > 0 ? trimmed : "no reason given";
 }
 
 /** Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag (skills.md §5.3) --
@@ -560,6 +628,27 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
               ⚠{" "}
             </span>
             {sanitize(mcpDefinitionChangedText(item.toolNames), "strict").text}
+          </div>
+        ) : null}
+      </div>
+    ),
+    // hooks-plan.md Task 9 (hooks.md §7.3, Global Constraint 22): form copied from
+    // `mcp_server_observed` immediately above -- the same quiet meta-row idiom (`META`), the same
+    // "both lines cross the sanitizer at this render surface" discipline (a hook's stdout/stderr
+    // is exactly as untrusted as an MCP server's self-reported name/detail), and the same
+    // second-line gate shape (`mcp_server_observed`'s `definitionChanged` boolean here is
+    // `decision === "deny" || decision === "ask"`, hooks.md §7.3's own ruling: the second line
+    // appears only when the hook actually changed the outcome). `data-hook-decision` is this
+    // row's status-tag attribute, mirroring `data-mcp-status` above.
+    hook_settled: (item) => (
+      <div role="listitem" data-chat-kind="hook_settled" data-hook-decision={item.decision} className={META}>
+        <div>{sanitize(`${item.handler}: ${hookOutcomeSentence(item.outcome, item.decision)}`, "strict").text}</div>
+        {item.decision === "deny" || item.decision === "ask" ? (
+          <div role="alert" className="text-body">
+            <span aria-hidden="true" className="text-bad">
+              ⚠{" "}
+            </span>
+            {sanitize(hookReasonText(item.reason), "strict").text}
           </div>
         ) : null}
       </div>
