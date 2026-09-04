@@ -1167,6 +1167,13 @@ named: `before` lands the day a subsystem actually wants the range before it dis
 likeliest candidate is an archive of evicted content (deepagents' `/conversation_history/`, and
 §12 Q6's retrieval question), and it is one method on an existing trait when it arrives.
 
+*Tested 2026-09-04 ([hooks.md](hooks.md) §13.1 Q4, §3.2): the extension protocol arrived and
+**declined `PreCompact` on this paragraph's own rule** — an out-of-process `PreCompact` handler
+nobody has written is zero consumers wearing a costume. The trigger above is unchanged and now
+has a second named candidate beside §12 Q6's archive: a real, written `PreCompact` handler. §8.5
+carries the full note, including the two costs the extension protocol found in `after`'s own
+shape.*
+
 **Who implements it, and why that answers todo.md §5.4's table.** todo.md offers two homes and
 says the choice changes its cost: `server` (which holds the log) or `core` (where a mid-turn
 compaction runs), with the second requiring a raw-event read on `EventSink` it explicitly asks
@@ -1342,6 +1349,43 @@ claude-code exposes `PreCompact` and `PostCompact` hooks; opencode exposes
 > whole ruling is "build one protocol, not four extension systems"; the in-process seam defined
 > here is the shape the out-of-process one wraps. mcp.md owns the wire form and the process
 > isolation; it does not own re-deciding where a hook fires.
+
+**Followed, and now tested rather than promised** (added 2026-09-04, [hooks.md](hooks.md) §3.1,
+§10; hooks-plan.md Task 14). The extension protocol activated and this ruling held literally:
+`PostCompact` is a **third body appended to `ServerCompactionHooks::after`**
+(`crates/server/src/dispatch.rs`), after todo's re-injection and skills' catalog re-append,
+threading `first_free_slot` through exactly as they do. **No second implementor of
+`CompactionHooks` exists** anywhere in the tree, `crates/hooks` never names that trait, and
+hooks.md §3.1 quotes the two paragraphs above as binding on itself. `PreCompact` /
+`CompactionHooks::before` was **declined**, on §8.1's own zero-consumers rule rather than on
+scheduling — with §8.1's trigger restated unchanged: `before` lands the day a subsystem actually
+wants the range before it disappears, as one method on the existing trait, and the candidates are
+a written `PreCompact` handler or §12 Q6's evicted-content archive, whichever comes first
+(hooks.md §13.1 Q4, a coordinator default **awaiting ratification**). The interop price of that
+decline is recorded in hooks.md §3.1 and is worth naming here too: `PreCompact` is the one
+compaction event a portable claude-code `hooks.json` *can* name, and `PostCompact` — the one this
+spec ships — is rejected by claude-code's own schema validator.
+
+**And two things the extension protocol found that §8.1 did not anticipate. They are recorded
+here, as this spec's own, rather than carried alone by hooks.md.**
+
+1. **`CompactionHooks::after` cannot tell a hook *why* the pass ran.** Its whole input is
+   `outcome`, `at`, `first_free_slot` (`crates/core/src/compaction.rs`), and `CompactionOutcome`
+   carries `strategy`, `range`, `shadows`, `tokens_before`, `tokens_after` — **no trigger
+   discriminator**. The trigger lives in `PassRequest`, which `after` never sees. claude-code's
+   own `PostCompact` payload has one; Hephaestus's cannot, so it **sends none** (hooks.md §5.2) —
+   a divergence from the adopted contract that is this trait's shape rather than that spec's
+   choice. *Trigger for changing it: a consumer that actually needs the discriminator, at which
+   point `CompactionOutcome` gains a field and every implementor of `after` sees it at once.*
+2. **§8.1's ownership ruling means `PostCompact` never fires on a manual `turn/compact`.**
+   `dispatch_compact` runs the pass on `hephaestus_core::NoHooks` by that ruling, quoted in its
+   own doc (`crates/server/src/dispatch.rs`), so the out-of-process hook inherits exactly the
+   silence the in-process extensions already have: `PostCompact` fires on the preventive in-turn
+   pass and on nothing else. Recorded as **a gap of this spec's**, measured rather than deduced —
+   it is the one of hooks' eleven points that could not be proven in the eleven-point round-trip
+   session and needed a dedicated automatic-compaction test instead. *Trigger: the first
+   subsystem that wants a post-pass extension on the idle, turn-less path — which is this
+   section's ownership question, not hooks.md's.*
 
 ### 8.6 diffs.md — one shared partition, one inherited milestone
 

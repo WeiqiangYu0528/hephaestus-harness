@@ -1131,10 +1131,36 @@ is the crate.
 **"One protocol for everything external" is, today, one protocol for one external thing.** Hooks
 — the other half of 2.8's scope — are not in this spec, and the reason is structural rather than
 scheduling: a hook that needs to *rewrite a tool call's arguments in place* has no shape in MCP's
-vocabulary at all. jcode's `with_updated_hook_input()` and claude-code's `updatedInput` are both
+vocabulary at all. codex's `with_updated_hook_input()` and claude-code's `updatedInput` are both
 that operation, and both are cited in the dossier as things MCP cannot express. So hooks will
 share this subsystem's **transport and process-isolation mechanism** and will need **request
 shapes of their own**.
+
+> **Answered 2026-09-04, and answered NO on the half this section was most confident about**
+> ([hooks.md](hooks.md) §0.1, hooks-plan.md Tasks 1–14). Hooks shipped. They **do** share the
+> transport-and-process-isolation *doctrine* — a child process per invocation, a contract at the
+> process boundary, no dynamic loading — and they need **zero request shapes of their own**: no
+> new protocol method, no new notification, no new `Capability` arm, no new `ErrorData` variant,
+> and no dependency on `crates/mcp` (`ALLOWED["hooks"] = {"events"}`). The prediction in the
+> paragraph above is therefore **falsified**, and it was falsified in the direction that costs
+> this spec the most to say: the reason no new shape was needed is that Hephaestus **adopted**
+> claude-code's hook contract wholesale instead of authoring one, and the operation this section
+> named as the blocker — argument rewriting — is **not implemented**. `updatedInput` is parsed,
+> recorded on `HookSettled.updated_input_ignored`, and warned; hooks.md §13.1 Q5 rules that its
+> absence is a pre-registered *result* about this very paragraph rather than a deferral, and
+> names the trigger (one real need ⇒ one `JournalEvent`, `ToolArgsRewritten`, not a second
+> protocol). So this section's *mechanism* claim survives and its *conclusion* does not: the
+> operation MCP cannot express is still one MCP cannot express, and it turned out not to be
+> load-bearing for shipping hooks.
+>
+> **Two corrections this section owes.** (i) The identifier above is **codex's**
+> (`codex/codex-rs/core/src/tools/registry.rs:146`, called at `:609`) — the only occurrence in the
+> corpus; jcode's hooks have no rewrite capability at all, and the attribution is corrected in
+> place above. (ii) It is **not one wire shape end to end**, which is this section's own point
+> arriving a second time: a hook's payload is a **fourth** vocabulary, translated at
+> `crates/hooks`' boundary exactly as MCP's third one is translated at `crates/mcp`'s, and it
+> includes a six-row tool-name table (`bash` → `Bash`, hooks.md §5.4) that the interop
+> measurement turns on.
 
 **"MCP-compatible from the start so every MCP server is already a plugin" landed inverted.** 3.6
 imagined defining a Hephaestus extension API that MCP servers happen to satisfy. What shipped
@@ -1153,7 +1179,7 @@ Applied by the plan's closure task, listed here so they are decided rather than 
 > processes rather than dynamic loading, shared by the client API and by MCP. It is **not** a
 > single Rust type vocabulary — MCP's own types are a third vocabulary translated at
 > `crates/mcp`'s boundary. Hooks, 2.8's other half, are **not** built: a hook that rewrites a
-> tool call's arguments in place (jcode's `with_updated_hook_input`, claude-code's
+> tool call's arguments in place (codex's `with_updated_hook_input`, claude-code's
 > `updatedInput`) has no MCP shape, so hooks will share this transport and need request shapes of
 > their own. That is the trigger for the extension API proper.*
 
@@ -1219,6 +1245,17 @@ cases"* — is **narrowed before testing**, and the narrowing is itself the find
 tests only the MCP third of it, and §9.2 argues the hook third is not obviously true. The row
 splits into "MCP client" (this spec, measured) and "Hooks + extension API" (unstarted, with §9.2
 as its opening argument).
+
+*Updated 2026-09-04: "Hooks + extension API" is no longer unstarted. It ran as
+[hooks.md](hooks.md) / hooks-plan.md Tasks 1–14 and its result is recorded in that row of
+`docs/experiments/README.md`. **The hook third of the original hypothesis is confirmed on the
+contract half and the narrowing above is what made it measurable**: one request shape (a JSON
+object on a child's stdin), one response shape (an exit code plus optional structured stdout),
+zero Hephaestus-specific shapes, zero new wire methods — and an unmodified claude-code hook
+script blocking a real `bash` call as the measurement. The split this section made was therefore
+the right call for the wrong-sounding reason: not because the hook third would fail, but because
+testing it required a different transport, and a row that had merged them could not have said
+which half it measured.*
 
 ---
 

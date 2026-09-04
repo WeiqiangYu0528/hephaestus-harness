@@ -1128,3 +1128,39 @@ names `regex` and `wait-timeout` as refused by name with their reasons, as `mcp`
   subagents.md and cannot be answered by either spec alone.
 - **Whether the web/TUI journal-event asymmetry should become a written rule** (§13.2 Q10) is a
   question about `NOT_PORTED`'s meaning, not about hooks.
+
+---
+
+## Closure record — Task 14, 2026-09-04
+
+**Applied.** Amendments 1–6, 7 (items 1, 3, 4, 5), 8, 9 and 10. **Amendment 7 item 2 was verified,
+not re-applied**: Task 10 (`1f278e2`) appended entry 4 to CLAUDE.md's dispatch-thread IO list on
+the day it landed the IO, exactly as Global Constraint 7 requires — the entry is present and only
+its *citation* changed here (see the defect below). **Amendment 11 was likewise verified rather
+than applied**: `scripts/check_boundaries.py` already carries `ALLOWED["hooks"] = {"events"}` and
+`EXTERNAL["hooks"] = {"serde", "serde_json"}` from Task 1 (`6450192`, with `regex` and
+`wait-timeout` refused by name in the row's own comment) and `ALLOWED["server"]` gaining `"hooks"`
+from Task 10. No other row changed. The experiment result block is in
+`docs/experiments/README.md`'s **Hooks + extension API** row, appended to §14's verbatim
+replacement text; every measurement in it was run at closure against `9ebdbfa`.
+
+**A defect in this plan's own text, recorded rather than quietly fixed in the write-up.** Task
+14's measurement list restates interop (2b) as *"13 of 13 shipped plugin commands load, 0 of 13
+fire"* **for the hookify fixture**. That conflates two different counts.
+`claude-code/plugins/hookify/hooks/hooks.json` carries **four** `type:"command"` strings, not
+thirteen; **13 of 13** is the corpus-wide figure across claude-code's five shipped plugin hook
+files (`explanatory-output-style` 1, `hookify` 4, `learning-output-style` 1, `ralph-wiggum` 1,
+`security-guidance` 6), and hooks.md §0.1(2b) and §14 both state it correctly. The write-up
+records the real per-fixture numbers — **4 parsed, 0 registered, 5 notices** after the fix pass —
+beside the corpus-wide 13/13 and the 0-of-13 metacharacter count, rather than repeating this
+plan's conflation.
+
+**Also corrected at closure:** `HookRunner` — cited by this plan's Task 4, by hooks.md §1.3, §6.2
+and §9, and by CLAUDE.md's entry 4 — **is a type that was never built**. `crates/hooks` ships
+`runner::run` and `runner::spawn_detached` as free functions plus the `DetachedReaper` struct,
+composed by `server`'s `ServerToolHooks`. Every citation now names the real symbols.
+
+**Gate:** `python3 scripts/check_boundaries.py`. This task changed documentation only; no code
+file was touched, and no `cargo` command was run beyond the read-only
+`cargo tree -p hephaestus-hooks -e normal` the measurement list names.
+

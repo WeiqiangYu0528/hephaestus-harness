@@ -169,6 +169,12 @@ hypothesis; §14 replaces it with the text below, and this section is that text'
 > only** (§13.1 Q2). A `prompt`-type or `agent`-type hook is **refused, not deferred**, on
 > mcp.md §7's sampling reasoning verbatim.
 
+**Answered 2026-09-04 (hooks-plan.md Task 14).** Every item above is answered item by item in
+`docs/experiments/README.md`'s **Hooks + extension API** row, which §14 replaced in full and whose
+result block carries the measurements — including the counts that came out other than predicted,
+named as falsified sub-predictions rather than smoothed over, and the one pre-registered *negative*
+that was itself falsified before it was fixed (measurement (2b)).
+
 ---
 
 ## 1. Where the code lives
@@ -229,7 +235,7 @@ already live. Twelve → thirteen is a decision record either way, and §13.1 Q6
 
 | Module | Contents |
 |---|---|
-| `lib.rs` | Crate doc (the three copied mechanisms, named with their source), `HookRunner`, re-exports |
+| `lib.rs` | Crate doc (the three copied mechanisms, named with their source), the module declarations and re-exports. **Corrected 2026-09-04 (closure):** this cell said `HookRunner`, and **no such type was ever built** — Task 4 shipped free functions instead (`runner::run`, `runner::spawn_detached`) plus the `DetachedReaper` struct, and `server`'s `ServerToolHooks` is what composes them. A struct that only holds a config and forwards to two functions is a name, not a seam; the citation is repaired rather than the code |
 | `config.rs` | `hooks.json`: the object shape, handler triage (§5.1), the load-time warning list |
 | `payload.rs` | The eleven stdin payload builders — **the fourth vocabulary, translated at this crate's boundary**, exactly as mcp.md:1123-1128 describes MCP's third one |
 | `names.rs` | §5.4's tool-name table, as a `&'static [(&str, &str)]` — no `HashMap` (CLAUDE.md, Determinism) |
@@ -316,7 +322,7 @@ this row and the correction is the finding.
 |---|---|---|---|---|---|
 | **`PreToolUse`** | Between `ToolCallDispatched` and the `ToolResult` | `crates/core/src/orchestrator.rs`, inside `gate`, immediately after `policy.decide` (`orchestrator.rs:63`) — `ToolHooks::pre_tool_use` (§4.2) | **Yes — to `Ask` or to `Deny` only. Never to `Allow`** (§4.2) | No | Yes |
 | **`PostToolUse`** | After the paired `ToolResult` | **Two places, and they are different files.** The hook *runs* in `crates/core/src/step.rs`'s batch drain (`ToolHooks::post_tool_use`); its `additionalContext` is *injected* one file over, at `crates/core/src/turn.rs`'s step boundary (§4.2's deferred-injection ruling) | **No.** It observes a completed, logged fact | **Yes** — one `UserMessage { origin: Synthetic }` on the **next step that actually opens**, at `next_prelude_slot` computed live, **after** that step's own steer/follow-up drain. Never "at the following step" guessed from inside the drain (§4.2) | Yes |
-| **`UserPromptSubmit`** | Before `TurnStarted { trigger: UserInput }` | `crates/server/src/dispatch.rs::dispatch_submit_turn`, before the `Agent` is built | **Yes** — refuse the turn | **Yes** — as a `PreludeInjection { origin: Synthetic }`, beside the skills ones already pushed there | Yes |
+| **`UserPromptSubmit`** | Before `TurnStarted { trigger: UserInput }` | `crates/server/src/dispatch.rs::dispatch_submit_turn`, before the `Agent` is built | **Yes** — refuse the turn. **Ruled at implementation (2026-09-04, Task 10) and recorded as a seventh §13.1 default awaiting ratification:** this cell said only "may block", and the fold has two blocking shapes. **No approver is reachable at this point** — the `Agent`, and with it `ChannelApprover`, does not exist yet — so `Ask` has nobody to ask. Both `Ask` and `Deny` therefore fold to the **same** outcome, a turn refusal carried by the existing `ErrorData::Storage`; **no new `ErrorData` variant**, which is what kept §8's `ErrorData::VARIANTS` **+0** true against the one point that could have broken it. The alternative — minting an `ApprovalId` with no turn to attach it to — was not taken | **Yes** — as a `PreludeInjection { origin: Synthetic }`, beside the skills ones already pushed there | Yes |
 | **`SessionStart`** | After `SessionStarted`, after the one `Preamble` is authored | `crates/server/src/dispatch.rs`, `session/create` and `session/resume` | **No** | **No — and structurally cannot** (§3.2) | Yes (bounded), but its output is discarded except for the log |
 | **`Stop`** | At the point `run_turn` decides the turn is `Completed` | `crates/core/src/turn.rs:576`, immediately before the `has_pending_follow_up()` check | **Yes, and only in the shape the loop already has**: a block **enqueues a follow-up** through `SteeringQueues::enqueue` (`steering.rs:69-96`), and the outer loop reopens the *same* turn (design.md 2.4, CLAUDE.md's loop section). No new mechanism, no new event. **Gap 2 below records what that costs in attribution** | via the follow-up's own text | Yes |
 | **`PostCompact`** | After `CompactionCompleted` | `crates/core/src/compaction.rs:1260` — **through `CompactionHooks::after`, as a third body inside `ServerCompactionHooks::after` (`crates/server/src/dispatch.rs:3596`)**. Reached only from `compaction::pass`'s turn-scoped call site; **Gap 1 below records the path that is not reached** | **No** | Yes, through the existing `first_free_slot` threading | Yes |
@@ -751,7 +757,9 @@ compounding call-site sets, counted off the tree at `6eb3caa`:
 | `run_delegated(...)` gains it — forced, because `on_subagent_*` fire there (§4.2) | **1** | `step.rs:430` |
 
 **≈44 lines, of which ≈41 are test fixtures**, all inside `crates/core` plus one integration-test
-file. That is the number §8's row registers and the closure task re-counts. This is precisely the
+file. That is the number §8's row registers and the closure task re-counts. **Re-counted off the
+landed diff (Task 5, `83ac122`, 2026-09-04): 3 + 11 + 29 + 1 = 44 — every one of the four
+sub-counts exact, not merely the total.** The ≈ was doing no work. This is precisely the
 class of sub-prediction this project records rather than smooths over — the first draft's "one"
 understated the blast radius by a factor of forty, and the correction is the finding, not the
 embarrassment.
@@ -1090,7 +1098,7 @@ methods return `Result<(), SinkError>` precisely so the *append* of `HookInvoked
 is still error-checked while the *process* is not waited on. `HookOutcome::Detached` is the value
 that records the difference.
 
-**But a detached child is still reaped.** `HookRunner` keeps the `Child` handles in a `Vec` and
+**But a detached child is still reaped.** `DetachedReaper` keeps the `Child` handles in a `Vec` and
 `try_wait`s them at every subsequent hook dispatch and at session close, killing anything past
 `HOOK_DETACHED_DEADLINE`. mcp.md §3.2's sentence applies unchanged: *"the child is killed **and**
 reaped (`wait()`, not merely `kill()`) — a leaked zombie is a defect."* jcode's fire-and-forget
@@ -1215,12 +1223,23 @@ second contract rested on an operation two of eight harnesses implement and this
   it says is said again by its pair.
 - `hook_settled: "shown"` — **one row per settled hook, form copied from the `mcp_server_observed`
   row** (`web/src/ui/Transcript.tsx:552-563`): a `META`-class `role="listitem"` div with a
-  `data-chat-kind` attribute and a status-tag data attribute, a first line
+  `data-chat-kind` attribute and a status-tag data attribute — **shipped as `data-hook-decision`,
+  carrying the `HookDecision` kind string; this spec left the attribute's name generic and Task 9
+  chose it, recorded here so the Playwright spec's selector has a written home** — a first line
   `<handler>: <outcome sentence>` through `sanitize(…, "strict")`, and — only when the hook
   actually changed the outcome (`decision` is `Deny` or `Ask`) — a second `role="alert"` line
   carrying the reason, exactly as `mcpDefinitionChangedText`'s ⚠ line does. Everything a hook
   writes is third-party text reaching a render surface, so mcp-plan.md Constraint 20's sanitizer
   rule applies verbatim and `dangerouslySetInnerHTML` stays banned.
+
+**A Task 7 omission this section's client work caught (2026-09-04).** `HookSettled.duration_ms`
+shipped from Task 7 with no `#[ts(type = ...)]`, so `ts-rs` generated it as a bare TypeScript
+`bigint` — every other duration on the wire is a branded `number`, and the two by-value web tests
+had to write `5n`/`7n` to compile. It was branded `#[ts(type = "number")]` in the Task 13 batch
+(`JournalEvent.ts` regenerated, the two literals back to `5`/`7`, `SCHEMA_VERSION` and
+`PROTOCOL_VERSION` untouched — a generated-binding change, not a wire change). Recorded as a Task
+7 omission found by the web client rather than by the Rust suite, because nothing in `crates/`
+can see it.
 
 **`crates/tui`** — predicted **zero lines**. The TUI renders no `McpServerObserved` row today and
 ignores `JournalEvent` variants it does not render; this item adds no `Response`, `Capability` or
@@ -1258,7 +1277,7 @@ values in it will be re-read off the tree at landing time.
 | `crates/core` — forced signature changes | **4 signatures, ≈44 call-site lines** | — | — | `gate` +1 parameter (11 sites); `speculation_safe` +1 parameter (3 sites); **`run_step` +1 parameter (29 sites: `turn.rs:627` plus 28 in `step.rs`'s own tests)** — forced, because `gate` is called from `run_step`; **`run_delegated` +1 parameter (1 site)** — forced, because the two `on_subagent_*` observers fire at its `ChildSpawned`/`ChildSettled` appends. ≈41 of the ≈44 are test fixtures. §4.4 has the table and the argument; the first draft of that section predicted **one** and is corrected here rather than at implementation time |
 | `crates/core` — public API | **1 re-export's signature changes** | — | — | **Registered explicitly, because it is a break and not a parameter.** `crates/core/src/lib.rs:116` is `pub use step::{StepError, StepOutcome, run_step, speculation_safe};` — so `speculation_safe`'s and `run_step`'s new parameters are changes to `hephaestus-core`'s **public surface**, not internal plumbing. Pre-1.0, no compatibility promise, and `server`/`cli` are the only consumers — but a public-API change recorded as an internal one is exactly the kind of unregistered cost §8 exists to catch. `StepOutcome` also gains one field (`hook_context`, §4.2.1), which is public too |
 | `crates/core` — visibility | **1** | — | — | `compaction::next_prelude_slot` (`crates/core/src/compaction.rs:1118`) goes from private `fn` to `pub(crate)`, so `turn.rs` can compute the injection slot for `PostToolUse` context the same way `compaction::pass` already does (§4.2.1). No new function, no duplicated logic |
-| `crates/cli` | **non-zero, predicted rather than zero** | — | — | Config discovery for `hooks.json`, plus the `env_only_config` struct-literal exhaustiveness tax that caught compaction (+1 in `gateway`) and subagents (+9 in `cli`). Predicted here rather than falsified a third time |
+| `crates/cli` | **non-zero, predicted rather than zero** — **FALSIFIED: 0 forced literal lines** | — | — | Config discovery for `hooks.json`, plus the `env_only_config` struct-literal exhaustiveness tax that caught compaction (+1 in `gateway`) and subagents (+9 in `cli`). Predicted here rather than falsified a third time — *and it was falsified anyway, in the other direction, at Task 11 (`682229c`): the tax cost **zero** lines. `HookConfig` is not an `AgentConfig` field, so no struct literal grew; hooks are toggled by the presence of `$HEPH_STATE_DIR/hooks.json`, discovered beside `load_mcp` through `server`'s re-export. The crate does change (the loader, the startup notices, the `HEPH_HOOKS_DISABLED=1` guard) — what came out zero is the **forced** half this row was actually predicting. A prediction made because the same tax had bitten twice, wrong for a structural reason worth writing down.* |
 | `crates/tui`, `crates/cli/src/render.rs` | predicted **0**, deliberately | — | — | Made on mcp.md §8.3's terms: this item adds no `Response`/`Capability`/`ErrorData` variant, which is the mechanism that broke diffs' and skills' identical predictions and left MCP's intact |
 | `web/` | **JournalEvent total record +2 keys**, +2 census entries, 1 new shown row, **2 by-value test literals** | — | — | A compile error by construction (CLAUDE.md:298-305) and a budgeted cost, not a surprise. The two literals are `web/src/projection/chat.test.ts:1054-1055`, which assert `HIDDEN_JOURNAL_COUNT === 21` and `SHOWN_JOURNAL_COUNT === 13` **by value** and become **22** and **14**; only `:1056` is the sum-equals-census check, so a task that updates the sum alone leaves two assertions red |
 | `crates/providers`, `crates/sandbox`, `crates/vcs`, `crates/mcp`, `crates/gateway` (shipped code) | **0 lines** | — | — | Named so the closure task can prove it with `git diff --stat` |
@@ -1289,9 +1308,28 @@ CLAUDE.md carries a numbered list of narrow dispatch-thread IO exceptions to
 adds an entry here, with its own date and production type, rather than re-deciding the doctrine."*
 
 > **This spec appends exactly one entry**: hook subprocess IO on `session/create`, `session/resume`,
-> `turn/submit` and `session/close` (`HookRunner` / `ServerToolHooks`, 2026-09-04) — a configured
+> `turn/submit` and `session/close` (`hephaestus_hooks::runner::{run, spawn_detached}` +
+> `DetachedReaper`, composed by `server`'s `ServerToolHooks`, 2026-09-04) — a configured
 > hook's child-process spawn, stdin write and bounded wait, on the same standing `SessionStore`'s
 > SQLite calls, `vcs`'s `git` child and `mcp`'s pool already have.
+
+**Two corrections from the implementation, recorded at closure (2026-09-04) rather than left as
+drift.**
+
+1. **There is no `HookRunner`.** This section, §1.3 and CLAUDE.md's own entry 4 all named a type
+   Task 4 did not build: the crate ships `runner::run` (spawn, stdin write, reader threads,
+   `try_wait` poll, kill-and-reap) and `runner::spawn_detached` as free functions, plus the
+   `DetachedReaper` struct that owns the fire-and-forget children. `ServerToolHooks`
+   (`crates/server/src/hooks.rs`) is the only composer of them. Every citation is corrected in
+   place; nothing about the behaviour described here changes.
+2. **`ServerToolHooks` shares its state with `Arc`, not `Rc` — and that is a real difference from
+   `ServerCompactionHooks`, not a stylistic one.** `Server` as a whole is moved into a dedicated
+   OS thread per connection, so the turn-scoped shares a hook implementor holds must be `Send`:
+   `Arc<HookConfig>` for the config and `Arc<Mutex<DetachedReaper>>` for the reaper, where
+   `ServerCompactionHooks` holds `Rc<RefCell<SessionStore>>` because it is constructed and
+   consumed entirely inside one `dispatch_submit_turn` call. This spec described the implementor
+   as being in `ServerCompactionHooks`' shape and never mentioned the difference; it is recorded
+   here because the next `server`-side extension will hit it.
 
 A task that lands hook IO without that append has left the hard rules' own list stale, which is the
 failure that list's shape exists to prevent — **so this one append is made by the task that lands
@@ -1308,7 +1346,7 @@ runner returns, exactly as `crates/vcs/src/git.rs` does it.
 | Subsystem | The interaction | Ruled |
 |---|---|---|
 | **compaction** | `PostCompact` | A third body on `ServerCompactionHooks::after`, threading `first_free_slot`. No new implementor (§3.1, compaction.md §8.5 binding) |
-| **subagents** | A child's hooks | The child's `Agent` gets the **same** `ToolHooks` as the parent. A hook `ToAsk` in a child becomes `PolicyDecision::Ask`, which `NoAsk` does not see (hooks are a separate stage) and which therefore meets `DenyingApprover` — **fail-closed**, and the correct reading: a child cannot ask a human, so a hook that wants a human cannot be satisfied there. Recorded rather than discovered; §13.2 carries the residual |
+| **subagents** | A child's hooks | **NOT WIRED — recorded at closure (2026-09-04) as an open gap, not as done.** The ruling below stands as the design; the implementation does not have it. `crates/server/src/delegate.rs` mints the child `Agent` and **never calls `Agent::set_tool_hooks`**, and it constructs its `ServerCompactionHooks` with no hook config, so a child today runs on `NoToolHooks` and its `PostCompact` is inert. Task 10's file list did not reach `delegate.rs` and the omission was found by the implementing agent rather than by a test. *Trigger: the next subagents pass, which owns that file.* The ruling, unchanged, for when it is wired: the child's `Agent` gets the **same** `ToolHooks` as the parent. A hook `ToAsk` in a child becomes `PolicyDecision::Ask`, which `NoAsk` does not see (hooks are a separate stage) and which therefore meets `DenyingApprover` — **fail-closed**, and the correct reading: a child cannot ask a human, so a hook that wants a human cannot be satisfied there. Recorded rather than discovered; §13.2 carries the residual |
 | **mcp** | `mcp_call` under a `PreToolUse` hook | An `mcp_call` is an ordinary tool call and passes the same gate, so a hook sees `tool_name: "mcp_call"` and the server/tool in `tool_input`. mcp.md §6's pin store is consulted first (it is `Policy`); a hook may narrow a pinned `Allow` to `Ask` or `Deny`, which is the correct direction and is the answer to "can a hook re-tighten a pin" |
 | **skills** | `UserPromptSubmit` and skill expansion | Both push a `PreludeInjection` into the same `Vec` in `dispatch_submit_turn`. Order is: skills' catalog, skills' expanded body, then hook context — hook context last so it is nearest the human's own message, and fixed in code rather than left to insertion accident |
 | **todo** | `PostToolUse` context and todo's re-injection | They do **not** collide, and the reason is §4.2.1's ruling rather than shared threading: todo's re-injection runs inside `ServerCompactionHooks::after` on a compaction pass and threads `first_free_slot`; `PostToolUse` context is injected by `turn.rs` at the step boundary, at `next_prelude_slot` recomputed **after** any compaction pass on that same boundary has already returned its slot. Same seam, same live computation, strictly ordered — which is what compaction.md §8.1 built `next_prelude_slot` for. The first draft said "both thread `first_free_slot`", which was true of only one of them |
@@ -1439,6 +1477,15 @@ in that paragraph is new machinery** — that is half 2 of the hypothesis, told 
 
 ### 13.1 Ruled by default, awaiting ratification
 
+**Closure status, 2026-09-04 (hooks-plan.md Task 14): NONE of the six has been ratified,
+reversed, or seen.** The maintainer has not reviewed any of them. All six are therefore recorded
+as **NOT YET RATIFIED** — still binding on the implementation, still reversible by ratification,
+and none of them silently promoted to a settled ruling by having shipped. **A seventh joins them,
+minted at implementation rather than at spec time**: at `UserPromptSubmit` no approver exists, so
+a hook's `Ask` and its `Deny` both fold to a turn refusal through the existing
+`ErrorData::Storage` (§3.1's row carries the argument). It is a coordinator default under the
+same terms as the six.
+
 **These six were the maintainer's to rule. The maintainer is away; the coordinator took the default
 in each so the work is not blocked. Each is binding on the implementation and reversible by
 ratification — the evidence *against* each default is recorded beside the evidence for it, so
@@ -1516,6 +1563,33 @@ wiring, where `ServerCompactionHooks` and `PinningPolicy` already live. Twelve �
 decision record either way.
 
 ### 13.2 Genuinely open
+
+**Closure disposition, 2026-09-04 (hooks-plan.md Task 14): of the five, one is closed in its
+predicted direction, one is *started and not finished*, and three stay open.**
+
+- **Q7 — open, and unchanged.** The table is still six rows; nothing in the implementation asked
+  it to grow, and the standing answer (no foreign name for a tool with no foreign counterpart)
+  was never tested because nobody wanted `mcp_call` matched.
+- **Q8 — open, and not this spec's to close.** `Stop` fires in children today; whether it should
+  is jointly owned with subagents.md. It is now entangled with a second fact: a child does not
+  currently get the parent's `ToolHooks` at all (§10's gap), so the question is unmeasurable
+  until that is wired.
+- **Q9 — STARTED, NOT FINISHED, and saying so is the answer.** Task 4 shipped
+  `HOOK_DETACHED_DEADLINE` and `HOOK_POLL_INTERVAL` carrying `PROVENANCE: NONE`, and
+  `crates/hooks/src/constants.rs` has a test asserting that **exactly two** constants carry that
+  marker *and* cite this question by name — so the debt is machine-checked rather than
+  remembered. What does not exist is the measurement: p50/p99 of a real hook's cold start on the
+  critical path, over ordinary use. Neither constant may be cited as validated. Same standing as
+  mcp.md §13 Q6.
+- **Q10 — CLOSED in the predicted direction, and the pattern now has three instances.**
+  `crates/tui` changed by **zero lines from this item** (the +1297 in that crate over the same
+  commit range is observability's `trace_stats.rs`, `9bc2a87`), so the TUI ignores both new
+  variants while the web client renders one. Whether that should become a written rule with a
+  `NOT_PORTED` row is still a question about `NOT_PORTED`'s meaning — but it is now countable
+  rather than anecdotal, which is what this question asked for.
+- **Q11 — open, unchanged, and now counted three times.** v1 still converts a hook's non-UTF-8
+  stderr lossily and still does not say so, exactly as diffs.md Q7 and mcp.md Q5 record for git
+  paths and MCP server output.
 
 **Q7 — Is the tool-name table (§5.4) a translation or a compatibility shim that will grow?**
 Six rows today. Every new built-in forces a bucketing decision, and a claude-code hook written

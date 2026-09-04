@@ -34,6 +34,13 @@ re-decide silently.
   Claude-Code compatibility. Adding either would let a checked-in file execute code
   without passing the `ToolOrchestrator` choke point, which is the one thing the
   permission design exists to make impossible.
+- **A hook is out-of-process and passes the gate** (hooks.md §4.2, added 2026-09-04): a hook may
+  make a tool call **more** restricted and may never license one. `HookNarrowing` has no
+  `ToAllow` variant and `GateOutcome::Proceed` stays the only signal that licenses dispatch. A
+  design that wants a hook to approve something has misread Global Constraint 18, not found a gap
+  in it. And hook config is **user scope only**: a project-scope `hooks.json` is exactly the
+  checked-in file executing code without passing the choke point that the rule above this one
+  calls the one thing the permission design exists to make impossible.
 
 ## Verification
 

@@ -125,8 +125,9 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt, file writes only | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
+| `hooks` | Hook runner: one child process per invocation, claude-code's contract adopted unchanged (`hooks.json`, JSON on stdin, exit code + optional structured stdout back); spawn/stdin/bounded-wait/kill-and-reap plus the detached-observer reaper, the config loader, the payload builders and the §5.4 tool-name table — no runtime, no regex crate (docs/design/hooks.md §1.1) | events |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
-| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp |
+| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp, hooks |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
@@ -232,9 +233,11 @@ production type and its date:
    server's child-process spawn and NDJSON round trip, or a `ureq` POST, both **inside a
    `Tool::execute` the dispatch thread is already blocked on** (mcp.md §2.5, §3).
 4. Hook subprocess IO on `session/create`, `session/resume`, `turn/submit` and `session/close`
-   (`HookRunner` / `ServerToolHooks`, 2026-09-04) — a configured hook's child-process spawn,
-   stdin write and bounded wait, on the same standing `SessionStore`'s SQLite calls, `vcs`'s
-   `git` child and `mcp`'s pool already have.
+   (`hephaestus_hooks::runner::{run, spawn_detached}` + `DetachedReaper`, driven by `server`'s
+   `ServerToolHooks`, 2026-09-04 — corrected at closure from `HookRunner`, a type that was
+   specced and never built: the crate ships free functions, not a runner struct) — a configured
+   hook's child-process spawn, stdin write and bounded wait, on the same standing
+   `SessionStore`'s SQLite calls, `vcs`'s `git` child and `mcp`'s pool already have.
 
 Every ingredients type in this crate's own tests keeps each trait's default no-op, so every
 existing `handle` test stays exactly as pure as the first sentence claims. The list is open for
@@ -252,7 +255,12 @@ Capabilities are advertised at `initialize` as served vs. `not_yet_served`. **Si
 server-collapse-plan.md Task 2 (2026-09-04) every `Server` — `new`, `with_ingredients`, and the
 now-deleted `with_controls` folded into both (21 call sites rewritten) — owns the control inbox
 and advertises `Capabilities::v1_with_controls()`; `not_yet_served` is empty by construction**
-(`docs/design/server-crate.md` §6.4.6). Every server runs under the §6.4 reader/writer thread
+(`docs/design/server-crate.md` §6.4.6). **Hooks added no `Capability` arm and the zero is stated here
+rather than left to be noticed** (added 2026-09-04, hooks.md §8.2): the arm count is still
+**12**. A reader of this paragraph would otherwise expect a whole new subsystem to have added
+one — `Capability` gates *methods*, hooks add none (no `hook/list`, declined with its trigger),
+and hook activity reaches clients as `stream/event` carrying two new `JournalEvent`s that
+rehydrate through `log/events` for free, exactly as `McpServerObserved` does. Every server runs under the §6.4 reader/writer thread
 split: a turn's events stream at append time, and `Steering` (mid-turn
 `turn/steer`/`turn/interrupt`, consumed at the step-boundary poll) and `Approvals`
 (`ChannelApprover` blocks the gate on the client's `approval/respond`, 30-minute fail-closed
@@ -325,10 +333,10 @@ rules in short form.)
   rather than a set-equality check, so a *new* protocol method fails until someone buckets it
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
-- Deferred capabilities (**the extension API proper — hooks and plugins**, skills,
-  Linux sandboxing) are **experiments**: each needs a hypothesis and
-  a measurement plan in [docs/experiments/README.md](docs/experiments/README.md) before any
-  implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
+- Deferred capabilities (**plugins — all that is left of the extension API proper, since hooks
+  landed 2026-09-04; see the hooks block below**, skills, Linux sandboxing) are **experiments**:
+  each needs a hypothesis and a measurement plan in
+  [docs/experiments/README.md](docs/experiments/README.md) before any implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
   its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
   `server` crates — and the result is recorded in the experiments README (2026-08-21). The
   **GUI client (web + daemon)** experiment is *partially* answered: gui.md §8 items **1 through 7**
@@ -438,8 +446,10 @@ rules in short form.)
   result recorded in the same README's **MCP client** row (2026-09-03). The old row claimed "one
   subprocess/RPC contract can serve tools, hooks, and MCP servers without per-surface special
   cases"; what shipped tests the **MCP third** of that, and mcp.md §9.2 argues the hook third is
-  not obviously true — a hook that rewrites a tool call's arguments in place (jcode's
-  `with_updated_hook_input`, claude-code's `updatedInput`) has no shape in MCP's vocabulary at
+  not obviously true — a hook that rewrites a tool call's arguments in place (codex's
+  `with_updated_hook_input`, claude-code's `updatedInput` — attribution corrected 2026-09-04:
+  the identifier lives at `codex/codex-rs/core/src/tools/registry.rs:146`, and jcode's hooks have
+  no rewrite capability at all) has no shape in MCP's vocabulary at
   all. So **"MCP shipped" is the honest headline and "the extension protocol shipped" is not**:
   hooks will share this subsystem's transport and process isolation and will need request shapes
   of their own, and the row above keeps them deferred with that as their opening argument. What
@@ -547,6 +557,96 @@ rules in short form.)
   example's tests — `--example scripted_daemon` is the invocation that does. **The outcome half of
   the hypothesis stays owed**, with a pre-registered default of **removal**: its instrument is the
   maintainer's own use, and three of the four surveyed harnesses ship no timing view at all.
+
+  **Hooks have now left the deferred list — and with them the extension API proper, leaving
+  plugins as the whole of what remains of design.md 2.8** (hooks-plan.md Tasks 1-14, 2026-09-04)
+  — spec [docs/design/hooks.md](docs/design/hooks.md), plan
+  [docs/plans/hooks-plan.md](docs/plans/hooks-plan.md), result recorded in the experiments
+  README's **Hooks + extension API** row. **The headline is that nothing was authored**: eleven
+  hook points ship on **claude-code's contract adopted unchanged** — a JSON object on a child
+  process's stdin, an exit code plus optional structured stdout back — with **zero**
+  Hephaestus-specific request shapes, **zero** new wire methods and **zero** dependency on
+  `crates/mcp`. mcp.md §9.2's prediction that hooks *"will need request shapes of their own"* is
+  **falsified**, and it is falsified by measurement rather than by argument:
+  `claude-code/examples/hooks/bash_command_validator_example.py`, byte-unmodified with its
+  upstream digest asserted by the test itself, blocks a real `bash` call here as a
+  `ToolResult { outcome: Synthetic { reason: Denied } }` at the call's own declared slot,
+  carrying the script's stderr verbatim. What ships is a new crate, `hephaestus-hooks`
+  (`ALLOWED["hooks"] = {"events"}`, `EXTERNAL["hooks"] = {"serde", "serde_json"}` with `regex`
+  and `wait-timeout` refused **by name** in the row's own comment, `server` its only consumer) —
+  `cargo tree -p hephaestus-hooks -e normal` is **34 lines with zero occurrences of `tokio`**,
+  and the workspace's external dependency set is unchanged: `Cargo.lock` goes 160 → 161 packages
+  and the single new name is the workspace member itself. Version cost:
+  `events::SCHEMA_VERSION` **+1** (6 → 7) and `protocol::PROTOCOL_VERSION` **+1** (18 → 19), one
+  bump each in one commit (`0868a37`), `DB_SCHEMA_VERSION` **+0** (2), two new `JournalEvent`
+  variants (`HookInvoked`, `HookSettled`; `VARIANTS` 34 → 36), and **zero** new methods (22),
+  notifications (3), `Capability` arms (12), `ErrorData` variants (17), `Response` variants (21),
+  `SurfaceEvent` variants (5), `UserOrigin` arms (6), `SyntheticReason` arms (5) and catalog
+  entries. `crates/providers`, `crates/sandbox`, `crates/vcs`, `crates/mcp`,
+  `crates/gateway/src` (shipped code), `crates/tui` and `crates/cli/src/render.rs` each changed
+  by **zero lines from this item** — the `tui` prediction diffs and skills each got wrong, made
+  again deliberately on mcp.md §8.3's terms and held a second time. **Global Constraint 18 is not
+  weakened**: `HookNarrowing` has no `ToAllow` arm, a hook may only tighten `Allow → Ask → Deny`,
+  and `GateOutcome::Proceed` is still the only signal that licenses dispatch — now a hard rule in
+  `AGENTS.md`.
+
+  **Four falsified or corrected sub-predictions, recorded rather than smoothed over.** (1)
+  `crates/cli` was predicted **non-zero** — the `env_only_config` struct-literal exhaustiveness
+  tax that cost compaction one line and subagents nine — and came out **0**, because `HookConfig`
+  is not an `AgentConfig` field: hooks are toggled by the presence of `$HEPH_STATE_DIR/hooks.json`,
+  not by config, so the literal never grew. A prediction made *because* the same tax had bitten
+  twice, wrong for a structural reason worth knowing. (2) The forced-line count for the four
+  changed `core` signatures — `gate` **11**, `speculation_safe` **3**, `run_step` **29**,
+  `run_delegated` **1** — landed at **44 against a predicted ≈44**, every sub-count exact; that
+  ≈44 was itself the correction of an earlier prediction of *one*, made before implementation
+  rather than discovered during it, and ≈41 of the 44 are test fixtures. (3) `HookRunner`, the
+  type hooks.md §1.3/§6.2/§9 and this file's own dispatch-thread IO entry 4 all cited, **was
+  never built**: the crate ships free functions (`runner::run`, `runner::spawn_detached`) plus a
+  `DetachedReaper`, composed by `server`'s `ServerToolHooks`, and every citation is corrected at
+  closure rather than left resolving to nothing. (4) `HookSettled.duration_ms` shipped from Task
+  7 as a bare TypeScript `bigint` and had to be branded `#[ts(type = "number")]` later — a Task 7
+  omission caught by the web client, not by the Rust suite.
+
+  **Three recorded gaps, each with its trigger, none of them fixed by pretending.** (a) A child
+  session's `Agent` never gets the parent's `ToolHooks`: `crates/server/src/delegate.rs`
+  constructs its `ServerCompactionHooks` with no hook config and never calls
+  `Agent::set_tool_hooks`, so hooks.md §10's *"the child's `Agent` gets the SAME `ToolHooks` as
+  the parent"* is **specced and not wired** — a child's `PostCompact` is inert. *Trigger: the
+  next subagents pass.* (b) `PostCompact` never fires on a manual `turn/compact`, because
+  `dispatch_compact` runs the pass on `NoHooks` by compaction.md §8.1's own ownership ruling —
+  the only one of the eleven points that could not be proven in a single round-trip session and
+  needed its own automatic-compaction test. (c) A `Stop` block's text arrives as
+  `UserOrigin::FollowUp`, whose doc says *"a follow-up the human sent"* — harness text attributed
+  to a keystroke; no variant is added, because one caller does not earn one. **And a ruling made
+  at implementation time and recorded as a seventh default awaiting ratification:** at
+  `UserPromptSubmit` no approver is reachable, so a hook's `Ask` and its `Deny` both fold to a
+  turn refusal through the existing `ErrorData::Storage` — no new `ErrorData` variant, which is
+  why that constant's **+0** survived contact with the one point that could have broken it.
+
+  **The interop measurements, both of them, and the inversion they produced.** (2) passes as
+  described above — *given* a six-row tool-name table (`bash` → `Bash`, hooks.md §5.4), a cost
+  the hypothesis did not predict and the write-up names. (2b), the plugin-scope half, was
+  pre-registered as an honest negative and **the negative was itself falsified before it was
+  fixed**: claude-code's shipped `plugins/hookify/hooks/hooks.json`, copied byte-for-byte, was
+  predicted to "load, warn, and fire nothing", and instead its literal, un-interpolated
+  `${CLAUDE_PLUGIN_ROOT}` command **spawned** — `python3` exited 2 on the missing path, which
+  reads as `Deny`, and at `UserPromptSubmit` that refused every turn. The fix pass makes an
+  interpolated `command` a **load-time refusal** rather than a notice-only degrade: hookify now
+  parses **4** handlers, registers **0**, and emits **5** notices (4 naming handler id +
+  `CLAUDE_PLUGIN_ROOT`, 1 for the file's unknown top-level `"description"` key), and a real turn
+  wired against it runs. **The plan's own "13 of 13" figure for this fixture was wrong and is
+  corrected here**: hookify has **four** commands; 13 of 13 is the corpus-wide count across
+  claude-code's five shipped plugin hook files, every one of which carries
+  `${CLAUDE_PLUGIN_ROOT}` — against **0 of 13** carrying a refused shell metacharacter. So the
+  gap this spec first billed as its largest (shell metacharacters) costs **nothing measured**,
+  and the one it billed as a footnote (`${CLAUDE_PLUGIN_ROOT}`) costs **everything** — an
+  inversion about how the spec chose its own measurement, not about the corpus. **Ten of the
+  eleven points round-trip in one session** with paired `HookInvoked`/`HookSettled`, after a
+  second fix-pass defect: `Request::CloseSession` sealed the log before dispatching `SessionEnd`,
+  so that hook's own append was refused by `StoreError::SessionClosed` and silently dropped.
+  **Six of the spec's rulings are coordinator defaults the maintainer has not yet seen** — none
+  ratified, none reversed, all six still binding and reversible (hooks.md §13.1) — and the
+  `UserPromptSubmit` fold above joins them as a seventh.
 
 ## Where the docs are
 
