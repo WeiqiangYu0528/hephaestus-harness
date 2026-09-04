@@ -1,0 +1,110 @@
+// The footer stats strip (observability-plan.md Task 4; observability.md §4.6, §4.9). Renders
+// `traceStatsLine` -- or nothing, when it is `null` (Global Constraint 10's own "null is the
+// honest answer, 0 is a claim", `traceFormat.ts`'s own contract).
+//
+// `traceStatsLine` returns ONE joined string, but §4.6/§4.9 both ask for something finer: "Every
+// figure is hoverable and every hover says where the number came from" and "each figure carries
+// `title` AND `aria-describedby`" -- a single blob of text cannot carry nine independent hover
+// targets. This file does not re-implement `traceStatsLine`'s FORMATTING (every number here is
+// built by `formatDuration`/`formatTokensPerSecond`/`formatCacheHitPercent`/`formatTokenCount`,
+// reused as-is, Global Constraint 10) -- it re-derives which of the nine `TraceFigure`s are
+// currently GATED IN, using the identical `> 0`/`cacheReported` checks `traceStatsLine` itself
+// applies (`traceFormat.ts`'s own table), so each one can carry its own `title` +
+// `aria-describedby` (`traceFigureProvenance`, already built for exactly this). The top-level
+// "does anything render at all" question stays answered by `traceStatsLine` itself, so the two
+// never disagree about whether the strip exists.
+import type { ReactElement } from "react";
+
+import type { TraceStats as TraceStatsData } from "../projection/trace";
+import { formatTokenCount } from "./heat";
+import { formatDuration } from "./toolStats";
+import { formatCacheHitPercent, formatTokensPerSecond, traceFigureProvenance, traceStatsLine } from "./traceFormat";
+import type { TraceFigure, TraceTokenTotals } from "./traceFormat";
+
+interface FigureChip {
+  readonly figure: TraceFigure;
+  readonly text: string;
+}
+
+/** One array per register (§4.6's own word), ` · `-joined within a register by the caller;
+ * registers themselves are ` | `-joined. Mirrors `traceStatsLine`'s five groups exactly, gate for
+ * gate, so this file and that one can never render a different SET of figures for the same
+ * `TraceStats`. */
+function buildRegisters(stats: TraceStatsData, tokens: TraceTokenTotals | null): readonly (readonly FigureChip[])[] {
+  const counts: FigureChip[] = stats.steps > 0 ? [{ figure: "turns", text: `${stats.turns} turns` }, { figure: "steps", text: `${stats.steps} steps` }] : [];
+
+  const durations: FigureChip[] = [];
+  if (stats.stepMs > 0) {
+    durations.push({ figure: "stepMs", text: `steps ${formatDuration(stats.stepMs)}` });
+  }
+  if (stats.llmMs > 0) {
+    durations.push({ figure: "llmMs", text: `LLM ${formatDuration(stats.llmMs)}` });
+  }
+  if (stats.toolUnionMs > 0) {
+    durations.push({ figure: "toolUnionMs", text: `tools ${formatDuration(stats.toolUnionMs)}` });
+  }
+
+  const speed: FigureChip[] = [];
+  if (stats.ttftSamples > 0) {
+    speed.push({ figure: "ttft", text: `first token ${formatDuration(Math.round(stats.ttftMs / stats.ttftSamples))} avg` });
+  }
+  if (stats.decodeMs > 0) {
+    speed.push({ figure: "tokPerSec", text: `${formatTokensPerSecond(stats.decodeTokens / (stats.decodeMs / 1000))} tok/s` });
+  }
+
+  const cache: FigureChip[] = [];
+  if (stats.cacheReported) {
+    const percent = formatCacheHitPercent(stats.cacheRead, stats.cacheDenominator);
+    if (percent !== null) {
+      cache.push({ figure: "cache", text: `cache ${percent}%` });
+    }
+  }
+
+  const tokensGroup: FigureChip[] =
+    tokens !== null && (tokens.input > 0 || tokens.output > 0)
+      ? [{ figure: "tokens", text: `${formatTokenCount(tokens.input)} in · ${formatTokenCount(tokens.output)} out` }]
+      : [];
+
+  return [counts, durations, speed, cache, tokensGroup].filter((register) => register.length > 0);
+}
+
+export interface TraceStatsProps {
+  readonly stats: TraceStatsData;
+  readonly tokens: TraceTokenTotals | null;
+}
+
+/** `null` (unmounts entirely) when every group gates out -- `traceStatsLine`'s own contract,
+ * reused directly as the top-level decision. */
+export function TraceStats({ stats, tokens }: TraceStatsProps): ReactElement | null {
+  if (traceStatsLine(stats, tokens) === null) {
+    return null;
+  }
+  const registers = buildRegisters(stats, tokens);
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 border-t border-rule px-6 py-2 font-label text-[11px] text-muted">
+      {registers.map((register, registerIndex) => (
+        // Registers are a fixed, ordered five-slot list rebuilt from `stats` every render; there
+        // is no stable identity to key by other than position, the same shape `ui/Composer.tsx`'s
+        // own fixed-slot rows already use.
+        <span key={registerIndex} className="flex items-baseline gap-1.5">
+          {registerIndex > 0 ? (
+            <span aria-hidden="true" className="text-rule-strong">
+              |
+            </span>
+          ) : null}
+          {register.map((chip, chipIndex) => (
+            <span key={chip.figure} className="flex items-baseline gap-1.5">
+              {chipIndex > 0 ? <span aria-hidden="true">·</span> : null}
+              <span data-trace-figure={chip.figure} title={traceFigureProvenance(chip.figure, stats)} aria-describedby={`trace-figure-${chip.figure}`} className="tnum">
+                {chip.text}
+              </span>
+              <span id={`trace-figure-${chip.figure}`} className="sr-only">
+                {traceFigureProvenance(chip.figure, stats)}
+              </span>
+            </span>
+          ))}
+        </span>
+      ))}
+    </div>
+  );
+}
