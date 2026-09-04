@@ -292,6 +292,15 @@ const JOURNAL_ROLE: { readonly [K in JournalEvent["type"]]: JournalRole } = {
   skill_indexed: "ignored",
   skill_expanded: "ignored",
   mcp_server_observed: "ignored",
+  // hooks.md §7.3: `web/` renders `hook_settled` in the TRANSCRIPT (one row per settled hook,
+  // chat.ts's own total record), not the trace pane -- this milestone gives hooks no span and no
+  // step-list row here. `hook_invoked` is paired-and-said-again by its own `hook_settled`, the
+  // same "hidden" reasoning chat.ts gives it. A future amendment may give a GATE hook (one that
+  // can Deny/Ask a tool call) a span inside the tool call's own interval, once this fold has a
+  // ruling for where that span's boundaries fall relative to `ToolCallDispatched`/`ToolResult`;
+  // no such ruling exists yet, so both stay "ignored" here rather than guessed at.
+  hook_invoked: "ignored",
+  hook_settled: "ignored",
 };
 census(JOURNAL_ROLE, JOURNAL_KINDS, "trace.ts JOURNAL_ROLE");
 
@@ -642,7 +651,7 @@ export class TraceLog {
   }
 
   // -----------------------------------------------------------------------------------
-  // JournalEvent (thirty-four variants; every one named explicitly below, no wildcard -- the
+  // JournalEvent (thirty-six variants; every one named explicitly below, no wildcard -- the
   // dispatch mechanism `JOURNAL_ROLE`'s census above documents and proves is exhaustive).
   // -----------------------------------------------------------------------------------
 
@@ -874,7 +883,12 @@ export class TraceLog {
         this.applyMetric(journal.sample);
         return;
       // Every kind below has no bracket, span, row, or figure of its own in this fold
-      // (`JOURNAL_ROLE`'s census above is the exhaustive proof of this list).
+      // (`JOURNAL_ROLE`'s census above is the exhaustive proof of this list). `hook_invoked`/
+      // `hook_settled` join this list for hooks.md §7.3's reason: a settled hook renders one row
+      // in the TRANSCRIPT (chat.ts), not here, and this milestone gives hooks no span inside the
+      // trace pane -- a `hook_settled.duration_ms` is therefore NOT folded into `stepMs`/
+      // `toolSumMs`/`toolUnionMs` or any other figure below. A future amendment may give a gate
+      // hook a span inside the tool call's own interval; no such ruling exists yet.
       case "session_started":
       case "session_ended":
       case "session_hidden":
@@ -894,10 +908,12 @@ export class TraceLog {
       case "skill_indexed":
       case "skill_expanded":
       case "mcp_server_observed":
+      case "hook_invoked":
+      case "hook_settled":
         return;
     }
     // No `default` arm: every case above returns, so `journal` narrows to `never` here; a
-    // thirty-fifth `JournalEvent` variant is a compile error at this call.
+    // thirty-seventh `JournalEvent` variant is a compile error at this call.
     assertNever(journal);
   }
 

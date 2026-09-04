@@ -8,6 +8,9 @@ import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { CacheBreakReason } from "../wire/generated/CacheBreakReason";
 import type { Event } from "../wire/generated/Event";
 import type { EventBody } from "../wire/generated/EventBody";
+import type { HookDecision } from "../wire/generated/HookDecision";
+import type { HookHandlerId } from "../wire/generated/HookHandlerId";
+import type { HookPoint } from "../wire/generated/HookPoint";
 import type { LatencyPhase } from "../wire/generated/LatencyPhase";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
@@ -113,6 +116,41 @@ function metricTokens(input: number, output: number, cacheRead: number, cacheWri
 
 function metricCachePrefix(hit: boolean, breakReason: CacheBreakReason | null, seqNum: number, atMs: number): Event {
   return evt({ journal: { type: "metric", sample: { metric: "cache_prefix", hit, prefix_digest: "d", break_reason: breakReason } } }, seqNum, atMs);
+}
+
+// hooks.md §7.3 / trace.ts's `JOURNAL_ROLE` comment: both hook kinds are no-ops in this fold this
+// milestone, so these two builders exist only to feed the "no-op" tests below -- no other fixture
+// in this file uses them.
+function hookInvoked(point: HookPoint, handler: string, turn: number | null, seqNum: number, atMs: number): Event {
+  return evt(
+    { journal: { type: "hook_invoked", turn: turn === null ? null : (turn as never), point, handler: handler as HookHandlerId, matcher: "*" } },
+    seqNum,
+    atMs,
+  );
+}
+
+function hookSettled(point: HookPoint, handler: string, turn: number | null, decision: HookDecision, seqNum: number, atMs: number): Event {
+  return evt(
+    {
+      journal: {
+        type: "hook_settled",
+        turn: turn === null ? null : (turn as never),
+        point,
+        handler: handler as HookHandlerId,
+        outcome: { outcome: "exited", code: 0 },
+        decision,
+        exit_code: 0,
+        stderr_summary: "",
+        updated_input_ignored: false,
+        // duration_ms currently generates as a TS bigint (brand fix in flight elsewhere) --
+        // NOT folded into stepMs/toolSumMs/toolUnionMs or any other figure by this fold, which
+        // is exactly what the no-op tests below assert.
+        duration_ms: 7n,
+      },
+    },
+    seqNum,
+    atMs,
+  );
 }
 
 function feed(log: TraceLog, events: readonly Event[]): void {
@@ -591,9 +629,67 @@ describe("the JournalEvent total record", () => {
     // `trace.ts`'s `census(JOURNAL_ROLE, JOURNAL_KINDS, ...)` already ran at module load (it
     // would have thrown on import if the table were not exhaustive); this test pins the
     // generated list itself is non-empty and stable, so a regression that somehow shrinks
-    // `kinds.ts` to nothing would not silently make the census vacuous.
+    // `kinds.ts` to nothing would not silently make the census vacuous. Thirty-six entries as
+    // of the hooks batch (thirty-four plus `hook_invoked`/`hook_settled`, kinds.ts's own
+    // declaration order) -- not asserted as a literal count here, on purpose, so this test does
+    // not go stale the next time `kinds.ts` grows; `new Set(...).size === .length` is the
+    // property that actually matters (no duplicate name in the generated list).
     expect(JOURNAL_KINDS.length).toBeGreaterThan(0);
     expect(new Set(JOURNAL_KINDS).size).toBe(JOURNAL_KINDS.length);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Test 11 -- hook_invoked/hook_settled are no-ops in this fold this milestone (hooks.md §7.3,
+// trace.ts's `JOURNAL_ROLE` comment): hooks get a row in the TRANSCRIPT, not the trace pane, and
+// a hook_settled's own duration_ms is never folded into any figure here (no fabricated number,
+// CLAUDE.md's Constants/honesty rule applied to a new pair of kinds).
+// ---------------------------------------------------------------------------------------
+
+describe("hook_invoked / hook_settled are no-ops (hooks.md §7.3)", () => {
+  it("a full pre_tool_use invoke/settle pair around an ordinary tool call yields no extra row, no extra span, and changes no stats figure", () => {
+    const s = step(1, 1);
+
+    // seq/at stamps are IDENTICAL to the hook-bearing feed below except the two hook events are
+    // simply absent -- so any divergence in rows()/spans()/stats() below is caused by the hook
+    // events themselves, not by the later events shifting to different seq numbers.
+    const withoutHooks = new TraceLog();
+    feed(withoutHooks, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      toolCallDispatched("c1", s, "bash", { command: "echo hi" }, 5, 20),
+      toolResultOk("c1", s, "hi", 6, 30),
+      stepEnded(s, 7, 40),
+      turnEnded(1, "completed", 8, 45),
+    ]);
+
+    const withHooks = new TraceLog();
+    feed(withHooks, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      hookInvoked("pre_tool_use", "user:PreToolUse:0:0", 1, 3, 15),
+      hookSettled("pre_tool_use", "user:PreToolUse:0:0", 1, "no_opinion", 4, 18),
+      toolCallDispatched("c1", s, "bash", { command: "echo hi" }, 5, 20),
+      toolResultOk("c1", s, "hi", 6, 30),
+      stepEnded(s, 7, 40),
+      turnEnded(1, "completed", 8, 45),
+    ]);
+
+    // Same row/span shape either way -- the two hook events contributed neither a row nor a
+    // span, only the two events feed() replays through pushEvent.
+    expect(withHooks.rows()).toEqual(withoutHooks.rows());
+    expect(withHooks.spans("time")?.spans).toEqual(withoutHooks.spans("time")?.spans);
+    // Same stats either way, in particular toolSumMs/toolUnionMs: the settled hook's own
+    // duration_ms (7n above) is NOT folded into either.
+    expect(withHooks.stats()).toEqual(withoutHooks.stats());
+  });
+
+  it("a session_start / session_end hook pair (turn: null) is likewise a no-op, and does not touch unattributedMetric", () => {
+    const log = new TraceLog();
+    feed(log, [hookInvoked("session_start", "user:SessionStart:0:0", null, 1, 0), hookSettled("session_start", "user:SessionStart:0:0", null, "no_opinion", 2, 3)]);
+    expect(log.rows()).toEqual([]);
+    expect(log.spans("time")).toBeNull();
+    expect(log.stats().unattributedMetric).toBe(0);
   });
 });
 
