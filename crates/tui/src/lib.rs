@@ -28,6 +28,7 @@ pub mod editor;
 pub mod input;
 pub mod render;
 pub mod screens;
+pub mod trace_stats;
 pub mod transcript;
 
 use std::io::{BufRead, Write};

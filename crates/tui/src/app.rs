@@ -314,6 +314,11 @@ pub struct App<W: Write> {
     /// Token totals from `Metric { Tokens }` events, `None` until the first sample
     /// (spec §5 (v2): the status bar shows the segment only once tokens have been seen).
     tokens: Option<TokenTotals>,
+    /// The trace stats fold (observability-plan.md Task 8; observability.md §6): the Rust
+    /// twin of `web/src/projection/trace.ts`'s aggregate figures, fed one event at a time
+    /// beside [`App::tokens`]'s own accumulation. `/status` renders it via
+    /// `trace_stats::trace_stats_line`.
+    trace_stats: crate::trace_stats::TraceStatsFold,
     /// Approvals answered but not yet acknowledged: the decision this client sent, kept so
     /// the `ApprovalRecorded` reply — which carries only the [`ApprovalId`] (server spec
     /// §6.4.7: "deliberately thin") — can name the decision in its chat notice. A `Vec`,
@@ -370,6 +375,7 @@ impl<W: Write> App<W> {
             transcript: Transcript::new(),
             chat: ChatLog::new(),
             tokens: None,
+            trace_stats: crate::trace_stats::TraceStatsFold::default(),
             answered_approvals: Vec::new(),
             steers_in_flight: Vec::new(),
             export: None,
@@ -591,6 +597,12 @@ impl<W: Write> App<W> {
     /// (spec §5 (v2)).
     pub fn tokens(&self) -> Option<TokenTotals> {
         self.tokens
+    }
+
+    /// The trace stats fold's current figures (observability-plan.md Task 8), for `/status`'s
+    /// stats line.
+    pub fn trace_stats(&self) -> crate::trace_stats::TraceStats {
+        self.trace_stats.stats()
     }
 
     /// Push a notice into BOTH views (spec §5 (v2): the chat and `/wire` views are two
@@ -1244,6 +1256,9 @@ impl<W: Write> App<W> {
             totals.input += input + cache_read + cache_write;
             totals.output += output;
         }
+        // The trace stats fold (observability-plan.md Task 8): a second, independent reader
+        // of the same event, beside the `Metric { Tokens }` accumulation above.
+        self.trace_stats.push_event(event);
         self.chat.push_event(event);
     }
 
@@ -3028,6 +3043,48 @@ mod tests {
             app.chat().items()
         );
         assert_eq!(app.transcript().len(), 2, "the raw view keeps them whole");
+    }
+
+    // observability-plan.md Task 8: `App::project_event` feeds the trace stats fold beside
+    // the `Metric { Tokens }` accumulation above — a scripted event sequence in yields a
+    // non-default `TraceStats` out.
+    #[test]
+    fn project_event_feeds_the_trace_stats_fold() {
+        let mut app = app();
+        app.set_session(summary(None));
+        assert_eq!(
+            app.trace_stats(),
+            crate::trace_stats::TraceStats::default(),
+            "no events yet"
+        );
+
+        for event in [
+            json!({"seq": 1, "session": "s1", "at": 0,
+                "body": {"journal": {"type": "step_started", "step": {"turn": 0, "step": 0}}}}),
+            json!({"seq": 2, "session": "s1", "at": 0,
+                "body": {"journal": {"type": "request_started", "step": {"turn": 0, "step": 0},
+                    "model": "m", "prefix_digest": "d", "params_digest": "d"}}}),
+            json!({"seq": 3, "session": "s1", "at": 10,
+                "body": {"journal": {"type": "stream_delta", "step": {"turn": 0, "step": 0},
+                    "block": 0, "delta": {"type": "text", "text": "x"}}}}),
+            json!({"seq": 4, "session": "s1", "at": 100,
+                "body": {"surface": {"type": "assistant_message", "step": {"turn": 0, "step": 0},
+                    "content": [], "calls": [], "stop_reason": "end_turn", "source_deltas": []}}}),
+            json!({"seq": 5, "session": "s1", "at": 100,
+                "body": {"journal": {"type": "step_ended", "step": {"turn": 0, "step": 0}}}}),
+        ] {
+            let effects = app.update(frame(json!({
+                "jsonrpc": "2.0",
+                "method": "stream/event",
+                "params": {"session": "s1", "event": event}
+            })));
+            assert!(effects.is_empty());
+        }
+
+        let stats = app.trace_stats();
+        assert_eq!(stats.steps, 1);
+        assert_eq!(stats.llm_ms, 100, "[RequestStarted.at, AssistantMessage.at] = [0, 100]");
+        assert_ne!(stats, crate::trace_stats::TraceStats::default());
     }
 
     // The switch chain (spec §5 (v2)): unsubscribe → resume → subscribe, one request at a

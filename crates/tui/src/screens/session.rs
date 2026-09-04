@@ -30,6 +30,7 @@ use crate::screens::approval::{self, PendingApproval};
 use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
 use crate::screens::skills::{self, SkillEntry, SkillsOverlayState};
+use crate::trace_stats::{self, NO_TIMING_YET};
 use crate::transcript::{Block, BlockBody, Transcript};
 
 /// The session screen's UI state (spec §5 (v2)). Fields are `pub` because `app.rs` owns the
@@ -394,14 +395,28 @@ fn status_text<W: Write>(app: &App<W>) -> String {
          not yet   {}\n\
          {session_line}\n\
          {cwd_line}\n\
+         {}\n\
          {}",
         app.server_version(),
         app.protocol_version(),
         app.schema_version(),
         render::capability_list(&caps.served),
         render::capability_list(&caps.not_yet_served),
+        trace_stats_text(app),
         models_text(app),
     )
+}
+
+/// The stats line (observability-plan.md Task 8; observability.md §6, §4.6): the same sentence
+/// shape as the web trace tab's footer, with the same independent per-group gating and the
+/// same honest empty state (§4.8 state 1's own wording) when nothing has been measured yet.
+fn trace_stats_text<W: Write>(app: &App<W>) -> String {
+    let stats = app.trace_stats();
+    let tokens = app.tokens().map(|t| (t.input, t.output));
+    match trace_stats::trace_stats_line(&stats, tokens) {
+        Some(line) => format!("stats     {line}"),
+        None => format!("stats     {NO_TIMING_YET}"),
+    }
 }
 
 /// The `/status` models section (tui-crate.md §5.8): the roster, one `name · tag ·
