@@ -302,17 +302,34 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       await expect(page.locator('[data-trace-figure="steps"]')).toHaveText("6 steps");
 
       const stepsFigure = page.locator('[data-trace-figure="stepMs"]');
-      const llmFigure = page.locator('[data-trace-figure="llmMs"]');
       await expect(stepsFigure).toBeVisible();
-      await expect(llmFigure).toBeVisible();
       const stepsText = (await stepsFigure.textContent()) ?? "";
-      const llmText = (await llmFigure.textContent()) ?? "";
       const stepsMs = parseFormattedDuration(stepsText.replace(/^steps\s+/, ""));
-      const llmMs = parseFormattedDuration(llmText.replace(/^LLM\s+/, ""));
-      // §0.1 exception 2, the regression this whole figure pair exists to catch: on a fixture
-      // whose steps hold tool calls, "steps" (the whole step: request + tools + approvals) must
-      // read strictly more than "LLM" (the model interval alone).
-      expect(stepsMs).toBeGreaterThan(llmMs);
+
+      // `llmMs` is gated `stats.llmMs > 0` (`ui/TraceStats.tsx`'s own `buildRegisters`, honoring
+      // observability.md §4.6: "0 is a claim, not an honest reading" -- a zero-duration group does
+      // not render at all rather than printing "LLM 0ms"). Against a REAL scripted-daemon
+      // subprocess (this file's own header doc: no code path here is mocked beyond the model
+      // itself), turn1/step2's own model interval `[RequestStarted.at, AssistantMessage.at]` --
+      // THE FIXTURE section above -- can genuinely compute to exactly 0ms on a fast machine: the
+      // daemon answers before the clock (millisecond resolution) ticks over. That is not a
+      // regression to hide by asserting it never happens; it is the fixture being faster than the
+      // clock can see. The strict "steps > LLM" regression §0.1 exception 2 exists to catch is
+      // already pinned at layer 1 (`trace.test.ts`), where the interval is hand-built and
+      // deterministic -- the same same-shaped substitution this plan already makes for the tool
+      // union just below. So here: assert the figure honestly, in whichever state it lands.
+      const llmFigure = page.locator('[data-trace-figure="llmMs"]');
+      const llmFigureCount = await llmFigure.count();
+      if (llmFigureCount > 0) {
+        await expect(llmFigure).toBeVisible();
+        const llmText = (await llmFigure.textContent()) ?? "";
+        const llmMs = parseFormattedDuration(llmText.replace(/^LLM\s+/, ""));
+        expect(stepsMs).toBeGreaterThanOrEqual(llmMs);
+      } else {
+        // The honest reading of a 0ms model interval: no `llmMs` figure at all, not a "LLM 0ms"
+        // that would misstate a measurement the clock could not actually resolve.
+        await expect(page.locator('[data-trace-figure="llmMs"]')).toHaveCount(0);
+      }
 
       // Tool union: printed as `tools {union}`, deliberately NOT strict against the sum (this
       // plan's own §0.1 substitution -- the strict inequality is pinned at layer 1,
@@ -320,17 +337,31 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       // settle in sub-millisecond real time against a scripted daemon, so union == sum == a
       // small number is the honest outcome, not a flake). The sum is available only in the
       // hover -- read it back from `title` rather than the visible text.
+      //
+      // `toolUnionMs` is gated `stats.toolUnionMs > 0` the same way `llmMs` is (`buildRegisters`
+      // above), and is exposed to the identical sub-millisecond hazard: r1/g1's own overlapping
+      // interval (THE FIXTURE section above) can also settle at exactly 0ms against a fast
+      // scripted daemon, in which case the figure honestly does not render rather than printing
+      // "tools 0ms" -- so this reads the figure's presence first, the same branch shape as the
+      // `llmMs` figure just above.
       const toolFigure = page.locator('[data-trace-figure="toolUnionMs"]');
-      await expect(toolFigure).toBeVisible();
-      const toolText = (await toolFigure.textContent()) ?? "";
-      const unionMs = parseFormattedDuration(toolText.replace(/^tools\s+/, ""));
-      const toolTitle = (await toolFigure.getAttribute("title")) ?? "";
-      const sumMatch = /\(([^ ]+) summed across concurrent calls, ([^ ]+) of actual elapsed time\)/.exec(toolTitle);
-      expect(sumMatch).not.toBeNull();
-      const sumMs = parseFormattedDuration(sumMatch?.[1] ?? "");
-      const unionFromTitleMs = parseFormattedDuration(sumMatch?.[2] ?? "");
-      expect(unionFromTitleMs).toBe(unionMs);
-      expect(sumMs).toBeGreaterThanOrEqual(unionMs); // union <= sum, deliberately not strict here
+      const toolFigureCount = await toolFigure.count();
+      if (toolFigureCount > 0) {
+        await expect(toolFigure).toBeVisible();
+        const toolText = (await toolFigure.textContent()) ?? "";
+        const unionMs = parseFormattedDuration(toolText.replace(/^tools\s+/, ""));
+        const toolTitle = (await toolFigure.getAttribute("title")) ?? "";
+        const sumMatch = /\(([^ ]+) summed across concurrent calls, ([^ ]+) of actual elapsed time\)/.exec(toolTitle);
+        expect(sumMatch).not.toBeNull();
+        const sumMs = parseFormattedDuration(sumMatch?.[1] ?? "");
+        const unionFromTitleMs = parseFormattedDuration(sumMatch?.[2] ?? "");
+        expect(unionFromTitleMs).toBe(unionMs);
+        expect(sumMs).toBeGreaterThanOrEqual(unionMs); // union <= sum, deliberately not strict here
+      } else {
+        // Same honest-zero reading as `llmMs`: no `toolUnionMs` figure at all, not a "tools 0ms"
+        // the clock could not actually resolve.
+        await expect(page.locator('[data-trace-figure="toolUnionMs"]')).toHaveCount(0);
+      }
 
       // ---- Assertion 6: the no-usage step (turn1/step1) makes unreportedRequests exactly 1, and
       // the cache figure still prints a real percent from the five steps that DID report --
