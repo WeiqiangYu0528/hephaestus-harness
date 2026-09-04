@@ -1,0 +1,76 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me look at two things at once."],
+          "tool_calls": [
+            { "id": "r1", "name": "read", "args": { "path": "Cargo.toml" } },
+            {
+              "id": "g1",
+              "name": "grep",
+              "args": { "pattern": "fn main", "path": "crates/gateway/build.rs" }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Both came back clean."],
+          "stop_reason": "end_turn",
+          "usage_input": 120,
+          "usage_output": 30,
+          "usage_cache_read": 0,
+          "usage_cache_write": 0
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Let me check this file."],
+          "deltas": ["Let", " me", " check", " this", " file."],
+          "tool_calls": [
+            {
+              "id": "r2",
+              "name": "read",
+              "args": { "path": "web/tests/plans/trace-session-missing.txt" }
+            }
+          ],
+          "stop_reason": "tool_use",
+          "usage_input": 200,
+          "usage_output": 40,
+          "usage_cache_read": 150,
+          "usage_cache_write": 10
+        },
+        {
+          "blocks": ["Now let me run a quick command."],
+          "tool_calls": [
+            { "id": "b1", "name": "bash", "args": { "command": "echo trace-session" } }
+          ],
+          "stop_reason": "tool_use",
+          "usage_input": 210,
+          "usage_output": 8
+        },
+        {
+          "blocks": ["All set for this turn."],
+          "stop_reason": "end_turn",
+          "usage_input": 220,
+          "usage_output": 12
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Wrapping up the session."],
+          "stop_reason": "end_turn",
+          "usage_input": 50,
+          "usage_output": 10
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

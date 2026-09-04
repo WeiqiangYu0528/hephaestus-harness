@@ -272,7 +272,7 @@ use hephaestus_core::{
     ShapingDiagnostics, TaskTool, Tool, Usage, catalog, catalog_with,
 };
 use hephaestus_events::{
-    BlobSource, ContentBlock, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
+    BlobSource, ContentBlock, Delta, DrainMode, ModelContext, StopReason, ToolCallId, ToolCallRef,
 };
 use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
@@ -721,6 +721,31 @@ struct StepSpec {
     /// way to see growth than a provider that actually reports one.
     #[serde(default)]
     usage_input: Option<u64>,
+    /// observability-plan.md Task 7: the reported `usage.output` on this step's `Finished`
+    /// event, or `None` to keep the pre-existing hardcoded `5` (`#[serde(default)]`, so every
+    /// plan written before this field existed parses unchanged and keeps reporting the same
+    /// constant `step_script` always has). Folded into `spec.usage_input.map(...)` alongside
+    /// `usage_cache_read`/`usage_cache_write` below — all three are ignored (usage stays `None`)
+    /// when `usage_input` itself is absent, exactly compaction-plan.md Task 14's own rule for
+    /// this field.
+    #[serde(default)]
+    usage_output: Option<u64>,
+    /// observability-plan.md Task 7: the reported `usage.cache_read` on this step's `Finished`
+    /// event, or `None` to keep the pre-existing hardcoded `0`. This is also what
+    /// `cache` is derived from below (observability.md §3.4): `> 0` yields a real cache hit.
+    #[serde(default)]
+    usage_cache_read: Option<u64>,
+    /// observability-plan.md Task 7: the reported `usage.cache_write` on this step's `Finished`
+    /// event, or `None` to keep the pre-existing hardcoded `0`.
+    #[serde(default)]
+    usage_cache_write: Option<u64>,
+    /// observability-plan.md Task 7: streamed text fragments, emitted as `ProviderEvent::Delta`
+    /// events before this step's `BlockFinished` blocks, so a scripted step can produce real
+    /// `StreamDelta` events, a real TTFT and a real decode interval (`crates/core/src/step.rs`'s
+    /// `first_delta_at`, which is `None` — and so never appended as a `TimeToFirstToken`
+    /// latency sample — for any step whose plan omits this field, exactly today's behavior).
+    #[serde(default)]
+    deltas: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -772,6 +797,15 @@ fn turn_plan(spec: TurnPlanSpec) -> TurnPlan {
 
 fn step_script(spec: StepSpec) -> StepScript {
     let mut events: StepScript = Vec::new();
+    // observability-plan.md Task 7: every scripted `Delta` lands before this step's
+    // `BlockFinished` blocks -- a plan with no `deltas` field emits none, unchanged from
+    // today's behavior (`ProviderEvent::Delta` was never emitted at all before this task).
+    for text in spec.deltas {
+        events.push(Ok(ProviderEvent::Delta {
+            block: 0,
+            delta: Delta::Text { text },
+        }));
+    }
     let mut block = 0u32;
     for text in spec.blocks {
         events.push(Ok(ProviderEvent::BlockFinished {
@@ -799,22 +833,222 @@ fn step_script(spec: StepSpec) -> StepScript {
     // compaction-plan.md Task 14: `output: 5`/`cache_read: 0`/`cache_write: 0` mirror
     // `crates/core/src/turn.rs`'s own `finished_with_usage` test helper — an arbitrary small
     // constant, not a demo fact; only `input` (compaction.md §2.4's own reserved word) matters
-    // to the preventive trigger.
+    // to the preventive trigger. observability-plan.md Task 7: `usage_output`/
+    // `usage_cache_read`/`usage_cache_write` let a plan override those same three constants,
+    // defaulting to the pre-existing `5`/`0`/`0` when absent, so every plan file written before
+    // this task exists parses and behaves byte-identically.
     let usage = spec.usage_input.map(|input| Usage {
         input,
-        output: 5,
-        cache_read: 0,
-        cache_write: 0,
+        output: spec.usage_output.unwrap_or(5),
+        cache_read: spec.usage_cache_read.unwrap_or(0),
+        cache_write: spec.usage_cache_write.unwrap_or(0),
     });
-    events.push(Ok(ProviderEvent::Finished {
-        stop_reason,
-        usage,
-        cache: CacheObservation {
+    // observability-plan.md Task 7 (mirrors `crates/providers/src/normalize/openai.rs:574-598`
+    // deliberately, so this fixture cannot script a usage/cache pair a real provider could not
+    // produce): a plan that reports no usage at all reports no cache measurement either --
+    // `unreported: true`, byte-identical to this file's pre-existing hardcoded `Finished`. A
+    // plan that reports usage derives a real hit/miss from `cache_read`.
+    let cache = match &usage {
+        None => CacheObservation {
             hit: false,
             unreported: true,
         },
+        Some(u) => CacheObservation {
+            hit: u.cache_read > 0,
+            unreported: false,
+        },
+    };
+    events.push(Ok(ProviderEvent::Finished {
+        stop_reason,
+        usage,
+        cache,
     }));
     events
+}
+
+// observability-plan.md Task 7's own "Tests first" block: `step_script` is a pure
+// `StepSpec -> StepScript` function, so these drive it directly rather than through a spawned
+// daemon.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal `StepSpec`: no blocks, no tool calls, no usage, no deltas, `end_turn`. Each
+    /// test overrides only the fields it cares about.
+    fn minimal_spec() -> StepSpec {
+        StepSpec {
+            blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            stop_reason: StopReasonSpec::EndTurn,
+            usage_input: None,
+            usage_output: None,
+            usage_cache_read: None,
+            usage_cache_write: None,
+            deltas: Vec::new(),
+        }
+    }
+
+    /// The `Finished` event is always the last one `step_script` pushes.
+    fn finished_of(events: StepScript) -> (Option<Usage>, CacheObservation) {
+        match events
+            .into_iter()
+            .last()
+            .expect("step_script always emits at least Finished")
+        {
+            Ok(ProviderEvent::Finished { usage, cache, .. }) => (usage, cache),
+            other => panic!("expected the last event to be Finished, got {other:?}"),
+        }
+    }
+
+    /// No `usage_*` fields at all: `usage` stays `None` and `cache` is unchanged from this
+    /// file's pre-existing hardcoded `{ hit: false, unreported: true }` — the byte-identical
+    /// behavior every plan written before this task exists depends on.
+    #[test]
+    fn no_usage_fields_yields_usage_none_and_cache_unreported() {
+        let (usage, cache) = finished_of(step_script(minimal_spec()));
+        assert_eq!(usage, None);
+        assert_eq!(
+            cache,
+            CacheObservation {
+                hit: false,
+                unreported: true,
+            }
+        );
+    }
+
+    /// Only `usage_input` set (compaction-plan.md Task 14's own shape, predating this task):
+    /// `output`/`cache_read`/`cache_write` keep their pre-existing hardcoded `5`/`0`/`0`.
+    #[test]
+    fn only_usage_input_keeps_output_5_0_0() {
+        let spec = StepSpec {
+            usage_input: Some(42),
+            ..minimal_spec()
+        };
+        let (usage, cache) = finished_of(step_script(spec));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input: 42,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            })
+        );
+        assert_eq!(
+            cache,
+            CacheObservation {
+                hit: false,
+                unreported: false,
+            }
+        );
+    }
+
+    /// `usage_cache_read > 0` derives a real cache hit (observability.md §3.4 state 2).
+    #[test]
+    fn cache_read_positive_yields_hit() {
+        let spec = StepSpec {
+            usage_input: Some(100),
+            usage_cache_read: Some(64),
+            ..minimal_spec()
+        };
+        let (usage, cache) = finished_of(step_script(spec));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input: 100,
+                output: 5,
+                cache_read: 64,
+                cache_write: 0,
+            })
+        );
+        assert_eq!(
+            cache,
+            CacheObservation {
+                hit: true,
+                unreported: false,
+            }
+        );
+    }
+
+    /// Usage present but `usage_cache_read: 0` derives an attributed miss, not "unreported"
+    /// (observability.md §3.4's third table row).
+    #[test]
+    fn cache_read_zero_with_usage_yields_attributed_miss() {
+        let spec = StepSpec {
+            usage_input: Some(100),
+            usage_cache_read: Some(0),
+            ..minimal_spec()
+        };
+        let (usage, cache) = finished_of(step_script(spec));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input: 100,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            })
+        );
+        assert_eq!(
+            cache,
+            CacheObservation {
+                hit: false,
+                unreported: false,
+            }
+        );
+    }
+
+    /// `deltas` produce `ProviderEvent::Delta` events, in order, before this step's
+    /// `BlockFinished` blocks.
+    #[test]
+    fn deltas_precede_block_finished_in_event_order() {
+        let spec = StepSpec {
+            blocks: vec!["Hello".to_string()],
+            deltas: vec!["Hel".to_string(), "lo".to_string()],
+            ..minimal_spec()
+        };
+        let events = step_script(spec);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                Ok(ProviderEvent::Delta { .. }) => "delta",
+                Ok(ProviderEvent::BlockFinished { .. }) => "block_finished",
+                Ok(ProviderEvent::Finished { .. }) => "finished",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["delta", "delta", "block_finished", "finished"]);
+        assert_eq!(
+            events[0],
+            Ok(ProviderEvent::Delta {
+                block: 0,
+                delta: Delta::Text {
+                    text: "Hel".to_string(),
+                },
+            })
+        );
+        assert_eq!(
+            events[1],
+            Ok(ProviderEvent::Delta {
+                block: 0,
+                delta: Delta::Text {
+                    text: "lo".to_string(),
+                },
+            })
+        );
+    }
+
+    /// observability-plan.md Task 7: `web/tests/plans/trace-session.json` -- the fixture
+    /// Task 9's Playwright spec drives -- parses as a `PlanFile` and turns into three
+    /// [`TurnPlan`]s, exercised here the same way `load_plan` exercises every other plan file
+    /// under `web/tests/plans/`.
+    #[test]
+    fn trace_session_plan_parses_into_three_turns() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/tests/plans/trace-session.json");
+        let turns = load_plan(&path).expect("trace-session.json should parse as a PlanFile");
+        assert_eq!(turns.len(), 3);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
