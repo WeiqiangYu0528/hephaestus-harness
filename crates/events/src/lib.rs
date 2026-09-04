@@ -86,4 +86,15 @@ pub use validate::*;
 /// decodes fine under v6 types, but a pre-existing session's own header names schema 5 and is
 /// rejected outright on `session/resume` regardless — every local session becomes unresumable,
 /// the known, documented cost of this bump (mcp.md §8).
-pub const SCHEMA_VERSION: u32 = 6;
+///
+/// 6 -> 7: `JournalEvent::HookInvoked` and `JournalEvent::HookSettled`, plus their supporting
+/// vocabulary `HookPoint`, `HookOutcome`, `HookDecision` and `HookHandlerId` (`events::hooks`,
+/// declared ahead of this bump by hooks-plan.md Task 1 but not reachable from any
+/// `JournalEvent` variant until now) (docs/design/hooks.md §7.1, §8; hooks-plan.md Task 7,
+/// Global Constraints 14/15 — two variants in one commit, one bump, exactly as §8.1's
+/// hard-constraint check requires: the closed surface stays at five, and `project()` continues
+/// to ignore both new journal events). Purely additive, so a v6 body still decodes fine under
+/// v7 types, but a pre-existing session's own header names schema 6 and is rejected outright on
+/// `session/resume` regardless — every local session becomes unresumable, the known,
+/// documented cost of this bump (hooks.md §8).
+pub const SCHEMA_VERSION: u32 = 7;

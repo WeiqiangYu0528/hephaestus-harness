@@ -26,11 +26,12 @@
 //! a test in this module rather than a literal copied into a spec.
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// Where in the loop a hook may fire (docs/design/hooks.md §3.1's table, eleven rows, in the
 /// table's own declaration order). A closed set: adding a point must be a compile error
 /// everywhere `HookPoint` is matched (hooks-plan.md Global Constraint 17).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HookPoint {
     /// Between `ToolCallDispatched` and the `ToolResult` — may narrow `Allow` to `Ask` or
@@ -116,7 +117,7 @@ impl HookPoint {
 /// `Result<_, HookIsBroken>` (hooks-plan.md Global Constraint 16); this is the value instead.
 /// A closed set: adding an outcome must be a compile error everywhere `HookOutcome` is matched
 /// (hooks-plan.md Global Constraint 17).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum HookOutcome {
     /// The child ran to completion and exited with this code (hooks.md §5.3's exit-code
@@ -170,7 +171,7 @@ impl HookOutcome {
 /// be a compile error everywhere `HookDecision` is matched (hooks-plan.md Global Constraint
 /// 17), and in particular there is no variant here or on `HookNarrowing` that could widen a
 /// call toward `Allow` (hooks-plan.md Global Constraint 9).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HookDecision {
     /// Exit 0, no structured stdout worth acting on — the handler had nothing to say.
@@ -228,8 +229,9 @@ impl HookDecision {
 /// wire: the `#[ts(type = ...)]` attribute lands in hooks-plan.md Task 7, in the same commit as
 /// the `JournalEvent` variants that make this type reachable — a task that adds `#[derive(TS)]`
 /// here ahead of that has found a Task 1 defect, not a Task 7 head start.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
 #[serde(transparent)]
+#[ts(type = "string & { readonly __brand: \"HookHandlerId\" }")]
 pub struct HookHandlerId(String);
 
 impl HookHandlerId {
@@ -380,15 +382,32 @@ mod tests {
     // ---- this task changes no constant and adds no `JournalEvent` variant (hooks-plan.md
     // Global Constraints 14, 15) ----
 
+    /// Baseline captured off the actual tree at the start of hooks-plan.md Task 1 (matching
+    /// Task 1's own completion note, per Global Constraints 14/15): `events::SCHEMA_VERSION`
+    /// was 6 and `JournalEvent::VARIANTS` was 34, and Task 1's own delta against both was
+    /// zero — no `JournalEvent` variant and no version bump landed there.
+    ///
+    /// *Amended by hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8):* this is that task,
+    /// landing both bumps together as promised — `JournalEvent::HookInvoked` and
+    /// `JournalEvent::HookSettled` in one commit, one `SCHEMA_VERSION` bump. Asserted here as
+    /// the DELTA over Task 1's baseline (`SCHEMA_VERSION` +1, `JournalEvent::VARIANTS` +2 for
+    /// the two variants landing in the same commit), not as a bare literal — the same
+    /// discipline `protocol::PROTOCOL_VERSION`'s own tests use (Global Constraint 18).
     #[test]
-    fn schema_version_and_journal_variants_are_unchanged_by_this_module() {
-        // Baseline read off the tree at the start of hooks-plan.md Task 1 (the same baseline
-        // Task 1's own completion note records): `events::SCHEMA_VERSION` was 6 and
-        // `JournalEvent::VARIANTS` was 34 before this module existed. Adding four types no
-        // `JournalEvent` variant names changes neither — hooks.md §8's own "+4 types, +0
-        // constants" row, asserted here as a delta rather than copied as a literal from the
-        // spec.
-        assert_eq!(crate::SCHEMA_VERSION, 6);
-        assert_eq!(crate::journal::JournalEvent::VARIANTS, 34);
+    fn schema_version_and_journal_variants_bumped_by_task_7_for_hook_events() {
+        let baseline_schema_version = 6;
+        let baseline_journal_event_variants = 34;
+        assert_eq!(
+            crate::SCHEMA_VERSION,
+            baseline_schema_version + 1,
+            "hooks-plan.md Task 7 bumps SCHEMA_VERSION by exactly one, for HookInvoked/\
+             HookSettled"
+        );
+        assert_eq!(
+            crate::journal::JournalEvent::VARIANTS,
+            baseline_journal_event_variants + 2,
+            "hooks-plan.md Task 7 adds exactly two JournalEvent variants: HookInvoked, \
+             HookSettled"
+        );
     }
 }

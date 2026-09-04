@@ -1009,7 +1009,43 @@ mod tests {
         // bump (5 -> 6, adding `JournalEvent::McpServerObserved` — docs/design/mcp.md §8,
         // Global Constraint 18) is deliberate: a session created under schema 5 is now
         // correctly rejected on load (docs/design.md 4.5).
+        //
+        // *Amended by hooks-plan.md Task 7:* hooks-plan.md Task 7 has since moved the constant
+        // again (6 -> 7), so this can no longer assert against the LIVE `crate::SCHEMA_
+        // VERSION` — kept as a static historical record of mcp-plan.md Task 13's own delta,
+        // exactly as `protocol::PROTOCOL_VERSION`'s own superseded tests are kept
+        // (`crates/protocol/src/lib.rs`).
         let before = 5;
-        assert_eq!(crate::SCHEMA_VERSION, before + 1);
+        assert_eq!(
+            before + 1,
+            6,
+            "historical record of mcp-plan.md Task 13's own bump, kept as a delta rather than \
+             rewritten now that hooks-plan.md Task 7 has moved the constant again"
+        );
+    }
+
+    /// hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8, Global Constraint 18): `SCHEMA_
+    /// VERSION` moves by exactly one, once, for `JournalEvent::HookInvoked`/`HookSettled`
+    /// landing together in one commit. `before` is the value this constant carried immediately
+    /// before this task landed (mcp-plan.md Task 13's own result), so this asserts the DELTA,
+    /// not an absolute post-bump number — the same discipline as the test above, one bump
+    /// later. **Found and fixed here rather than left red**: hooks-plan.md Task 7's own Files
+    /// list names `hooks.rs`/`journal.rs`/`lib.rs`/`protocol/src/lib.rs` and omits this file,
+    /// but this test's own literal (`before + 1 == 6`, i.e. a live check against
+    /// `crate::SCHEMA_VERSION`) goes red the moment `SCHEMA_VERSION` moves again — the same
+    /// live-vs-historical distinction `protocol::PROTOCOL_VERSION`'s tests already draw. Global
+    /// Constraint 13 (amend in the same commit) covers a plan text that omitted a file a real
+    /// bump touches, exactly as mcp-plan.md Task 13 touched this same file for skills' own
+    /// equivalent test one bump earlier.
+    #[test]
+    fn schema_version_bumped_by_exactly_one_for_hook_events() {
+        let before = 6;
+        assert_eq!(
+            crate::SCHEMA_VERSION,
+            before + 1,
+            "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps SCHEMA_VERSION by \
+             exactly one for JournalEvent::HookInvoked/HookSettled landing together in one \
+             commit"
+        );
     }
 }

@@ -174,7 +174,20 @@ pub use view::*;
 /// to the protocol census is zero on every other axis: `Request::METHODS` +0,
 /// `Notification::METHODS` +0, `Capability`'s arm count +0, `ErrorData::VARIANTS` +0,
 /// `Response::VARIANTS` +0.
-pub const PROTOCOL_VERSION: u32 = 18;
+///
+/// 18 -> 19 (hooks-plan.md Task 7, docs/design/hooks.md §7.1, §8, Global Constraint 14): one
+/// bump, not two, and no second vocabulary commit to bump for — `events::SCHEMA_VERSION` 6 ->
+/// 7's `JournalEvent::HookInvoked`/`HookSettled` ride the wire inside `EventBody`
+/// (`Notification::Event`, `Request::SubmitTurn`'s log, `stream/event`) the same way
+/// `McpServerObserved` did before it, so the event-vocabulary change is itself a protocol
+/// change even though `Request`, `Notification`, `Capability`, `ErrorData` and `Response` gain
+/// nothing here (hooks.md §8.2's ruling: no `hook/list` method, declined with its own trigger
+/// (§3.2), because hook activity reaches clients as `stream/event` carrying the two new
+/// `JournalEvent`s and rehydrates through `log/events` for free — exactly as
+/// `McpServerObserved` does). This spec's delta to the protocol census is zero on every other
+/// axis: `Request::METHODS` +0, `Notification::METHODS` +0, `Capability`'s arm count +0,
+/// `ErrorData::VARIANTS` +0, `Response::VARIANTS` +0.
+pub const PROTOCOL_VERSION: u32 = 19;
 
 #[cfg(test)]
 mod tests {
@@ -252,15 +265,40 @@ mod tests {
     /// this constant carried immediately before this task landed (mcp-plan.md Task 13's own
     /// result), so this asserts the DELTA, not an absolute post-bump number — the same
     /// discipline as the three tests above.
+    ///
+    /// *Amended by hooks-plan.md Task 7:* hooks-plan.md Task 7 has since moved the constant
+    /// again (18 -> 19), so this can no longer assert against the LIVE `crate::PROTOCOL_
+    /// VERSION` — the same fate the tests above recorded for themselves one bump earlier. Kept
+    /// as a static historical record of ctx-window-plan.md's own delta, exactly as that task's
+    /// own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_context_window() {
         let before = 17;
         assert_eq!(
+            before + 1,
+            18,
+            "historical record of ctx-window-plan.md Tasks 1-3's own bump, kept as a delta \
+             rather than rewritten now that hooks-plan.md Task 7 has moved the constant again"
+        );
+    }
+
+    /// hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8, Global Constraint 14):
+    /// `PROTOCOL_VERSION` moves by exactly one, once, for `JournalEvent::HookInvoked`/
+    /// `HookSettled` riding the wire inside `EventBody` — the same shape as
+    /// `McpServerObserved` (16 -> 17) before it. `before` is the value this constant carried
+    /// immediately before this task landed (ctx-window-plan.md's own result), so this asserts
+    /// the DELTA, not an absolute post-bump number — the same discipline as the four tests
+    /// above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_hook_events() {
+        let before = 18;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "ctx-window-plan.md Tasks 1-3 bump PROTOCOL_VERSION by exactly one for \
-             SessionSummary::context_window -- one bump, not two, since no method/notification/\
-             capability/error/response variant is added"
+            "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps PROTOCOL_VERSION by \
+             exactly one for JournalEvent::HookInvoked/HookSettled riding the wire inside \
+             EventBody -- one bump, not two, since no method/notification/capability/error/\
+             response variant is added"
         );
     }
 
@@ -301,6 +339,50 @@ mod tests {
             crate::ErrorData::VARIANTS,
             baseline_error_data_variants,
             "mcp-plan.md Task 13's delta to ErrorData::VARIANTS must be zero (mcp.md §8.2)"
+        );
+    }
+
+    /// hooks-plan.md Task 7's own claim (docs/design/hooks.md §8, §8.2), as a test: this
+    /// task's delta to the protocol census is zero on every axis but `PROTOCOL_VERSION`
+    /// itself. `Request::METHODS`, `Notification::METHODS`, `Capability`'s arm count,
+    /// `ErrorData::VARIANTS` AND `Response::VARIANTS` — five constants, one more than
+    /// `protocol_census_unchanged_by_mcp_server_observed` checked, because hooks.md §8
+    /// registers `Response::VARIANTS` explicitly too — are asserted against the values this
+    /// task's own investigation found on HEAD before landing (ctx-window-plan.md's result), a
+    /// DELTA of zero, not a fresh literal, exactly as Global Constraint 17 requires for every
+    /// one of these five.
+    #[test]
+    fn protocol_census_unchanged_by_hook_events() {
+        let baseline_request_methods = 22;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 17;
+        let baseline_response_variants = 21;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods,
+            "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2)"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "hooks-plan.md Task 7's delta to Notification::METHODS must be zero (hooks.md §8)"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "hooks-plan.md Task 7's delta to Capability's arm count must be zero (hooks.md §8)"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "hooks-plan.md Task 7's delta to ErrorData::VARIANTS must be zero (hooks.md §8)"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants,
+            "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8)"
         );
     }
 }

@@ -530,7 +530,22 @@ additive vocabulary, and all three are strictly sequential — one agent at a ti
 ## Task 7: `events` + `protocol` — the two variants and the two bumps
 
 **Files:** `crates/events/src/hooks.rs` (Task 1's, extended with the `ts-rs` derives only),
-`crates/events/src/journal.rs`, `crates/events/src/lib.rs`, `crates/protocol/src/lib.rs`.
+`crates/events/src/journal.rs`, `crates/events/src/lib.rs`, `crates/protocol/src/lib.rs`, and
+**`crates/events/src/surface.rs` (one stale test only)** — found and fixed during
+implementation, not predicted here: `schema_version_bumped_by_exactly_one_for_mcp_server_observed`
+asserts `crate::SCHEMA_VERSION` LIVE (`before + 1 == 6`), so it goes red the instant this task's
+own `SCHEMA_VERSION` bump lands, exactly the live-vs-historical distinction
+`protocol::PROTOCOL_VERSION`'s tests already draw for the identical reason. mcp-plan.md Task 13
+touched this same file for skills' equivalent test one bump earlier
+(`schema_version_is_five` → `schema_version_bumped_by_exactly_one_for_mcp_server_observed`); this
+task repeats that exact treatment (the now-stale test frozen to a historical delta, a fresh
+`schema_version_bumped_by_exactly_one_for_hook_events` added beside it) rather than leaving the
+gate red or silently absorbing the omission. **`crates/events/src/mcp.rs` (one stale test
+only)**, for the identical reason: `schema_version_and_journal_event_variants_bumped_by_exactly_
+one_for_mcp_server_observed` also asserts both `crate::SCHEMA_VERSION` and
+`crate::journal::JournalEvent::VARIANTS` LIVE, and both go red the instant this task's bumps
+land; frozen to a historical record the same way, in the same commit. Global Constraint 13 —
+amend in the same commit.
 
 **This is the expensive task and the one that invalidates local sessions. Land it in one commit.**
 

@@ -9,6 +9,7 @@ use ts_rs::TS;
 
 use crate::content::ContentBlock;
 use crate::error::{HarnessError, Recovery};
+use crate::hooks::{HookDecision, HookHandlerId, HookOutcome, HookPoint};
 use crate::ids::{ObjectId, Seq, SessionId, SteerItemId, StepId, ToolCallId, TurnId};
 use crate::mcp::{McpFingerprint, McpStatus, McpToolDigest};
 use crate::metrics::MetricSample;
@@ -375,6 +376,53 @@ pub enum JournalEvent {
         /// refuses.
         tools: Vec<McpToolDigest>,
     },
+
+    /// One hook handler was dispatched. Paired with exactly one `HookSettled` carrying the
+    /// same `handler`. Appended by `server`'s `ToolHooks`/`CompactionHooks` implementor
+    /// through the `EventSink` `core` hands it — so the bytes are `server`'s, and four of the
+    /// eleven call sites are inside `core` (docs/design/hooks.md §4.2's observers). Never
+    /// model-visible.
+    HookInvoked {
+        /// The open turn, when there is one. `None` for exactly `SessionStart` and
+        /// `SessionEnd`, which fire outside any turn; `Some` for the other nine points —
+        /// asserted by a total match over `HookPoint` with no `_` arm, so a later point must
+        /// be bucketed deliberately (hooks.md §7.1).
+        turn: Option<TurnId>,
+        /// Where in the loop this handler fired.
+        point: HookPoint,
+        /// Which configured handler fired.
+        handler: HookHandlerId,
+        /// The configured matcher, verbatim, so a log reader can see WHY this handler fired.
+        matcher: String,
+    },
+
+    /// What that handler answered. Appended by `server`. Never model-visible.
+    HookSettled {
+        /// Mirrors `HookInvoked.turn`: `None` for exactly `SessionStart` and `SessionEnd`.
+        turn: Option<TurnId>,
+        /// Where in the loop this handler fired.
+        point: HookPoint,
+        /// Which configured handler answered.
+        handler: HookHandlerId,
+        /// What the process did (hooks.md §6.3).
+        outcome: HookOutcome,
+        /// What the harness took from it. The fold (hooks.md §4.3) is a pure function of
+        /// these.
+        decision: HookDecision,
+        /// `None` when the child never exited (missing binary, spawn failure, timeout,
+        /// detached).
+        exit_code: Option<i32>,
+        /// stderr, trimmed and capped at `HOOK_STDERR_CAP`. Never model-visible on its own —
+        /// the model sees it only inside the `Synthetic` `ToolResult` a `Deny` produces.
+        stderr_summary: String,
+        /// hooks.md §0.1 measurement (3), on the wire. `true` when the handler printed an
+        /// `updatedInput` this build deliberately did not honor (hooks.md §7.2). Counting
+        /// these is the measurement; a field is how it gets counted without anybody writing a
+        /// script.
+        updated_input_ignored: bool,
+        /// Wall-clock time the handler took to answer, in milliseconds.
+        duration_ms: u64,
+    },
 }
 
 impl JournalEvent {
@@ -396,7 +444,12 @@ impl JournalEvent {
     /// 33 -> 34 (mcp-plan.md Task 13, docs/design/mcp.md §8 — a delta, never a literal, per
     /// Global Constraint 18): `McpServerObserved`. Not a sixth surface variant either
     /// (mcp.md §8.1); `project()` continues to ignore it.
-    pub const VARIANTS: usize = 34;
+    ///
+    /// 34 -> 36 (hooks-plan.md Task 7, docs/design/hooks.md §7.1, §8 — a delta, never a
+    /// literal, per hooks-plan.md Global Constraints 14/15): `HookInvoked` and `HookSettled`,
+    /// two variants in one commit, one `SCHEMA_VERSION` bump. Neither is a sixth surface
+    /// variant (hooks.md §8.1); `project()` continues to ignore both.
+    pub const VARIANTS: usize = 36;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -438,6 +491,8 @@ impl JournalEvent {
         "skill_indexed",
         "skill_expanded",
         "mcp_server_observed",
+        "hook_invoked",
+        "hook_settled",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -477,6 +532,8 @@ impl JournalEvent {
             JournalEvent::SkillIndexed { .. } => "skill_indexed",
             JournalEvent::SkillExpanded { .. } => "skill_expanded",
             JournalEvent::McpServerObserved { .. } => "mcp_server_observed",
+            JournalEvent::HookInvoked { .. } => "hook_invoked",
+            JournalEvent::HookSettled { .. } => "hook_settled",
         }
     }
 
@@ -1098,13 +1155,30 @@ mod tests {
                     fingerprint: McpFingerprint::new("tool-fingerprint"),
                 }],
             },
+            JournalEvent::HookInvoked {
+                turn: Some(TurnId(1)),
+                point: HookPoint::PreToolUse,
+                handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                matcher: "Bash".to_string(),
+            },
+            JournalEvent::HookSettled {
+                turn: Some(TurnId(1)),
+                point: HookPoint::PreToolUse,
+                handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                outcome: HookOutcome::Exited { code: 0 },
+                decision: HookDecision::NoOpinion,
+                exit_code: Some(0),
+                stderr_summary: String::new(),
+                updated_input_ignored: false,
+                duration_ms: 12,
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 34, "JournalEvent has 34 variants");
+        assert_eq!(events.len(), 36, "JournalEvent has 36 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -1434,6 +1508,315 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seq, Seq::ZERO);
+    }
+
+    /// hooks.md §7.1's turn-enclosure ruling, as a total match with no `_` arm: `None` for
+    /// exactly `SessionStart` and `SessionEnd`, which fire outside any turn; `Some` for the
+    /// other nine points. A later `HookPoint` variant must be bucketed here deliberately — the
+    /// match has no wildcard arm to fall through to (hooks-plan.md Global Constraint 17).
+    fn hook_point_is_turn_enclosed(point: HookPoint) -> bool {
+        match point {
+            HookPoint::SessionStart | HookPoint::SessionEnd => false,
+            HookPoint::PreToolUse
+            | HookPoint::PostToolUse
+            | HookPoint::UserPromptSubmit
+            | HookPoint::Stop
+            | HookPoint::PostCompact
+            | HookPoint::Notification
+            | HookPoint::ApprovalDecided
+            | HookPoint::SubagentStart
+            | HookPoint::SubagentStop => true,
+        }
+    }
+
+    /// hooks.md §7.1, stated exactly rather than approximately: exactly two of the eleven
+    /// `HookPoint`s are not turn-enclosed (`SessionStart`, `SessionEnd`); the other nine are.
+    #[test]
+    fn hook_point_turn_enclosure_matches_hooks_md_7_1() {
+        let all_points = [
+            HookPoint::PreToolUse,
+            HookPoint::PostToolUse,
+            HookPoint::UserPromptSubmit,
+            HookPoint::SessionStart,
+            HookPoint::Stop,
+            HookPoint::PostCompact,
+            HookPoint::Notification,
+            HookPoint::ApprovalDecided,
+            HookPoint::SessionEnd,
+            HookPoint::SubagentStart,
+            HookPoint::SubagentStop,
+        ];
+        assert_eq!(all_points.len(), HookPoint::VARIANTS);
+
+        let not_enclosed: Vec<HookPoint> = all_points
+            .into_iter()
+            .filter(|p| !hook_point_is_turn_enclosed(*p))
+            .collect();
+        assert_eq!(
+            not_enclosed,
+            vec![HookPoint::SessionStart, HookPoint::SessionEnd],
+            "hooks.md §7.1: only SessionStart and SessionEnd fire outside any turn"
+        );
+        assert_eq!(
+            all_points.len() - not_enclosed.len(),
+            9,
+            "the other nine points are turn-enclosed"
+        );
+    }
+
+    /// hooks-plan.md Task 7 (docs/design/hooks.md §7.1): `HookInvoked`/`HookSettled`
+    /// round-trip for a `turn: None` point (`SessionStart`), a `turn: Some(_)` point
+    /// (`PreToolUse`), an `exit_code: None` outcome (`HookOutcome::MissingBinary`), and every
+    /// `HookOutcome`/`HookDecision` variant.
+    #[test]
+    fn hook_invoked_and_settled_round_trip_every_shape() {
+        for event in [
+            JournalEvent::HookInvoked {
+                turn: None,
+                point: HookPoint::SessionStart,
+                handler: HookHandlerId::new("user:SessionStart:0:0"),
+                matcher: String::new(),
+            },
+            JournalEvent::HookInvoked {
+                turn: Some(TurnId(7)),
+                point: HookPoint::PreToolUse,
+                handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                matcher: "Bash".to_string(),
+            },
+        ] {
+            let json = serde_json::to_string(&event).unwrap();
+            let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                round_tripped, event,
+                "HookInvoked did not round-trip: {json}"
+            );
+        }
+
+        let outcomes = [
+            HookOutcome::Exited { code: 0 },
+            HookOutcome::Exited { code: 2 },
+            HookOutcome::MissingBinary,
+            HookOutcome::SpawnFailed,
+            HookOutcome::TimedOut,
+            HookOutcome::Detached,
+        ];
+        assert_eq!(
+            outcomes.len(),
+            HookOutcome::VARIANTS + 1,
+            "two Exited cases plus the four unit outcomes"
+        );
+
+        let decisions = [
+            HookDecision::NoOpinion,
+            HookDecision::Ask,
+            HookDecision::Deny,
+            HookDecision::Context,
+            HookDecision::Halt,
+            HookDecision::Unparseable,
+        ];
+        assert_eq!(decisions.len(), HookDecision::VARIANTS);
+
+        for outcome in outcomes {
+            for decision in decisions {
+                let event = JournalEvent::HookSettled {
+                    turn: Some(TurnId(1)),
+                    point: HookPoint::PreToolUse,
+                    handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                    outcome,
+                    decision,
+                    exit_code: match outcome {
+                        HookOutcome::Exited { code } => Some(code),
+                        HookOutcome::MissingBinary
+                        | HookOutcome::SpawnFailed
+                        | HookOutcome::TimedOut
+                        | HookOutcome::Detached => None,
+                    },
+                    stderr_summary: "warning: deprecated flag".to_string(),
+                    updated_input_ignored: matches!(decision, HookDecision::Context),
+                    duration_ms: 42,
+                };
+                let json = serde_json::to_string(&event).unwrap();
+                let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    round_tripped, event,
+                    "HookSettled did not round-trip for {outcome:?}/{decision:?}: {json}"
+                );
+            }
+        }
+
+        // The `turn: None`, `exit_code: None` case explicitly (SessionEnd, a detached
+        // observer that never exited).
+        let event = JournalEvent::HookSettled {
+            turn: None,
+            point: HookPoint::SessionEnd,
+            handler: HookHandlerId::new("user:SessionEnd:0:0"),
+            outcome: HookOutcome::Detached,
+            decision: HookDecision::NoOpinion,
+            exit_code: None,
+            stderr_summary: String::new(),
+            updated_input_ignored: false,
+            duration_ms: 0,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            round_tripped, event,
+            "turn: None, exit_code: None case: {json}"
+        );
+    }
+
+    /// hooks.md §8.1's claim, as a test (the same shape as `project_ignores_mcp_server_
+    /// observed`): `project()` ignores `HookInvoked`. A `ModelContext` built over a log
+    /// containing one is identical to one built without it — `HookInvoked` is not a sixth
+    /// surface variant.
+    #[test]
+    fn project_ignores_hook_invoked() {
+        let mut with_hook = EventLog::new(SessionId::new("s1"));
+        let mut without_hook = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_hook, &mut without_hook] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_hook
+            .append(
+                Timestamp(1),
+                crate::event::EventBody::Journal(JournalEvent::HookInvoked {
+                    turn: Some(TurnId(1)),
+                    point: HookPoint::PreToolUse,
+                    handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                    matcher: "Bash".to_string(),
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_hook), project(&without_hook));
+    }
+
+    /// hooks.md §8.1's claim, as a test: `project()` ignores `HookSettled` too.
+    #[test]
+    fn project_ignores_hook_settled() {
+        let mut with_hook = EventLog::new(SessionId::new("s1"));
+        let mut without_hook = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_hook, &mut without_hook] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_hook
+            .append(
+                Timestamp(1),
+                crate::event::EventBody::Journal(JournalEvent::HookSettled {
+                    turn: Some(TurnId(1)),
+                    point: HookPoint::PreToolUse,
+                    handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                    outcome: HookOutcome::Exited { code: 2 },
+                    decision: HookDecision::Deny,
+                    exit_code: Some(2),
+                    stderr_summary: "refused: writes to /etc".to_string(),
+                    updated_input_ignored: false,
+                    duration_ms: 5,
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_hook), project(&without_hook));
+    }
+
+    /// hooks-plan.md Task 7: `EventLog::append` accepts `HookInvoked`/`HookSettled` with no
+    /// new `AppendError` arm — same shape as `append_accepts_mcp_server_observed` — a journal
+    /// event carries no log-relative invariant beyond opening a call
+    /// (`EventLog::validate_journal`'s own doc), and neither variant opens one.
+    #[test]
+    fn append_accepts_hook_invoked_and_hook_settled() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let seq1 = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::HookInvoked {
+                    turn: None,
+                    point: HookPoint::SessionStart,
+                    handler: HookHandlerId::new("user:SessionStart:0:0"),
+                    matcher: String::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq1, Seq::ZERO);
+
+        let seq2 = log
+            .append(
+                Timestamp(1),
+                crate::event::EventBody::Journal(JournalEvent::HookSettled {
+                    turn: None,
+                    point: HookPoint::SessionStart,
+                    handler: HookHandlerId::new("user:SessionStart:0:0"),
+                    outcome: HookOutcome::Exited { code: 0 },
+                    decision: HookDecision::NoOpinion,
+                    exit_code: Some(0),
+                    stderr_summary: String::new(),
+                    updated_input_ignored: false,
+                    duration_ms: 3,
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq2, Seq(1));
+    }
+
+    /// hooks-plan.md Task 7 (docs/design/hooks.md §8): `UserOrigin`'s and `SyntheticReason`'s
+    /// arm counts are unchanged by this task — a DELTA of zero against Task 1's own recorded
+    /// baseline (6 and 5 respectively), not a fresh literal. Hook-injected context reuses the
+    /// EXISTING `UserOrigin::Synthetic` arm and a hook-denied call reuses the EXISTING
+    /// `SyntheticReason::Denied` arm (hooks.md §8.1); neither enum gains a member. Matched
+    /// exhaustively with no `_` arm, so a later variant must be counted here deliberately.
+    #[test]
+    fn user_origin_and_synthetic_reason_arm_counts_unchanged_by_hook_events() {
+        fn user_origin_arm_count(origin: crate::surface::UserOrigin) -> usize {
+            match origin {
+                crate::surface::UserOrigin::Human
+                | crate::surface::UserOrigin::Steer
+                | crate::surface::UserOrigin::FollowUp
+                | crate::surface::UserOrigin::ProjectInstructions
+                | crate::surface::UserOrigin::Synthetic
+                | crate::surface::UserOrigin::Skill => 6,
+            }
+        }
+        fn synthetic_reason_arm_count(reason: SyntheticReason) -> usize {
+            match reason {
+                SyntheticReason::SteeredAway
+                | SyntheticReason::Aborted
+                | SyntheticReason::Denied
+                | SyntheticReason::ApprovalTimeout
+                | SyntheticReason::TruncatedBatch => 5,
+            }
+        }
+
+        let baseline_user_origin_arms = 6;
+        let baseline_synthetic_reason_arms = 5;
+        assert_eq!(
+            user_origin_arm_count(crate::surface::UserOrigin::Human),
+            baseline_user_origin_arms,
+            "hooks-plan.md Task 7's delta to UserOrigin's arm count must be zero (hooks.md §8)"
+        );
+        assert_eq!(
+            synthetic_reason_arm_count(SyntheticReason::Denied),
+            baseline_synthetic_reason_arms,
+            "hooks-plan.md Task 7's delta to SyntheticReason's arm count must be zero \
+             (hooks.md §8)"
+        );
     }
 
     /// docs/design/skills.md §9's hard-constraint check, as a test (skills-plan.md Task 7 Test

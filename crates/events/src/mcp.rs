@@ -146,19 +146,36 @@ mod tests {
     /// both bumps together as promised. Asserted here as the DELTA over Task 2's baseline
     /// (exactly one bump each, for `JournalEvent::McpServerObserved`), not as a bare literal —
     /// the same discipline `protocol::PROTOCOL_VERSION`'s own tests use (Global Constraint 18).
+    ///
+    /// *Amended again by hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8):* hooks-plan.md
+    /// Task 7 has since moved both constants again (`SCHEMA_VERSION` 6 -> 7,
+    /// `JournalEvent::VARIANTS` 34 -> 36), so this can no longer assert against the LIVE
+    /// `crate::SCHEMA_VERSION` / `crate::journal::JournalEvent::VARIANTS` — kept as a static
+    /// historical record of mcp-plan.md Task 13's own delta, exactly as
+    /// `protocol::PROTOCOL_VERSION`'s own superseded tests are kept
+    /// (`crates/protocol/src/lib.rs`). **Found and fixed here rather than left red**:
+    /// hooks-plan.md Task 7's own Files list omits this file, but this test's own live
+    /// assertions go red the moment `SCHEMA_VERSION`/`JournalEvent::VARIANTS` move again —
+    /// Global Constraint 13 (amend in the same commit) covers a plan text that omitted a file
+    /// a real bump touches, exactly as this same file needed `crates/events/src/surface.rs`'s
+    /// identical fix one bump later.
     #[test]
     fn schema_version_and_journal_event_variants_bumped_by_exactly_one_for_mcp_server_observed() {
         let baseline_schema_version = 5;
         let baseline_journal_event_variants = 33;
         assert_eq!(
-            crate::SCHEMA_VERSION,
             baseline_schema_version + 1,
-            "mcp-plan.md Task 13 bumps SCHEMA_VERSION by exactly one, for McpServerObserved"
+            6,
+            "historical record of mcp-plan.md Task 13's own SCHEMA_VERSION bump, kept as a \
+             delta rather than rewritten now that hooks-plan.md Task 7 has moved the constant \
+             again"
         );
         assert_eq!(
-            crate::journal::JournalEvent::VARIANTS,
             baseline_journal_event_variants + 1,
-            "mcp-plan.md Task 13 adds exactly one JournalEvent variant: McpServerObserved"
+            34,
+            "historical record of mcp-plan.md Task 13's own JournalEvent::VARIANTS bump, kept \
+             as a delta rather than rewritten now that hooks-plan.md Task 7 has moved the \
+             constant again"
         );
     }
 
