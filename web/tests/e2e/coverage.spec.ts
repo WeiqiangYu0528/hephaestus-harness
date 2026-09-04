@@ -67,8 +67,17 @@ test.describe("Task 18 layer 2: the wire-side coverage checklist", () => {
       const offenders = logged.filter((method) => !allowed.has(method));
       expect(offenders).toEqual([]);
 
-      // Specifically: no `log/*` method, and no `turn/compact` -- Task 18's own "Tests first"
-      // list, item 5, named these two by name.
+      // NOT a partition claim about `log/*` in general (observability-plan.md Task 9's own
+      // correction: the first draft of this comment read as one, and that reading is wrong).
+      // This flow never opens the Trace tab and never clicks `Session log ⤓`, so `logged` cannot
+      // contain a `log/*` method no matter which bucket `log/events` sits in -- the loop below is
+      // VACUOUS on this particular flow, not evidence that `log/*` is unreachable on the wire.
+      // `log/events` itself moved `NEVER -> SLOT_BOUND` in `web/src/runtime/methods.ts`
+      // (observability-plan.md Task 5, the `Session log ⤓` export), so `reachableOnTheWire()`
+      // above already allows it; whether it actually crosses the wire is `trace.spec.ts`'s own
+      // job now (its assertion 10, the Session log download). `turn/compact` is still a real,
+      // non-vacuous claim on THIS flow -- Task 18's own "Tests first" list, item 5, named it, and
+      // this flow's turn/approval/sidebar sequence never has a reason to send it.
       for (const method of logged) {
         expect(method.startsWith("log/")).toBe(false);
         expect(method).not.toBe("turn/compact");
