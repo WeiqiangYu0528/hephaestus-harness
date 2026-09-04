@@ -53,6 +53,16 @@ export interface FollowInput extends FollowStatus {
    * future caller asking "should I follow" outside that effect gets the honest answer instead of
    * a scroll with nothing to justify it). */
   readonly newItemsArrived: boolean;
+  /** Fix pass (observability.md §4.1, the view-switch defect): whether the transcript is the
+   * VISIBLE one of the two mounted views right now. `ui/App.tsx` keeps both `Transcript` and
+   * `TracePane` mounted across a view switch (toggling the `hidden` attribute, never remounting),
+   * so this effect keeps firing on every arrival regardless of which tab is showing -- a hidden
+   * transcript has `clientHeight: 0`, so measuring it and scrolling it would corrupt `atBottom`
+   * with a reading that has nothing to do with where the reader actually left the scrollbar.
+   * `false` is always `"hold"`, checked BEFORE `newItemsArrived` even, so a hidden transcript
+   * neither scrolls nor (via `ui/Transcript.tsx` never calling `measureScroll` off the back of
+   * it) flips `atBottomRef` while content keeps arriving underneath it. */
+  readonly visible: boolean;
 }
 
 /** `followDecision`'s only two possible answers -- named as an action, not a boolean, so a
@@ -76,7 +86,10 @@ export type FollowAction = "scroll_to_bottom" | "hold";
  * turns `true` again -- but this function does not trust the caller to have done that clearing
  * in the same tick a decision is asked for, so it re-derives the same precedence here rather
  * than assuming the two fields can never disagree. */
-export function followDecision({ atBottom, userScrolledUp, newItemsArrived }: FollowInput): FollowAction {
+export function followDecision({ atBottom, userScrolledUp, newItemsArrived, visible }: FollowInput): FollowAction {
+  if (!visible) {
+    return "hold";
+  }
   if (!newItemsArrived) {
     return "hold";
   }

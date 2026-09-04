@@ -509,19 +509,38 @@ export function App({ store }: AppProps): ReactElement {
   // exactly like `Transcript` already is, for the identical reason: `TracePane` holds its own
   // session-scoped local UI state (search text, the selected span/row) that must not survive a
   // session switch any more than `Transcript`'s own scroll position does.
+  //
+  // Fix pass (observability.md §4.1, the view-switch defect): BOTH components stay mounted here,
+  // always -- never a `view === "trace" ? <TracePane/> : <Transcript/>` ternary, which swaps one
+  // component TYPE for another at the same JSX slot and forces React to unmount the whole
+  // outgoing subtree regardless of any `key` (React only uses `key` to disambiguate SIBLINGS of
+  // the SAME type). That unmount was the defect: `Transcript`'s own arrival effect resets to the
+  // live edge on every fresh mount, so a reader who had scrolled up got yanked back down by the
+  // mere act of switching tabs and switching back. The inactive one's own root carries the DOM
+  // `hidden` attribute (never `display:none` inline, never conditional rendering -- both
+  // component's own `hidden` prop doc has the reasoning) so its scroll position, follow-live
+  // state and (for `TracePane`) search/selection all survive untouched underneath.
   const trace = traceDataFor(state);
-  const middleBody =
-    view === "trace" ? (
+  const middleBody = (
+    <>
+      <Transcript
+        key={activeId ?? "no-session"}
+        items={chatItems}
+        imageContext={imageContext}
+        diffContext={diffContext}
+        onWatch={onWatchChild}
+        hidden={view !== "transcript"}
+      />
       <TracePane
         key={activeId ?? "no-session"}
         traceLog={trace.traceLog}
         tokens={trace.tokens}
         sessionLog={trace.sessionLog}
         onExportSessionLog={() => store.dispatch({ type: "export_session_log" })}
+        hidden={view !== "trace"}
       />
-    ) : (
-      <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
-    );
+    </>
+  );
   const latestTokens = state.latestTokens;
   const heat = {
     bodyTokens: latestTokens === null ? null : latestTokens.input + latestTokens.cache_read + latestTokens.cache_write,
@@ -630,9 +649,12 @@ export function App({ store }: AppProps): ReactElement {
                 onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
               />
               {/* `middleBody` (observability.md §4.1, observability-plan.md Task 6): `Transcript`
-                  or `TracePane`, keyed by the active session for the identical reason
-                  `Transcript`'s own key comment states -- see that component's doc for the
-                  scroll-position/local-UI-state reasoning this key line shares with it. */}
+                  AND `TracePane`, both always mounted (fix pass: never a type-swapping ternary --
+                  see `middleBody`'s own doc above), each keyed by the active session for the
+                  identical reason `Transcript`'s own key comment states -- see that component's
+                  doc for the scroll-position/local-UI-state reasoning this key line shares with
+                  it. Which one is on screen is decided by the `hidden` prop each carries, not by
+                  which one is rendered. */}
               {middleBody}
               {composer}
             </>

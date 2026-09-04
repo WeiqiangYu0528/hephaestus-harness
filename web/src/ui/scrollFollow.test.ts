@@ -13,34 +13,49 @@ import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContent
 
 describe("followDecision -- the standard chat behaviour", () => {
   it("holds when nothing arrived, regardless of scroll position", () => {
-    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: false })).toBe("hold");
-    expect(followDecision({ atBottom: false, userScrolledUp: true, newItemsArrived: false })).toBe("hold");
+    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: false, visible: true })).toBe("hold");
+    expect(followDecision({ atBottom: false, userScrolledUp: true, newItemsArrived: false, visible: true })).toBe("hold");
   });
 
   it("follows to the bottom when new content arrives and the reader is at/near the bottom", () => {
-    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: true, visible: true })).toBe("scroll_to_bottom");
   });
 
   it("follows on a fresh mount -- 'never scrolled' reads the same as 'at the bottom' (session switch / first load)", () => {
     // The honest default `FollowStatus.atBottom` doc names: before any measurement, `atBottom`
     // starts `true` and `userScrolledUp` starts `false` -- this is that exact shape.
-    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: true, visible: true })).toBe("scroll_to_bottom");
   });
 
   it("does NOT yank the reader down when they scrolled up and away", () => {
-    expect(followDecision({ atBottom: false, userScrolledUp: true, newItemsArrived: true })).toBe("hold");
+    expect(followDecision({ atBottom: false, userScrolledUp: true, newItemsArrived: true, visible: true })).toBe("hold");
   });
 
   it("atBottom wins over a stale userScrolledUp flag -- a manual return to the bottom resumes following immediately", () => {
-    expect(followDecision({ atBottom: true, userScrolledUp: true, newItemsArrived: true })).toBe("scroll_to_bottom");
+    expect(followDecision({ atBottom: true, userScrolledUp: true, newItemsArrived: true, visible: true })).toBe("scroll_to_bottom");
   });
 
   it("a false userScrolledUp with atBottom false still follows -- 'has never scrolled' covers a momentary measurement gap too", () => {
-    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true, visible: true })).toBe("scroll_to_bottom");
   });
 
   it("DEFENSIVE: the exact state observed in the wild (coordinator's in-product report) -- a reader who never scrolled, `atBottom` momentarily reading false because the arrival just made the container taller than the viewport, two turns' worth of content arrived -- must scroll, not hold. This decision was never wrong (it is the same case the test immediately above already proves); the defect was that `ui/Transcript.tsx` never called `followDecision` at all after the first turn, because its arrival effect depended on `items`' own array identity and `ChatLog.items()` (`projection/chat.ts`) hands back the SAME mutated array forever -- `transcriptContentSignal`'s own describe block below pins that half.", () => {
-    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true })).toBe("scroll_to_bottom");
+    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true, visible: true })).toBe("scroll_to_bottom");
+  });
+
+  // Fix pass (observability.md §4.1, the view-switch defect): `visible: false` must win over
+  // EVERY other input, checked before `newItemsArrived` even (`followDecision`'s own doc) -- a
+  // hidden transcript (the inactive one of the two `ui/App.tsx` now keeps mounted across a view
+  // switch) must never scroll itself off the back of an arrival that happened while the Trace tab
+  // was showing, regardless of how "at the bottom" or "never scrolled" its stale `atBottom`/
+  // `userScrolledUp` readings claim to be.
+  it("holds when not visible, even though every other input alone would say scroll_to_bottom", () => {
+    expect(followDecision({ atBottom: true, userScrolledUp: false, newItemsArrived: true, visible: false })).toBe("hold");
+    expect(followDecision({ atBottom: false, userScrolledUp: false, newItemsArrived: true, visible: false })).toBe("hold");
+  });
+
+  it("visible: true is the honest default shape -- unchanged behaviour once the transcript is on screen again", () => {
+    expect(followDecision({ atBottom: false, userScrolledUp: true, newItemsArrived: true, visible: true })).toBe("hold");
   });
 });
 

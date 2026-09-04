@@ -122,9 +122,17 @@ export interface TracePaneProps {
   readonly tokens: TraceTokenTotals | null;
   readonly sessionLog?: SessionLogState;
   readonly onExportSessionLog?: () => void;
+  /** Fix pass (observability.md §4.1, the view-switch defect): `ui/App.tsx` keeps BOTH
+   * `Transcript` and `TracePane` mounted across a view switch now (`ui/Transcript.tsx`'s own
+   * `hidden` prop carries the identical doc) -- rendered verbatim as the DOM `hidden` attribute
+   * on this component's own root `<div data-trace-pane>`, which is what lets the search text, the
+   * selected span/row and the Duration/Turns/Calls chip state all survive a switch away and back
+   * with no store round-trip. Defaults to `false` so every existing caller keeps rendering
+   * exactly as before. */
+  readonly hidden?: boolean;
 }
 
-export function TracePane({ traceLog, tokens, sessionLog = { status: "idle" }, onExportSessionLog }: TracePaneProps): ReactElement {
+export function TracePane({ traceLog, tokens, sessionLog = { status: "idle" }, onExportSessionLog, hidden }: TracePaneProps): ReactElement {
   const [axis, setAxis] = useState<TraceAxis>(() => loadTraceAxis());
   const [turnsCollapsed, setTurnsCollapsed] = useState(false);
   const [callsCollapsed, setCallsCollapsed] = useState(false);
@@ -150,7 +158,7 @@ export function TracePane({ traceLog, tokens, sessionLog = { status: "idle" }, o
   }
 
   return (
-    <div data-trace-pane className="flex min-h-0 flex-1 flex-col">
+    <div data-trace-pane hidden={hidden} className="flex min-h-0 flex-1 flex-col">
       <div className="border-b border-rule px-6 pt-3 pb-2">
         <TraceTimeline timeline={timeline} axis={axis} matchedSeqs={matchedSeqs} selectedSeq={selectedSeq} onSelectSpan={setSelectedSeq} />
       </div>

@@ -703,4 +703,21 @@ describe("search()", () => {
     expect(matches?.has(1 as never)).toBe(true);
     expect(log.search("bash nonexistentterm")?.size).toBe(0);
   });
+
+  // Fix pass (observability.md §4.5): "we do not [index full assistant prose]" -- a token that
+  // appears ONLY inside an assistant message's own text must not match, because the index holds
+  // the row's coordinates and kind word, never its prose. `nightjar` appears nowhere else in this
+  // fixture (not in a tool name, not in args, not in a turn/step number).
+  it("a token appearing only in assistant prose does not match (§4.5: prose is not indexed)", () => {
+    const log = new TraceLog();
+    const s = step(1, 1);
+    feed(log, [assistantMessage(s, 1, 0, "the nightjar sings at dusk")]);
+    expect(log.search("nightjar")?.size).toBe(0);
+    // The row itself still carries the full text -- only the INDEX excludes it.
+    const row = log.rows().find((r) => r.kind === "assistant");
+    expect(row).toMatchObject({ kind: "assistant", text: "the nightjar sings at dusk" });
+    // The row's own coordinates and kind word are still searchable, per §4.5's field list.
+    expect(log.search("assistant")?.has(1 as never)).toBe(true);
+    expect(log.search("turn 1 step 1")?.has(1 as never)).toBe(true);
+  });
 });

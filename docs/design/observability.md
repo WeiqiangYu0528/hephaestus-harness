@@ -1288,6 +1288,27 @@ layer 1, for the reason the plan's Task 9 gives: two speculation-safe calls agai
 daemon settle in sub-millisecond time, so a strict inequality at layer 3 would be a test of the
 scheduler rather than of the fold.
 
+**Fix pass (2026-09-04).** Task 9 shipped with three of its eleven numbered assertions
+deliberately not fabricated, each documented in `trace.spec.ts`'s own header at the time. All
+three are now real:
+
+- **`web/tests/plans/trace-session.json`'s `b1` step changed from `echo trace-session` to
+  `date`** — `echo` sits on `AllowlistPolicy::v1()`'s unconditional allowlist and never asks,
+  so no call in the fixture ever produced the `ApprovalRequested`/`ApprovalDecided` pair §4.3's
+  wait-split bullet needs; `date` genuinely asks, so the fixture now exercises it, and
+  `trace.spec.ts` answers the one real approval it produces the same way `compaction.spec.ts`/
+  `mcp.spec.ts` answer theirs.
+- **§4.5's exclusion is now enforced, not only stated.** `projection/trace.ts`'s
+  `assistant_message` case folded the row's own text into its search entry, contradicting this
+  section's own "we do not [index full assistant prose]" line; the fold is removed, and
+  `trace.test.ts` pins a token appearing only in assistant prose as a non-match.
+- **§4.1's "the tab preserves scroll position... with no mechanism at all" is now true of the DOM
+  it produces.** `ui/App.tsx`'s `middleBody` swapped `<Transcript>`/`<TracePane>` as two
+  different component types at one JSX slot, which unmounts the outgoing one on every switch
+  regardless of `key`; it now keeps both mounted always and toggles the DOM `hidden` attribute
+  on the inactive one, so scroll position, follow-live state and `TracePane`'s own search/
+  selection all survive a view switch untouched.
+
 ---
 
 ## 10. Open questions

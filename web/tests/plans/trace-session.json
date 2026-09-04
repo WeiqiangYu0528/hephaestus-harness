@@ -46,7 +46,7 @@
         {
           "blocks": ["Now let me run a quick command."],
           "tool_calls": [
-            { "id": "b1", "name": "bash", "args": { "command": "echo trace-session" } }
+            { "id": "b1", "name": "bash", "args": { "command": "date" } }
           ],
           "stop_reason": "tool_use",
           "usage_input": 210,

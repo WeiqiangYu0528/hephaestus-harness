@@ -590,7 +590,12 @@ export class TraceLog {
         const raw = textOf(surface.content);
         const text = raw.length > 0 ? sanitize(truncateSummary(raw), "strict").text : null;
         this.rowsArr.push({ kind: "assistant", seq, turn: surface.step.turn, step: surface.step, text });
-        this.pushSearchText(seq, `turn ${surface.step.turn} step ${surface.step.step} assistant ${text ?? ""}`);
+        // Fix pass (observability.md §4.5): the index holds the row kind word and its
+        // coordinates ONLY, never the message text -- §4.5's field list is exhaustive and
+        // deliberately excludes assistant prose ("we do not [index full assistant prose]... an
+        // index over every byte of every message is a retention decision this tab has no
+        // business making on its own"). `text` stays on the ROW (rendered, not searched).
+        this.pushSearchText(seq, `turn ${surface.step.turn} step ${surface.step.step} assistant`);
         // Stash every declared call's own name (`ToolCallRef`) against the day a
         // `ToolCallSkipped` needs it -- that event carries no `name` of its own (this file's own
         // `pendingCallNames` doc). `ToolCallDispatched` carries its own `name`/`args`, so a

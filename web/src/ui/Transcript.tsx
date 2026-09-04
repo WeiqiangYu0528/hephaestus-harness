@@ -622,6 +622,15 @@ export interface TranscriptProps {
    * dispatched by `ui/App.tsx` -- see {@link buildRenderers}'s own doc for why this is a bare
    * callback rather than a third context object. */
   readonly onWatch: (session: SessionId) => void;
+  /** Fix pass (observability.md §4.1, the view-switch defect): `ui/App.tsx` keeps BOTH
+   * `Transcript` and `TracePane` mounted across a view switch now, toggling this instead of
+   * remounting -- see that file's own `middleBody` doc. Rendered verbatim as the DOM `hidden`
+   * attribute on this component's own root `<section>` (never `display:none` inline, never
+   * conditional rendering: either would defeat the reason this prop exists, which is
+   * PRESERVING state -- scroll position here, follow-live state, `TracePane`'s own selection --
+   * across a switch, not merely hiding markup). Defaults to `false` so every pre-existing
+   * caller (this file's own tests, `TranscriptList`'s direct calls) renders exactly as before. */
+  readonly hidden?: boolean;
 }
 
 /** WHICH TICK IS LIVE (plan §Signature item 1: "the current/in-flight tick carries
@@ -696,7 +705,7 @@ export interface TranscriptListProps extends TranscriptProps {
  * doc already states, ported onto the renamed function (Global Constraint 13,
  * `vitest.config.ts`'s `environment: "node"`). `ui/App.tsx` never renders this directly; it
  * renders {@link Transcript} below, which supplies the three scroll props from real hooks. */
-export function TranscriptList({ items, imageContext, diffContext, onWatch, scrollContainerRef, onScroll, jumpToLatest }: TranscriptListProps): ReactElement {
+export function TranscriptList({ items, imageContext, diffContext, onWatch, scrollContainerRef, onScroll, jumpToLatest, hidden }: TranscriptListProps): ReactElement {
   const renderTable = buildRenderers(imageContext, diffContext, onWatch);
   // Computed unconditionally (cheap: a reverse scan that stops at the first stamped row, the
   // same cost every other "newest one" lookup in this codebase already pays) rather than only
@@ -710,6 +719,7 @@ export function TranscriptList({ items, imageContext, diffContext, onWatch, scro
       onScroll={onScroll}
       aria-label="transcript"
       role="list"
+      hidden={hidden}
       className="slim-scroll relative flex-1 overflow-y-auto bg-surface-page px-6 py-6"
     >
       {/* The centered reading column (~700px, both themes), hanging off the seq rail: the rail
@@ -820,7 +830,7 @@ export function TranscriptList({ items, imageContext, diffContext, onWatch, scro
  * scroll prop left `undefined`. The decision itself is `ui/scrollFollow.ts`'s pure
  * `followDecision`; everything here is measurement and DOM plumbing, kept thin on purpose. */
 export function Transcript(props: TranscriptProps): ReactElement {
-  const { items } = props;
+  const { items, hidden = false } = props;
 
   // `atBottomRef`/`userScrolledUpRef` mirror `showJumpToLatest` (real React state, so ITS change
   // re-renders the button) but stay refs themselves so the arrival effect below can depend on
@@ -905,6 +915,12 @@ export function Transcript(props: TranscriptProps): ReactElement {
       atBottom: atBottomRef.current,
       userScrolledUp: userScrolledUpRef.current,
       newItemsArrived: true,
+      // Fix pass (observability.md §4.1, the view-switch defect): `hidden` closes over each
+      // render's own current prop value (this effect's callback is a fresh closure every render;
+      // only WHETHER React invokes it is gated by `[contentSignal]` -- see `scrollFollow.ts`'s own
+      // `FollowInput.visible` doc for why a hidden transcript must never scroll or measure itself
+      // off the back of an arrival that happened while the Trace tab was showing).
+      visible: !hidden,
     });
     if (decision === "scroll_to_bottom") {
       scrollToBottom();

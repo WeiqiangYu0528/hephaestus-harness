@@ -25,9 +25,14 @@
 //     fails the call, so this is the ONE tool span in the whole fixture carrying
 //     `data-trace-error="true"`. This step also carries `deltas`, so it is the one request in
 //     the fixture with a real `StreamDelta`/TTFT/decode interval, and it reports
-//     `cache_read:150` -- the one real cache HIT. Step 2 is a single `bash` call, `echo
-//     trace-session` (id `b1`) -- see the note on assertion 4 below for why this does NOT
-//     produce an approval. Step 3 ends the turn with no tool calls.
+//     `cache_read:150` -- the one real cache HIT. Step 2 is a single `bash` call, `date` (id
+//     `b1`) -- `date` is dropped from `AllowlistPolicy::v1()`'s allowlist (round-2 adversarial
+//     scrutiny, `crates/core/src/policy.rs`'s own comment: settable clock via `-s`/`--set`), so
+//     it genuinely `Ask`s (`scripted_daemon.rs`'s own `QueueIngredients` doc: "the real
+//     `AllowlistPolicy::v1()` (so `date` genuinely asks and `echo` genuinely does not)") -- the
+//     ONE approval in this fixture, answered below the same way `compaction.spec.ts`/
+//     `mcp.spec.ts` answer theirs: a real approval modal, a real "allow once" click. Step 3 ends
+//     the turn with no tool calls.
 //   Turn 3 -- one step, no tool calls, ends the turn and the session's own scripted plan.
 //
 //   Tokens samples (steps that reported usage at all): turn1/step2 (120,0,0/30), turn2/step1
@@ -39,55 +44,45 @@
 //   inequality (unlike the duration figures, which the daemon's real elapsed time determines and
 //   which this file only ever compares relationally, never against a literal number).
 //
-// THREE OF THE PLAN'S ELEVEN NUMBERED ASSERTIONS ARE NOT EXPRESSIBLE AGAINST THIS FIXTURE AND
-// THE REAL COMPONENTS AS THEY STAND TODAY. Each is named at its own numbered spot below with the
-// citation that proves it, rather than silently weakened into a assertion that would pass for
-// the wrong reason. Summarized here so a reader does not have to hunt for all three:
+// FIX PASS (2026-09-04), all three of Task 9's own deliberately-unfabricated assertions now
+// real, each with the citation that used to block it:
 //
-//   - Assertion 4 ("the approval step's tool span carries the wait split") has no step to test
-//     against in this fixture. `b1`'s command is `echo trace-session`, and `echo` is on
-//     `AllowlistPolicy::v1()`'s unconditional allowlist (`crates/core/src/policy.rs`, the
-//     `allowed` set literally lists `"echo"`) -- confirmed independently by
-//     `scripted_daemon.rs`'s own `QueueIngredients` doc comment: "the real `AllowlistPolicy::
-//     v1()` (so `date` genuinely asks and `echo` genuinely does not)". A `Policy::Allow` decision
-//     never appends `ApprovalRequested` (`crates/core/src/orchestrator.rs:85`'s own comment: "No
-//     `ApprovalRequested` — nothing was asked"), so no tool call anywhere in this fixture (every
-//     other call is `read`/`grep`, which `decide` allows unconditionally before ever looking at
-//     the bash branch) ever produces the `ApprovalRequested`/`ApprovalDecided` pair
-//     `approvalSplitFraction` (`ui/traceLanes.ts`) requires to draw a wait split at all. This is
-//     a fixture/plan mismatch, not a missing selector -- `approvals.spec.ts`/`mcp.spec.ts` prove
-//     the wait-split MACHINERY works against fixtures that do ask; this fixture does not.
+//   - Assertion 4 ("the approval step's tool span carries the wait split") had no step to test
+//     against because `b1` was originally `echo trace-session`, and `echo` is unconditionally
+//     allowlisted -- an `Allow` decision never appends `ApprovalRequested`
+//     (`crates/core/src/orchestrator.rs:85`'s own comment: "No `ApprovalRequested` — nothing was
+//     asked"), so no tool call in the ORIGINAL fixture ever produced the
+//     `ApprovalRequested`/`ApprovalDecided` pair `approvalSplitFraction` (`ui/traceLanes.ts`)
+//     needs to draw a wait split at all. `b1`'s command is now `date`, which genuinely asks (this
+//     file's own header doc above) -- the fixture now has exactly one step that asks, exactly one
+//     approval to answer, and exactly one tool span whose inline `style.background` carries
+//     `approvalGradientCss`'s `repeating-linear-gradient` hatch.
 //   - Assertion 9's "prose-only query finds nothing" half. observability.md §4.5 states plainly
-//     "we do not [index full assistant prose]", but the shipped `projection/trace.ts` does not
-//     hold that line: its `assistant_message` case folds the row's own (truncated) text into the
-//     SAME search entry as the "assistant" keyword (`trace.ts:593`,
-//     `this.pushSearchText(seq, \`turn ${t} step ${s} assistant ${text ?? ""}\`)`), and nothing
-//     in Task 1's own "Tests first" list or `trace.test.ts`'s `search()` describe block asserts
-//     the exclusion either -- this is a real, uncaught divergence between the spec and the code,
-//     not a misreading on this file's part. Every assistant block in this fixture is well under
-//     `truncateSummary`'s 60-character cap, so its full text always lands in the index, and a
-//     query built from that prose would FIND the row rather than finding nothing -- asserting
-//     the plan's literal claim here would either be false (if written honestly) or fabricated
-//     (if written to pass). What IS tested below is the mechanism assertion 9 shares with that
-//     claim -- a query matching nothing at all renders the honest empty state and says why --
-//     using a token that appears nowhere in the fixture's search index at all, prose included.
-//   - Assertion 11's scroll-position half. `ui/App.tsx`'s `middleBody` is `view === "trace" ?
-//     <TracePane .../> : <Transcript .../>` -- two DIFFERENT component types at the same JSX
-//     slot, keyed identically (`activeId ?? "no-session"`) but that key only disambiguates
-//     siblings of the SAME type; React unmounts the whole subtree on every type change
-//     regardless of key. `ui/Transcript.tsx`'s own hook-owning wrapper resets `atBottomRef` to
-//     `true` on every fresh mount (its own comment: "Fresh `true`/`false` on EVERY MOUNT is
-//     exactly 'on session switch / first load, start at the bottom'") and its arrival
-//     `useLayoutEffect` fires on that same first render, so `scrollFollow.ts`'s `followDecision`
-//     always answers `"scroll_to_bottom"` and the freshly-mounted transcript snaps to the live
-//     edge -- REGARDLESS of where the reader had scrolled before switching to Trace. This
-//     contradicts observability.md §4.1's own claim ("the tab preserves scroll position... with
-//     no mechanism at all"), which reads as true of the STORE (both views do read the same one)
-//     but not of the DOM this particular `middleBody` ternary produces. This is a Task 5/6
-//     finding, not Task 9's file to fix (`ui/App.tsx`/`ui/Transcript.tsx` are not in this task's
-//     file list) -- flagged here and in this task's own completion report rather than asserted
-//     around. The COMPOSER draft half of assertion 11 is real and IS tested below: `composer` is
-//     a sibling of `middleBody`, not a branch of it, so it is never remounted by a view switch.
+//     "we do not [index full assistant prose]"; `projection/trace.ts`'s `assistant_message` case
+//     used to fold the row's own (truncated) text into the SAME search entry as the "assistant"
+//     keyword, so a query built from real prose would have FOUND the row instead of finding
+//     nothing. That fold is removed (`trace.ts`'s own fix-pass comment at the `assistant_message`
+//     case) and pinned at layer 1 by `trace.test.ts`'s own new prose-exclusion test. Below, the
+//     query is `wrapping` -- a real word from turn 3's own prose ("Wrapping up the session.",
+//     this file's THE FIXTURE section above) that appears in no tool name, no path, no argument
+//     and no turn/step number anywhere in this plan, so it is a genuine prose-only probe, not a
+//     nonsense string that would have found nothing either way.
+//   - Assertion 11's scroll-position half. `ui/App.tsx`'s `middleBody` used to be
+//     `view === "trace" ? <TracePane .../> : <Transcript .../>` -- two DIFFERENT component types
+//     at the same JSX slot, which forces React to unmount the whole outgoing subtree on every
+//     switch regardless of any `key` (`key` only disambiguates siblings of the SAME type).
+//     `ui/Transcript.tsx`'s own hook-owning wrapper resets `atBottomRef` to `true` on every fresh
+//     mount and its arrival effect fires on that same first render, so the freshly-mounted
+//     transcript always snapped back to the live edge, regardless of where the reader had
+//     scrolled. `middleBody` now mounts BOTH components always and toggles the DOM `hidden`
+//     attribute on the inactive one (`ui/App.tsx`'s own `middleBody` doc), so the browser's own
+//     scroll position on the never-unmounted `<section>` survives with no application mechanism
+//     at all -- observability.md §4.1's claim ("the tab preserves scroll position... with no
+//     mechanism at all") is now true of the DOM, not only of the store. Tested below by scrolling
+//     the transcript away from the live edge before ever clicking Trace, then confirming
+//     `scrollTop` is byte-identical after the round trip back. The COMPOSER draft half of
+//     assertion 11 was always real (`composer` is a sibling of `middleBody`, not a branch of it)
+//     and stays exactly as it was.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -167,7 +162,17 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       await submit(page, "read the files");
       await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 10_000 });
 
+      // Turn 2's own step 2 (`b1`, the `date` call) genuinely asks -- this file's own header doc
+      // on THE FIXTURE above -- so this submit does not reach `data-turn="idle"` on its own; a
+      // real approval modal appears first, answered exactly the way `compaction.spec.ts`/
+      // `mcp.spec.ts` answer theirs.
       await submit(page, "check the file and run a command");
+      await expect(root).toHaveAttribute("data-approval", "open");
+      const dialog = page.getByRole("dialog", { name: "approval required" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.locator('[data-approval-role="tool-name"]')).toContainText("bash");
+      await page.getByRole("button", { name: /allow once/ }).click();
+      await expect(root).toHaveAttribute("data-approval", "none");
       await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 10_000 });
 
       await submit(page, "wrap up");
@@ -179,6 +184,23 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       const DRAFT = "a draft that must survive switching tabs";
       await composer.fill(DRAFT);
       await expect(composer).toHaveValue(DRAFT);
+
+      // Assertion 11 (scroll half, set up here so the single Transcript -> Trace -> Transcript
+      // round trip this test already makes is the one real switch this checks against): a small
+      // viewport guarantees six assistant turns' worth of content genuinely overflows it (a
+      // full-size 1280x720 window is not reliably shorter than this fixture's transcript), then
+      // the reader scrolls away from the live edge BEFORE ever clicking Trace.
+      await page.setViewportSize({ width: 900, height: 480 });
+      const transcriptSection = page.getByRole("list", { name: "transcript" });
+      await expect(transcriptSection).toBeVisible();
+      const overflowPx = await transcriptSection.evaluate((el) => el.scrollHeight - el.clientHeight);
+      expect(overflowPx).toBeGreaterThan(0); // something to actually scroll away from
+      const scrollTopAtLiveEdge = await transcriptSection.evaluate((el) => el.scrollTop);
+      expect(scrollTopAtLiveEdge).toBeGreaterThan(0); // follow-live already parked it at the bottom
+      await transcriptSection.evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      await expect.poll(() => transcriptSection.evaluate((el) => el.scrollTop)).toBe(0);
 
       // ---- Assertion 2 (part 2): click Trace, data-view flips.
       await page.getByRole("tab", { name: "Trace" }).click();
@@ -216,10 +238,15 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
 
       await expect(page.locator('[data-trace-span="tool"][data-trace-error="true"]')).toHaveCount(1); // r2 only
 
-      // ---- Assertion 4: SEE THIS FILE'S HEADER DOC. `b1` (`echo trace-session`) is
-      // unconditionally allowed by `AllowlistPolicy::v1()`, so it never asks, so no tool call in
-      // this fixture ever carries an `ApprovalRequested`/`ApprovalDecided` pair for a wait split
-      // to draw from. Deliberately not asserted here rather than faked.
+      // ---- Assertion 4: `b1`'s tool span (the `date` call, the one step in this fixture that
+      // genuinely asked -- this file's own header doc) carries the wait split, drawn as an
+      // inline `style.background` (`ui/TraceTimeline.tsx`'s own `approvalGradientCss` call, never
+      // a `data-*` attribute of its own) whose `repeating-linear-gradient` hatch is exactly the
+      // marker `approvalGradientCss` mixes in and NOTHING else in this codebase produces. Every
+      // other tool span in this fixture (`r1`/`g1`/`r2`) never asked, so this is the only one.
+      const toolSpanBackgrounds = await toolSpans.evaluateAll((els) => els.map((el) => (el as HTMLElement).style.background));
+      const waitSplitSpans = toolSpanBackgrounds.filter((background) => background.includes("repeating-linear-gradient"));
+      expect(waitSplitSpans).toHaveLength(1);
 
       // ---- Assertion 5: the footer figures' text. `turns`/`steps` are structural counts (exact
       // regardless of real timing); `stepMs`/`llmMs`/`toolUnionMs` are real elapsed time, so
@@ -314,9 +341,9 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       await callsChip.click(); // back to expanded
       await expect(callsChip).toHaveAttribute("aria-pressed", "false");
 
-      // ---- Assertion 9: search filters rows and dims non-matching spans; a query matching
-      // nothing at all -- prose included, per this file's header doc -- renders the honest empty
-      // state and says why.
+      // ---- Assertion 9: search filters rows and dims non-matching spans; a prose-only query --
+      // real prose, per §4.5's exclusion, not a nonsense string that would find nothing either
+      // way -- finds nothing and the empty state says what search covers.
       const searchBox = page.getByPlaceholder("search steps");
       await searchBox.fill("grep");
       const stepsList = page.getByRole("list", { name: "trace steps" });
@@ -328,7 +355,12 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       const totalSpanCount = await page.locator("[data-trace-span]").count();
       expect(dimmedCount).toBe(totalSpanCount - 1);
 
-      await searchBox.fill("zzz-nothing-in-this-fixture-matches-zzz");
+      // `wrapping` is a real word from turn 3's own prose ("Wrapping up the session.", THE
+      // FIXTURE section above) -- it names no tool, no path, no argument and no turn/step number
+      // anywhere in this plan, so this is a genuine prose-only probe: before the fix pass,
+      // `projection/trace.ts` folded assistant text into the index and this query would have
+      // FOUND turn 3's row instead of finding nothing.
+      await searchBox.fill("wrapping");
       await expect(stepsList).toContainText(
         "no step matches · search covers step metadata, tool names, arguments and results — not message text",
       );
@@ -348,12 +380,18 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       const firstEvent = JSON.parse(firstLine) as { seq: number };
       expect(firstEvent.seq).toBe(0);
 
-      // ---- Assertion 11: switching back to Transcript preserves the composer draft (real,
-      // tested here) -- see this file's header doc for why the scroll-position half is not
-      // asserted.
+      // ---- Assertion 11: switching back to Transcript preserves the composer draft AND the
+      // scroll position the reader left before ever clicking Trace (this file's own header doc
+      // has the mechanism -- both `Transcript` and `TracePane` stayed mounted the whole time,
+      // toggling `hidden`, never remounted).
       await page.getByRole("tab", { name: "Transcript" }).click();
       await expect(root).toHaveAttribute("data-view", "transcript");
       await expect(composer).toHaveValue(DRAFT);
+      // A remount would reset `atBottomRef` to `true` and the arrival effect would snap straight
+      // back to the live edge (`ui/Transcript.tsx`'s own "Fresh true/false on EVERY MOUNT" doc) --
+      // staying at the exact position the reader scrolled to, rather than jumping back to
+      // `scrollTopAtLiveEdge`, is the proof nothing remounted.
+      await expect.poll(() => transcriptSection.evaluate((el) => el.scrollTop)).toBe(0);
     } finally {
       await daemon.stop();
     }
