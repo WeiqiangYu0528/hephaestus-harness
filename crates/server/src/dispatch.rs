@@ -1986,21 +1986,49 @@ impl Server {
             }
 
             Request::CloseSession { session, reason } => {
-                // hooks-plan.md Task 10: read the cwd BEFORE closing, for the SessionEnd
-                // payload below — `close_session` itself already re-checks residency, so a
-                // failed lookup here just means the close below fails identically and the hook
-                // never fires (the `Ok(cwd) =>` arm is the only path that reaches it).
-                let cwd = self.store_mut().session_summary(&session).map(|s| s.cwd);
+                // Fix pass (2026-09-04, hooks.md §3.1): SessionEnd must dispatch — and its own
+                // HookInvoked/HookSettled must land — BEFORE `close_session` seals the log.
+                // This used to read the summary only for `cwd` and call `close_session` FIRST,
+                // dispatching the hook afterward inside the `Ok(seq) =>` arm; but
+                // `close_session` sets the durable `closed_at` column as part of that same
+                // call, and `SessionStore::append`'s closed-session guard then refused every
+                // subsequent append — including the hook's own — with `StoreError::SessionClosed`,
+                // silently dropped by `dispatch_session_end_hook`'s `let _ = dispatch_detached(..)`.
+                // A configured `SessionEnd` handler could therefore never leave a readable
+                // record (`crates/server/tests/hooks.rs`'s
+                // `session_end_hook_never_actually_appends_because_close_session_seals_the_log_first`,
+                // the finding this reorders to fix).
+                //
+                // `dispatch_detached` (`crates/server/src/hooks.rs`) is misleadingly named for
+                // this purpose: only the child *process* is spawned and never awaited (hooks.md
+                // §6.2) — its own two `sink.append` calls for `HookInvoked`/`HookSettled` are
+                // ordinary synchronous Rust calls on THIS thread, not deferred to another one.
+                // So there is no race to design around: dispatching the hook before sealing is
+                // enough on its own, verified against `dispatch_awaited`/`Server` running on
+                // exactly one dispatch thread per connection (CLAUDE.md, "Server and client").
+                //
+                // Reading the summary first also tells us whether the session is already
+                // closed, so a redundant `session/close` on an already-closed session still
+                // fires no hook — matching the old "only inside the `Ok(seq)` arm" gating —
+                // without `close_session`'s own checks (residency, poison) needing to be
+                // duplicated here: a session that passes this summary check but still fails
+                // `close_session` for one of those other reasons is the one case where the hook
+                // now fires ahead of a close that does not happen, which is priced against
+                // hooks.md's `SessionEnd` row rather than a live subprocess concern — a
+                // `SessionEnd` handler has never been allowed to block anything (§3.1's own
+                // "May block? No" cell), so an extra detached spawn beside a failed close is not
+                // a new failure mode this reordering introduces.
+                let summary = self.store_mut().session_summary(&session);
+                if let Ok(s) = &summary
+                    && !s.closed
+                {
+                    self.dispatch_session_end_hook(&session, &s.cwd, reason, emit);
+                }
                 match self.store_mut().close_session(&session, reason) {
                     Ok(seq) => {
                         // `close_session` appends `SessionEnded` — a real mint, so a watching
                         // subscriber must see it before the response (spec amendment 39f6d6e).
                         self.notify_subscribers(&session, &[seq], emit);
-                        // hooks-plan.md Task 10 (hooks.md §3.1): SessionEnd, detached, after
-                        // SessionEnded.
-                        if let Ok(cwd) = &cwd {
-                            self.dispatch_session_end_hook(&session, cwd, reason, emit);
-                        }
                         emit(ok(Some(id), Response::SessionClosed { session }));
                     }
                     Err(e) => emit(store_error(Some(id), e, Some(&session))),

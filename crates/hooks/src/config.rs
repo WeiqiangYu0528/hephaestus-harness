@@ -15,10 +15,11 @@
 //! shape" is a **notice**, not a failure: an unknown top-level or per-handler key (claude-code's
 //! own shipped files carry several, hooks.md §5.1), a `"prompt"`/`"agent"` handler (refused),
 //! an `"http"`/`"mcp_tool"`/other handler (warned and skipped), a `command` containing a shell
-//! metacharacter (refused), a `command` containing `${…}` interpolation (warned, loaded anyway
-//! — §3.2's largest recorded interop gap), and a matcher that is none of `"*"`/empty/exact/
-//! `|`-alternation (loaded, never matches, named once). Each of those drops or degrades exactly
-//! the one handler or key it names; the file as a whole still loads.
+//! metacharacter (refused), a `command` containing `${…}` interpolation (**refused — not
+//! registered — since the fix pass of 2026-09-04; §3.2's largest recorded interop gap, whose
+//! notice still names the handler id and the unsupported variable**), and a matcher that is
+//! none of `"*"`/empty/exact/`|`-alternation (loaded, never matches, named once). Each of those
+//! drops or degrades exactly the one handler or key it names; the file as a whole still loads.
 //!
 //! Deterministic throughout (CLAUDE.md, Determinism; hooks-plan.md Global Constraint 2):
 //! [`HookConfig`] is a `Vec` of `(HookPoint, Vec<HookHandler>)` in [`crate::ALL_POINTS`]'s fixed
@@ -362,11 +363,21 @@ fn raw_groups_for(hooks: &RawHooksObject, point: HookPoint) -> &[RawGroup] {
 }
 
 /// Resolves one `"command"`-type handler's argv and timeout, or returns `None` when it is
-/// refused (a shell metacharacter, or an empty argv) — pushing exactly the notices §5.1
-/// describes along the way. A `${…}` interpolation is a notice, never a refusal (§3.2's largest
-/// recorded interop gap): the handler still loads, with the literal `${…}` text carried into
-/// `argv` unchanged, so it fails at *run* time (`MissingBinary`, most likely) rather than at
-/// load time.
+/// refused (a shell metacharacter, an unsupported `${…}` interpolation, or an empty argv) —
+/// pushing exactly the notices §5.1 describes along the way.
+///
+/// **Fix pass (2026-09-04, hooks.md §3.2).** A `${…}` interpolation used to be a notice-only
+/// degrade: the handler still loaded, with the literal `${…}` text carried into `argv`
+/// unchanged, on the theory that it would simply fail at *run* time (`MissingBinary`, most
+/// likely) rather than at load time. `crates/server/tests/hooks.rs`'s
+/// `hookify_hooks_json_wired_into_a_real_turn_denies_the_turn_because_python3_exits_2` found
+/// that theory wrong: a real binary resolved off `$PATH` (`bash`, `python3`, …) still spawns
+/// against the literal, un-interpolated path, and a script that exits nonzero because the path
+/// does not exist is indistinguishable from one that deliberately blocked — for
+/// `UserPromptSubmit` that silently refuses the entire turn. So an unsupported interpolation is
+/// now refused exactly like a shell metacharacter: the handler is never registered — it can
+/// neither spawn nor deny anything — and the notice (handler id, variable name) is the only
+/// trace it leaves, which is what `hooks.md` §3.2's row always claimed happened.
 fn resolve_command_handler(
     id: &HookHandlerId,
     command_text: &str,
@@ -389,14 +400,15 @@ fn resolve_command_handler(
     let interpolations = find_interpolations(command_text);
     if !interpolations.is_empty() {
         notices.push(format!(
-            "handler {handler_id}: command contains unsupported interpolation ({}) — loaded, \
-             never rewritten: {command_text}",
+            "handler {handler_id}: command contains unsupported interpolation ({}) and is \
+             refused — not registered, never rewritten: {command_text}",
             interpolations
                 .iter()
                 .map(|v| format!("\"${{{v}}}\""))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
+        return None;
     }
 
     let argv = split_argv(command_text);
@@ -800,10 +812,15 @@ mod tests {
         );
     }
 
-    // ---- ${CLAUDE_PLUGIN_ROOT} interpolation loads, warns, and is not rewritten ----
+    // ---- ${CLAUDE_PLUGIN_ROOT} interpolation is refused: not registered, notice named ----
+    // Fix pass (2026-09-04, hooks.md §3.2): this used to assert the handler still loaded with
+    // the literal `${…}` text carried into argv unchanged — `crates/server/tests/hooks.rs`'s
+    // Task 12 wired-turn test found that "loads anyway" actually means "spawns a real binary
+    // against a literal, wrong path and denies the whole turn on its nonzero exit", which is
+    // worse than refusing at load time. Renamed to match.
 
     #[test]
-    fn unsupported_interpolation_loads_with_a_notice_and_is_not_rewritten() {
+    fn unsupported_interpolation_is_refused_not_registered_with_a_named_notice() {
         let dir = TempDir::new("interpolation");
         let path = dir.file("hooks.json");
         let command = "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/sg-python.sh\"";
@@ -813,21 +830,57 @@ mod tests {
         write(&path, &body.to_string());
         let (config, notices) = load(&path).expect("must load");
         let handlers = config.handlers_for(HookPoint::SessionStart);
-        assert_eq!(handlers.len(), 1, "the handler still loads");
+        assert!(
+            handlers.is_empty(),
+            "the handler must be refused, not registered: {handlers:?}"
+        );
+        let matching: Vec<&String> = notices
+            .iter()
+            .filter(|n| n.contains("CLAUDE_PLUGIN_ROOT") && n.contains("interpolation"))
+            .collect();
         assert_eq!(
-            handlers[0].argv,
-            vec![
-                "bash".to_string(),
-                "${CLAUDE_PLUGIN_ROOT}/hooks/sg-python.sh".to_string()
-            ],
-            "the ${{…}} text is carried through literally, never rewritten"
+            matching.len(),
+            1,
+            "exactly one notice naming both the handler and the variable: {notices:?}"
         );
         assert!(
-            notices
-                .iter()
-                .any(|n| n.contains("CLAUDE_PLUGIN_ROOT") && n.contains("interpolation")),
-            "{notices:?}"
+            matching[0].contains("refused"),
+            "the notice must say the interpolation is refused: {matching:?}"
         );
+    }
+
+    /// Brief: "a hooks.json with one interpolated and one plain command yields one handler + one
+    /// notice" — the interpolated handler is dropped and named; the plain one beside it in the
+    /// same group registers normally and produces no notice of its own.
+    #[test]
+    fn one_interpolated_and_one_plain_command_yields_one_handler_and_one_notice() {
+        let dir = TempDir::new("interpolation-mixed");
+        let path = dir.file("hooks.json");
+        let body = serde_json::json!({
+            "hooks": {
+                "SessionStart": [
+                    { "hooks": [
+                        { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hook.sh\"" },
+                        { "type": "command", "command": "true" }
+                    ] }
+                ]
+            }
+        });
+        write(&path, &body.to_string());
+        let (config, notices) = load(&path).expect("must load");
+        let handlers = config.handlers_for(HookPoint::SessionStart);
+        assert_eq!(
+            handlers.len(),
+            1,
+            "only the plain command registers: {handlers:?}"
+        );
+        assert_eq!(handlers[0].argv, vec!["true".to_string()]);
+        assert_eq!(
+            notices.len(),
+            1,
+            "exactly one notice, for the refused interpolated handler: {notices:?}"
+        );
+        assert!(notices[0].contains("CLAUDE_PLUGIN_ROOT") && notices[0].contains("interpolation"));
     }
 
     // ---- unknown keys load: a top-level description plus per-handler if/asyncRewake/... ----

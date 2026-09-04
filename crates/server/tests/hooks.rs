@@ -55,7 +55,7 @@ use hephaestus_events::{
     TurnEndReason, UserOrigin,
 };
 use hephaestus_protocol::{
-    ClientMessage, ErrorData, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
+    ClientMessage, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
     Response, ServerMessage,
 };
 use hephaestus_server::{AgentIngredients, HookConfig, Server, SessionStore, load_hooks_config};
@@ -411,19 +411,6 @@ fn expect_response(out: &[ServerMessage]) -> &Response {
     }
 }
 
-fn expect_error(out: &[ServerMessage]) -> &ErrorData {
-    match out.last().unwrap_or_else(|| panic!("no frames returned")) {
-        ServerMessage::Response(r) => match &r.outcome {
-            Outcome::Error(e) => e
-                .data
-                .as_ref()
-                .unwrap_or_else(|| panic!("error had no typed data: {e:?}")),
-            Outcome::Result(resp) => panic!("expected an error, got a result: {resp:?}"),
-        },
-        other => panic!("expected the response last, got {other:?}: full out was {out:?}"),
-    }
-}
-
 fn create_session_at(server: &mut Server, id: u64, cwd: &Path) -> SessionId {
     let out = server.handle(msg(
         id,
@@ -727,21 +714,32 @@ fn bash_command_validator_blocks_grep_via_a_wired_hooks_json() {
 //     the plugin-scope measurement (hooks.md §0.1(2b), §3.2's ${CLAUDE_PLUGIN_ROOT} refusal)
 // =========================================================================================
 
-/// Load-only half: the file parses, four handlers register with the expected
-/// `user:<Event>:0:0` ids, and the load-time notice names both the handler id and the
-/// unsupported variable — the assertion hooks.md §0.1(2b) itself specifies ("by handler id and
-/// by variable name"), not merely "the file loaded without error".
+/// Load-only half: the file parses (four handler ids are minted, one per point), zero handlers
+/// register (every one carries `${CLAUDE_PLUGIN_ROOT}`, and hooks.md §3.2's fix pass refuses an
+/// unsupported interpolation at load rather than loading it anyway), and the load-time notice
+/// names both the handler id and the unsupported variable — the assertion hooks.md §0.1(2b)
+/// itself specifies ("by handler id and by variable name"), not merely "the file loaded without
+/// error".
+///
+/// **Fix pass (2026-09-04).** Renamed from
+/// `hookify_hooks_json_loads_four_handlers_and_warns_on_the_unsupported_interpolation`: before
+/// the fix, this asserted "4 registered, 4 notices"; `resolve_command_handler` now refuses an
+/// interpolated command outright (§3.2, `crates/hooks/src/config.rs`), so the honest count is
+/// **4 parsed, 0 registered, 4 notices** — this is that count, not the old one.
 #[test]
-fn hookify_hooks_json_loads_four_handlers_and_warns_on_the_unsupported_interpolation() {
+fn hookify_hooks_json_parses_four_handlers_registers_zero_and_warns_on_the_unsupported_interpolation()
+ {
     let dir = unique_temp_dir("interop2b-load");
     let hooks_path = dir.join("hookify_hooks.json");
     std::fs::write(&hooks_path, HOOKIFY_HOOKS_JSON).expect("write copied fixture");
 
     let (config, notices) = load_hooks(&hooks_path);
 
-    // Four handlers register, one per point, `user:<Event>:0:0` — hookify's own hooks.json has
+    // Four handler ids are named in the notices, one per point — hookify's own hooks.json has
     // exactly one group with exactly one handler under each of PreToolUse/PostToolUse/Stop/
-    // UserPromptSubmit and nothing else.
+    // UserPromptSubmit and nothing else — but NONE of the four registers: every one of them
+    // carries `${CLAUDE_PLUGIN_ROOT}`, which is now a load-time refusal, not a notice-only
+    // degrade.
     let expected_points = [
         hephaestus_events::HookPoint::PreToolUse,
         hephaestus_events::HookPoint::PostToolUse,
@@ -749,38 +747,28 @@ fn hookify_hooks_json_loads_four_handlers_and_warns_on_the_unsupported_interpola
         hephaestus_events::HookPoint::UserPromptSubmit,
     ];
     let wire_names = ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"];
-    let mut loaded_ids = Vec::new();
+    let mut refused_ids = Vec::new();
     for (point, wire) in expected_points.iter().zip(wire_names.iter()) {
         let handlers = config.handlers_for(*point);
-        assert_eq!(
-            handlers.len(),
-            1,
-            "{wire} must have exactly one handler loaded: {handlers:?}"
+        assert!(
+            handlers.is_empty(),
+            "{wire}'s one handler must be refused, not registered: {handlers:?}"
         );
-        let expected_id = format!("user:{wire}:0:0");
-        assert_eq!(handlers[0].id.as_str(), expected_id);
-        loaded_ids.push(expected_id);
-    }
-    // 0 of 13 (well: 0 of 4, this ONE shipped file) refused for a shell metacharacter — every
-    // handler above loaded into its point's list at all, which a metacharacter refusal would
-    // have prevented (config.rs's own resolve_command_handler returns None on refusal).
-    for point in expected_points {
-        assert_eq!(config.handlers_for(point).len(), 1);
+        refused_ids.push(format!("user:{wire}:0:0"));
     }
 
-    // Every other point is empty — hookify's file names exactly these four.
+    // Every point is empty — hookify's file names exactly these four, and none of the four
+    // registers any more.
     for point in hephaestus_hooks_all_points() {
-        if !expected_points.contains(&point) {
-            assert!(
-                config.handlers_for(point).is_empty(),
-                "{point:?} must have no handlers from hookify's hooks.json"
-            );
-        }
+        assert!(
+            config.handlers_for(point).is_empty(),
+            "{point:?} must have no registered handlers from hookify's hooks.json"
+        );
     }
 
     // The load-time notice, by handler id AND by variable name (hooks.md §0.1(2b)'s own
-    // assertion) — one per handler, all four naming CLAUDE_PLUGIN_ROOT.
-    for id in &loaded_ids {
+    // assertion) — one per handler, all four naming CLAUDE_PLUGIN_ROOT, all four saying refused.
+    for id in &refused_ids {
         let matching: Vec<&String> = notices
             .iter()
             .filter(|n| n.contains(id.as_str()) && n.contains("CLAUDE_PLUGIN_ROOT"))
@@ -792,8 +780,8 @@ fn hookify_hooks_json_loads_four_handlers_and_warns_on_the_unsupported_interpola
              {notices:?}"
         );
         assert!(
-            matching[0].contains("never rewritten"),
-            "the notice must say the interpolation is loaded but never rewritten: \
+            matching[0].contains("refused") && matching[0].contains("never rewritten"),
+            "the notice must say the interpolation is refused and never rewritten: \
              {matching:?}"
         );
     }
@@ -807,7 +795,7 @@ fn hookify_hooks_json_loads_four_handlers_and_warns_on_the_unsupported_interpola
     assert_eq!(
         notices.len(),
         5,
-        "4 interpolation notices + 1 unknown top-level key notice, got: {notices:?}"
+        "4 interpolation-refusal notices + 1 unknown top-level key notice, got: {notices:?}"
     );
 }
 
@@ -831,70 +819,85 @@ fn hephaestus_hooks_all_points() -> [hephaestus_events::HookPoint; hephaestus_ev
 
 /// The behavioural half, run over a real turn: hooks.md §0.1(2b) pre-registers "loads, warns,
 /// does not fire" (13/13 load, 0/13 fire, across all five shipped plugin files — this ONE file
-/// contributes 4 of those 13). **What this test actually measures is different, and is
-/// recorded as the finding rather than silently made to match the pre-registration**: every
-/// one of hookify's four handlers still SPAWNS a real `python3` process (its own binary
-/// resolves off `$PATH`, which the scrubbed hook environment inherits verbatim, hooks.md §5.5)
-/// with the literal, un-interpolated path as an argument; `python3` cannot open a file at a
-/// path containing a literal `${CLAUDE_PLUGIN_ROOT}` directory and exits 2 — and this build's
-/// own exit-code table (hooks.md §5.3, `verdict::interpret_exit`) reads a bare exit 2 as
-/// `HookDecision::Deny`, indistinguishable from a hook that deliberately blocked. So "fires
-/// nothing" is true of the plugin's INTENDED behaviour (its real `.py` files are never reached)
-/// but not of its OBSERVABLE effect: `UserPromptSubmit`'s own fold (hooks-plan.md Task 10,
-/// `dispatch_user_prompt_submit_hook`) treats Deny/Ask identically (fail-closed, no approver
-/// exists yet) and refuses the ENTIRE turn with an error, before `TurnStarted` is even
-/// appended.
+/// contributes 4 of those 13).
+///
+/// **Fix pass (2026-09-04), replacing
+/// `hookify_hooks_json_wired_into_a_real_turn_denies_the_turn_because_python3_exits_2`.** That
+/// test recorded a genuine finding: before the fix, an interpolated command still REGISTERED
+/// and still SPAWNED a real `python3` process (its own binary resolves off `$PATH`, which the
+/// scrubbed hook environment inherits verbatim, hooks.md §5.5) with the literal,
+/// un-interpolated path as an argument; `python3` cannot open a file at a path containing a
+/// literal `${CLAUDE_PLUGIN_ROOT}` directory and exits 2, which this build's exit-code table
+/// (hooks.md §5.3, `verdict::interpret_exit`) reads as `HookDecision::Deny` — so
+/// `UserPromptSubmit`'s own fold refused the ENTIRE turn on a plugin whose real `.py` files
+/// were never even reached. `crates/hooks/src/config.rs`'s `resolve_command_handler` now
+/// refuses an interpolated command at load (§3.2) instead of loading it anyway, so none of
+/// hookify's four handlers ever registers — the turn now runs exactly as it would with no
+/// `hooks.json` at all, and this is the pre-registered "fires nothing" shape stated honestly:
+/// `TurnStarted` IS appended, and no `HookInvoked` for any of hookify's four handler ids
+/// appears anywhere in the log, while the four load-time notices (asserted in
+/// `hookify_hooks_json_parses_four_handlers_registers_zero_and_warns_on_the_unsupported_interpolation`)
+/// are the only trace those handlers ever leave.
 #[test]
-fn hookify_hooks_json_wired_into_a_real_turn_denies_the_turn_because_python3_exits_2() {
+fn hookify_hooks_json_wired_into_a_real_turn_runs_because_the_refused_handlers_never_registered() {
     let dir = unique_temp_dir("interop2b-run");
     let hooks_path = dir.join("hookify_hooks.json");
     std::fs::write(&hooks_path, HOOKIFY_HOOKS_JSON).expect("write copied fixture");
-    let (config, _notices) = load_hooks(&hooks_path);
+    let (config, notices) = load_hooks(&hooks_path);
 
-    let ingredients = Ingredients::new(vec![], allow_policy, denying_approver);
+    // Same fixture as the load-only test above: 4 interpolation-refusal notices + 1 unknown
+    // top-level key notice, still present even though nothing registers.
+    assert_eq!(
+        notices.len(),
+        5,
+        "the four refusal notices (plus the top-level \"description\" one) must survive into \
+         the wired-in run: {notices:?}"
+    );
+
+    // One turn, no tool call — hookify's fixture has no matcher restriction, so if any of its
+    // four handlers (PreToolUse/PostToolUse/Stop/UserPromptSubmit) had registered, the Stop
+    // point alone would still have fired at ordinary turn completion. A single scripted step is
+    // enough to prove that did not happen.
+    let ingredients = Ingredients::new(
+        vec![vec![end_turn_step("hello back")]],
+        allow_policy,
+        denying_approver,
+    );
     let mut server = server_with(ingredients, config);
     server.handle(initialize_msg(1));
     let session = create_session_at(&mut server, 2, &dir);
 
     let out = submit_turn(&mut server, 3, &session, "hello");
-    match out.last().expect("a frame") {
-        ServerMessage::Response(r) => match &r.outcome {
-            Outcome::Error(_) => {
-                let detail = expect_error(&out);
-                let text = format!("{detail:?}");
-                assert!(
-                    text.contains("No such file or directory") || text.contains("can't open file"),
-                    "the turn/submit error must carry python3's own file-not-found text \
-                     (proving the UserPromptSubmit handler genuinely ran and its exit-2 was \
-                     read as Deny), got: {text}"
-                );
-            }
-            Outcome::Result(Response::TurnSubmitted { .. }) => {
-                // The pre-registered shape, if this build's exit-2 handling ever changes: the
-                // turn completed, so fall back to checking the raw HookSettled record directly.
-                let events = all_events(&mut server, 4, &session);
-                let journal = journal_events(&events);
-                let settled = journal.iter().find_map(|j| match j {
-                    JournalEvent::HookSettled {
-                        point: hephaestus_events::HookPoint::UserPromptSubmit,
-                        outcome,
-                        decision,
-                        ..
-                    } => Some((*outcome, *decision)),
-                    _ => None,
-                });
-                panic!(
-                    "expected turn/submit to be REFUSED (dispatch_user_prompt_submit_hook \
-                     folds Deny/Ask to an ErrorData::Storage before the Agent is even built) — \
-                     instead the turn completed; UserPromptSubmit's own HookSettled was \
-                     {settled:?}. This is the finding to record either way: python3's exit \
-                     code for hookify's un-interpolated path is NOT the pre-registered \
-                     harmless no-op."
-                );
-            }
-            other => panic!("unexpected result: {other:?}"),
-        },
-        other => panic!("expected a response, got {other:?}"),
+    match expect_response(&out) {
+        Response::TurnSubmitted { .. } => {}
+        other => panic!(
+            "the turn must run to completion — none of hookify's four handlers is registered, \
+             so nothing can refuse it: got {other:?}"
+        ),
+    }
+
+    let events = all_events(&mut server, 4, &session);
+    let journal = journal_events(&events);
+    assert!(
+        journal
+            .iter()
+            .any(|j| matches!(j, JournalEvent::TurnStarted { .. })),
+        "the turn must have genuinely started: {journal:?}"
+    );
+    let hookify_ids = [
+        "user:PreToolUse:0:0",
+        "user:PostToolUse:0:0",
+        "user:Stop:0:0",
+        "user:UserPromptSubmit:0:0",
+    ];
+    for j in &journal {
+        if let JournalEvent::HookInvoked { handler, .. } = j {
+            assert!(
+                !hookify_ids.contains(&handler.as_str()),
+                "no refused hookify handler may ever produce a HookInvoked record: {j:?} in \
+                 {journal:?}"
+            );
+        }
     }
 }
 
@@ -1257,32 +1260,33 @@ fn every_hook_invoked_has_exactly_one_hook_settled_across_all_eleven_points() {
     let events = all_events(&mut server, 5, &session);
     let journal = journal_events(&events);
 
-    // Nine of the eleven points fire (and pair) here. The other two are proven — one
-    // positively, one as a discovered gap — in their own dedicated tests just below, both
-    // recorded rather than folded silently into this session's own expectation:
-    //   - `post_compact`: `automatic_compaction_within_a_turn_fires_post_compact` — the manual
-    //     `turn/compact` RPC this session could have used instead builds its
-    //     `hephaestus_core::pass` call with a bare `hephaestus_core::NoHooks`
-    //     (`Server::dispatch_compact`, `crates/server/src/dispatch.rs`), never
-    //     `ServerToolHooks`'s sibling `ServerCompactionHooks` — only the AUTOMATIC in-turn pass
-    //     (`dispatch_submit_turn`'s own compaction call site) wires the real config, so a
-    //     manual compact here would never have fired it regardless of config.
-    //   - `session_end`: `session_end_hook_never_actually_appends_because_close_session_seals_the_log_first`
-    //     — `Request::CloseSession` calls `close_session` (which durably seals the log) BEFORE
-    //     `dispatch_session_end_hook`, so the hook's own append is refused by
-    //     `StoreError::SessionClosed` and silently dropped — a real ordering bug this task
-    //     found, not a scoping decision.
+    // Ten of the eleven points fire (and pair) here. `post_compact` is proven separately, in
+    // its own dedicated test just below, recorded rather than folded silently into this
+    // session's own expectation: `automatic_compaction_within_a_turn_fires_post_compact` — the
+    // manual `turn/compact` RPC this session could have used instead builds its
+    // `hephaestus_core::pass` call with a bare `hephaestus_core::NoHooks`
+    // (`Server::dispatch_compact`, `crates/server/src/dispatch.rs`), never `ServerToolHooks`'s
+    // sibling `ServerCompactionHooks` — only the AUTOMATIC in-turn pass
+    // (`dispatch_submit_turn`'s own compaction call site) wires the real config, so a manual
+    // compact here would never have fired it regardless of config.
+    //
+    // `session_end` DOES now fire and pair here (fix pass, 2026-09-04): `Request::CloseSession`
+    // used to call `close_session` (durably sealing the log) BEFORE
+    // `dispatch_session_end_hook`, so the hook's own append was refused by
+    // `StoreError::SessionClosed` and silently dropped — the ordering bug
+    // `session_end_hook_never_actually_appends_because_close_session_seals_the_log_first` pinned
+    // and this pass reorders `crates/server/src/dispatch.rs`'s `CloseSession` arm to fix
+    // (dispatch first, seal second).
     let points = hook_points_invoked(&journal);
     let expected_points: Vec<&'static str> = hephaestus_hooks_all_points_kind()
         .into_iter()
-        .filter(|p| *p != "post_compact" && *p != "session_end")
+        .filter(|p| *p != "post_compact")
         .collect();
     let mut expected_sorted = expected_points.clone();
     expected_sorted.sort_unstable();
     assert_eq!(
         points, expected_sorted,
-        "every point but PostCompact and SessionEnd must have fired at least once in this \
-         session: {journal:?}"
+        "every point but PostCompact must have fired at least once in this session: {journal:?}"
     );
 
     let problems = unpaired_hook_events(&journal);
@@ -1784,29 +1788,29 @@ fn hook_printing_allow_against_a_policy_deny_stays_denied_and_never_spawns_the_p
     );
 }
 
+/// **Fix pass (2026-09-04).** Renamed from
+/// `session_end_hook_never_actually_appends_because_close_session_seals_the_log_first`, which
+/// pinned a real ordering bug (Global Constraint 13's "amend in the same commit" ethos, applied
+/// to a defect this task found rather than one a spec decided): `Server`'s `Request::CloseSession`
+/// arm (`crates/server/src/dispatch.rs`) used to call
+/// `self.store_mut().close_session(&session, reason)` FIRST — which durably sets the session's
+/// `closed_at` column — and only THEN call `self.dispatch_session_end_hook(...)`.
+/// `SessionStore::append`'s own closed-session guard (`store.rs`, `StoreError::SessionClosed`,
+/// checked "before any other work") refused EVERY append to an already-closed session, including
+/// the `HookInvoked`/`HookSettled` pair `dispatch_detached` tries to write for `SessionEnd` — a
+/// refusal silently dropped by `let _ = crate::hooks::dispatch_detached(...)`.
+///
+/// The `CloseSession` arm now dispatches `SessionEnd` BEFORE calling `close_session`: reading the
+/// session summary first (which also tells us whether it is already closed, preserving the old
+/// "only fires on a close that will actually happen" gating) and firing the hook while the
+/// session is still writable. `dispatch_detached`'s own two `sink.append` calls are ordinary
+/// synchronous Rust calls on the one dispatch thread `Server::handle` already runs on (only the
+/// hook's *child process* is fire-and-forget, hooks.md §6.2) — so there is no race to reason
+/// about, and this test now pins the fixed shape: both `HookInvoked` and `HookSettled` land, for
+/// the same handler, strictly before `SessionEnded` (the event that durably seals the log).
 #[test]
-fn session_end_hook_never_actually_appends_because_close_session_seals_the_log_first() {
-    // A DISCOVERED FINDING, recorded rather than routed around (Global Constraint 13's "amend
-    // in the same commit" ethos, applied to a defect this task found rather than one a spec
-    // decided): `Server`'s `Request::CloseSession` arm (`crates/server/src/dispatch.rs`) calls
-    // `self.store_mut().close_session(&session, reason)` FIRST — which durably sets the
-    // session's `closed_at` column — and only THEN calls `self.dispatch_session_end_hook(...)`.
-    // `SessionStore::append`'s own closed-session guard (`store.rs`, `StoreError::SessionClosed`,
-    // checked "before any other work") refuses EVERY append to an already-closed session,
-    // including the `HookInvoked`/`HookSettled` pair `dispatch_detached` tries to write for
-    // `SessionEnd`. That refusal is silent: the call site is `let _ =
-    // crate::hooks::dispatch_detached(...)` (`Server::dispatch_session_end_hook`'s own body),
-    // deliberately dropping the `Result` because `SessionEnd` "can neither block nor... matter"
-    // per that function's sibling comments — but the SAME drop also swallows this genuine
-    // append failure, so a `SessionEnd` handler is invoked in the Rust sense (the function body
-    // runs, the child COULD spawn) but can never leave a `HookInvoked`/`HookSettled` record in
-    // the log a client could ever read back. This is why `SessionEnd` is the one HookPoint
-    // `every_hook_invoked_has_exactly_one_hook_settled_across_all_eleven_points` above does not
-    // claim: not a missing hooks.json key (asserted present below) and not a scoping decision
-    // (unlike `PostCompact`'s manual-compact gap, `hooks.md` §3.1 lists `SessionEnd` as an
-    // ordinary detached point with no stated exception) — a real ordering bug in `dispatch.rs`,
-    // outside this task's own file list to fix.
-    let dir = unique_temp_dir("session-end-never-appends");
+fn session_end_hook_appends_before_close_session_seals_the_log() {
+    let dir = unique_temp_dir("session-end-appends-before-seal");
     let allow = fixture_hook_path("allow");
     let hooks_path = write_hooks_json(
         &dir,
@@ -1823,7 +1827,7 @@ fn session_end_hook_never_actually_appends_because_close_session_seals_the_log_f
     assert_eq!(
         config.handlers_for(hephaestus_events::HookPoint::SessionEnd).len(),
         1,
-        "the handler really is configured — the gap is not a load-time problem"
+        "the handler really is configured"
     );
 
     let ingredients = Ingredients::new(vec![], allow_policy, denying_approver);
@@ -1847,19 +1851,62 @@ fn session_end_hook_never_actually_appends_because_close_session_seals_the_log_f
     let journal = journal_events(&events);
     assert!(
         matches!(events.last().map(|e| &e.body), Some(EventBody::Journal(JournalEvent::SessionEnded { .. }))),
-        "SessionEnded must still be the last event (the close itself always succeeds): {events:?}"
+        "SessionEnded must still be the last event: {events:?}"
     );
-    assert!(
-        !journal.iter().any(|j| matches!(
+
+    let invoked_index = journal.iter().position(|j| {
+        matches!(
             j,
             JournalEvent::HookInvoked {
                 point: hephaestus_events::HookPoint::SessionEnd,
                 ..
-            } | JournalEvent::HookSettled {
+            }
+        )
+    });
+    let settled_index = journal.iter().position(|j| {
+        matches!(
+            j,
+            JournalEvent::HookSettled {
                 point: hephaestus_events::HookPoint::SessionEnd,
                 ..
             }
-        )),
-        "the finding this test pins: a configured SessionEnd handler produces NEITHER a          HookInvoked NOR a HookSettled record, because close_session already sealed the log          before dispatch_session_end_hook's own append could land: {journal:?}"
+        )
+    });
+    let ended_index = journal
+        .iter()
+        .position(|j| matches!(j, JournalEvent::SessionEnded { .. }))
+        .expect("SessionEnded is asserted present above");
+
+    let (invoked_index, settled_index) = match (invoked_index, settled_index) {
+        (Some(i), Some(s)) => (i, s),
+        _ => panic!(
+            "the fix this test pins: a configured SessionEnd handler must produce BOTH a \
+             HookInvoked and a HookSettled record, because the hook now dispatches before \
+             close_session seals the log: {journal:?}"
+        ),
+    };
+
+    let invoked_handler = match journal[invoked_index] {
+        JournalEvent::HookInvoked { handler, .. } => handler.clone(),
+        _ => unreachable!(),
+    };
+    let settled_handler = match journal[settled_index] {
+        JournalEvent::HookSettled { handler, .. } => handler.clone(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        invoked_handler, settled_handler,
+        "HookInvoked and HookSettled must name the same handler: {journal:?}"
+    );
+    assert_eq!(
+        invoked_handler.as_str(),
+        "user:SessionEnd:0:0",
+        "the one configured handler's id"
+    );
+
+    assert!(
+        invoked_index < settled_index && settled_index < ended_index,
+        "HookInvoked, then HookSettled, then SessionEnded (the append that seals the log) — in \
+         that order: {journal:?}"
     );
 }
