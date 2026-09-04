@@ -1,0 +1,18 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me run that."],
+          "tool_calls": [{ "id": "c1", "name": "bash", "args": { "command": "echo hi" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Understood -- that was blocked."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

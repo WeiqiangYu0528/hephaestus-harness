@@ -272,7 +272,7 @@ function hookSettled(
         exit_code: outcome.outcome === "exited" ? outcome.code : null,
         stderr_summary: stderrSummary,
         updated_input_ignored: false,
-        duration_ms: 5n,
+        duration_ms: 5,
       },
     },
     seqNum,

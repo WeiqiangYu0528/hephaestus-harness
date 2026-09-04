@@ -254,6 +254,33 @@
 //! `Some` — so `QueueIngredients::build`'s own `Box::new(AllowlistPolicy::v1())` is exactly right
 //! (real approval/pin behaviour is wired centrally, not duplicated here), the identical shape
 //! `crates/server/tests/mcp.rs`'s own `McpFixtureIngredients` relies on.
+//!
+//! ## `--hooks` (hooks-plan.md Task 13), and why this file needed no `hephaestus-hooks` edge
+//!
+//! A bare, `--plan`-only flag (an error alongside `--echo`, the pattern `--mcp` uses). When
+//! present, `run` writes a REAL `hooks.json` at **`state_dir.join("hooks.json")`** — NOT this
+//! process's own `cwd`, which is where `--mcp`'s `.mcp.json` goes: `.mcp.json` is *project*
+//! scope, `hooks.json` is *user* scope (hooks.md §5.1), `$HEPH_STATE_DIR/hooks.json`, exactly
+//! where Task 11's `cli` loader reads it. A daemon started with the file at `cwd` would load no
+//! hooks at all, with no diagnosis — the exact failure this sentence exists to prevent.
+//!
+//! Two `PreToolUse` handlers, both `crates/hooks/examples/`'s own fixture binaries (built via
+//! `cargo build --example NAME -p hephaestus-hooks` if not already present next to this one —
+//! the same on-demand build [`fixture_server_path`] already does for `--mcp`'s own fixture):
+//! `matcher: "Bash"` → `block` (a fixed exit 2 with a fixed stderr line), always denying a real
+//! `bash` call; `matcher: "Read"` → `slow` (sleeps past `HOOK_TIMEOUT_DEFAULT`), narrowing a
+//! `read` call — which `AllowlistPolicy` allows unconditionally, hooks.md §5.4's own translated
+//! wire names for both — into `HookNarrowing::ToAsk` (hooks.md §6.1's fail-to-`Ask` ruling: a
+//! timed-out `PreToolUse` handler degrades to a real approval, never a silent `Allow` and never
+//! a bricked session). `web/tests/e2e/hooks.spec.ts` selects between the two by tool choice
+//! alone — a `bash` call for the first, a `read` call for the second — never by editing this
+//! file's own fixed `hooks.json` content.
+//!
+//! This crate's own `DEV_ALLOWED` row stays `{"core"}` (this file's own header note on
+//! `--subagents`/`--mcp`): `setup_hooks` below never names `hephaestus_hooks` — it reaches the
+//! loaded config only through `hephaestus_server::{HookConfig, load_hooks_config}`,
+//! hooks-plan.md Global Constraint 5's own re-export and the identical seam `cli`'s own loader
+//! uses — so no `scripts/check_boundaries.py` edit is needed.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -278,9 +305,9 @@ use hephaestus_gateway::listen::Endpoint;
 use hephaestus_gateway::{GatewayConfig, Listener, config, listen, registry};
 use hephaestus_protocol::{Capabilities, ModelProfileView};
 use hephaestus_server::{
-    AgentConfig, AgentIngredients, CoreSystemClock, Dialect, EchoIngredients, LiveIngredients,
-    LiveSkillSource, PinStore, Server, SessionStore, SkillSource, SystemClock, Timeouts,
-    load_mcp_config,
+    AgentConfig, AgentIngredients, CoreSystemClock, Dialect, EchoIngredients, HookConfig,
+    LiveIngredients, LiveSkillSource, PinStore, Server, SessionStore, SkillSource, SystemClock,
+    Timeouts, load_hooks_config, load_mcp_config,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -326,6 +353,9 @@ fn run(args: &[String]) -> Result<(), String> {
     // mcp-plan.md Task 16 (this file's own header doc has the full rationale): a bare,
     // `--plan`-only flag, the same shape as `--subagents`/`--git-init`.
     let mcp = has_flag(args, "--mcp");
+    // hooks-plan.md Task 13 (this file's own header doc has the full rationale): a bare,
+    // `--plan`-only flag, the pattern `--mcp` uses.
+    let hooks = has_flag(args, "--hooks");
     // compaction-plan.md Task 14 (this file's own header doc has the full rationale): one flag,
     // two modes — `Some(N)` here, or `None` for every pre-existing `--plan` invocation.
     let compaction_window = match flag_value(args, "--compaction-window") {
@@ -347,6 +377,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if echo && mcp {
         return Err("--mcp requires --plan, not --echo".to_string());
+    }
+    if echo && hooks {
+        return Err("--hooks requires --plan, not --echo".to_string());
     }
 
     let bind = match listen::parse(&listen_value) {
@@ -373,6 +406,15 @@ fn run(args: &[String]) -> Result<(), String> {
     // `--git-init`'s own `init_fixture_repo` call above uses.
     let mcp_bundle = if mcp {
         Some(setup_mcp(&cwd, &state_dir)?)
+    } else {
+        None
+    };
+    // hooks-plan.md Task 13 (this file's own header doc has the full rationale): writes a real
+    // `hooks.json` at `state_dir` — user scope, hooks.md §5.1 — never `cwd`, before the
+    // listener starts accepting, the same "before any request could possibly arrive" ordering
+    // `setup_mcp`'s own call immediately above uses.
+    let hooks_config = if hooks {
+        Some(setup_hooks(&state_dir)?)
     } else {
         None
     };
@@ -460,6 +502,12 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     if let Some(build_id) = build_id {
         server.set_build_id(build_id);
+    }
+    // hooks-plan.md Task 13: wired once at startup, `cli`'s own `server_for` shape
+    // (`Server::set_hooks`'s own doc) — `hooks_config` is already resolved by `setup_hooks`
+    // above, so this is no IO.
+    if let Some(hooks_config) = hooks_config {
+        server.set_hooks(hooks_config);
     }
 
     listener.run(&mut server).map_err(|e| e.to_string())
@@ -633,6 +681,90 @@ fn setup_mcp(cwd: &Path, state_dir: &Path) -> Result<McpBundle, String> {
     ingredients
         .mcp()
         .ok_or_else(|| "LiveIngredients::with_mcp must wire an mcp() bundle".to_string())
+}
+
+// ---------------------------------------------------------------------------------------
+// `--hooks` (hooks-plan.md Task 13, this file's own header doc has the full rationale)
+// ---------------------------------------------------------------------------------------
+
+/// Finds one of `crates/hooks/examples/`'s fixture hook binaries next to this one —
+/// [`fixture_server_path`]'s own shape, one crate over (`hephaestus-hooks` rather than
+/// `hephaestus-mcp`): `cargo build --example scripted_daemon -p hephaestus-gateway` and
+/// `cargo build --example NAME -p hephaestus-hooks` land in the SAME
+/// `target/<profile>/examples/` directory, so this looks there first and builds on demand —
+/// hooks-plan.md Global Constraint 23: required by the suite, must fail loudly when absent,
+/// never silently skipped.
+fn fixture_hook_path(name: &str) -> Result<PathBuf, String> {
+    let mut path =
+        std::env::current_exe().map_err(|e| format!("resolving this binary's own path: {e}"))?;
+    path.pop();
+    path.push(name);
+    if !path.is_file() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = std::process::Command::new(cargo)
+            .args(["build", "--example", name, "-p", "hephaestus-hooks"])
+            .status()
+            .map_err(|e| {
+                format!("spawning `cargo build --example {name} -p hephaestus-hooks`: {e}")
+            })?;
+        if !status.success() {
+            return Err(format!(
+                "cargo build --example {name} -p hephaestus-hooks failed"
+            ));
+        }
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "fixture hook `{name}` must exist at {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Writes a real `hooks.json` at `state_dir` — user scope (hooks.md §5.1), never this
+/// process's own `cwd`, which is `--mcp`'s `.mcp.json` project-scope location instead (this
+/// file's own header doc explains the distinction) — then loads it back through
+/// `hephaestus_server::load_hooks_config`, the one re-export hooks-plan.md Global Constraint 5
+/// licenses `cli` and this file both to call instead of naming `hephaestus_hooks` directly.
+///
+/// Two `PreToolUse` handlers, quote-wrapped (`config.rs`'s splitter strips the grouping quotes,
+/// hooks.md §5.1, so a path containing whitespace still works — the same shape
+/// `crates/server/tests/hooks.rs`'s own `command_handler` helper uses): `matcher: "Bash"` →
+/// `block` (a fixed exit 2 with a fixed stderr line), always denying a real `bash` call;
+/// `matcher: "Read"` → `slow` (sleeps past `HOOK_TIMEOUT_DEFAULT`), narrowing a `read` call —
+/// which `AllowlistPolicy` allows unconditionally — into `HookNarrowing::ToAsk` (hooks.md
+/// §6.1's fail-to-`Ask` ruling). `web/tests/e2e/hooks.spec.ts` selects between the two by tool
+/// choice alone, never by editing this fixed content.
+fn setup_hooks(state_dir: &Path) -> Result<HookConfig, String> {
+    let block = fixture_hook_path("block")?;
+    let slow = fixture_hook_path("slow")?;
+    let hooks_json = json!({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        { "type": "command", "command": format!("\"{}\"", block.display()) }
+                    ]
+                },
+                {
+                    "matcher": "Read",
+                    "hooks": [
+                        { "type": "command", "command": format!("\"{}\"", slow.display()) }
+                    ]
+                }
+            ]
+        }
+    });
+    let bytes = serde_json::to_vec_pretty(&hooks_json)
+        .expect("a literal hooks.json shape always serializes");
+    let hooks_path = state_dir.join("hooks.json");
+    std::fs::write(&hooks_path, bytes)
+        .map_err(|e| format!("writing {}: {e}", hooks_path.display()))?;
+    let (config, _notices) = load_hooks_config(&hooks_path)
+        .map_err(|e| format!("loading {}: {e}", hooks_path.display()))?;
+    Ok(config)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1044,8 +1176,8 @@ mod tests {
     /// under `web/tests/plans/`.
     #[test]
     fn trace_session_plan_parses_into_three_turns() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/tests/plans/trace-session.json");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/plans/trace-session.json");
         let turns = load_plan(&path).expect("trace-session.json should parse as a PlanFile");
         assert_eq!(turns.len(), 3);
     }

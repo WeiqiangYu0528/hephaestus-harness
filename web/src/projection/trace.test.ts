@@ -142,10 +142,11 @@ function hookSettled(point: HookPoint, handler: string, turn: number | null, dec
         exit_code: 0,
         stderr_summary: "",
         updated_input_ignored: false,
-        // duration_ms currently generates as a TS bigint (brand fix in flight elsewhere) --
-        // NOT folded into stepMs/toolSumMs/toolUnionMs or any other figure by this fold, which
-        // is exactly what the no-op tests below assert.
-        duration_ms: 7n,
+        // duration_ms generates as a TS number (hooks-plan.md Task 13's own "Extra item":
+        // #[ts(type = "number")] on HookSettled.duration_ms) -- NOT folded into stepMs/
+        // toolSumMs/toolUnionMs or any other figure by this fold, which is exactly what the
+        // no-op tests below assert.
+        duration_ms: 7,
       },
     },
     seqNum,

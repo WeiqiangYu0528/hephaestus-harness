@@ -1,0 +1,18 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me read that."],
+          "tool_calls": [{ "id": "c1", "name": "read", "args": { "path": "note.txt" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done reading."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

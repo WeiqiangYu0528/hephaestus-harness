@@ -421,6 +421,16 @@ pub enum JournalEvent {
         /// script.
         updated_input_ignored: bool,
         /// Wall-clock time the handler took to answer, in milliseconds.
+        ///
+        /// `#[ts(type = "number")]` (bigint settlement, same reasoning as
+        /// `ToolCallFinished::duration_ms`): a hook's own wall-clock duration is bounded by
+        /// `HOOK_TIMEOUT_DEFAULT` (5s) or `HOOK_DETACHED_DEADLINE` for a detached observer,
+        /// nowhere near `Number.MAX_SAFE_INTEGER` — settled as `number` at the source rather
+        /// than left as an opaque `bigint` the codec would need to special-case. Every other
+        /// `u64` wire field in this event carries this brand; this one was omitted when
+        /// hooks-plan.md Task 7 landed and is corrected here (hooks-plan.md Task 13's own
+        /// "Extra item").
+        #[ts(type = "number")]
         duration_ms: u64,
     },
 }

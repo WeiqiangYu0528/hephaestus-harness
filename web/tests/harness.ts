@@ -262,6 +262,16 @@ export async function spawnDaemon(options?: {
    * (one healthy "fixture" server, one deliberately unreachable "dead" one) and wires a real
    * `McpAdapter`/`PinStore` pool over it -- `web/tests/e2e/mcp.spec.ts`'s own flows. */
   readonly mcp?: boolean;
+  /** hooks-plan.md Task 13's own small necessary widening of this file (same shape as
+   * `mcp`'s own addition above, "the plan's file list does not name `tests/harness.ts`" one
+   * more time): passed straight through as `scripted_daemon`'s `--hooks` (`--plan`-only; that
+   * file's own header doc has the full rationale). Omitted -- the default, matching every
+   * other spec's daemon -- leaves `Server::set_hooks` never called at all, byte-identical to a
+   * pre-hooks daemon (hooks.md §9); `true` writes a real `hooks.json` at the daemon's own
+   * `HEPH_STATE_DIR` (a `Bash`-matched handler that always denies, a `Read`-matched handler
+   * that always times out into a real approval) -- `web/tests/e2e/hooks.spec.ts`'s own two
+   * flows. */
+  readonly hooks?: boolean;
 }): Promise<DaemonHandle> {
   const plan = options?.plan ?? DEFAULT_PLAN;
   const echo = options?.echo ?? false;
@@ -288,6 +298,9 @@ export async function spawnDaemon(options?: {
   }
   if (options?.mcp === true) {
     modeArgs.push("--mcp");
+  }
+  if (options?.hooks === true) {
+    modeArgs.push("--hooks");
   }
   const args = ["--db", dbPath, "--listen", "ws://127.0.0.1:0", ...modeArgs];
   if (options?.protocolVersion !== undefined) {
