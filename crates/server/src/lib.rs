@@ -43,6 +43,10 @@ pub use hephaestus_core::{
 pub use hephaestus_mcp::config::{
     Config as McpConfig, ServerSpec as McpServerSpec, load as load_mcp_config,
 };
+// hooks-plan.md Task 11 (Global Constraint 5): `server` re-exports `hooks`'s config surface so
+// `cli` never names `hephaestus_hooks` directly — the identical reason the `mcp` re-export just
+// above exists, one subsystem earlier.
+pub use hephaestus_hooks::config::{HookConfig, load as load_hooks_config};
 pub use mcp_ops::McpAdapter;
 pub use mcp_pins::{
     DirectoryReason as McpPinDirectoryReason, PinRecord, PinStore, PinStoreError, PinningPolicy,

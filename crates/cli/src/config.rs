@@ -195,6 +195,46 @@ fn check_mcp_scope_parses(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The literal env value that disables hooks entirely (hooks-plan.md Global Constraint 20;
+/// hooks.md §5.5). Scrubbed into every hook child's own environment too, so a hook that shells
+/// out to `hephaestus` cannot recurse — jcode's recursion guard, honored at the OUTERMOST point
+/// this loader has: set, [`load_hooks_with_env`] returns an empty config without ever calling
+/// `hephaestus_server::load_hooks_config`, so a recursed invocation does zero IO on this file,
+/// not merely "loads it and ignores it."
+const HOOKS_DISABLED_ENV: &str = "HEPH_HOOKS_DISABLED";
+
+/// Loads `$HEPH_STATE_DIR/hooks.json` (hooks.md §5.1 — user scope only, one fixed path, no
+/// `--flag`), the real-environment wrapper over [`load_hooks_with_env`] — the same `load`/
+/// `load_with_env` split this file already uses for [`load`]/[`load_with_env`] and
+/// [`load_mcp`]/[`load_mcp_with_env`] above.
+pub fn load_hooks(
+    state_dir: &Path,
+) -> Result<(hephaestus_server::HookConfig, Vec<String>), String> {
+    load_hooks_with_env(state_dir, &|key| std::env::var(key).ok())
+}
+
+/// [`load_hooks`] with the environment injected — mirrors [`load_with_env`]'s own reason
+/// (testable without mutating process env). Reaches `hephaestus-hooks`' own `load` ONLY through
+/// `hephaestus_server::load_hooks_config`'s re-export (hooks-plan.md Global Constraint 5: `cli`
+/// never names the hooks crate directly — `crate_source_never_names_the_hooks_crate` in
+/// `main.rs`'s own tests is the proof, mirroring mcp-plan.md Constraint 5's identical rule for
+/// `hephaestus-mcp`).
+///
+/// `hephaestus-hooks`' own `load` ALREADY hard-stops on an unparseable `hooks.json` and is
+/// already silent on a missing one (that function's own doc) — unlike `.mcp.json`'s `read_scope`,
+/// which this file's own [`check_mcp_scope_parses`] has to backstop, there is no separate lenient
+/// inner layer here for this function to be strict on top of, so this is a thin wrapper: the
+/// recursion guard, then a direct call.
+pub fn load_hooks_with_env(
+    state_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(hephaestus_server::HookConfig, Vec<String>), String> {
+    if env(HOOKS_DISABLED_ENV).as_deref() == Some("1") {
+        return Ok((hephaestus_server::HookConfig::empty(), Vec::new()));
+    }
+    hephaestus_server::load_hooks_config(&state_dir.join("hooks.json"))
+}
+
 /// A short, human-readable name for `value`'s JSON type, for [`check_mcp_scope_parses`]'s error
 /// text.
 fn json_kind(value: &serde_json::Value) -> &'static str {

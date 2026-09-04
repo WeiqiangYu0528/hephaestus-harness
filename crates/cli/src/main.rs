@@ -658,6 +658,31 @@ fn mcp_startup_lines(cfg: &hephaestus_server::McpConfig) -> Vec<String> {
         .collect()
 }
 
+/// Loads `$HEPH_STATE_DIR/hooks.json` (`config::load_hooks`, hooks.md §5.1) and prints its
+/// load-time notices (`hephaestus-hooks`' own `load` doc: "this crate writes nothing to a
+/// terminal; `cli` prints the notices at startup") — hooks-plan.md Task 11, mirroring
+/// [`load_mcp_and_report`]'s own shape one subsystem over: called from every subcommand that
+/// builds a real `Server`, at the same point `load_mcp_and_report` already is, so these lines
+/// land on a normal stderr before any terminal takes over the screen.
+///
+/// A present-but-unparseable `hooks.json` is `config::load_hooks`'s own hard stop (through
+/// `hephaestus-hooks`' own `load` doc: "a hard stop at load") — reported and turned into
+/// `ExitCode::FAILURE` here, the same shape [`load_mcp_and_report`]'s own `Err` arm uses.
+fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConfig, ExitCode> {
+    match config::load_hooks(state_dir) {
+        Ok((config, notices)) => {
+            for notice in &notices {
+                eprintln!("hooks: {notice}");
+            }
+            Ok(config)
+        }
+        Err(e) => {
+            eprintln!("failed to load hooks.json: {e}");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
 /// Builds the `Server` for `store` — `Server::with_ingredients`, which since
 /// server-collapse-plan.md Task 2 always carries the control inbox (server spec §6.4.6,
 /// updated by that same task: every construction does now, not only this one): every
@@ -708,6 +733,7 @@ fn server_for(
     workspace: PathBuf,
     mcp_config: hephaestus_server::McpConfig,
     mcp_pin_path: PathBuf,
+    hooks_config: hephaestus_server::HookConfig,
 ) -> Result<Server, String> {
     // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp`) refuses a
     // state directory looser than `0700` rather than repairing it, and `$HEPH_STATE_DIR` is
@@ -761,6 +787,10 @@ fn server_for(
     // same value the TUI already resolves for `session/create` (`hephaestus_tui::run`'s own
     // cwd, kept separate — the TUI ignores this field, it has a filesystem of its own).
     server.set_workspace(workspace);
+    // hooks-plan.md Task 11: wired exactly where `set_workspace` is — after construction, no
+    // IO here (`hooks_config` is already resolved by `load_hooks_and_report`, called before
+    // this function, the same ordering `mcp_config` already has).
+    server.set_hooks(hooks_config);
     Ok(server)
 }
 
@@ -891,12 +921,17 @@ fn run_serve_stdio(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    let hooks_config = match load_hooks_and_report(&state_dir) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let mut server = match server_for(
         store,
         cfg,
         workspace,
         mcp_config,
         state_dir.join("mcp-approvals.json"),
+        hooks_config,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -1007,12 +1042,17 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
             Ok(cfg) => cfg,
             Err(code) => return code,
         };
+    let hooks_config = match load_hooks_and_report(&state_dir_for_mcp) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let mut server = match server_for(
         store,
         cfg,
         workspace,
         mcp_config,
         state_dir_for_mcp.join("mcp-approvals.json"),
+        hooks_config,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -1726,12 +1766,17 @@ fn run_repl(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    let hooks_config = match load_hooks_and_report(&state_dir) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let mut server = match server_for(
         store,
         cfg,
         workspace,
         mcp_config,
         state_dir.join("mcp-approvals.json"),
+        hooks_config,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -1837,12 +1882,17 @@ fn run_tui(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
+    let hooks_config = match load_hooks_and_report(&state_dir) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let mut server = match server_for(
         store,
         cfg,
         workspace,
         mcp_config,
         state_dir.join("mcp-approvals.json"),
+        hooks_config,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -3604,5 +3654,133 @@ mod tests {
             "found {needle} in: {offenders:?} — crates/cli/src must never name the mcp crate \
              (Global Constraint 5 of mcp-plan.md, docs/design/mcp.md §4)"
         );
+    }
+
+    // ---- hooks-plan.md Global Constraint 5: `cli` never names the hooks crate ---------------
+
+    /// Copies `crate_source_never_names_the_mcp_crate`'s exact shape, one subsystem over: `cli`
+    /// reaches every hook-config type ONLY through `server`'s re-export
+    /// (`hephaestus_server::{HookConfig, load_hooks_config}`) — Global Constraint 5 of
+    /// hooks-plan.md, `ALLOWED["cli"]` unchanged (`scripts/check_boundaries.py`).
+    #[test]
+    fn crate_source_never_names_the_hooks_crate() {
+        let needle = ["hephaestus", "_hooks"].concat();
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut stack = vec![src_dir];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).expect("crate src/ must be readable");
+            for entry in entries {
+                let entry = entry.expect("directory entry must be readable");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                    continue;
+                }
+                let contents =
+                    std::fs::read_to_string(&path).expect("source file must be valid UTF-8");
+                if contents.contains(&needle) {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "found {needle} in: {offenders:?} — crates/cli/src must never name the hooks crate \
+             (Global Constraint 5 of hooks-plan.md, docs/design/hooks.md §9)"
+        );
+    }
+
+    // ---- hooks-plan.md Task 11: load_hooks/load_hooks_with_env — the recursion guard, the
+    // hard-stop-on-unparseable rule, silence on a missing file --------------------------------
+
+    /// `HEPH_HOOKS_DISABLED=1` yields an empty config even with a VALID, present `hooks.json` —
+    /// the recursion guard fires before the file is even read (hooks-plan.md Global Constraint
+    /// 20; hooks.md §5.5).
+    #[test]
+    fn heph_hooks_disabled_yields_empty_config_even_with_a_valid_file_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-hooks-disabled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("hooks.json"),
+            r#"{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "/bin/true"}]}]}}"#,
+        )
+        .unwrap();
+
+        let (config, notices) = config::load_hooks_with_env(&dir, &|key| {
+            (key == "HEPH_HOOKS_DISABLED").then(|| "1".to_string())
+        })
+        .expect("HEPH_HOOKS_DISABLED must not error");
+        assert!(
+            notices.is_empty(),
+            "the disabled path must not even read the file: {notices:?}"
+        );
+        assert!(
+            config
+                .handlers_for(hephaestus_events::HookPoint::PreToolUse)
+                .is_empty(),
+            "HEPH_HOOKS_DISABLED=1 must yield an empty config even though a valid hooks.json \
+             configures a PreToolUse handler"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A missing `hooks.json` is silent — no error, no notices, an empty config (hooks.md §5.1:
+    /// "A missing file is never an error").
+    #[test]
+    fn missing_hooks_json_is_silent() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-hooks-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (_config, notices) = config::load_hooks_with_env(&dir, &|_| None)
+            .expect("a missing hooks.json must not error");
+        assert!(notices.is_empty(), "a missing file must produce no notices: {notices:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An unparseable `hooks.json` is a hard startup failure naming the file (hooks.md §5.1: "A
+    /// `hooks.json` that exists but does not parse is a hard stop at load").
+    #[test]
+    fn unparseable_hooks_json_is_a_hard_failure_naming_the_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-hooks-broken-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hooks.json"), "not json at all").unwrap();
+
+        let err = config::load_hooks_with_env(&dir, &|_| None)
+            .expect_err("a broken hooks.json must be a hard stop");
+        assert!(
+            err.contains("hooks.json"),
+            "the error must name the file: {err}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
