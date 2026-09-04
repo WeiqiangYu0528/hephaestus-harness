@@ -236,12 +236,22 @@ Recorded so the absence is deliberate: no `fs/*` file API (codex ships one; it d
 attack surface the moment a listener exists, and v1's diff snapshot covers review), no terminal
 PTY methods (the `bash` tool returns text, not a stream; ANSI renders client-side with a parser,
 not an emulator — deepseek's `anser` approach, a tenth the complexity of `ghostty-web`), no
-compaction control (`Compaction` remains `not_yet_served`, blocked on server-crate.md §4.2a).
+compaction control (`Compaction` remains `not_yet_served`, blocked on server-crate.md §4.2a), and
+— fourth — **no stats method and no telemetry endpoint** for the trace tab (§8 item 12): every
+figure it draws is folded client-side from events the client already receives from `Seq(0)`, so a
+`stats/*` method would put presentation in the server against §4.1, would cost a capability, a
+`Response` variant and a version bump, and would still leave a reconnecting client holding a number
+it could not recompute (observability.md §7.2).
 
 *Amended 2026-09-01, diffs-plan.md Amendment 6. (The diff-snapshot half of the `fs/*` argument is
 no longer a forward reference: it landed as item 9, [diffs.md](diffs.md). The refusal stands and
 is now cheaper to defend — a reviewer reads `turn/diff`, which returns text derived from two
 object ids, and never needs a path-taking read method on a listener a browser can reach.)*
+
+*Amended 2026-09-04, observability-plan.md Task 10 (observability.md §12 Amendment 2). The fourth
+absence is the trace tab's, and it is the first entry here whose argument is that the data was
+already crossing the wire — the other three refuse a capability, this one refuses a **projection**
+the client can do itself.*
 
 ### 7.6 The wire-only client cannot start a session (added 2026-08-23, same day)
 
@@ -303,6 +313,12 @@ Roughly, and each stage is separately mergeable:
     maintainer-only signing/notarization recipe (§6) and the coordinator's own eight-step hand-run
     smoke (§8.3) remain owed, listed in the plan's own "Maintainer-only items" section and Task 9's
     own report respectively — not claimed done by this line.)*
+12. **Observability — the trace tab** — its own spec,
+    [observability.md](observability.md), plan
+    [`observability-plan.md`](../plans/observability-plan.md). A second view of the middle column,
+    built entirely from events already on the wire; its claim is that it needs zero protocol
+    change, and that claim is the item's measurement. *(Added 2026-09-04. The renumbering table
+    below needs no edit: item 12 is appended, nothing shifts.)*
 
 *Amended 2026-08-23, same day: `models/list` and the workspace root moved from item 7 to item 3, and
 diffs left the v1 cut-line entirely (§1.4). Both defects were found by the web-client architect

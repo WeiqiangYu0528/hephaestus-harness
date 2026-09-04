@@ -770,7 +770,29 @@ it wrong misattributes a genuine `TtlExpired` to a retry or vice versa.
 
 Other metrics: `Tokens` from `Finished { usage }` — and **when `usage` is `None`, emit nothing
 rather than zeros**, because a zeroed token count is indistinguishable from a free request in
-any later analysis. `Latency` for `TimeToFirstToken`, `Request`, `ToolExecution`, `TurnTotal`.
+any later analysis. `Latency` for `TimeToFirstToken`, `Request` and `TurnTotal`.
+
+*Amended 2026-09-04 — observability.md §12 Amendment 9, observability-plan.md Task 10.* The
+sentence above read "`Latency` for `TimeToFirstToken`, `Request`, `ToolExecution`, `TurnTotal`",
+and observability.md §3.3 falsifies it twice over. **(1) `LatencyPhase::ToolExecution` is dropped from
+the list: it has zero construction sites** outside its own enum definition
+(`crates/events/src/metrics.rs`) — the arm is declared and never appended by any production path,
+so listing it here described a measurement that does not exist. See §13 Q9. **(2) `Request` is kept
+but does not mean what its name says: it measures the whole step, not one provider request.**
+`crates/core/src/step.rs` takes `started_at` before the stream but the matching `finished_at`
+**after** the `if !invalidated { … }` block — which runs `orchestrator::gate` (blocking on the
+human `Approver`), `dispatch::join_and_record`/`run_delegated` for every call, the `unresolved`
+fallbacks, and the whole `PostToolUse` hook loop. So `Latency{Request}.ms` contains every tool
+call's execution time, every approval wait and every hook in that step. A consumer that wants the
+model interval derives it from `[RequestStarted.at, AssistantMessage.at]` and the first
+`StreamDelta`, both of which are exact and both already in the log; the trace tab
+([observability.md](observability.md) §3.2) does exactly that and renders `Latency{Request}` under a
+name that says "step". **The cheapest honest repair — move the `finished_at`/`Latency{Request}`
+append to immediately after the `AssistantMessage` append, before the tool batch: one statement
+moved, `SCHEMA_VERSION` +0, `PROTOCOL_VERSION` +0 — is recorded and deliberately not taken here**,
+because observability.md §7's whole claim is that `crates/core` changes by zero lines from that
+item. It is `core`'s change to make. The matching docstring on `LatencyPhase::Request` was corrected
+in the same edit; **the append was not moved**.
 
 ---
 
@@ -952,6 +974,30 @@ openclaw's `ToolLoopIntervention`) rather than a step ceiling.
 side-car write failed," but it is a stretch — the result went out *larger*, not reduced. A
 dedicated observability event (or a `MetricSample` variant) would read honestly. Not worth a
 `SCHEMA_VERSION` bump in v1; recorded so the reuse is a decision, not drift.
+
+**Q9 — Three declared instrumentation facts are constructed only in `crates/events`' own tests.**
+*(Numbered 9 but placed here, beside Q7, rather than at the end: it is Q7's failure mode seen from
+the other side — Q7 records an event **reused** for a fact it does not quite name, this one records
+three names with **no** event behind them at all. Added 2026-09-04, observability.md §12 Amendment
+6 and §3.3.)* Found by grepping the whole tree for each variant's construction outside
+`#[cfg(test)]`:
+
+| Declared | Where | Appended in production? | Cheapest honest repair |
+|---|---|---|---|
+| `JournalEvent::ToolCallFinished { call, duration_ms }` | `crates/events/src/journal.rs` | **No** — only `crates/events`' own `projection.rs`/`storage.rs` tests | **One `sink.append` in `core::eviction::record_result`**, beside the existing step-2 `ToolResult` append, carrying the measured duration. The variant already exists, so `SCHEMA_VERSION` **+0** and `PROTOCOL_VERSION` **+0**; `chat.ts`'s table already lists it as `"hidden"`. The single cheapest wire improvement available here |
+| `LatencyPhase::ToolExecution` | `crates/events/src/metrics.rs` | **No** — the arm has zero construction sites outside its own definition | Subsumed by the row above. A second measurement of the same fact would be worse, not better — which is why §9's sentence now drops it rather than promising it |
+| `JournalEvent::RequestFinished { step, stop_reason }` | `crates/events/src/journal.rs` | **No** — the one production request terminator is `RequestFailed` (`crates/core/src/turn.rs`). `crates/core/src/recovery.rs`'s occurrence is inside that file's own `#[cfg(test)] mod tests`, not a second production site | **None wanted.** `SurfaceEvent::AssistantMessage` is the honest end of a successful request, is exact, and carries `stop_reason` besides. Recorded so a future reader does not add the append believing a consumer needs it |
+
+**Nothing is fixed here, deliberately.** The trace tab (gui.md §8 item 12) substitutes
+`ToolResult.at − ToolCallDispatched.at` for the first two rows and states the substitution's two
+signed errors on its own surface — a **lower bound** for the three speculation-safe tools
+(`read`/`grep`/`glob`, whose execution starts before the dispatch is logged) and an **over-count**
+across an approval wait. That substitution is one of exactly two pre-registered exceptions on
+observability.md §0.1's list; the other is §9's `Latency{Request}` correction above. Both are
+instrumentation findings about `core` that a client-side spec had no obligation to find, and both
+are filed here rather than worked around silently. The consequence worth naming: **`core` today
+declares a per-tool-call duration it never measures**, so no consumer — trace tab, TUI, or a future
+eval harness — can have the exact figure until the one append lands.
 
 **Q8 — `PrefixWitness` is turn-scoped in every production path, never session-scoped.**
 `Agent::witness` (§9's cache instrumentation) is carried across the *steps* of one turn — that

@@ -15,6 +15,7 @@ layer implementing it — dark "iron at night" on `:root`, light "workbench dayl
 `bg-surface-card`, `bg-surface-well`, `text-body`, `text-strong`, `text-muted`, `text-accent`,
 `text-heat`, `text-heat-core`, `text-steel`, `text-good`, `text-bad`, `border-rule`,
 `border-rule-strong`, `bg-tint-accent`, `bg-tint-heat`, `bg-tint-good`, `bg-tint-bad`,
+`bg-tint-steel`,
 `font-display`, `font-body`, `font-label`, `rounded-card`, `rounded-control`, `rounded-chip`,
 `tnum`, …) plus the non-utility tokens (`--btn-primary-*`, `--prose-align`, `--dur-*`/`--ease`)
 via `var()`. **No raw hex in any TSX**, and no `forge-*`/`ember*`/`quench`/`status-*` alias in
@@ -35,10 +36,20 @@ for something happening right now. `--heat-core` is heat's own white-hot centre 
 ### The tint formula
 
 `--tint-accent` (`--tint-heat` is the same value under the plan table's other name for it),
-`--tint-good`, and `--tint-bad` are each `color-mix(in srgb, var(--role) N%, var(--surface-card))`
-— derived against **this theme's own** `--surface-card`, never a hard-coded per-theme hex, so the
-mix stays correct if a card value is retuned later. State is tint, not fill: a running/notable
-block gets the tint as background plus the full-strength role colour as its border.
+`--tint-good`, `--tint-bad`, and `--tint-steel` are each
+`color-mix(in srgb, var(--role) N%, var(--surface-card))` — derived against **this theme's own**
+`--surface-card`, never a hard-coded per-theme hex, so the mix stays correct if a card value is
+retuned later. State is tint, not fill: a running/notable block gets the tint as background plus
+the full-strength role colour as its border.
+
+`--tint-steel` (added 2026-09-04, observability.md §12 Amendment 4; the plan table's row is the
+binding one) is `color-mix(in srgb, var(--steel) 14%, var(--surface-card))` — the same 14% as
+`--tint-good`/`--tint-bad` — and is the first tint derived from a **structure** role rather than a
+status role. It exists for the trace timeline's settled spans (`ui/TraceTimeline.tsx`): a finished
+model or tool bar is structure, not something happening, so `--heat` would break the heat/steel
+rule above and a solid `--steel` fill would break "state is tint, not fill". Reach for it wherever
+a block needs to read as steel-coloured *state* rather than a steel-coloured *edge*; `--heat` stays
+rationed to the one live span.
 
 ### What `--accent` means now
 

@@ -2142,6 +2142,25 @@ the REPL's approach (`crates/cli/src/repl.rs`'s `Command::Export`: stream to a t
 on success) at the cost of `update` no longer being IO-free for that one path. Neither is free,
 and no session has yet been large enough to make either cost real.
 
+**Second site, added 2026-09-04 (observability.md §12 Amendment 12, observability-plan.md Task 10).
+Q8 is not answered here; it is strengthened, and the second site is recorded on it so the question
+reflects its real weight rather than one client's.** The web client's trace pane now ships a
+`Session log ⤓` button (observability.md §4.7, web-client.md §6.6) that runs the **identical**
+mechanism — `log/events` paged from `Seq(0)`, the whole export accumulated in memory, written
+client-side in one go — deliberately, because the TUI's `Command::Export` is its provenance. So
+both of this repo's human clients now carry the same exposure, and the browser carries it with
+**two worse properties**: a tab has less headroom than a terminal process (an accumulated array of
+event objects plus the joined JSONL string, inside a renderer's heap, with a tab crash rather than
+an OOM message as the failure mode), and **the user has no Esc path out** — the TUI at least
+refuses further commands visibly while its slot is held, whereas a browser export is a busy button
+and a wait with no cancel. The paging chain sits on the ordinary in-flight slot
+(`web/src/runtime/methods.ts` buckets `log/events` `SLOT_BOUND`, web-client.md §10.4), so the same
+single-slot argument applies unchanged. What this does **not** change: the repair options are still
+the two above, still not free, and still nobody's until a session is large enough to make the cost
+real. What it changes is the count of clients that would pay — **two**, not one — and the fact that
+the cheaper repair for the browser (abandon the pending page's reply on a cancel click) is not the
+same repair as the TUI's, so a single fix does not close both sites.
+
 **Q9 — What does a client observe after `Listener::run` returns but before the process exits,
 and should `/healthz` keep answering there? → OPEN, raised rather than resolved. Surfaced by the
 Tasks 11–12 adversarial review of 2026-08-24 (gateway-crate-plan.md Amendment A35, Fix 3,

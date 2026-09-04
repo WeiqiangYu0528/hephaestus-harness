@@ -17,6 +17,7 @@ cargo test --workspace                    # the gate: everything must be green
 cargo test -p hephaestus-core             # one crate
 cargo test -p hephaestus-core turn::      # one module's inline tests (substring filter)
 cargo test -p hephaestus-events --test worked_examples   # one integration-test file
+cargo test -p hephaestus-gateway --example scripted_daemon  # an EXAMPLE's own #[cfg(test)] tests — `--workspace` and `-p` alone never run these
 cargo clippy --all-targets -- -D warnings
 python3 scripts/check_boundaries.py       # the crate dependency graph, web/'s layer map, and electron/'s dependency and identifier rules — must pass
 npm --prefix web run check                # web client: tsc --noEmit && eslint && vitest run
@@ -33,7 +34,11 @@ None of the `npm` lines above are invoked from cargo, and cargo never invokes `n
 build script is std-only — a missing `web/dist` yields an empty embed table, not a build
 failure). `npm run e2e` needs `npm --prefix web run build` and
 `cargo build --example scripted_daemon -p hephaestus-gateway` first; its `globalSetup` runs
-both. The electron lines are the same story one crate over: `electron/` is not a Cargo workspace
+both. **`cargo test --workspace` is the gate for every *library and integration* test, but it does
+not run an example's own `#[cfg(test)]` module** — Cargo builds examples under `--all-targets` and
+never harnesses them — so `crates/gateway/examples/scripted_daemon.rs`'s tests need the explicit
+`--example` line above. Recorded 2026-09-04 (observability-plan.md Task 7) after a task's Done line
+named `-p hephaestus-gateway` and would have passed with the example's tests never executed. The electron lines are the same story one crate over: `electron/` is not a Cargo workspace
 member either, `npm --prefix electron run e2e` needs `$HEPHAESTUS_BIN` pointed at a built
 `hephaestus` binary, and nothing under `crates/` calls into `electron/` in either direction.
 `npm --prefix electron run dist` is not invoked from cargo, and cargo never invokes it either —
@@ -498,6 +503,46 @@ rules in short form.)
   consider making `context_window` a **required** trait method instead of a defaulted one, so
   every implementor answers it explicitly rather than inheriting a body that assumes purity it
   cannot guarantee — the maintainer's call, not a default an implementing agent should re-decide.
+
+  **Observability — the trace tab has now run** (observability-plan.md Tasks 1-10), gui.md §8
+  **item 12**, spec [docs/design/observability.md](docs/design/observability.md). A second view of
+  the middle column — a three-lane Input/Model/Tools timeline, a searchable step list, a footer
+  stats line and a `Session log ⤓` export — and **its structural hypothesis held**: every figure is
+  a pure client-side fold over the journal the client already receives from `Seq(0)`. Headline
+  zeros, each confirmed against the tree at closure rather than asserted: `protocol::PROTOCOL_VERSION`
+  **+0** (18, unchanged), `events::SCHEMA_VERSION` **+0** (6), `server::DB_SCHEMA_VERSION` **+0**
+  (2), `Request::METHODS` **+0** (22), `Response::VARIANTS` **+0** (21), `Notification::METHODS`
+  **+0** (3), `Capability` arms **+0** (12), `ErrorData::VARIANTS` **+0** (17),
+  `SurfaceEvent::VARIANTS` **+0** (5), `JournalEvent::VARIANTS` **+0** (34); zero new crates, zero
+  new boundary rows, zero new external dependencies Rust or npm. `git diff --stat` over the twelve
+  paths observability.md §0.1 names is **empty except `crates/events`**, whose only change is a
+  10-line `///` docstring correction (Amendment 9, declared in advance in the plan's own Task 10
+  file list — a non-zero line count at a zero version cost, which is the distinction the
+  measurement exists to make legible). The one wire-shaped change is a **re-bucketing**, not an
+  addition: `log/events` moved `NEVER → SLOT_BOUND` in `web/src/runtime/methods.ts` for the export,
+  the third re-bucketing the partition mechanism has caught, with `log/eventsBySeq` and
+  `log/context` staying `NEVER` with their reason unchanged.
+
+  **The pre-registered exception list stayed at exactly two, and both are instrumentation findings
+  about `core` that writing a client-side spec produced.** (1) Per-tool-call execution time is not
+  measured on the wire — `JournalEvent::ToolCallFinished` and `LatencyPhase::ToolExecution` are
+  declared in the vocabulary and never appended by production code, so the trace substitutes
+  `ToolResult.at − ToolCallDispatched.at` and states its two signed errors on its own surface (a
+  lower bound for the three speculation-safe tools, an over-count across an approval wait).
+  (2) `LatencyPhase::Request` is documented as *"total time for one provider request"* and measures
+  the whole **step** — tools, approvals and `PostToolUse` hooks included — because `step.rs` takes
+  `finished_at` after the tool batch; the model figures are derived from
+  `[RequestStarted.at, AssistantMessage.at]` and the first `StreamDelta` instead. Both are filed
+  against `core` (core-crate.md §13 Q9 and §9) with their cheapest repairs priced and **not taken**,
+  and the `crates/events` docstring above is the correction that landed. **Falsified and near-miss
+  sub-predictions, recorded rather than smoothed over**: `crates/tui` was predicted **non-zero** and
+  is (+1297, the Rust twin of the stats fold — the prediction was made in that direction precisely
+  because diffs.md and skills.md each predicted zero for this crate and were falsified);
+  `crates/gateway/examples/scripted_daemon.rs` was said to "already have the harness shape" and had
+  **no `#[cfg(test)]` module at all**; and `cargo test -p hephaestus-gateway` does **not** run an
+  example's tests — `--example scripted_daemon` is the invocation that does. **The outcome half of
+  the hypothesis stays owed**, with a pre-registered default of **removal**: its instrument is the
+  maintainer's own use, and three of the four surveyed harnesses ship no timing view at all.
 
 ## Where the docs are
 

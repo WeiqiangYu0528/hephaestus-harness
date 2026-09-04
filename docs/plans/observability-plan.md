@@ -528,9 +528,17 @@ shape) asserting that a plan with no usage fields yields `usage: None` **and** `
 `{ hit: false, unreported: false }`; and that `deltas` produce `ProviderEvent::Delta` before
 `BlockFinished` in event order.
 
-**Done:** `cargo test -p hephaestus-gateway` green. **No `--workspace`.** `git diff --stat crates/`
-shows this one file. No `scripts/check_boundaries.py` edit — the example stays inside the existing
-`DEV_ALLOWED["gateway"] = {"core"}` row.
+**Done:** `cargo test -p hephaestus-gateway --example scripted_daemon` green. **No `--workspace`.**
+`git diff --stat crates/` shows this one file. No `scripts/check_boundaries.py` edit — the example
+stays inside the existing `DEV_ALLOWED["gateway"] = {"core"}` row.
+
+*Corrected 2026-09-04 at Task 7's own execution, and it is a finding rather than a typo. This line
+read `cargo test -p hephaestus-gateway`, which **never runs an example's tests**: Cargo builds
+examples but does not harness them, so a Done line naming `-p hephaestus-gateway` would have gone
+green with all six of this task's tests never executed. `--example scripted_daemon` is the
+invocation that runs them, and CLAUDE.md's Commands block now carries the same correction. Second
+finding from the same execution: this task's own prose said `scripted_daemon.rs` "already has the
+harness shape" — **it had no `#[cfg(test)]` module at all**, and Task 7 created one.*
 
 ---
 
@@ -711,6 +719,121 @@ automatically from Task 5's bucket move; no expected-set literal is edited.
 
    **`coverage.spec.ts` is not among the predictions**, deliberately: Task 9 records why it stays
    green rather than turning red.
+
+### Task 10's measurement, as run (2026-09-04)
+
+Pasted rather than summarised, because a summarised measurement is an assertion.
+
+```
+$ git log --oneline 48a319e..HEAD
+bdd57d1  Task 7  scripted_daemon: usage + deltas + derived cache
+9bc2a87  Task 8  the TUI's stats line (crates/tui/src/trace_stats.rs)
+b9b78dc  Tasks 5-6  the runtime seam and the shell
+855c1e4  Tasks 3-4  the trace UI
+233430c  Tasks 1-2  projection/trace.ts + ui/traceFormat.ts + --tint-steel
+
+$ git diff --stat 48a319e..HEAD -- crates/events crates/protocol crates/core crates/server \
+      crates/providers crates/vcs crates/mcp crates/hooks crates/sandbox crates/tools \
+      crates/cli crates/gateway/src
+(no output)
+
+$ git diff --stat 48a319e -- <the same twelve paths>     # incl. Task 10's own working tree
+ crates/events/src/metrics.rs | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+  crates/events        10 lines, ALL `///` doc   (Amendment 9, declared in this task's file list)
+  crates/protocol      0        crates/sandbox   0
+  crates/core          0        crates/tools     0
+  crates/server        0        crates/cli       0
+  crates/providers     0        crates/gateway/src  0
+  crates/vcs           0        crates/mcp       0        crates/hooks  0
+
+$ git diff --stat 48a319e..HEAD -- crates/ web/          # the whole batch, exceptions included
+ crates/gateway/examples/scripted_daemon.rs |  252 +++++-   (§7 exception 1 — an example)
+ crates/tui/src/app.rs                      |   57 ++       (§7 exception 2 — crates/tui)
+ crates/tui/src/lib.rs                      |    1 +
+ crates/tui/src/screens/session.rs          |   15 +
+ crates/tui/src/trace_stats.rs              | 1224 ++++++++++++++++++++++++++++
+ web/  — 29 files                           | 5071 insertions, 65 deletions
+ 34 files changed, 6611 insertions(+), 74 deletions(-)
+```
+
+**The version table, each `+0` confirmed by reading the tree rather than by trusting the diff**
+(the diff above already proves it for the ten of these that live under the twelve paths; the
+constants are grepped anyway, because §7's table is a claim about values and not about line counts):
+
+| Constant | §7 predicted | Measured at closure | Site |
+|---|---|---|---|
+| `events::SCHEMA_VERSION` | +0 | **6**, unchanged | `crates/events/src/lib.rs:89` |
+| `JournalEvent::VARIANTS` | +0 | **34**, unchanged | `crates/events/src/journal.rs:399` |
+| `SurfaceEvent::VARIANTS` | +0 | **5**, unchanged | `crates/events/src/surface.rs:34` |
+| `protocol::PROTOCOL_VERSION` | +0 | **18**, unchanged — *the headline zero* | `crates/protocol/src/lib.rs:177` |
+| `server::DB_SCHEMA_VERSION` | +0 | **2**, unchanged | `crates/server/src/schema.rs:21` |
+| `Request::METHODS` | +0 | **22** entries, unchanged | `crates/protocol/src/request.rs:391` |
+| `Response::VARIANTS` | +0 | **21**, unchanged | `crates/protocol/src/response.rs:349` |
+| `Notification::METHODS` | +0 | **3**, unchanged | `crates/protocol/src/rpc.rs:189` |
+| `Capability` arms | +0 | **12**, unchanged | `crates/protocol/src/rpc.rs:252-288` |
+| `ErrorData::VARIANTS` | +0 | **17**, unchanged | `crates/protocol/src/error.rs:239` |
+| `web/src/runtime/methods.ts` partition | 1 re-bucketed | `SLOT_BOUND` **15**, `CONTROL` **3**, `NEVER` **4**; sum **22** = `Request::METHODS` | `web/src/runtime/methods.ts` |
+
+**The exception list is still exactly two** (§0.1): per-tool-call execution time, and
+`Latency{Request}` measuring the step rather than the request. Nothing was added to it. **Four
+implementation-level readings were recorded in code during Tasks 1-2 and are deliberately *not*
+list entries**, because none of them substitutes for a missing measurement — they are choices about
+folding events the log does carry: `Preamble` has no turn-scoped span home; a compacted row carries
+the raw `ShadowCause` (its prose lives in `ui/`); `CachePrefix` and `Tokens` are paired by
+co-occurrence within one bracket because no `StepId` is on `Metric`; and a `Latency{ToolExecution}`
+sample, if one ever appeared, is counted as `unattributedMetric` rather than silently absorbed.
+Naming the distinction is the point: a substitution changes what a figure *means*, a folding choice
+does not.
+
+**Every falsified or checked sub-prediction, written up rather than smoothed over.**
+
+1. **`crates/tui` non-zero — HELD, and predicted in that direction on purpose.** +1297 lines
+   (`trace_stats.rs`, one `mod` line, one `App` field, one `project_event` call site, one `/status`
+   line). §7 predicted non-zero explicitly because diffs.md and skills.md each predicted *zero* for
+   this crate and were falsified; making the prediction in the falsifying direction is what stopped
+   it being a third surprise.
+2. **`web/src/projection/chat.test.ts`'s by-value counts unchanged — HELD.**
+   `HIDDEN_JOURNAL_COUNT` is **21** and `SHOWN_JOURNAL_COUNT` is **13** at `chat.test.ts:1054-1055`,
+   and `git diff --stat 48a319e..HEAD -- web/src/projection/chat.test.ts` is empty. This item moves
+   no journal variant between the two buckets. *A concurrent, separate hooks batch (cherry-picked
+   the same day) does change these to 22/14; that change is **hooks Task 9's**, not this item's, and
+   this prediction is about this item's own diff.*
+3. **`scripted_daemon.rs` "already has the harness shape" — FALSE.** The file had **no
+   `#[cfg(test)]` module at all**; Task 7 created one for its six tests. Task 7's Done line is
+   corrected above with the second half of the same finding: `cargo test -p hephaestus-gateway`
+   never runs an example's tests.
+4. **"Tasks 5 and 6 are independently green" — FALSE, and they were landed as one batch.**
+   `constants.ts`'s `DATA_ATTRIBUTES` +6 cannot land green without `App.tsx` explaining trace-pane
+   ownership (Amendment 11's sentence and the attributes are one change), so the two tasks are not
+   separable the way the plan implied.
+5. **"§4.8 state 5's clock-skew formatter is Task 2's" — FALSE.** Tasks 3-4 found it homeless;
+   `traceClockSkewSentence` landed in `ui/traceFormat.ts` in the Tasks 5-6 batch. Recorded because a
+   formatter that arrives two tasks late is exactly the kind of drift a plan's file list is
+   supposed to catch.
+6. **"four sibling test files" — FALSE; the tree has six.** A count taken from the spec rather than
+   from the tree, corrected at execution.
+7. **One file outside the plan's file list was touched.** `web/src/ui/slashHelp.ts` keeps a total
+   record keyed off `PORTED`, so moving `/export` `NOT_PORTED → PORTED` (Amendment 3, Task 5)
+   forced one sentence there. Not a scope breach discovered late — a file list built from the spec's
+   amendments that did not know about a downstream exhaustiveness record.
+8. **`web/src/runtime/store.ts` needed no change** — the trace rides the existing
+   `appliedCount` tick, which the plan predicted and which held.
+9. **Amendment 10's `methods.ts` half had already landed** at Task 5 (the `NEVER` doc's answer and
+   the two that stay named), so Task 10 applied only its `web-client.md` §10.4 half. Recorded so a
+   reader does not read the amendment as half-applied.
+10. **`TraceStats` (TUI, Task 8) is narrower than `TraceLog` (web)** — it carries no per-turn
+    duration and no wait-split figure, aggregate only. That is §6's own scope read correctly, not a
+    gap; recorded here because "the Rust twin of the web fold" would otherwise imply parity the
+    §6 spec never claimed.
+11. **`coverage.spec.ts` was deliberately not among the predictions** and is Task 9's to explain.
+    Task 9's spec (`web/tests/e2e/trace.spec.ts`) is **written this batch but not yet run** —
+    Playwright is the coordinator's single batch gate, after this task.
+
+**What is still owed, and it is the half worth having.** The outcome hypothesis — *the maintainer
+opens the trace tab unprompted during ordinary use, and at least once it changes what they do next*
+— has no result and cannot get one from a test suite. Its pre-registered default is **removal**.
 
 **Done:** every amendment applied; the README row present; the measurement pasted. **The
 coordinator's batch gate follows this task and belongs to the coordinator, not to it:**

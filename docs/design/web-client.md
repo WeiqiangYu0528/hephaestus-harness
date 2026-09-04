@@ -1093,7 +1093,7 @@ The TUI has eleven (tui-crate.md §5.3; `crates/tui/src/command.rs:18-65`). *Twe
 | `/context` | **Dropped** | `ContextView` rendering is an inspector feature, not in gui.md §1.4's slice |
 | `/log` | **Dropped** | Same; cli-crate.md §4.1 keeps the REPL as the conformance tool |
 | `/seq` | **Dropped** | Same — the provenance walk is the REPL's job |
-| `/export` | **Dropped, and this one is a security ruling** | `log/export` takes a **client-supplied server-side path**, safe today only because a unix socket is what puts a `Server` on the wire (`crates/server/src/transport.rs:270-280`, and gui.md §6.2 which makes that note's condition arrive). A browser must never have that capability, and "fix it server-side then expose it" is the wrong order |
+| `/export` | **Survives** — the trace pane's `Session log ⤓` button (added 2026-09-04) | *This row read "Dropped, and this one is a security ruling" until 2026-09-04, on the argument that `log/export` takes a **client-supplied server-side path**, safe only because a unix socket is what puts a `Server` on the wire (`crates/server/src/transport.rs:270-280`, gui.md §6.2). **The security ruling is not weakened; its subject is gone.** `log/export` left the protocol at gateway-crate.md §9 (`PROTOCOL_VERSION` 2→3, with a tripwire test in `crates/protocol/src/request.rs` asserting it is not a known method), so the row named a method that no longer exists. What ships instead is the TUI's own mechanism, verbatim: `log/events` paged from `Seq(0)` and written client-side as JSONL (`Command::Export`'s own doc says the same). A browser download writes to the **user's** download directory through the browser's own save path and never names a server path, so the objection this row raised is not one this affordance has. observability.md §4.7, §12 Amendment 8* |
 | `/wire` | **Dropped** | An inspector, not in the slice. The rejected-alternative table in tui-crate.md §5.6 kept the raw view because "the provenance walk and wire debugging are needs this repo exercises constantly" — they are, and the REPL and the TUI both still serve them |
 | `/help` | **Becomes UI** — a shortcut sheet | |
 | `/quit` | **Dropped** | A tab has no terminal to restore; closing it is quitting |
@@ -1106,7 +1106,7 @@ not.
 | Option | Verdict |
 |---|---|
 | Port the fallback arm | **Rejected.** It makes a browser mint event drafts — the one thing a wire-only client should never do — for a configuration (`Server::new` without the loop) that no gateway ever constructs. Its cost is a whole class of client-authored log shapes that could go wrong in a language with no `AppendError` to catch them. |
-| **Capability-gate the composer instead** | **Chosen.** `TurnExecution` unserved ⇒ no composer, one honest notice. This is §4's rule applied without exception, and it removes `log/append` from this client's reachable method set (§10.4). |
+| **Capability-gate the composer instead** | **Chosen.** `TurnExecution` unserved ⇒ no composer, one honest notice. This is §4's rule applied without exception, and it removes `log/append` from this client's reachable method set (§10.4). *Amended 2026-09-04 (§12 Amendment 8's second half) with the counterpart fact, so this section's two statements about reachability agree: `log/events` **enters** that set in the same §10.4 partition, re-bucketed `NEVER → SLOT_BOUND` for the `/export` row above. One method leaves for a capability that is unserved, one joins for an affordance that now exists; neither is an erosion of the other's reason.* |
 
 ### 6.5 Visual identity (2026-08-30)
 
@@ -1151,6 +1151,36 @@ in place of Claude Dark/Classical; the mechanism above — the `data-theme` attr
 `localStorage` key, client-local, no protocol method — is unchanged. `Claude Dark Design System/`
 and `Classical/`, and the mockups under `ui-redesign-mockups/`, remain committed as the record of
 the identity they specced; they are no longer the client's shipped look.
+
+### 6.6 The trace view (2026-09-04)
+
+Its own spec, [observability.md](observability.md); gui.md §8 item 12. **Not §6.5** — that number
+was already taken by "Visual identity (2026-08-30)".
+
+The middle column gains a **second view**, not a fourth column and not a route. A two-item
+`role="tablist"` (`Transcript` / `Trace`) sits at the leading edge of the existing `StatusBar`,
+before the session title; `ui/App.tsx` holds `view` beside `activePanel`, stamps `data-view` on the
+shell root, and renders `Transcript` or `TracePane` below the bar. **The sidebar, the bench and the
+composer are unchanged and stay on screen under both tabs** — the composer live and focusable, so
+§6.1's "the composer is ALWAYS visible" ruling is not weakened; a reader who spots a runaway tool in
+the trace can steer without navigating away. Below 1100 px the bench collapses exactly as it does
+today and the trace pane takes the room; below 720 px the timeline strip keeps its height and
+scrolls inside its own `overflow-x: auto` container rather than widening the page.
+
+The pane holds four things (observability.md §4.3-§4.7): a three-lane **Input/Model/Tools timeline
+strip**, three `aria-pressed` chips (Duration / Turns / Calls), a **step list** of `role="list"`
+rows with search, and a **footer stats line**. Every figure on it is a **pure client-side fold over
+the journal this client already receives from `Seq(0)`** — `projection/trace.ts` in the same shape
+as `projection/chat.ts`, with `ui/traceFormat.ts`, `ui/traceLanes.ts` and `ui/traceRows.ts` as its
+pure presentation siblings, all four separately tested with no DOM. **No new protocol method, no
+notification, no capability, no event variant, no version bump** (observability.md §7, §7.2);
+`AppState.trace` is a second `TraceLog` beside `chat`, fed by the one `stream_event` case that
+already feeds the chat projection, reset on session switch and kept across a reconnect.
+
+The one thing the pane sends is the **`Session log ⤓`** button, which pages `log/events` from
+`Seq(0)` and writes JSONL client-side through a single `download_text` effect — the TUI's
+`Command::Export` mechanism, verbatim, and the reason §6.4's `/export` row above is no longer a
+security ruling. That is the single method this view adds to §10.4's reachable set.
 
 ---
 
@@ -1309,8 +1339,10 @@ client.
 
 ## 8. Honest states
 
-Four states this client must get right, because each is a place where a comfortable lie is one
-line away.
+**Five** states this client must get right, because each is a place where a comfortable lie is one
+line away. *(Four until 2026-09-04; §8.5 is the trace tab's, observability.md §12 Amendment 5. The
+count in this sentence moves with the list below it — a list that grows while its count sentence
+does not is exactly the drift §10.4's re-counting amendments exist to catch.)*
 
 ### 8.1 No provider
 
@@ -1392,6 +1424,39 @@ nothing is scheduled is the lie t3code names in its corollary — a healthy-look
 jcode's iOS scope doc asserts the outcome — "Error and disconnect banners that never silently
 drop user input" (`../jcode/docs/IOS_APP.md:99`) — and, checked, says nothing about what happens
 to text typed while disconnected. This spec's §4.5 rule 3 is that missing half.
+
+### 8.5 No timing yet (2026-09-04)
+
+> **Ruling: a trace tab with nothing to measure says `no timing yet — run a turn` and renders no
+> stats line at all — never a screenful of zeroes, and never a figure the log did not say.**
+
+The fifth state, and the first one whose lie would be *arithmetic* rather than prose. A session
+with no completed request has no durations, no tokens and no cache accounting, and every one of
+those has a plausible-looking zero available to print. The full ruling and its six sub-cases live
+in [observability.md](observability.md) §4.8, because they are that spec's to state; the four that
+bind this client's honesty vocabulary are named here so the list is complete without the reader
+leaving:
+
+- **No metrics at all** — the strip carries `no timing yet — run a turn` in the label gutter's own
+  quiet register; the stats line does not render; the step list still renders every row it has,
+  because rows come from events and events exist.
+- **A provider that reports no usage** — no token group, no cache group, no tok/s; the duration and
+  count groups still render, because latency is measured by the harness and does not depend on the
+  provider saying anything. Cache is **excluded** from the line rather than printed as `0%`.
+  observability.md §4.8 state 2 records the half of this that the wire *cannot* discriminate — an
+  endpoint that reports usage but keeps no prefix cache reads `cache 0%`, indistinguishable from a
+  real miss — as a gap with its price, rather than inventing a sentence the client cannot derive.
+- **A partial / in-flight turn** — the open span is drawn to *now*, marked `data-live="true"`, with
+  **no duration figure**; its tokens and latency are excluded from every footer figure until the
+  metrics land. Never a number that grows past what the log has said.
+- **A non-monotonic clock** — `Timestamp` is wall-clock and is authority for nothing
+  (events-crate.md §5.1). A span whose end precedes its start is clamped to zero width, **counted,
+  and named**: `2 intervals excluded — clock went backwards`, rather than a negative bar or a
+  silent drop. This is `formatDuration`'s own refusal to hide a negative, one level up.
+
+The state this section does **not** have is "a resumed session whose history predates the client":
+the client subscribes from genesis (§4.6), so the trace covers the whole log or the subscription
+itself failed — and a failed subscription is already §8.4's banner.
 
 ---
 
@@ -1550,15 +1615,17 @@ markdown moved in from Not ported below):**
 | capability gating, both directions (§4, §10) | §7.4 |
 | the no-provider notice (§5.7) | §8.1 |
 | streaming markdown rendering (§5.5) | assistant/streaming prose renders GFM markdown via `react-markdown`+`remark-gfm`, §11.2 — **moved here from the not-ported table on 2026-08-30**, a second inversion alongside mouse-support below: `crates/tui` still defers its own markdown rendering (tui-crate.md §5.5), but the web client's own reason not to — "it is the HTML sink §7.3 S6 removes" — no longer holds |
+| `/export` | the trace pane's `Session log ⤓` button, §6.6 — **moved here from the not-ported table on 2026-09-04**, because both clauses of its reason were dead: `log/export` left the protocol at gateway-crate.md §9 (`PROTOCOL_VERSION` 2→3, tripwire test), and a browser download names no server path (observability.md §4.7, §12 Amendment 3) |
 
-**Not ported (15 rows, each with its reason — this is the committed table's content):**
+**Not ported (14 rows, each with its reason — this is the committed table's content).** *Fifteen
+until 2026-09-04, when `/export` moved to the ported table above — see the row's own note there and
+the finding below.*
 
 | TUI affordance | Reason |
 |---|---|
 | `/context` | inspector, not in gui.md §1.4's slice |
 | `/log` | inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1) |
 | `/seq` | inspector; the provenance walk is the REPL's |
-| `/export` | `log/export` takes a client-supplied server-side path; gui.md §6.2 blocks it until it is streamed or path-restricted, and a browser should never have it regardless |
 | `/wire` raw view (§5.6) | inspector; not in the slice. `/log` and `/seq` are absent for the same reason |
 | `/quit` | a tab has no terminal to restore |
 | `log/append` fallback arm (§5.2) | a wire-only client must not mint event drafts; the composer is capability-gated instead (§6.4) |
@@ -1570,6 +1637,18 @@ markdown moved in from Not ported below):**
 | split panes (§5.5) | design.md 4.4's linear ruling and gui.md §4.4; §3.6 makes it pointless before concurrent turns exist |
 | search in scrollback (§5.5) | the browser's own find works on the rendered transcript — *while v1 does not virtualise*. If virtualisation lands, this row's reason expires and the row must be re-decided (§13 Q6). *Amended 2026-09-01, diffs-plan.md Amendment 3's consequential edit: the diff panel (diffs.md §6) inherits this row rather than getting its own — `MAX_DIFF_BYTES` (diffs.md §5.6) is what bounds the DOM there, so the cap and this deferral are one decision.* |
 | bracketed paste | terminal-only concept |
+
+**A third row expired, and no amendment named this site — recorded as a finding rather than
+smuggled in (2026-09-04, observability-plan.md Task 10).** observability.md §12 Amendment 3 moved
+the `/export` row in the **code** table (`web/src/notported/tables.ts`, applied by that plan's Task
+5) and Amendment 8 amended the **§6.4** row; Amendment 5 then said in as many words that *"§9's
+tables are amended by Amendment 3 and not otherwise"* — which left **this** table, §9's own mirror
+of the committed one, covered by nothing and stating the opposite of the code for a batch. Nothing
+enforces the correspondence: the partition test reads `tables.ts`, not this prose. The row is moved
+here to match, its reason replaced rather than softened, and the count sentence above moved with it
+— a list that shrinks while its count sentence does not being the same drift §10.4's five
+re-counting amendments exist to catch, one section over. **The security ruling this row used to
+carry is not weakened anywhere; its subject left the protocol.**
 
 **One deferral inverts, and the inversion is a row too:** tui-crate.md §5.5 defers mouse support
 because "mouse capture also breaks terminal-native select-and-copy, a real cost for zero benefit
@@ -1843,6 +1922,28 @@ against the `turn/submit` occupying it (§4.3), and **nothing on the server ever
 a client to ask for a skill list** — a `skill/list` frame arriving mid-turn is simply deferred by
 `ControlInbox` and served in arrival order after the turn (server-crate.md §6.4.4). The composer's
 `/` menu is its one caller, issuing exactly one `skill/list` per menu open.*
+
+*Amended 2026-09-04, observability-plan.md Task 10's Amendment 10 — **re-counted from
+`methods.ts` as it stands, not incremented, for the fifth time and for the reason the second time
+gave.** `SLOT_BOUND` is **fifteen**: `initialize`, `models/list`, `session/create`, `session/list`,
+`session/resume`, `session/close`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit`,
+`blob/put`, `blob/get`, `turn/diff`, `turn/compact`, `skill/list`, and now **`log/events`**.
+`CONTROL` is unchanged at **three**. `NEVER` drops to **four**: `log/append`, `log/eventsBySeq`,
+`log/context`, `session/delete`. Like compaction's entry and unlike skills', this is a
+**re-bucketing** and not an addition — `Request::METHODS` is unchanged at **22** (`log/events` has
+been on the wire since the protocol was drawn), so `REQUEST_METHODS` in `wire/generated/kinds.ts`
+did not move and the partition invariant held throughout. It is the **third** re-bucketing the
+mechanism has caught (`blob/put`/`blob/get` at batch G2, `turn/compact` at compaction-plan.md Task
+12), and the reason it moved is the trace pane's `Session log ⤓` export (§6.6, observability.md
+§4.7): the bucket's original clause covered `log/events`, `log/eventsBySeq` and `log/context` as
+one — *"spec §6.4 dropped them and cli-crate.md §4.1 keeps the REPL as the conformance tool"* — and
+that reason is answered **on its own terms for `log/events` alone**, in the three parts
+observability.md §4.7 gives. **`log/eventsBySeq` and `log/context` stay `NEVER` with their reason
+unchanged**, which is what keeps this a re-bucketing rather than an erosion of the ruling. Its
+capability is `Capability::EventStream`, already served and already required by `stream/subscribe`,
+so no capability changed and none was added. `methods.test.ts`'s layer-1 walk carves `log/events`
+out by name alongside `blob/get`/`turn/diff`/`turn/compact`/`skill/list`, for the same reason: a
+session-lifecycle walk with no export-button click in it never drives it.*
 
 *The reason string for `turn/compact`, recorded here as §10.4's own text and verbatim in
 `methods.ts`: a manual compaction is an ordinary request with none of the deadlock shape the

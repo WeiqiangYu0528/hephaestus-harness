@@ -83,7 +83,16 @@ pub enum CacheBreakReason {
 pub enum LatencyPhase {
     /// Time from request start to the first streamed token.
     TimeToFirstToken,
-    /// Total time for one provider request.
+    /// Total elapsed time for one step: the provider request **plus** everything
+    /// `crates/core`'s step loop does after the assistant message — approval gating,
+    /// the whole tool batch, the `unresolved` fallbacks and the `PostToolUse` hooks.
+    /// `crates/core/src/step.rs` takes `started_at` before the stream but `finished_at`
+    /// after that block, so this is a *step* figure, not a request figure; a caller that
+    /// wants the model interval derives it from `[RequestStarted.at, AssistantMessage.at]`
+    /// and the first `StreamDelta`, both of which are already in the log.
+    /// See `docs/design/observability.md` §0.1 exception 2, which also records the
+    /// cheapest repair (move the append before the tool batch) and why this item does
+    /// not take it.
     Request,
     /// Time spent executing a tool call.
     ToolExecution,

@@ -67,6 +67,7 @@ means where/what.**
 | `--tint-accent` (`--tint-heat`) | `color-mix(in srgb, var(--heat) 12%, var(--surface-card))` | same formula, light card |
 | `--tint-good` | `color-mix(in srgb, var(--good) 14%, var(--surface-card))` | same formula, light card |
 | `--tint-bad` | `color-mix(in srgb, var(--bad) 14%, var(--surface-card))` | same formula, light card |
+| `--tint-steel` | `color-mix(in srgb, var(--steel) 14%, var(--surface-card))` | same formula, light card |
 | `--accent` | alias of `--heat` | alias of `--heat` |
 | `--btn-primary-bg/-fg/-border` | `--heat` / `#1c2126` / `--heat` | `--heat` / `#efece6` / `--heat` |
 | `--font-display` | `"Bricolage Grotesque Variable", ui-sans-serif, sans-serif` | same |
@@ -78,6 +79,17 @@ means where/what.**
 
 `--tint-*` are derived via `color-mix()` against each theme's own `--surface-card`, not hard-coded
 per theme, so the mix stays correct if a card value is retuned later.
+
+*Amended 2026-09-04, observability-plan.md Task 2 (CSS) and Task 10 (this table) —
+[observability.md](../design/observability.md) §12 Amendment 4. `--tint-steel` is the fourth tint
+and the first one derived from a **structure** role rather than a status role. It exists so the
+trace timeline's Model lane can follow the binding "state is tint, not fill" convention without
+forcing an amendment to the heat/steel rule above: a settled model span is structure, not something
+happening, so tinting it with `--heat` would have been a rule violation and filling it with
+`--steel` would have been a convention violation. Same 14% mix, same
+derived-against-this-theme's-own-card rule, so it needs no per-theme hex — which is why this row's
+right-hand column reads like `--tint-good`'s and `--tint-bad`'s. Because this table is binding
+value for value, adding a token to it is an amendment and not an implementation detail.*
 
 ### Type
 
