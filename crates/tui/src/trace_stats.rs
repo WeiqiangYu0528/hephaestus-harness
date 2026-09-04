@@ -252,7 +252,7 @@ impl TraceStatsFold {
     }
 
     // -----------------------------------------------------------------------------------
-    // JournalEvent (thirty-four variants, no wildcard — matching `trace.ts`'s own exhaustive
+    // JournalEvent (thirty-six variants, no wildcard — matching `trace.ts`'s own exhaustive
     // switch so a new variant is a compile error here too, even though `JournalEvent` is not
     // the closed surface CLAUDE.md's rule names).
     // -----------------------------------------------------------------------------------
@@ -354,6 +354,18 @@ impl TraceStatsFold {
             JournalEvent::SessionStarted { .. } => {}
             JournalEvent::SessionEnded { .. } => {}
             JournalEvent::SessionHidden => {}
+            // hooks.md §7.3: the TUI renders one hook as one TRANSCRIPT row (`chat.rs`'s own
+            // fold), not a `/status` figure — this milestone gives hooks no contribution to
+            // any `TraceStats` field, mirroring `web/src/projection/trace.ts`'s identical
+            // `hook_invoked`/`hook_settled` no-op arms (commit d7eb7cd). In particular
+            // `HookSettled.duration_ms` is NOT folded into `step_ms`/`tool_sum_ms`/
+            // `tool_union_ms` or any other figure above — no fabricated number. A future
+            // amendment may give a gate hook (one that can Deny/Ask a tool call) a span inside
+            // the tool call's own interval, once this fold has a ruling for where that span's
+            // boundaries fall relative to `ToolCallDispatched`/`ToolResult`; no such ruling
+            // exists yet, so both stay no-ops here rather than guessed at.
+            JournalEvent::HookInvoked { .. } => {}
+            JournalEvent::HookSettled { .. } => {}
         }
     }
 
@@ -616,8 +628,9 @@ pub const NO_TIMING_YET: &str = "no timing yet — run a turn";
 mod tests {
     use super::*;
     use hephaestus_events::{
-        AssistantMessage, ContentBlock, Delta, ErrorClass, SessionId, StepId, StopReason,
-        SyntheticReason, ToolOutcome, ToolResult, TurnId, TurnTrigger, UserMessage, UserOrigin,
+        AssistantMessage, ContentBlock, Delta, ErrorClass, HookDecision, HookHandlerId,
+        HookOutcome, HookPoint, SessionId, StepId, StopReason, SyntheticReason, ToolOutcome,
+        ToolResult, TurnId, TurnTrigger, UserMessage, UserOrigin,
     };
 
     // -------------------------------------------------------------------------------------
@@ -821,6 +834,35 @@ mod tests {
         for e in events {
             fold.push_event(e);
         }
+    }
+
+    fn hook_invoked(turn: u32, point: HookPoint, at_ms: u64) -> Event {
+        evt(
+            EventBody::Journal(JournalEvent::HookInvoked {
+                turn: Some(TurnId(turn)),
+                point,
+                handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                matcher: "bash".to_string(),
+            }),
+            at_ms,
+        )
+    }
+
+    fn hook_settled(turn: u32, point: HookPoint, duration_ms: u64, at_ms: u64) -> Event {
+        evt(
+            EventBody::Journal(JournalEvent::HookSettled {
+                turn: Some(TurnId(turn)),
+                point,
+                handler: HookHandlerId::new("user:PreToolUse:0:0"),
+                outcome: HookOutcome::Exited { code: 0 },
+                decision: HookDecision::NoOpinion,
+                exit_code: Some(0),
+                stderr_summary: String::new(),
+                updated_input_ignored: false,
+                duration_ms,
+            }),
+            at_ms,
+        )
     }
 
     // -------------------------------------------------------------------------------------
@@ -1220,5 +1262,47 @@ mod tests {
         let mut fold = TraceStatsFold::default();
         feed(&mut fold, &[user_message(s, 0)]);
         assert_eq!(fold.stats(), TraceStats::default());
+    }
+
+    // -------------------------------------------------------------------------------------
+    // hooks.md §7.3: `HookInvoked`/`HookSettled` contribute nothing to any `TraceStats`
+    // figure — mirroring `web/src/projection/trace.ts`'s identical no-op arms (commit
+    // d7eb7cd). A `PreToolUse`/`PostToolUse` pair wrapped around an ordinary tool call,
+    // `HookSettled.duration_ms` included, must leave every figure — `tool_sum_ms` and
+    // `tool_union_ms` above all, since those are the two a careless fold could double-count
+    // a hook's own wall-clock time into — identical to the hook-free sequence.
+    // -------------------------------------------------------------------------------------
+
+    #[test]
+    fn hook_invoked_and_settled_around_a_tool_call_do_not_change_trace_stats() {
+        let s = step(1, 1);
+
+        let without_hooks = [
+            turn_started(1, 0),
+            step_started(s, 10),
+            tool_call_dispatched("c1", s, "bash", 20),
+            tool_result_ok("c1", s, 60),
+            step_ended(s, 70),
+            turn_ended(1, 80),
+        ];
+        let mut fold_without_hooks = TraceStatsFold::default();
+        feed(&mut fold_without_hooks, &without_hooks);
+
+        let with_hooks = [
+            turn_started(1, 0),
+            step_started(s, 10),
+            hook_invoked(1, HookPoint::PreToolUse, 15),
+            hook_settled(1, HookPoint::PreToolUse, 3, 18),
+            tool_call_dispatched("c1", s, "bash", 20),
+            tool_result_ok("c1", s, 60),
+            hook_invoked(1, HookPoint::PostToolUse, 61),
+            hook_settled(1, HookPoint::PostToolUse, 5, 63),
+            step_ended(s, 70),
+            turn_ended(1, 80),
+        ];
+        let mut fold_with_hooks = TraceStatsFold::default();
+        feed(&mut fold_with_hooks, &with_hooks);
+
+        assert_eq!(fold_with_hooks.stats(), fold_without_hooks.stats());
     }
 }
