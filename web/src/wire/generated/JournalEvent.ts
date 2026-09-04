@@ -8,6 +8,10 @@ import type { Delta } from "./Delta";
 import type { DrainMode } from "./DrainMode";
 import type { FileChange } from "./FileChange";
 import type { HarnessError } from "./HarnessError";
+import type { HookDecision } from "./HookDecision";
+import type { HookHandlerId } from "./HookHandlerId";
+import type { HookOutcome } from "./HookOutcome";
+import type { HookPoint } from "./HookPoint";
 import type { McpFingerprint } from "./McpFingerprint";
 import type { McpStatus } from "./McpStatus";
 import type { McpToolDigest } from "./McpToolDigest";
@@ -424,4 +428,65 @@ pinned: McpFingerprint | null,
  * the `mcp_search` `ToolResult` that carries it, and storing it twice is what §2.7
  * refuses.
  */
-tools: Array<McpToolDigest>, };
+tools: Array<McpToolDigest>, } | { "type": "hook_invoked", 
+/**
+ * The open turn, when there is one. `None` for exactly `SessionStart` and
+ * `SessionEnd`, which fire outside any turn; `Some` for the other nine points —
+ * asserted by a total match over `HookPoint` with no `_` arm, so a later point must
+ * be bucketed deliberately (hooks.md §7.1).
+ */
+turn: TurnId | null, 
+/**
+ * Where in the loop this handler fired.
+ */
+point: HookPoint, 
+/**
+ * Which configured handler fired.
+ */
+handler: HookHandlerId, 
+/**
+ * The configured matcher, verbatim, so a log reader can see WHY this handler fired.
+ */
+matcher: string, } | { "type": "hook_settled", 
+/**
+ * Mirrors `HookInvoked.turn`: `None` for exactly `SessionStart` and `SessionEnd`.
+ */
+turn: TurnId | null, 
+/**
+ * Where in the loop this handler fired.
+ */
+point: HookPoint, 
+/**
+ * Which configured handler answered.
+ */
+handler: HookHandlerId, 
+/**
+ * What the process did (hooks.md §6.3).
+ */
+outcome: HookOutcome, 
+/**
+ * What the harness took from it. The fold (hooks.md §4.3) is a pure function of
+ * these.
+ */
+decision: HookDecision, 
+/**
+ * `None` when the child never exited (missing binary, spawn failure, timeout,
+ * detached).
+ */
+exit_code: number | null, 
+/**
+ * stderr, trimmed and capped at `HOOK_STDERR_CAP`. Never model-visible on its own —
+ * the model sees it only inside the `Synthetic` `ToolResult` a `Deny` produces.
+ */
+stderr_summary: string, 
+/**
+ * hooks.md §0.1 measurement (3), on the wire. `true` when the handler printed an
+ * `updatedInput` this build deliberately did not honor (hooks.md §7.2). Counting
+ * these is the measurement; a field is how it gets counted without anybody writing a
+ * script.
+ */
+updated_input_ignored: boolean, 
+/**
+ * Wall-clock time the handler took to answer, in milliseconds.
+ */
+duration_ms: bigint, };

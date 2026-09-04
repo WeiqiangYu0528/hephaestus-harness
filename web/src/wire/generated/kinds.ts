@@ -48,6 +48,8 @@ export const JOURNAL_KINDS = [
   "skill_indexed",
   "skill_expanded",
   "mcp_server_observed",
+  "hook_invoked",
+  "hook_settled",
 ] as const;
 
 /** Mirrors `Request::METHODS` (`crates/protocol/src/request.rs`) -- every method this
@@ -161,4 +163,4 @@ export const RESPONSE_KINDS = [
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 18;
+export const PROTOCOL_VERSION = 19;
