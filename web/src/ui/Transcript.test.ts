@@ -15,7 +15,6 @@ import { describe, expect, it } from "vitest";
 
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
 import {
-  Transcript,
   TranscriptList,
   causeText,
   hookDecisionText,
@@ -473,8 +472,11 @@ describe("TranscriptList wires the scroll ref/handler to the element that actual
 });
 
 // hooks-plan.md Task 9 (hooks.md §7.3): the `hook_settled` row's markup, tested the same way U3's
-// seq rail markup immediately above is -- `Transcript` called directly, no DOM (Global
-// Constraint 13), walking the returned element tree with `collectByAttr`.
+// seq rail markup immediately above is -- `TranscriptList` called directly, no DOM (Global
+// Constraint 13), walking the returned element tree with `collectByAttr`. `Transcript` itself
+// now owns the scroll-follow hooks (`useRef`/`useState`/`useLayoutEffect`) and can no longer be
+// called as a plain function -- see this file's header doc above `collectByAttr` for why
+// `TranscriptList` is the hook-free half these markup tests target.
 describe("hook_settled row's markup (hooks-plan.md Task 9, hooks.md §7.3, form copied from mcp_server_observed)", () => {
   const exited: HookOutcome = { outcome: "exited", code: 2 };
 
@@ -489,7 +491,7 @@ describe("hook_settled row's markup (hooks-plan.md Task 9, hooks.md §7.3, form 
   }
 
   function tree(item: ChatItem) {
-    return Transcript({ items: [item], imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+    return TranscriptList({ items: [item], imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
   }
 
   it("renders one META listitem carrying data-chat-kind and a data-hook-decision status attribute", () => {
