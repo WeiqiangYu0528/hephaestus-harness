@@ -99,6 +99,32 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
+/** `submit()` followed by a wait for the turn it starts to finish -- but NOT a bare
+ * `expect(root).toHaveAttribute("data-turn", "idle")`, because "idle" is ALSO `data-turn`'s
+ * value the instant before this call, so that assertion's own auto-retrying FIRST check can
+ * pass on a DOM that has not yet painted this submit's own `turn: "running"` transition at
+ * all -- a genuine race against React's own commit, wider under load, not a slow-daemon problem
+ * (`runtime/reducer.ts`'s own `turnIsRunning` doc: `data-turn`'s source of truth is `state.turn
+ * === "running" || state.turnRunning`, set the instant `turn/submit` is DISPATCHED, but the DOM
+ * only reflects it once React actually renders). A false-early pass here is not cosmetic: the
+ * NEXT composer submit reads `turnIsRunning` as still true (this turn's own `turn/submit` reply
+ * has genuinely not landed yet) and routes as `turn/steer` instead of a fresh `turn/submit`
+ * (`reducer.ts`'s `submit_turn`, Branch 2) -- silently folding what was meant to be the NEXT
+ * turn's own text into THIS turn's transcript as inert steering content, on a scripted daemon
+ * that pops one `TurnPlan` per `turn/submit` and ignores steered text entirely. That is exactly
+ * how a later turn's own tool calls (and this fixture's one genuine approval) never get
+ * scripted at all -- not merely late. Waiting for `"running"` FIRST closes the race: unlike
+ * `"idle"`, `"running"` is never the value already sitting in the DOM before this submit, so
+ * Playwright's own auto-retry cannot pass on stale content -- it has to observe the real
+ * transition, the same condition-based-waiting discipline as every other wait in this file
+ * (Constraint 23: no sleep, ever). */
+async function submitAndAwaitIdle(page: import("@playwright/test").Page, text: string): Promise<void> {
+  const root = page.locator("[data-conn]");
+  await submit(page, text);
+  await expect(root).toHaveAttribute("data-turn", "running", { timeout: 15_000 });
+  await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
+}
+
 /** Parses `ui/toolStats.ts`'s own `formatDuration` output back into milliseconds -- the four
  * shapes that function can produce (`toolStats.ts:35-53`): `"123ms"`, `"12s"`, `"1m05s"`,
  * `"1h05m"`. Used only for RELATIONAL comparisons below (`steps > LLM`, `sum >= union`) -- never
@@ -159,24 +185,45 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       // ---- Assertion 2 (part 1): submit the plan's three turns from the Transcript view, each
       // to completion before the next -- QueueIngredients pops one TurnPlan per turn/submit
       // regardless of the composer's own text, so the exact words sent do not matter.
-      await submit(page, "read the files");
-      await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 10_000 });
+      // `submitAndAwaitIdle` (its own doc above), not a bare submit-then-idle-wait: this is
+      // turn 1 of a FRESH session, whose `data-turn` starts "idle" -- exactly the value this
+      // wait is looking FOR, so a bare wait can pass on that untouched default before the turn
+      // it is meant to confirm has even painted its own "running" transition (that function's
+      // own doc has the full mechanism, and it is the real cause of this test's own load-only
+      // flake: a false-early pass here makes the NEXT submit steer into THIS turn instead of
+      // starting turn 2, which is why turn 2's own approval below could go missing entirely
+      // rather than merely arrive late).
+      await submitAndAwaitIdle(page, "read the files");
 
       // Turn 2's own step 2 (`b1`, the `date` call) genuinely asks -- this file's own header doc
       // on THE FIXTURE above -- so this submit does not reach `data-turn="idle"` on its own; a
       // real approval modal appears first, answered exactly the way `compaction.spec.ts`/
-      // `mcp.spec.ts` answer theirs.
+      // `mcp.spec.ts` answer theirs. Unlike either of those two flows, THIS turn's own step 1
+      // (`r2`, the read of a path that does not exist -- THE FIXTURE above) is a real tool
+      // failure that has to run, resolve and hand back a `ToolResult` before step 2 is even
+      // dispatched, so reaching `data-approval="open"` here costs a full extra step round trip
+      // neither `compaction.spec.ts`'s nor `mcp.spec.ts`'s own first-step approvals pay for.
+      // Under a loaded 4-worker run that extra round trip can outrun Playwright's default 5s
+      // `expect` timeout on its own, which is exactly what `compaction.spec.ts`'s own multi-step
+      // waits (`{ timeout: 15_000 }`, its own convention for "more than one real daemon round
+      // trip must land first") already price in -- matched here on both this wait and the
+      // `data-turn idle` wait immediately after answering it, never with a sleep (Constraint 23).
+      // This wait is safe as a bare "open" check (unlike the "idle" waits above/below): "open"
+      // is never `data-approval`'s pre-submission value, so there is no stale default for
+      // Playwright's own auto-retry to fall for.
       await submit(page, "check the file and run a command");
-      await expect(root).toHaveAttribute("data-approval", "open");
+      await expect(root).toHaveAttribute("data-approval", "open", { timeout: 15_000 });
       const dialog = page.getByRole("dialog", { name: "approval required" });
       await expect(dialog).toBeVisible();
       await expect(dialog.locator('[data-approval-role="tool-name"]')).toContainText("bash");
       await page.getByRole("button", { name: /allow once/ }).click();
       await expect(root).toHaveAttribute("data-approval", "none");
-      await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 10_000 });
+      await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
 
-      await submit(page, "wrap up");
-      await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 10_000 });
+      // `submitAndAwaitIdle` again, for the same reason as turn 1's own call above: `data-turn`
+      // is genuinely "idle" (turn 2 just finished) the instant before this submit too, so a bare
+      // wait for "idle" here carries the identical false-early-pass risk.
+      await submitAndAwaitIdle(page, "wrap up");
 
       // Assertion 11 (composer half, set up here so the draft survives everything below): a
       // draft typed but never sent.

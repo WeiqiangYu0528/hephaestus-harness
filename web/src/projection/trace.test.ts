@@ -453,6 +453,30 @@ describe("the cache three-state (§3.4)", () => {
     expect(log.stats().cacheReported).toBe(false);
   });
 
+  it("a step whose Finished reported usage: None -- a CachePrefix sample with NO Tokens sample ever following it -- still counts as unreported, flushed at step_ended rather than silently overwritten by the next step's own CachePrefix", () => {
+    const log = new TraceLog();
+    const s1 = step(1, 1);
+    const s2 = step(1, 2);
+    feed(log, [
+      // step 1: `usage: None` at the wire -- step.rs:578 still appends the CachePrefix sample
+      // unconditionally, but step.rs:586-600's "usage: None emits NOTHING" means no Tokens
+      // sample ever follows it in this bracket.
+      stepStarted(s1, 1, 0),
+      metricCachePrefix(false, null, 2, 1),
+      stepEnded(s1, 3, 2),
+      // step 2: a real hit, so this session is mixed rather than all-unreported.
+      stepStarted(s2, 4, 3),
+      metricCachePrefix(true, null, 5, 4),
+      metricTokens(100, 10, 50, 0, 6, 5),
+      stepEnded(s2, 7, 6),
+    ]);
+    const stats = log.stats();
+    expect(stats.unreportedRequests).toBe(1); // step 1's CachePrefix, not silently dropped
+    expect(stats.cacheReported).toBe(true); // step 2 still reported
+    expect(stats.cacheRead).toBe(50);
+    expect(stats.cacheDenominator).toBe(150); // step 1 contributes to neither numerator nor denominator
+  });
+
   it("a mixed session -> a percent PLUS a non-zero unreportedRequests", () => {
     const log = new TraceLog();
     feed(log, [

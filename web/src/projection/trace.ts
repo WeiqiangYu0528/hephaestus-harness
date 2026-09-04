@@ -688,6 +688,21 @@ export class TraceLog {
           this.statsAcc.decodeMs += this.openStepDecodeMs;
           this.statsAcc.decodeTokens += this.openStepTokens.output;
         }
+        // §3.4 state 1, the case `applyTokens`'s own co-occurrence pairing cannot see: a step
+        // whose `Finished` carried `usage: None` gets a `CachePrefix` sample (step.rs:578, always
+        // appended) but NO `Tokens` sample at all (step.rs:586-600, `usage: None` "emits
+        // NOTHING") -- so `pendingCachePrefix` is stashed and never consumed by `applyTokens`.
+        // Left alone it just sits there until the NEXT step's own `CachePrefix` sample silently
+        // overwrites it, so the request that genuinely reported no usage object is never counted
+        // -- the exact opposite of §3.4's "unreported" ruling. `step_ended` is always the next
+        // event after a step's own `[cache metric]` (turn.rs:1324's own frame order), so a
+        // `pendingCachePrefix` still standing here belongs to THIS step and could never have been
+        // paired: flush it into `unreportedRequests` now, the same bucket `applyTokens` uses for
+        // a Tokens sample with no pending CachePrefix -- both are "the wire said nothing usable".
+        if (this.pendingCachePrefix !== null) {
+          this.statsAcc.unreportedRequests += 1;
+          this.pendingCachePrefix = null;
+        }
         const idx = this.findStepIndex(journal.step);
         if (idx !== undefined) {
           const step = this.stepsArr[idx];
@@ -1141,7 +1156,9 @@ export class TraceLog {
    * stashed in `pendingCachePrefix`, is consumed by the next `Tokens` sample. A `Tokens` sample
    * with no pending `CachePrefix` at all is folded into `unreportedRequests` the same as an
    * explicit `hit:false, break_reason:null` -- both are "the wire said nothing usable", §3.4's
-   * own framing of `unreported`. */
+   * own framing of `unreported`. The other half of that same coin -- a `CachePrefix` with no
+   * `Tokens` sample ever following it, `usage: None`'s own shape -- cannot be caught here at all
+   * (there is nothing to consume it), so `step_ended`'s own handler above flushes it instead. */
   private applyTokens(input: number, output: number, cacheRead: number, cacheWrite: number): void {
     if (this.openStep === null) {
       this.statsAcc.sessionLevelTokenSamples += 1;
