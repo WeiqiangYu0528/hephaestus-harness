@@ -50,7 +50,19 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * the server blocks waiting for a client to ask for a skill list). No client code path sends
  * it yet (the composer's `/` menu is Task 16's own job), so `methods.test.ts`'s layer-1 walk
  * carves it out by name, the same way it already does for `blob/get`/`turn/diff`/
- * `turn/compact`. */
+ * `turn/compact`.
+ *
+ * `log/events` (observability.md §4.7, observability-plan.md Task 5): RE-BUCKETED here from
+ * `NEVER`, in the identical shape `blob/put`/`blob/get`/`turn/compact` already went through --
+ * the trace pane's `Session log ⤓` button pages `log/events` from `Seq(0)` client-side
+ * (`runtime/reducer.ts`'s `export_session_log` case and its own `awaiting_log_export` chain).
+ * Not `CONTROL`: nothing on the server blocks waiting for a client to ask for a log page, so
+ * there is no deadlock shape for a bypass to solve -- the identical reasoning `turn/diff`/
+ * `turn/compact` already state, restated a fourth time. Its capability is
+ * `Capability::EventStream`, already served and already required by `stream/subscribe`, so no
+ * capability changes and none is added. `methods.test.ts`'s layer-1 walk carves this one out by
+ * name too (a session-lifecycle walk with no export button click in it never drives it),
+ * alongside `blob/get`/`turn/diff`/`turn/compact`/`skill/list`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -66,6 +78,7 @@ export const SLOT_BOUND = [
   "turn/diff",
   "turn/compact",
   "skill/list",
+  "log/events",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
@@ -82,9 +95,7 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from
  * both this list and the wire itself is NOT the reason it is here -- it is absent because
  * Constraint 3 forbids a wire-only client from minting event drafts (the fallback `say` arm the
- * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`); the other three inspectors
- * (`log/events`, `log/eventsBySeq`, `log/context`) are absent because spec §6.4 dropped them and
- * cli-crate.md §4.1 keeps the REPL as the conformance tool. `session/delete` is gui.md §8 item 8
+ * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`). `session/delete` is gui.md §8 item 8
  * -- deliberately after this client (`runtime/reducer.ts`'s own `close_session` doc: "No delete
  * (gui.md §8 item 8, after this client)"). `blob/put`/`blob/get` moved OUT of this bucket in
  * batch G2 (gui.md §8 item 7) -- see `SLOT_BOUND`'s own doc for where they landed and why
@@ -94,14 +105,25 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * because the `/compact` command (`runtime/reducer.ts`'s `compact` case) is now that path. See
  * `SLOT_BOUND`'s own doc for the re-bucketing's full reasoning -- the partition mechanism being
  * used exactly as designed, on a RE-bucketing, the way the `blob/put`/`blob/get` row already set
- * the precedent for. */
-export const NEVER = [
-  "log/append",
-  "log/events",
-  "log/eventsBySeq",
-  "log/context",
-  "session/delete",
-] as const;
+ * the precedent for.
+ *
+ * `log/eventsBySeq` and `log/context` STAY here, deliberately, with their reason UNCHANGED --
+ * this is what keeps `log/events`'s own move (see `SLOT_BOUND`'s own doc, observability.md §4.7,
+ * observability-plan.md Task 5) a re-bucketing rather than an erosion of the ruling. The three
+ * were originally one clause -- "the other three inspectors (`log/events`, `log/eventsBySeq`,
+ * `log/context`) are absent because spec §6.4 dropped them and cli-crate.md §4.1 keeps the REPL
+ * as the conformance tool" -- and that reason is answered on its own terms for `log/events`
+ * alone, in three parts (observability.md §4.7): (1) §6.4 dropped the three *inspectors*, and
+ * the trace pane's export is not one -- it renders no raw event, no frame, no request body; what
+ * moves is not "the log becomes browsable," it is "the log becomes savable," a `/export`
+ * affordance with its own separate (and by now stale) §6.4 row (Amendment 3). (2) The REPL keeps
+ * the conformance job untouched -- cli-crate.md §4.1's claim is not contested by this move.
+ * (3) This is a re-bucketing, the exact shape `blob/put`/`blob/get`/`turn/compact` each already
+ * went through -- the partition stays a partition, still pairwise disjoint, still equal to
+ * `REQUEST_METHODS`. `log/eventsBySeq` and `log/context` have no affordance of their own making
+ * either argument for them, so they stay exactly where they were, for exactly the reason they
+ * always were. */
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "session/delete"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */

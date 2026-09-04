@@ -34,6 +34,12 @@ export interface EffectContext {
    * frame), which is why it gets its own method rather than reusing either of the above.
    */
   fetchBlob(hash: BlobHash): void;
+  /** Hands `text` to the browser's own save path under `filename`/`mimeType` (observability.md
+   * §4.7, observability-plan.md Task 5) -- `main.tsx` wires this to the one
+   * `Blob`/`URL.createObjectURL`/anchor call site in the client, the object URL revoked in a
+   * `finally` (Global Constraint 17: no component may construct either itself). The `Session
+   * log ⤓` export's own effect, emitted exactly once, after the last `log/events` page. */
+  downloadText(filename: string, mimeType: string, text: string): void;
 }
 
 export function performEffect(effect: Effect, context: EffectContext): void {
@@ -49,6 +55,9 @@ export function performEffect(effect: Effect, context: EffectContext): void {
       return;
     case "fetch_blob":
       context.fetchBlob(effect.hash);
+      return;
+    case "download_text":
+      context.downloadText(effect.filename, effect.mimeType, effect.text);
       return;
     default:
       assertNever(effect);

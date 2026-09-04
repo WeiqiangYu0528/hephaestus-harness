@@ -27,11 +27,43 @@ describe("dataAttributesFor", () => {
     expect(attrs[DATA_ATTRIBUTES.attempts]).toBe("0");
   });
 
-  it("declares every attribute this task's contract names, even as a placeholder", () => {
+  // observability.md §4.1, §12 Amendment 11 (constants.ts's own amended header sentence):
+  // "`ui/App.tsx` writes the shell-level attributes; a pane that owns its own subtree writes its
+  // own." Five of `DATA_ATTRIBUTES`'s eleven names -- `tracePane`/`traceLane`/`traceSpan`/
+  // `traceRow`/`traceFigure` -- are written by `ui/TraceTimeline.tsx`/`ui/TraceSteps.tsx`/
+  // `ui/TraceStats.tsx` instead (observability-plan.md Tasks 3-4), so `dataAttributesFor` never
+  // declares them, and this test's own universe is narrowed to match -- the OLD, wider assertion
+  // (every `DATA_ATTRIBUTES` value, no exceptions) was true only while `App.tsx` was the shell's
+  // one and only component to write any of them, which observability.md §4.1 itself names as the
+  // true-but-unstated assumption the amendment corrects.
+  const TRACE_OWNED_DATA_ATTRIBUTES: string[] = [
+    DATA_ATTRIBUTES.tracePane,
+    DATA_ATTRIBUTES.traceLane,
+    DATA_ATTRIBUTES.traceSpan,
+    DATA_ATTRIBUTES.traceRow,
+    DATA_ATTRIBUTES.traceFigure,
+  ];
+
+  it("declares every SHELL-level attribute this task's contract names, even as a placeholder (the five trace-pane-owned attributes are TraceTimeline/TraceSteps/TraceStats's own, not App.tsx's)", () => {
     const attrs = dataAttributesFor(stateWith({}));
     for (const name of Object.values(DATA_ATTRIBUTES)) {
+      if (TRACE_OWNED_DATA_ATTRIBUTES.includes(name)) {
+        continue;
+      }
       expect(attrs).toHaveProperty(name);
     }
+  });
+
+  it("never declares a trace-pane-owned attribute -- that would be a second, competing declaration site (Amendment 11's own rule: one declaration site, no attribute name invented elsewhere)", () => {
+    const attrs = dataAttributesFor(stateWith({}));
+    for (const name of TRACE_OWNED_DATA_ATTRIBUTES) {
+      expect(attrs).not.toHaveProperty(name);
+    }
+  });
+
+  it("reports data-view as the honest default (transcript) when no view argument is given, and the real value when one is", () => {
+    expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.view]).toBe("transcript");
+    expect(dataAttributesFor(stateWith({}), "trace")[DATA_ATTRIBUTES.view]).toBe("trace");
   });
 
   it("reports data-turn from the running/idle flag, never fabricated", () => {

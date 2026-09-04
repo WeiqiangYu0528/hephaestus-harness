@@ -14,6 +14,12 @@ import { assertNever } from "../wire/assertNever";
 import type { Connected } from "./connection";
 import { ChatLog, imagesOf } from "../projection/chat";
 import type { ChatImage, ChatItem, EchoState } from "../projection/chat";
+// observability-plan.md Task 5: `TraceLog` mirrors `ChatLog`'s shape and lifecycle (one mutator,
+// `pushEvent`, in-place mutation, `AppState.appliedCount` is what tells `useSyncExternalStore` a
+// fresh snapshot exists) -- so it is imported as a VALUE here exactly the way `ChatLog` is,
+// not merely a type.
+import { TraceLog } from "../projection/trace";
+import { LOG_EXPORT_PAGE_SIZE } from "../constants";
 import { advance, entryNoticeFor, initialEntryState, start } from "./entry";
 import type { EntryNotice, EntryState } from "./entry";
 import {
@@ -140,7 +146,32 @@ export type PendingIntent =
    * `awaiting_turn_diff`'s (which has to remember which `(session, turn)` it was asked about --
    * `skill/list` takes no such correlating argument beyond the session already implied by
    * `entry.kind === "ready"`). */
-  | { readonly kind: "awaiting_skills" };
+  | { readonly kind: "awaiting_skills" }
+  /** The `Session log ⤓` export loop's own in-flight step (observability.md §4.7,
+   * observability-plan.md Task 5): a `log/events` sent from the `export_session_log` case, or
+   * from this SAME case advancing itself one page at a time, occupies the SAME ordinary slot
+   * every other `PendingIntent` does -- no new bypass (Global Constraint 7: nothing on the
+   * server blocks waiting for a client to ask for a log page, so `log/events` is bucketed
+   * `SLOT_BOUND`, not `CONTROL`, the identical reasoning `turn/diff`/`turn/compact` already
+   * state -- `runtime/methods.ts`'s own re-bucketing comment). Unlike `awaiting_turn_diff`
+   * (whose result lives in `AppState.diffs`), the accumulator lives HERE, in the intent itself
+   * -- `crates/tui/src/app.rs`'s own `ExportState`, ported: `session`/`fromSeq` rebuild the next
+   * page's request, `buffer` is the JSONL text folded so far (held entirely in memory until the
+   * loop ends, the SAME inherited cost `app.rs:180-197`'s own doc names and observability.md
+   * §4.7 records rather than fixes), `count` is the running event count, `page` is the 1-based
+   * page number `SessionLogState`'s own `busy` status reads, and `pageLimit` is the page size
+   * this loop was started with (`LOG_EXPORT_PAGE_SIZE`, `constants.ts`) -- carried on the intent
+   * rather than re-read from the constant on every page, the same "the constant seeds it, the
+   * intent carries it forward" shape `ExportState.page_limit`'s own doc states. */
+  | {
+      readonly kind: "awaiting_log_export";
+      readonly session: SessionId;
+      readonly fromSeq: Seq;
+      readonly buffer: string;
+      readonly count: number;
+      readonly page: number;
+      readonly pageLimit: number;
+    };
 
 /** The composer's own `/` menu's data (skills.md §7.2, §10.2, skills-plan.md Task 16): the last
  * `skill/list` reply for the ACTIVE session, verbatim -- `null` before the menu has ever been
@@ -191,6 +222,15 @@ export interface AppState {
    * change reference every dispatch, but `AppState` itself is rebuilt every dispatch already, so
    * this is not a special case). */
   readonly chat: ChatLog;
+  /** The trace tab's own projection (observability-plan.md Task 5, observability.md §4.1) --
+   * mirrors `chat`'s own shape and lifecycle exactly: a *class instance*, mutated in place by
+   * `TraceLog.pushEvent` (never reassigned inside `stream_event`), with `appliedCount`'s own
+   * increment -- not `trace`'s own reference changing -- telling `useSyncExternalStore` a fresh
+   * snapshot exists (`chat`'s own doc, restated here rather than re-derived). A fresh `TraceLog`
+   * is only ever constructed at the two sites `new ChatLog()` already is
+   * ({@link initialState}, {@link installSessionForSwitch}), for the identical stale-reading
+   * reason: a trace from the session just left must not paint the new one's timeline. */
+  readonly trace: TraceLog;
   /** The highest `Seq` this client has applied -- `data-seq-high`'s source of truth. `null`
    * before any event has arrived (rendered as `"0"`, matching the honest "nothing has happened
    * yet" default every other static placeholder in `ui/App.tsx` uses). */
@@ -537,7 +577,14 @@ export type AppEvent =
    * invocation is never steered and never queued (the TUI source's own choice, restated by this
    * event's reducer case) -- there is no typed line to echo pending, so there is nothing to queue
    * either. */
-  | { readonly type: "submit_skill"; readonly name: string; readonly arguments: string | null };
+  | { readonly type: "submit_skill"; readonly name: string; readonly arguments: string | null }
+  /** The trace pane's `Session log ⤓` button (observability.md §4.7, observability-plan.md Task
+   * 5): starts the client-side export loop -- `log/events` paged from `Seq(0)` at
+   * `LOG_EXPORT_PAGE_SIZE`, folded into JSONL, one `download_text` effect emitted after the last
+   * page and none before (this task's own "Tests first" list). Carries no argument: there is
+   * nothing for a human to type, mirroring `compact`'s own shape ("the harness decides"; here,
+   * "the whole log, from the start" is the only export this affordance offers). */
+  | { readonly type: "export_session_log" };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -554,7 +601,14 @@ export type Effect =
    * own origin, not a JSON-RPC frame, so it cannot occupy the ordinary slot and does not need to
    * (Ruling B3a's whole point -- the accelerator exists precisely so image bytes never contend
    * with the slot the WAY `blob/get` would). */
-  | { readonly type: "fetch_blob"; readonly hash: BlobHash };
+  | { readonly type: "fetch_blob"; readonly hash: BlobHash }
+  /** Hands a finished text artifact to the browser's own save path (observability.md §4.7,
+   * observability-plan.md Task 5) -- the `Session log ⤓` export's ONE effect, emitted exactly
+   * once, after the last `log/events` page, never before. `main.tsx` is the one legal call site
+   * for the `Blob`/`URL.createObjectURL`/anchor mechanics this carries (Global Constraint 17: a
+   * component may not construct either itself) -- the same `fetch_blob` shape one row up, an
+   * effect that names data rather than a wire frame. */
+  | { readonly type: "download_text"; readonly filename: string; readonly mimeType: string; readonly text: string };
 
 /** What `ui/ConnectionBanner.tsx` renders, pre-computed here rather than in `ui/` (Constraint
  * 14's table). The three disconnect sentences are spec §8.4, verbatim. */
@@ -737,6 +791,7 @@ export function initialState(): AppState {
     entry: initialEntryState(),
     turn: "idle",
     chat: new ChatLog(),
+    trace: new TraceLog(),
     seqHigh: null,
     approvals: initialApprovalQueue(),
     answeredApprovals: [],
@@ -847,6 +902,7 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     queuedSubmit: null,
     queuedBeforeReady: null,
     chat: new ChatLog(),
+    trace: new TraceLog(),
     seqHigh: null,
     steersInFlight: [],
     turnRunning: false,
@@ -1277,6 +1333,47 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       const queued = withCatalog.queuedSkillSubmit;
       return sendSkillInvocation({ ...withCatalog, queuedSkillSubmit: null }, queued.name, queued.arguments);
     }
+    // The `Session log ⤓` export loop's own reply (observability.md §4.7, observability-plan.md
+    // Task 5): fold this page into the intent's own `buffer` (JSONL: one `JSON.stringify(event)`
+    // line each, `events::write_jsonl`'s own shape, ported), advance `fromSeq` past the last
+    // event actually returned (NEVER from `response.next_seq` -- "the `Seq` the next append will
+    // mint," not "the next page's start," the identical correction `app.rs:204-209`'s own doc
+    // makes for the TUI's port), and decide what happens next exactly the way
+    // `App::on_response`'s `Response::Events` arm does: a page shorter than `pageLimit` is the
+    // last one -- emit `download_text` and free the slot; otherwise request the next page and
+    // stay `awaiting_log_export`. A generic `outcome.ok === false` above already handles
+    // failure the honest way §4.7 asks for -- "an ordinary notice, never a silent no-op" -- by
+    // pushing the RPC error to chat and clearing `pendingIntent`, which drops the partial buffer
+    // exactly as the TUI's own inherited-cost note says a failed export must (nothing here
+    // retries or resumes a partial page).
+    case "awaiting_log_export": {
+      if (response.type !== "events") {
+        // Unreachable against a real server, the same defensive no-op shape every other
+        // `response.type !== ...` guard in this file uses.
+        return [state, []];
+      }
+      const jsonl = response.events.map((one) => `${JSON.stringify(one)}\n`).join("");
+      const buffer = intent.buffer + jsonl;
+      const count = intent.count + response.events.length;
+      const lastEvent = response.events.at(-1);
+      const fromSeq = lastEvent !== undefined ? ((lastEvent.seq + 1) as Seq) : intent.fromSeq;
+      if (response.events.length < intent.pageLimit) {
+        return [
+          { ...state, pendingIntent: null },
+          [{ type: "download_text", filename: `hephaestus-${intent.session}-log.jsonl`, mimeType: "application/x-ndjson", text: buffer }],
+        ];
+      }
+      const effects = requestEffects([
+        { method: "log/events", params: { session: intent.session, from_seq: fromSeq, limit: intent.pageLimit, kinds: null } },
+      ]);
+      return [
+        {
+          ...state,
+          pendingIntent: { kind: "awaiting_log_export", session: intent.session, fromSeq, buffer, count, page: intent.page + 1, pageLimit: intent.pageLimit },
+        },
+        effects,
+      ];
+    }
     default:
       return assertNever(intent);
   }
@@ -1669,6 +1766,11 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
 
     case "stream_event": {
       state.chat.pushEvent(event.event);
+      // observability-plan.md Task 5: the trace projection is folded from the SAME event, in
+      // place, right beside `chat`'s own mutation -- one `appliedCount` bump below covers both
+      // (spec §5.1: the reducer applies every event immediately; only the React notification is
+      // coalesced), exactly the way this task's own "Tests first" list states it.
+      state.trace.pushEvent(event.event);
       const seq = event.event.seq;
       const seqHigh = state.seqHigh === null || seq > state.seqHigh ? seq : state.seqHigh;
       let approvals = state.approvals;
@@ -2448,6 +2550,45 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [{ ...applied, queuedSkillSubmit: { name: event.name, arguments: event.arguments } }, []];
       }
       return sendSkillInvocation(applied, event.name, event.arguments);
+    }
+
+    // The trace pane's `Session log ⤓` button (observability.md §4.7, observability-plan.md Task
+    // 5): starts the client-side export loop, `log/events` from `Seq(0)` on the ordinary slot --
+    // refused (never queued) when it is busy, the same stance `fetch_turn_diff`/`compact`/
+    // `open_skill_menu` above already take, since `log/events` is bucketed `SLOT_BOUND` too
+    // (`runtime/methods.ts`), not `CONTROL` (no deadlock shape for a bypass to solve). A silent
+    // no-op with no session yet: there is no log to export.
+    case "export_session_log": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []];
+      }
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const session = state.entry.summary.id;
+      const effects = requestEffects([
+        { method: "log/events", params: { session, from_seq: 0 as Seq, limit: LOG_EXPORT_PAGE_SIZE, kinds: null } },
+      ]);
+      return [
+        {
+          ...applied,
+          pendingIntent: {
+            kind: "awaiting_log_export",
+            session,
+            fromSeq: 0 as Seq,
+            buffer: "",
+            count: 0,
+            page: 1,
+            pageLimit: LOG_EXPORT_PAGE_SIZE,
+          },
+        },
+        effects,
+      ];
     }
 
     default:

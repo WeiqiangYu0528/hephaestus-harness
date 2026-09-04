@@ -21,6 +21,7 @@ import {
   update,
 } from "./reducer";
 import type { AppEvent, AppState, SessionStatus } from "./reducer";
+import { LOG_EXPORT_PAGE_SIZE } from "../constants";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
@@ -1580,6 +1581,57 @@ describe("switch_session (spec §6.2, the three-request chain)", () => {
   });
 });
 
+// observability-plan.md Task 5: `state.trace` mirrors `state.chat`'s own lifecycle exactly --
+// folded from the same `stream_event`, reset on a session switch, preserved across a reconnect.
+describe("trace projection (observability-plan.md Task 5, observability.md §4.1)", () => {
+  function userMessageEvent(seqNum: number): Event {
+    return {
+      seq: seqNum as never,
+      session: sessionId("s1"),
+      at: 0 as never,
+      body: {
+        surface: { type: "user_message", step: { turn: 1 as never, step: 0 }, slot: 0, origin: "human", content: [{ type: "text", text: "hi" }] },
+      },
+    };
+  }
+
+  it("a stream_event applies to both the chat and trace projections, and bumps appliedCount exactly once", () => {
+    const [state] = update(initialState(), { type: "stream_event", event: userMessageEvent(1) });
+    expect(state.chat.items().length).toBe(1);
+    expect(state.trace.rows().length).toBe(1);
+    expect(state.appliedCount).toBe(1);
+  });
+
+  it("switching sessions resets trace, mirroring the same pairing chat is already tested for (test 10 above)", () => {
+    const before = readyState();
+    before.trace.pushEvent(userMessageEvent(1));
+    expect(before.trace.rows().length).toBe(1);
+
+    const [afterUnsub] = update(before, { type: "switch_session", target: sessionId("s2") });
+    const [afterUnsubReply] = update(afterUnsub, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    const [afterResume] = update(afterUnsubReply, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: sessionId("s2") }), repaired: [] } },
+    });
+    expect(afterResume.trace.rows()).toEqual([]);
+  });
+
+  it("a reconnect (reattach) preserves the trace -- unlike a switch, it never resets it", () => {
+    const seenUpTo = { ...readyState(), seqHigh: 5 };
+    seenUpTo.trace.pushEvent(userMessageEvent(1));
+
+    const [afterConnected] = update(seenUpTo, { type: "connected", connected: connected() });
+    const [afterResume] = update(afterConnected, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary(), repaired: [] } },
+    });
+    expect(afterResume.trace.rows().length).toBe(1);
+  });
+});
+
 describe("close_session (spec §6.2: keeps the list open and refreshes it)", () => {
   it("session/close then session/list, and the sidebar's own list updates from the reply", () => {
     let state = readyState();
@@ -2942,5 +2994,168 @@ describe("submit_skill deferred behind an in-flight awaiting_skills catalog refr
     expect(
       state.chat.items().some((i) => i.kind === "warning" && i.text.includes("skill invocation could be sent")),
     ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `export_session_log` / `awaiting_log_export` (observability.md §4.7, observability-plan.md
+// Task 5): the trace pane's `Session log ⤓` button's own paging chain, modelled on
+// `fetch_turn_diff`'s request chain -- request, append page, request next, emit `download_text`
+// on the last page and never before.
+// ---------------------------------------------------------------------------------------
+
+describe("export_session_log (observability.md §4.7, observability-plan.md Task 5)", () => {
+  it("sends log/events from Seq(0) at LOG_EXPORT_PAGE_SIZE, and installs the pendingIntent", () => {
+    const [state, effects] = update(readyState(), { type: "export_session_log" });
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: { method: "log/events", params: { session: sessionId("s1"), from_seq: 0, limit: LOG_EXPORT_PAGE_SIZE, kinds: null } },
+      },
+    ]);
+    expect(state.pendingIntent).toEqual({
+      kind: "awaiting_log_export",
+      session: sessionId("s1"),
+      fromSeq: 0,
+      buffer: "",
+      count: 0,
+      page: 1,
+      pageLimit: LOG_EXPORT_PAGE_SIZE,
+    });
+  });
+
+  it("refuses while the ordinary slot is busy (a turn running), without sending log/events", () => {
+    const busy: AppState = { ...readyState(), turn: "running" };
+    const [state, effects] = update(busy, { type: "export_session_log" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is a no-op with no session yet", () => {
+    const [state, effects] = update(initialState(), { type: "export_session_log" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("a short page (fewer events than the page limit) is the last one: emits exactly one download_text and clears pendingIntent, no further request", () => {
+    const awaiting: AppState = {
+      ...readyState(),
+      pendingIntent: { kind: "awaiting_log_export", session: sessionId("s1"), fromSeq: 0 as never, buffer: "", count: 0, page: 1, pageLimit: 500 },
+    };
+    const events: Event[] = [preambleEvent(0), preambleEvent(1)];
+    const [state, effects] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "events", events, next_seq: 2 as never } } });
+    expect(effects).toEqual([
+      {
+        type: "download_text",
+        filename: "hephaestus-s1-log.jsonl",
+        mimeType: "application/x-ndjson",
+        text: `${JSON.stringify(events[0])}\n${JSON.stringify(events[1])}\n`,
+      },
+    ]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("a full page (exactly the page limit) is NOT the last one: requests the next page from the seq after the last event returned, emits no download_text yet", () => {
+    const awaiting: AppState = {
+      ...readyState(),
+      pendingIntent: { kind: "awaiting_log_export", session: sessionId("s1"), fromSeq: 0 as never, buffer: "", count: 0, page: 1, pageLimit: 2 },
+    };
+    const events: Event[] = [preambleEvent(0), preambleEvent(1)];
+    const [state, effects] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "events", events, next_seq: 2 as never } } });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "log/events", params: { session: sessionId("s1"), from_seq: 2, limit: 2, kinds: null } } },
+    ]);
+    expect(state.pendingIntent).toEqual({
+      kind: "awaiting_log_export",
+      session: sessionId("s1"),
+      fromSeq: 2,
+      buffer: `${JSON.stringify(events[0])}\n${JSON.stringify(events[1])}\n`,
+      count: 2,
+      page: 2,
+      pageLimit: 2,
+    });
+  });
+
+  it("a second page shorter than the limit finishes the loop: download_text carries BOTH pages' events, in order, and none before this reply", () => {
+    const firstPage: Event[] = [preambleEvent(0), preambleEvent(1)];
+    const midway: AppState = {
+      ...readyState(),
+      pendingIntent: {
+        kind: "awaiting_log_export",
+        session: sessionId("s1"),
+        fromSeq: 2 as never,
+        buffer: `${JSON.stringify(firstPage[0])}\n${JSON.stringify(firstPage[1])}\n`,
+        count: 2,
+        page: 2,
+        pageLimit: 2,
+      },
+    };
+    const secondPage: Event[] = [preambleEvent(2)];
+    const [state, effects] = update(midway, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "events", events: secondPage, next_seq: 3 as never } },
+    });
+    expect(effects).toEqual([
+      {
+        type: "download_text",
+        filename: "hephaestus-s1-log.jsonl",
+        mimeType: "application/x-ndjson",
+        text: `${JSON.stringify(firstPage[0])}\n${JSON.stringify(firstPage[1])}\n${JSON.stringify(secondPage[0])}\n`,
+      },
+    ]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("an empty final page (the log's own length is an exact multiple of the page size) still finishes the loop with one download_text", () => {
+    const awaiting: AppState = {
+      ...readyState(),
+      pendingIntent: { kind: "awaiting_log_export", session: sessionId("s1"), fromSeq: 2 as never, buffer: "some-buffer\n", count: 2, page: 2, pageLimit: 2 },
+    };
+    const [state, effects] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "events", events: [], next_seq: 2 as never } },
+    });
+    expect(effects).toEqual([
+      { type: "download_text", filename: "hephaestus-s1-log.jsonl", mimeType: "application/x-ndjson", text: "some-buffer\n" },
+    ]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("a reply of the wrong shape (not events) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const awaiting: AppState = {
+      ...readyState(),
+      pendingIntent: { kind: "awaiting_log_export", session: sessionId("s1"), fromSeq: 0 as never, buffer: "", count: 0, page: 1, pageLimit: 500 },
+    };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(state.pendingIntent).toEqual({
+      kind: "awaiting_log_export",
+      session: sessionId("s1"),
+      fromSeq: 0,
+      buffer: "",
+      count: 0,
+      page: 1,
+      pageLimit: 500,
+    });
+  });
+
+  it("an RpcError reply renders the generic chat error, clears pendingIntent, and emits no download_text -- the partial buffer is dropped, exactly as §4.7's own inherited-cost note requires", () => {
+    const awaiting: AppState = {
+      ...readyState(),
+      pendingIntent: {
+        kind: "awaiting_log_export",
+        session: sessionId("s1"),
+        fromSeq: 2 as never,
+        buffer: "a-partial-page\n",
+        count: 2,
+        page: 2,
+        pageLimit: 2,
+      },
+    };
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state, effects] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+    expect(effects.some((e) => e.type === "download_text")).toBe(false);
   });
 });

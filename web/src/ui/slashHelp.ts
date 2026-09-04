@@ -26,6 +26,14 @@ type PortedSlashVerb = Extract<keyof typeof PORTED, TuiSlashCommand>;
  * `tables.ts`'s `PORTED` values remain the developer-facing parity proof, unchanged). */
 export const SLASH_HELP: { readonly [K in PortedSlashVerb]: string } = {
   "/compact": "compact the context now",
+  // observability-plan.md Task 5: `/export` moved into `PORTED` (Amendment 3), which makes this
+  // TOTAL record require a matching sentence -- exactly the mechanism this file's own header doc
+  // describes ("a FUTURE slash verb landing in PORTED [is] a tsc error here until this record
+  // grows a matching sentence"). Outside Task 5's own file list, but required by the type
+  // system: the trace pane's `Session log ⤓` button is this affordance's real UI, not a `/`
+  // command, but `/export` is still one of `PORTED`'s own slash-verb keys (the TUI's own
+  // `/export <path>`), so it still needs a plain sentence here.
+  "/export": "download the session's full event log",
   "/help": "this sheet",
   "/model": "pick a model for a new session",
   "/new": "start a new session",

@@ -101,6 +101,21 @@ const store = createStore((effect) => {
         .then((objectUrl) => store.dispatch({ type: "blob_fetched", hash, objectUrl }))
         .catch(() => store.dispatch({ type: "blob_fetch_failed", hash }));
     },
+    // The `Session log ⤓` export's own effect (observability.md §4.7, observability-plan.md
+    // Task 5): the ONE `Blob`/`URL.createObjectURL`/anchor call site in the client (Global
+    // Constraint 17 -- `ui/` may not construct either itself). The object URL is revoked in a
+    // `finally` so a failed/blocked click (a popup-blocked download, say) never leaks it.
+    downloadText: (filename, mimeType, text) => {
+      const url = URL.createObjectURL(new Blob([text], { type: mimeType }));
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.click();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    },
   });
 });
 

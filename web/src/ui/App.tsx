@@ -43,9 +43,12 @@ import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
 import { StatusBar } from "./StatusBar";
+import type { TraceView } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
+import { TracePane } from "./TracePane";
+import type { SessionLogState } from "./TracePane";
 import { Transcript } from "./Transcript";
 import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
 import { useStore } from "./useStore";
@@ -160,8 +163,13 @@ function ShellSheet({
   );
 }
 
-export function dataAttributesFor(state: AppState): Record<string, string> {
+/** `view` defaults to `"transcript"` (Global Constraint 4's own honest default) so every
+ * PRE-EXISTING call site -- and this file's own test, which asserts every `DATA_ATTRIBUTES`
+ * value is present regardless of the view -- keeps working unchanged; `App`'s own render below
+ * is the one caller that ever passes a real, possibly-`"trace"` value. */
+export function dataAttributesFor(state: AppState, view: TraceView = "transcript"): Record<string, string> {
   return {
+    [DATA_ATTRIBUTES.view]: view,
     [DATA_ATTRIBUTES.connection]: state.connection.type,
     [DATA_ATTRIBUTES.attempts]: String(attemptsOf(state.connection)),
     // Task 15's own status vocabulary -- "none" before any session is active, the same honest
@@ -181,6 +189,26 @@ export function dataAttributesFor(state: AppState): Record<string, string> {
     [DATA_ATTRIBUTES.approval]: state.approvals.length > 0 ? "open" : "none",
     [DATA_ATTRIBUTES.seqHigh]: String(state.seqHigh ?? 0),
   };
+}
+
+/** `TracePane`'s own data (observability.md §4.1, observability-plan.md Task 6), computed once
+ * per render from state this shell already holds -- `benchDataFor`'s own shape
+ * (`ui/bench/selectors.ts`), inlined here rather than split into a second selectors file since
+ * this task's own file list names only `ui/App.tsx`/`ui/StatusBar.tsx`. `state.trace`'s type
+ * (`TraceLog`) and `state.tokens`'s (`TraceTokenTotals`'s own shape) are both inferred straight
+ * off `AppState` -- Constraint 14's `ui/` row: "`wire/` for TYPES only" extends by the same
+ * reasoning to the ONE non-`wire/` type this needs, and this function needs no `projection/
+ * trace` import of its own to get it, exactly the way `bench` above needs no `projection/chat`
+ * import for `ChatItem`'s own type. `sessionLog` reads the export loop's own in-flight step off
+ * `pendingIntent` directly (`runtime/reducer.ts`'s `awaiting_log_export`) -- `TracePane`'s own
+ * `SessionLogState` has no other production source, and a failed page renders as an ordinary
+ * chat notice instead (observability.md §4.7: "an ordinary notice, never a silent no-op"), so
+ * `"error"` is never constructed here; it exists on `SessionLogState` for `TracePane`'s own
+ * component-level testing only. */
+function traceDataFor(state: AppState): { traceLog: AppState["trace"]; tokens: AppState["tokens"]; sessionLog: SessionLogState } {
+  const sessionLog: SessionLogState =
+    state.pendingIntent?.kind === "awaiting_log_export" ? { status: "busy", page: state.pendingIntent.page } : { status: "idle" };
+  return { traceLog: state.trace, tokens: state.tokens, sessionLog };
 }
 
 export interface AppProps {
@@ -236,6 +264,11 @@ export function App({ store }: AppProps): ReactElement {
   const noComposerNotice = noComposerNoticeFor(state.connected, state.entry);
   const pending = state.approvals[0];
   const [activePanel, setActivePanel] = useState<Panel | null>(null);
+  // observability.md §4.1, observability-plan.md Task 6: the middle column's own second view --
+  // "a boolean in `ui/App.tsx` beside `activePanel`" is the spec's own words. Presentation state,
+  // not application state (the same footing `activePanel` itself already stands on): switching
+  // tabs reads the same store both views already subscribe to and touches no `AppState` field.
+  const [view, setView] = useState<TraceView>("transcript");
   // The lazy initializer reads `localStorage` once, on mount -- `main.tsx`'s own no-flash boot
   // already applied this same value to `<html>` before React rendered at all (Global Constraint
   // 13's DOM-before-paint requirement), so this is state for the Settings sheet to READ and
@@ -469,6 +502,26 @@ export function App({ store }: AppProps): ReactElement {
   // `justCompacted` is real and computable today: the chat projection's newest item being a
   // `compacted` row is exactly "a compaction is the most recent thing that happened".
   const chatItems = state.chat.items();
+  // observability.md §4.1: "the pane below it renders `Transcript` or `TracePane`. Nothing else
+  // in the shell branches" -- computed once, here, and reused at both places `<Transcript>` used
+  // to render alone (the terminal-entry-state branch and the ordinary one below), so the two can
+  // never drift into rendering different things for the same `view`. Keyed by the active session
+  // exactly like `Transcript` already is, for the identical reason: `TracePane` holds its own
+  // session-scoped local UI state (search text, the selected span/row) that must not survive a
+  // session switch any more than `Transcript`'s own scroll position does.
+  const trace = traceDataFor(state);
+  const middleBody =
+    view === "trace" ? (
+      <TracePane
+        key={activeId ?? "no-session"}
+        traceLog={trace.traceLog}
+        tokens={trace.tokens}
+        sessionLog={trace.sessionLog}
+        onExportSessionLog={() => store.dispatch({ type: "export_session_log" })}
+      />
+    ) : (
+      <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
+    );
   const latestTokens = state.latestTokens;
   const heat = {
     bodyTokens: latestTokens === null ? null : latestTokens.input + latestTokens.cache_read + latestTokens.cache_write,
@@ -527,7 +580,7 @@ export function App({ store }: AppProps): ReactElement {
     // status bar's `Bench` toggle opens; below 720px the sidebar does the same as a left sheet.
     // Both are ONE render of ONE component moved between two placements, never a second copy
     // (`useMediaQuery`'s own doc), so every `data-*` hook stays unique on the page at every width.
-    <div {...dataAttributesFor(state)} className="flex h-dvh flex-col bg-surface-page font-body text-body">
+    <div {...dataAttributesFor(state, view)} className="flex h-dvh flex-col bg-surface-page font-body text-body">
       <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
       <BuildStampBanner stale={state.buildStampStale} />
       <div className="grid min-h-0 flex-1" style={{ gridTemplateColumns }}>
@@ -547,6 +600,8 @@ export function App({ store }: AppProps): ReactElement {
             // is on screen and there is nothing for a button to open (spec §6.4's own ruling that
             // `/sessions` "becomes the sidebar" rather than a control).
             onOpenSessions={sidebarRegimeIsColumn ? undefined : () => preferPanel(setSidebarShown, !sidebarOpen, sidebarRegimeIsColumn)}
+            view={view}
+            onSelectView={setView}
           />
           {activePanel === "status" ? <StatusPopover connected={state.connected} onClose={() => setActivePanel(null)} /> : null}
           {activePanel === "help" ? <ShortcutSheet onClose={() => setActivePanel(null)} /> : null}
@@ -574,30 +629,16 @@ export function App({ store }: AppProps): ReactElement {
                 // doc). Reuses the T16 reconnect-restart path, not a new sequence.
                 onCheckAgain={state.entry.kind === "no_provider" ? () => store.dispatch({ type: "retry_entry" }) : undefined}
               />
-              {/* `key={activeId}` (defect fix, follow-live auto-scroll, `ui/Transcript.tsx`):
-                  switching sessions must start the transcript at the bottom, with no memory of
-                  the PREVIOUS session's scroll position or "reader scrolled up" flag -- keying
-                  by the active session id (falling back to a fixed string with no session at
-                  all, so the key is never `null` itself) makes React unmount the old instance
-                  and mount a fresh one on every switch, which is what gives `Transcript`'s own
-                  refs their honest "never scrolled" starting state for free, rather than a
-                  second prop this component would otherwise need just to be told the same fact
-                  its own mount already knows. */}
-              <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
+              {/* `middleBody` (observability.md §4.1, observability-plan.md Task 6): `Transcript`
+                  or `TracePane`, keyed by the active session for the identical reason
+                  `Transcript`'s own key comment states -- see that component's doc for the
+                  scroll-position/local-UI-state reasoning this key line shares with it. */}
+              {middleBody}
               {composer}
             </>
           ) : (
             <>
-              {/* `key={activeId}` (defect fix, follow-live auto-scroll, `ui/Transcript.tsx`):
-                  switching sessions must start the transcript at the bottom, with no memory of
-                  the PREVIOUS session's scroll position or "reader scrolled up" flag -- keying
-                  by the active session id (falling back to a fixed string with no session at
-                  all, so the key is never `null` itself) makes React unmount the old instance
-                  and mount a fresh one on every switch, which is what gives `Transcript`'s own
-                  refs their honest "never scrolled" starting state for free, rather than a
-                  second prop this component would otherwise need just to be told the same fact
-                  its own mount already knows. */}
-              <Transcript key={activeId ?? "no-session"} items={chatItems} imageContext={imageContext} diffContext={diffContext} onWatch={onWatchChild} />
+              {middleBody}
               {pending !== undefined ? (
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted

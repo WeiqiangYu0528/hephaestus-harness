@@ -147,10 +147,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 14 + 3 + 5 = 22 = REQUEST_METHODS.length (skills-plan.md Task 11 adds skill/list to SLOT_BOUND, was 13 + 3 + 5 = 21)", () => {
-    expect(SLOT_BOUND.length).toBe(14);
+  it("the arithmetic: 15 + 3 + 4 = 22 = REQUEST_METHODS.length (observability-plan.md Task 5 re-buckets log/events NEVER -> SLOT_BOUND, was 14 + 3 + 5 = 22 -- REQUEST_METHODS itself is unchanged: a re-bucketing moves one method across the partition's own internal boundary, not into or out of the universe it partitions)", () => {
+    expect(SLOT_BOUND.length).toBe(15);
     expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(5);
+    expect(NEVER.length).toBe(4);
     expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(22);
     expect(REQUEST_METHODS.length).toBe(22);
   });
@@ -185,15 +185,26 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).not.toContain("skill/list");
   });
 
-  it("NEVER contains no log/* method beyond the four inspectors + log/append", () => {
+  it("NEVER contains no log/* method beyond log/append, log/eventsBySeq, and log/context", () => {
     for (const method of NEVER.filter((m) => m.startsWith("log/"))) {
-      expect(["log/append", "log/events", "log/eventsBySeq", "log/context"]).toContain(method);
+      expect(["log/append", "log/eventsBySeq", "log/context"]).toContain(method);
     }
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, seventeen methods, disjoint from NEVER", () => {
+  it("SLOT_BOUND names log/events, and NEVER does not -- observability-plan.md Task 5's re-bucketing (observability.md §4.7: log/events is not one of the §6.4 inspectors the NEVER doc's own reason names, and its capability, Capability::EventStream, is already served by stream/subscribe), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("log/events");
+    expect(CONTROL).not.toContain("log/events");
+    expect(NEVER).not.toContain("log/events");
+  });
+
+  it("NEVER still names log/eventsBySeq and log/context, unchanged -- the re-bucketing moves ONE method, not the ruling", () => {
+    expect(NEVER).toContain("log/eventsBySeq");
+    expect(NEVER).toContain("log/context");
+  });
+
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, eighteen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(17);
+    expect(wire.size).toBe(18);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -214,8 +225,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, and skill/list, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, and skill/list from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, skill/list, and log/events, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, skill/list, and log/events from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -334,13 +345,16 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // that is the `/compact` command's own intent, exercised by `reducer.test.ts`'s own
     // "compact" describe block instead. `skill/list` is SLOT_BOUND too (skills-plan.md Task 11)
     // but no reducer case sends it yet -- the composer's `/` menu that would is Task 16's own
-    // file. All four carved out BY NAME, deliberately, rather than silently loosening the
-    // assertion.
+    // file. `log/events` is SLOT_BOUND too (observability-plan.md Task 5) but this walk never
+    // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
+    // intent, exercised by `reducer.test.ts`'s own export describe block instead. All five
+    // carved out BY NAME, deliberately, rather than silently loosening the assertion.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");
     expectedReached.delete("turn/compact");
     expectedReached.delete("skill/list");
+    expectedReached.delete("log/events");
     expect(reached).toEqual(expectedReached);
     // Nothing beyond the fourteen went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).

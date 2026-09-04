@@ -148,6 +148,34 @@ export function traceStatsLine(stats: TraceStats, tokens: TraceTokenTotals | nul
 // traceFigureProvenance -- the hover sentence (§4.6's last paragraph).
 // ---------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------
+// traceClockSkewSentence -- §4.8 state 5's own sentence (Tasks 3-4's recorded gap: TraceStats
+// accumulates `TraceStats.clockSkew` in `projection/trace.ts`, but nothing in `ui/` ever turned
+// the count into words, so `TraceStats.tsx` rendered nothing for it). A sibling to
+// `traceFigureProvenance` rather than a tenth member of its switch -- `TraceFigure`'s own
+// nine-element closed set is asserted literally by this file's own test
+// (`traceFormat.test.ts`'s "every figure's sentence ends with the exact provenance phrase"), and
+// this sentence is not one of `traceStatsLine`'s five independently-gated GROUPS: it is a fact
+// about the FOLD itself (a clamped, non-monotonic interval), not a measured duration/count/rate,
+// so it earns its own function rather than a bent-to-fit tenth figure.
+//
+// PROVENANCE: observability.md §4.8 state 5, verbatim -- "the strip's footer reads `2 intervals
+// excluded — clock went backwards`". `Timestamp` is wall-clock (events-crate.md §5.1) and
+// authority for nothing; `formatDuration`'s own doc already refuses to hide a negative duration
+// ("if that is ever observed, the honest bug is upstream in the timestamps") -- this is that
+// same policy one level up, for the COUNT rather than any one duration.
+// ---------------------------------------------------------------------------------------
+
+/** `null` when `TraceStats.clockSkew` is `0` -- nothing to report (Global Constraint 10's own
+ * "null is the honest answer, 0 is a claim," restated for this figure); otherwise §4.8 state 5's
+ * sentence, correctly pluralized at exactly one interval. */
+export function traceClockSkewSentence(stats: TraceStats): string | null {
+  if (stats.clockSkew === 0) {
+    return null;
+  }
+  return `${stats.clockSkew} interval${stats.clockSkew === 1 ? "" : "s"} excluded — clock went backwards`;
+}
+
 /** Every figure `traceStatsLine` can print, naming which hover sentence
  * {@link traceFigureProvenance} builds -- a closed, client-invented set (Constraint 6's "no
  * census" branch: nothing on the wire enumerates footer figures). */

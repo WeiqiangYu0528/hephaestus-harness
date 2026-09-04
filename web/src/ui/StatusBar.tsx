@@ -12,9 +12,46 @@
 // Neither toggle owns any state: `ui/App.tsx` holds the shell's own layout preference and the
 // breakpoint it is read against, exactly as it already holds `activePanel`. This component is
 // props in, callbacks out.
-import type { ReactElement } from "react";
+//
+// observability-plan.md Task 6 (observability.md §4.1): the two-item `Transcript`/`Trace` view
+// tablist joins the same "props in, callbacks out" discipline -- `ui/App.tsx` holds `view`
+// beside `activePanel` and stamps `data-view` from it; this file owns only the tablist's own
+// markup and its keyboard model (`nextTraceView`, directly testable with no DOM, Global
+// Constraint 13).
+import type { KeyboardEvent, ReactElement } from "react";
 
 import type { SessionStatus } from "../runtime/store";
+
+/** PROVENANCE: NONE -- a closed vocabulary (observability.md §4.1's own two-item table), not a
+ * measured value; there is nothing to measure. Owned here, not in `ui/App.tsx`, because this is
+ * the one component whose entire job is letting a human choose between them; `App.tsx` imports
+ * the type rather than inventing a second one. */
+export const TRACE_VIEWS = ["transcript", "trace"] as const;
+export type TraceView = (typeof TRACE_VIEWS)[number];
+
+/** PROVENANCE: NONE -- documentation content, not a tuned value (the same footing
+ * `SESSION_STATUS_LABEL` above already stands on). */
+const VIEW_TAB_LABEL: { readonly [K in TraceView]: string } = {
+  transcript: "Transcript",
+  trace: "Trace",
+};
+
+/** WAI-ARIA APG's tablist "automatic activation" pattern, applied to this two-item strip:
+ * ArrowLeft/ArrowRight move focus AND selection together in one keystroke -- no separate
+ * Enter/Space, the same model deepseek's own tab strip uses (observability.md §4.1's own
+ * citation). `null` for any other key, so the caller's own handler leaves it unhandled (a Tab
+ * keypress, for instance, must fall through to the browser's ordinary focus order). Pure and
+ * directly testable with no DOM at all (Global Constraint 13) -- this IS the tab strip's own
+ * "keyboard model," Task 6's own "Tests first" item. */
+export function nextTraceView(current: TraceView, key: string): TraceView | null {
+  if (key !== "ArrowLeft" && key !== "ArrowRight") {
+    return null;
+  }
+  const currentIndex = TRACE_VIEWS.indexOf(current);
+  const delta = key === "ArrowRight" ? 1 : -1;
+  const nextIndex = (currentIndex + delta + TRACE_VIEWS.length) % TRACE_VIEWS.length;
+  return TRACE_VIEWS[nextIndex] ?? current;
+}
 
 /** The human label for each status (spec §6.2's own vocabulary, verbatim -- this is not a
  * re-wording, it is the SAME five words the spec and this task's packet both use).
@@ -54,6 +91,44 @@ const STATUS_PILL_CLASS: { readonly [K in SessionStatus]: string } = {
 const BAR_CONTROL =
   "rounded-control px-2 py-1 font-label text-[11px] tracking-[0.05em] text-body uppercase transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-strong";
 
+/** The tablist itself: `role="tablist"` wrapping two `role="tab"` buttons, `aria-selected`
+ * naming the active one and a roving `tabIndex` (0 on the selected tab, -1 on the other) so Tab
+ * moves focus INTO the strip once, and the arrow keys own movement within it -- the standard
+ * APG roving-tabindex shape. Selection follows the arrow key immediately ({@link nextTraceView}
+ * above); focus follows selection to the newly active tab's own button, read back off the
+ * tablist's own subtree by its `data-view-tab` hook rather than a ref per tab (two fixed tabs,
+ * not a dynamic list, so a plain query is simpler than wiring up a ref for each). */
+function ViewTabs({ view, onSelectView }: { readonly view: TraceView; readonly onSelectView: (view: TraceView) => void }): ReactElement {
+  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+    const next = nextTraceView(view, event.key);
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    onSelectView(next);
+    event.currentTarget.querySelector<HTMLButtonElement>(`[data-view-tab="${next}"]`)?.focus();
+  }
+
+  return (
+    <div role="tablist" aria-label="view" onKeyDown={handleKeyDown} className="flex shrink-0 items-center gap-1">
+      {TRACE_VIEWS.map((candidate) => (
+        <button
+          key={candidate}
+          type="button"
+          role="tab"
+          data-view-tab={candidate}
+          aria-selected={view === candidate}
+          tabIndex={view === candidate ? 0 : -1}
+          onClick={() => onSelectView(candidate)}
+          className={BAR_CONTROL + (view === candidate ? " bg-surface-well text-strong" : "")}
+        >
+          {VIEW_TAB_LABEL[candidate]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export interface StatusBarProps {
   /** `sessionStatus(state)` -- `null` before any session is active (the honest-empty entry
    * states, `ui/EmptyState.tsx`'s own territory), matching every other `null`-before-handshake
@@ -81,6 +156,10 @@ export interface StatusBarProps {
    * to open -- `ui/App.tsx` is the one place that knows which regime the window is in, exactly
    * as it is the one place that narrows `models`/`diffContext` for other components. */
   readonly onOpenSessions?: (() => void) | undefined;
+  /** observability.md §4.1: the shell's own middle-column view (`ui/App.tsx` holds it beside
+   * `activePanel`). */
+  readonly view: TraceView;
+  readonly onSelectView: (view: TraceView) => void;
 }
 
 export function StatusBar({
@@ -92,6 +171,8 @@ export function StatusBar({
   benchOpen,
   onToggleBench,
   onOpenSessions,
+  view,
+  onSelectView,
 }: StatusBarProps): ReactElement {
   return (
     // The header bar sits on the page surface under a single 1px rule; the status DOT is gone --
@@ -115,6 +196,14 @@ export function StatusBar({
       // ever clipped or dropped.
       className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-rule px-4 py-2.5"
     >
+      {/* observability.md §4.1: "a two-item tab strip … sits at the leading edge of the existing
+          StatusBar, before the session title" -- the FIRST thing in the bar, ahead of even the
+          sessions-sheet opener, since "leading edge" names the whole bar's own front, not merely
+          a position ahead of the title span. */}
+      <ViewTabs view={view} onSelectView={onSelectView} />
+      <span aria-hidden="true" className="hidden font-label text-[11px] text-body sm:inline">
+        ·
+      </span>
       {onOpenSessions !== undefined ? (
         <button type="button" data-shell-sessions-open onClick={onOpenSessions} aria-haspopup="dialog" className={BAR_CONTROL + " shrink-0"}>
           Sessions

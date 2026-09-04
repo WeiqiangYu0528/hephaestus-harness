@@ -1,14 +1,16 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (32 PORTED + 16 NOT_PORTED = 48, the whole
+// own report has to state precisely (33 PORTED + 15 NOT_PORTED = 48, the whole
 // `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
 // 44 to 45; `behavior:streaming-markdown` then moved `NOT_PORTED` -> `PORTED` 2026-08-30,
 // `tables.ts`'s own second inversion, alongside `behavior:mouse-support`; `/compact` then
 // widened `TUI_SLASH_COMMANDS` itself, 45 to 46, straight into `PORTED` -- compaction-plan.md
 // Task 13, compaction.md §9.1 ships it in both clients; `/skills` and `/skill` then widened
 // `TUI_SLASH_COMMANDS` again, 46 to 48, straight into `PORTED` too -- skills-plan.md Task
-// 14/17, skills.md §10.1's own ruling that both clients get the affordance in the same change).
+// 14/17, skills.md §10.1's own ruling that both clients get the affordance in the same change;
+// `/export` then moved `NOT_PORTED` -> `PORTED`, observability-plan.md Task 5, Amendment 3 --
+// the denominator (48) is unchanged, since the row already existed, just on the other side).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -19,8 +21,8 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
   it("PORTED + NOT_PORTED covers exactly ALL_TUI_AFFORDANCES, with no overlap", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
-    expect(portedCount).toBe(32);
-    expect(notPortedCount).toBe(16);
+    expect(portedCount).toBe(33);
+    expect(notPortedCount).toBe(15);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
     expect(ALL_TUI_AFFORDANCES.length).toBe(48);
   });
@@ -121,6 +123,21 @@ describe("/skills and /skill are PORTED, not NOT_PORTED (skills-plan.md Task 14/
   it("neither is a NOT_PORTED key", () => {
     expect(Object.keys(NOT_PORTED)).not.toContain("/skills");
     expect(Object.keys(NOT_PORTED)).not.toContain("/skill");
+  });
+});
+
+// `/export` moved from NOT_PORTED to PORTED (observability-plan.md Task 5, Amendment 3): the
+// row's stated reason was already stale before this move (`log/export` left the wire at
+// gateway-crate.md §9), and the trace pane's `Session log ⤓` button now pages `log/events`
+// client-side -- pinned here the same way `/model`/`/skills`/`/skill` already are, so a
+// regression (someone reverting `/export` back to NOT_PORTED) is caught by name.
+describe("/export moved from NOT_PORTED to PORTED (observability-plan.md Task 5, Amendment 3)", () => {
+  it("/export is a PORTED key", () => {
+    expect(Object.keys(PORTED)).toContain("/export");
+  });
+
+  it("/export is NOT a NOT_PORTED key", () => {
+    expect(Object.keys(NOT_PORTED)).not.toContain("/export");
   });
 });
 

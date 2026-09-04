@@ -18,7 +18,7 @@ import type { ReactElement } from "react";
 import type { TraceStats as TraceStatsData } from "../projection/trace";
 import { formatTokenCount } from "./heat";
 import { formatDuration } from "./toolStats";
-import { formatCacheHitPercent, formatTokensPerSecond, traceFigureProvenance, traceStatsLine } from "./traceFormat";
+import { formatCacheHitPercent, formatTokensPerSecond, traceClockSkewSentence, traceFigureProvenance, traceStatsLine } from "./traceFormat";
 import type { TraceFigure, TraceTokenTotals } from "./traceFormat";
 
 interface FigureChip {
@@ -73,10 +73,15 @@ export interface TraceStatsProps {
   readonly tokens: TraceTokenTotals | null;
 }
 
-/** `null` (unmounts entirely) when every group gates out -- `traceStatsLine`'s own contract,
- * reused directly as the top-level decision. */
+/** `null` (unmounts entirely) when every group gates out AND there is no clock-skew exclusion to
+ * report -- `traceStatsLine`'s own contract, widened by one OR so a session with nothing else to
+ * show but a backwards clock still gets a footer (§4.8 state 5 is not one of `traceStatsLine`'s
+ * five groups; see {@link traceClockSkewSentence}'s own doc for why it stays a sibling rather
+ * than a sixth). */
 export function TraceStats({ stats, tokens }: TraceStatsProps): ReactElement | null {
-  if (traceStatsLine(stats, tokens) === null) {
+  const line = traceStatsLine(stats, tokens);
+  const clockSkewSentence = traceClockSkewSentence(stats);
+  if (line === null && clockSkewSentence === null) {
     return null;
   }
   const registers = buildRegisters(stats, tokens);
@@ -105,6 +110,26 @@ export function TraceStats({ stats, tokens }: TraceStatsProps): ReactElement | n
           ))}
         </span>
       ))}
+      {/* §4.8 state 5, rendered with the same title/aria-describedby/data-trace-figure
+          conventions every other figure above uses -- the sentence itself already IS its own
+          honest provenance, so the hover title and the sr-only description repeat it verbatim
+          rather than appending a second "measured by the harness" phrase that would say nothing
+          this sentence does not already say. */}
+      {clockSkewSentence !== null ? (
+        <span className="flex items-baseline gap-1.5">
+          {registers.length > 0 ? (
+            <span aria-hidden="true" className="text-rule-strong">
+              |
+            </span>
+          ) : null}
+          <span data-trace-figure="clockSkew" title={clockSkewSentence} aria-describedby="trace-figure-clockSkew" className="tnum">
+            {clockSkewSentence}
+          </span>
+          <span id="trace-figure-clockSkew" className="sr-only">
+            {clockSkewSentence}
+          </span>
+        </span>
+      ) : null}
     </div>
   );
 }

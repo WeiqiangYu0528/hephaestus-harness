@@ -19,8 +19,10 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-two of
- * the forty-eight affordances (skills-plan.md Task 14/17 widened both the numerator and the
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-three of
+ * the forty-eight affordances (observability-plan.md Task 5 moves `/export` in from `NOT_PORTED`
+ * too, per Amendment 3 -- see that row's own comment below; skills-plan.md Task 14/17 widened
+ * both the numerator and the
  * denominator by two: `Command::Skills`/`Command::Skill` widened `TUI_SLASH_COMMANDS`, and
  * skills.md §10.1's own ruling -- "the web client gets both affordances in the same change" --
  * lands them straight into `PORTED` rather than `NOT_PORTED`, the same "widen the denominator"
@@ -53,6 +55,17 @@ export const PORTED = {
   // both clients deliberately (compaction.md §9.1: "shipping it into only one of two clients
   // would half-end it").
   "/compact": "the composer's own `/compact`, issuing `turn/compact` and rendering the outcome sentence + the compacting placeholder, compaction.md §9.1",
+  // observability-plan.md Task 5 (observability.md §4.7, §12 Amendment 3): the row's stated
+  // NOT_PORTED reason names `log/export`, which left the wire at gateway-crate.md §9
+  // (`PROTOCOL_VERSION` 2->3, with a tripwire test) -- and the TUI's own `/export` has since
+  // paged `log/events` from `Seq(0)` and written the file client-side, exactly the mechanism the
+  // trace pane's own `Session log ⤓` button now uses (`runtime/reducer.ts`'s
+  // `export_session_log` case). Both clauses of the old NOT_PORTED reason were already dead --
+  // `log/export` names a method that no longer exists, and the objection it raised (a
+  // client-supplied SERVER-side path) is not one a browser download has at all -- Amendment 3's
+  // own finding, recorded as stale rather than smuggled in as a consequence of this move. The
+  // staleness predates this item; this row simply stops repeating it.
+  "/export": "the trace pane's `Session log ⤓` button -- pages `log/events` from `Seq(0)` and writes the file client-side (observability.md §4.7; Amendment 3: `log/export` left the wire at gateway-crate.md §9, and the TUI's own `/export` already does exactly this)",
   "/help": "shortcut sheet, §6.4",
   // skills-plan.md Task 14/17: both TUI skill affordances are PORTED in the same change
   // that adds them to the TUI (skills.md §10.1's own ruling: "the web client gets both
@@ -103,13 +116,15 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Sixteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
+ * Fifteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
  * joined `PORTED` above, compaction-plan.md Task 13, and again to forty-eight when `/skills`/
  * `/skill` joined `PORTED` too, skills-plan.md Task 14/17 -- this table's own count is
- * unchanged both times, since neither addition landed here):
+ * unchanged both times, since neither addition landed here; `/export` then MOVED OUT to
+ * `PORTED`, observability-plan.md Task 5, per Amendment 3 -- see that row's own comment):
  * web-client.md §9's seventeen rows, minus `/model` (moved to `PORTED` above) and minus
  * `behavior:streaming-markdown` (moved to `PORTED` above, 2026-08-30 -- see that table's own
- * comment), plus `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI half -- the TUI
+ * comment), minus `/export` (moved to `PORTED` above, observability-plan.md Task 5), plus
+ * `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI half -- the TUI
  * overlay's new `d` = hide key, deliberately NOT ported per gui.md §133's ruling). Each value is
  * the REASON -- never empty (`tables.test.ts`'s own runtime assertion), because an empty string
  * would be a row without one (Task 17's own text, quoting gui.md §4.3: "turns drift into a
@@ -119,7 +134,6 @@ export const NOT_PORTED = {
   "/context": "inspector, not in gui.md §1.4's slice",
   "/log": "inspector; the REPL keeps the conformance-tool job (cli-crate.md §4.1)",
   "/seq": "inspector; the provenance walk is the REPL's",
-  "/export": "`log/export` takes a client-supplied server-side path; gui.md §6.2 blocks it until it is streamed or path-restricted, and a browser should never have it regardless",
   "/wire": "inspector; not in the slice. `/log` and `/seq` are absent for the same reason",
   "/quit": "a tab has no terminal to restore",
   // --- key affordances (6) ---

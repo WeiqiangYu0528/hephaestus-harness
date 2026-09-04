@@ -4,7 +4,7 @@
 // partial session. No DOM (Global Constraint 13).
 import { describe, expect, it } from "vitest";
 
-import { formatCacheHitPercent, formatTokensPerSecond, traceFigureProvenance, traceStatsLine } from "./traceFormat";
+import { formatCacheHitPercent, formatTokensPerSecond, traceClockSkewSentence, traceFigureProvenance, traceStatsLine } from "./traceFormat";
 import type { TraceStats } from "../projection/trace";
 
 /** A fully-zeroed `TraceStats`, so each test overrides only the fields it cares about rather
@@ -155,6 +155,20 @@ describe("traceStatsLine -- the gated-group table (§4.6)", () => {
       { input: 1_900_000, output: 42_100 },
     );
     expect(line).toBe("3 turns · 34 steps | steps 7m08s · LLM 5m14s · tools 57s | first token 2s avg · 91 tok/s | cache 97% | 1.9M in · 42.1k out");
+  });
+});
+
+describe("traceClockSkewSentence (§4.8 state 5, Tasks 3-4's own recorded gap)", () => {
+  it("is null when clockSkew is zero -- nothing to report", () => {
+    expect(traceClockSkewSentence(stats({ clockSkew: 0 }))).toBeNull();
+  });
+
+  it("names the count and the exact §4.8 wording, pluralized", () => {
+    expect(traceClockSkewSentence(stats({ clockSkew: 2 }))).toBe("2 intervals excluded — clock went backwards");
+  });
+
+  it("does not pluralize at exactly one", () => {
+    expect(traceClockSkewSentence(stats({ clockSkew: 1 }))).toBe("1 interval excluded — clock went backwards");
   });
 });
 

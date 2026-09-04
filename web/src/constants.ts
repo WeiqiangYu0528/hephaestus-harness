@@ -13,9 +13,16 @@
 // "one auditable module, not scattered files" -- exists for: Task 7 declares this contract
 // ONCE (spec §10.3 mechanism 3), and every later task that adds a `data-turn`/`data-echo`/
 // `data-approval`/`data-seq-high` value extends the same object rather than inventing a new
-// attribute name somewhere else in the tree. `ui/App.tsx` is the only place these are written to
-// the DOM; Task 8's Playwright suite is the only reader that matters (they are also what
-// accessibility needs, per this task's own text).
+// attribute name somewhere else in the tree. `ui/App.tsx` writes the shell-level attributes; a
+// pane that owns its own subtree writes its own, and every name still lives here (amended,
+// observability.md §4.1, §12 Amendment 11, observability-plan.md Task 5 -- five of the six
+// `trace*` attributes below are written by `ui/TraceTimeline.tsx`/`ui/TraceSteps.tsx`/
+// `ui/TraceStats.tsx`, not by `App.tsx`; the ORIGINAL sentence, "`ui/App.tsx` is the only place
+// these are written to the DOM," was a true observation about a client that had one shell
+// component and was never a rule anybody stated -- the rule this comment actually gives, one
+// declaration site and no attribute name invented elsewhere in the tree, is unchanged and
+// honoured either way). Task 8's Playwright suite is the only reader that matters (they are also
+// what accessibility needs, per this task's own text).
 /** PROVENANCE: NONE -- these are attribute NAMES, not tuned values; there is nothing to
  * measure. The names themselves are dictated by the plan text (web-client-plan.md Task 7),
  * not chosen here. */
@@ -38,7 +45,34 @@ export const DATA_ATTRIBUTES = {
   /** Task 15's own five-state session status (`sessionStatus`) for the ACTIVE session --
    * `"none"` before any session is active, matching every other honest-empty default above. */
   sessionStatus: "data-session-status",
+  /** observability.md §4.1: the shell's own middle-column view, `"transcript" | "trace"` --
+   * written on the shell root by `ui/App.tsx` (the one attribute of this batch's six that stays
+   * a SHELL-level attribute, since the view selection is `App.tsx`'s own state). */
+  view: "data-view",
+  /** observability.md §4.1: the trace pane's own root, written by `ui/TracePane.tsx`. */
+  tracePane: "data-trace-pane",
+  /** observability.md §4.3: one per timeline lane (Input/Model/Tools), written by
+   * `ui/TraceTimeline.tsx`. */
+  traceLane: "data-trace-lane",
+  /** observability.md §4.3: one per timeline span, written by `ui/TraceTimeline.tsx`. */
+  traceSpan: "data-trace-span",
+  /** observability.md §4.4: one per step-list row, written by `ui/TraceSteps.tsx`. */
+  traceRow: "data-trace-row",
+  /** observability.md §4.6: one per footer stats figure, written by `ui/TraceStats.tsx`. */
+  traceFigure: "data-trace-figure",
 } as const;
+
+// ---------------------------------------------------------------------------------------
+// observability.md §4.7, observability-plan.md Task 5: the `Session log ⤓` export loop's own
+// page size.
+// ---------------------------------------------------------------------------------------
+
+/** PROVENANCE: 500, from the TUI's own export loop -- a local `let page_limit: u32 = 500` in
+ * `App::issue_export` (`crates/tui/src/app.rs:918`), whose own comment cites
+ * gateway-crate.md §12(e)'s worked example as *its* source. Same artifact (`log/events`, paged
+ * from `Seq(0)`), same mechanism (page-until-short), same page size -- the provenance chain is
+ * written out here rather than re-derived. */
+export const LOG_EXPORT_PAGE_SIZE = 500;
 
 // ---------------------------------------------------------------------------------------
 // Task 9: the reconnect supervisor's ladder, jitter, and timeouts (spec §4.4 R1-R8).
