@@ -8,7 +8,8 @@ import { describe, expect, it } from "vitest";
 import { DATA_ATTRIBUTES } from "../constants";
 import { initialState } from "../runtime/store";
 import type { AppState } from "../runtime/store";
-import { dataAttributesFor } from "./App";
+import type { SessionId } from "../wire/generated/SessionId";
+import { dataAttributesFor, sessionKeysFor } from "./App";
 
 function stateWith(overrides: Partial<AppState>): AppState {
   return { ...initialState(), ...overrides };
@@ -98,5 +99,42 @@ describe("dataAttributesFor", () => {
       ],
     });
     expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("open");
+  });
+});
+
+// Regression (2026-09-04, trace.spec.ts assertion 2 / subagent.spec.ts item 5): `middleBody`
+// mounts `<Transcript>` and `<TracePane>` as siblings under one Fragment, each `key`ed by the
+// active session so a session switch remounts fresh (`ui/App.tsx`'s own `middleBody` doc). The
+// two used to share the literal SAME key string (`sessionId ?? "no-session"`) -- `key`
+// uniqueness is required among every sibling of a parent, not merely within one element TYPE
+// (`sessionKeysFor`'s own doc has the full mechanism), so the collision let `TracePane`'s
+// existing-children map entry silently overwrite `Transcript`'s, leaking a second, permanently
+// frozen `Transcript` into the DOM on every session-id change. These tests pin the property that
+// actually matters -- the two keys are never equal -- with no DOM at all (Global Constraint 13).
+describe("sessionKeysFor", () => {
+  it("never returns the same key for the transcript and the trace pane, for any session id", () => {
+    for (const sessionId of [null, "s1" as SessionId, "1788523689526-000000" as SessionId]) {
+      const keys = sessionKeysFor(sessionId);
+      expect(keys.transcript).not.toBe(keys.trace);
+    }
+  });
+
+  it("changes both keys together when the session id changes, so both remount on a switch", () => {
+    const a = sessionKeysFor("parent" as SessionId);
+    const b = sessionKeysFor("child" as SessionId);
+    expect(a.transcript).not.toBe(b.transcript);
+    expect(a.trace).not.toBe(b.trace);
+  });
+
+  it("holds both keys stable when the session id does not change, so neither remounts needlessly", () => {
+    const first = sessionKeysFor("s1" as SessionId);
+    const second = sessionKeysFor("s1" as SessionId);
+    expect(first).toEqual(second);
+  });
+
+  it("gives the no-session state (activeId null, before any session is ready) its own distinct pair too", () => {
+    const keys = sessionKeysFor(null);
+    expect(keys.transcript).toBe("transcript-no-session");
+    expect(keys.trace).toBe("trace-no-session");
   });
 });

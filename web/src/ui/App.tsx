@@ -211,6 +211,26 @@ function traceDataFor(state: AppState): { traceLog: AppState["trace"]; tokens: A
   return { traceLog: state.trace, tokens: state.tokens, sessionLog };
 }
 
+/** The `key` React uses to mount/remount `<Transcript>` and `<TracePane>` per active session
+ * (`middleBody`'s own doc: a fresh mount is what resets scroll position / local UI state on a
+ * session switch). Regression fix (2026-09-04, trace.spec.ts/subagent.spec.ts): these two keys
+ * MUST be distinct even though both are keyed off the same `sessionId` -- `key` uniqueness is
+ * required among ALL siblings sharing a parent, regardless of element TYPE, and the two
+ * components used to share the bare `sessionId ?? "no-session"` string verbatim. React's
+ * existing-children map for reconciliation is keyed by `key` alone, so building it from
+ * `[<Transcript key=K/>, <TracePane key=K/>]` let `TracePane`'s entry silently overwrite
+ * `Transcript`'s; on the next render with a new shared key, `Transcript`'s old fiber was
+ * reachable through neither reuse nor the deletion sweep, so it never unmounted -- a second,
+ * permanently frozen `<section aria-label="transcript">` accumulated beside the fresh one every
+ * time the session changed (`entry.kind` reaching `"ready"`, or `onWatchChild` switching to a
+ * watched child). Exported so `App.test.ts` can assert the uniqueness directly, with no DOM
+ * (Global Constraint 13: no jsdom at this layer) -- the one property that actually matters here,
+ * since nothing about `middleBody`'s JSX itself is otherwise testable at layer 1. */
+export function sessionKeysFor(sessionId: SessionId | null): { readonly transcript: string; readonly trace: string } {
+  const suffix = sessionId ?? "no-session";
+  return { transcript: `transcript-${suffix}`, trace: `trace-${suffix}` };
+}
+
 export interface AppProps {
   readonly store: Store;
 }
@@ -520,11 +540,31 @@ export function App({ store }: AppProps): ReactElement {
   // `hidden` attribute (never `display:none` inline, never conditional rendering -- both
   // component's own `hidden` prop doc has the reasoning) so its scroll position, follow-live
   // state and (for `TracePane`) search/selection all survive untouched underneath.
+  //
+  // BUG FIX (2026-09-04, both e2e specs that render this pane): `key` uniqueness is required
+  // among ALL siblings of one parent, REGARDLESS of type -- the comment two paragraphs up got
+  // this backwards, and both keys below literally read `activeId ?? "no-session"`, so
+  // `Transcript` and `TracePane` collided on the exact same key string. React's own duplicate-
+  // key warning is dev-only and never fired in the production e2e build; the real defect it
+  // would have caught is that `reconcileChildren`'s existing-children map is keyed by `key`
+  // ALONE, so building it (`<Transcript key=K/>` then `<TracePane key=K/>`, in that order)
+  // overwrites `Transcript`'s map entry with `TracePane`'s. On the next render with a NEW shared
+  // key (a session going `ready`, or `onWatchChild` switching to a watched child session), the
+  // OLD `Transcript` fiber is no longer reachable through the map at all -- neither reused NOR
+  // scheduled for deletion -- so it never unmounts: a second, permanently frozen `<section
+  // aria-label="transcript">` (never `hidden`, since it belongs to no live render pass) piles up
+  // beside the fresh one. `TracePane`'s old fiber, the one the map DID retain, gets replaced
+  // correctly, which is why only `Transcript` ever duplicated. Two distinct key NAMESPACES (a
+  // `transcript-`/`trace-` prefix ahead of the same session id) is the fix -- not a structural
+  // change, since each component's own remount-per-session behavior (this comment's own
+  // paragraph above) only ever needed ITS key to change when the session did, never to match its
+  // sibling's.
   const trace = traceDataFor(state);
+  const middleKeys = sessionKeysFor(activeId);
   const middleBody = (
     <>
       <Transcript
-        key={activeId ?? "no-session"}
+        key={middleKeys.transcript}
         items={chatItems}
         imageContext={imageContext}
         diffContext={diffContext}
@@ -532,7 +572,7 @@ export function App({ store }: AppProps): ReactElement {
         hidden={view !== "transcript"}
       />
       <TracePane
-        key={activeId ?? "no-session"}
+        key={middleKeys.trace}
         traceLog={trace.traceLog}
         tokens={trace.tokens}
         sessionLog={trace.sessionLog}
