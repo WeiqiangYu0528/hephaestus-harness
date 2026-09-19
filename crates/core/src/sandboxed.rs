@@ -17,7 +17,10 @@
 //!    way, so the two can never disagree.)
 //! 2. `confine` that five-element argv. On macOS this yields `sandbox-exec -p <profile> -D
 //!    WRITABLE_ROOT_n=<root> … -- /bin/bash --noprofile --norc -c <req.command>` — a spawnable
-//!    argv with NO shell involved anywhere in its own construction.
+//!    argv with NO shell involved anywhere in its own construction. On Linux (sandbox-linux.md
+//!    §3, §7) `confine` yields `bwrap --unshare-user --ro-bind / / --bind <root> <root> … --
+//!    /bin/bash --noprofile --norc -c <req.command>` — a second spawnable argv, built the same
+//!    way and subject to the same step 3 below.
 //! 3. `LocalExecOperations::run` only accepts a single command string, so this confined argv
 //!    is shell-quoted (`shell_quote`, POSIX single-quote escaping — wrap in `'…'`, replace
 //!    each `'` with `'\''`) element by element and joined with spaces into ONE string, handed
@@ -30,16 +33,17 @@
 //!    the command MEANS — so it does not fall under "no `regex`/`str::contains` in the bash
 //!    decision path": nothing here inspects `req.command` to decide anything about it.
 //!
-//! Off macOS, `confine` reports `Enforcement::Unenforced` and returns the argv unchanged; this
-//! module then skips steps 2–3 entirely and calls `inner.run` with the ORIGINAL, unmodified
-//! request — there is no point routing an unconfined command through an extra shell layer.
+//! On a platform with no backend at all — neither macOS nor Linux — `confine` reports
+//! `Enforcement::Unenforced` and returns the argv unchanged; this module then skips steps 2–3
+//! entirely and calls `inner.run` with the ORIGINAL, unmodified request — there is no point
+//! routing an unconfined command through an extra shell layer.
 
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
 use hephaestus_sandbox::{
-    ConfinedCommand, Enforcement, PolicyError, RUNNER_ERROR_PREFIX, SandboxPolicy, confine,
+    Backend, ConfinedCommand, Enforcement, PolicyError, SandboxPolicy, confine,
 };
 use hephaestus_tools::ExecOperations;
 use hephaestus_tools::ops::{ExecOutcome, ExecRequest, ExecStatus, local::LocalExecOperations};
@@ -143,7 +147,8 @@ impl ExecOperations for SandboxedExec {
         if !enforcement.is_enforced() {
             // Nothing was confined: `argv` is `script_argv` unchanged. Run the ORIGINAL
             // request as-is rather than routing it through a pointless extra shell layer that
-            // would achieve nothing (test: on non-macOS, the argv actually run is unchanged).
+            // would achieve nothing (test: when enforcement is `Unenforced`, the argv actually
+            // run is unchanged — the condition branched on is enforcement, never the platform).
             return self.inner.run(ExecRequest {
                 command,
                 cwd,
@@ -152,7 +157,8 @@ impl ExecOperations for SandboxedExec {
             });
         }
 
-        // macOS: `argv` is the sandbox-exec invocation described in the module doc comment.
+        // Enforced (`Partial`, on either backend `confine` currently ships — Seatbelt or
+        // bwrap): `argv` is the confining invocation described in the module doc comment.
         // `inner` only accepts one command string; shell-quote every element and join.
         let quoted_command = argv
             .iter()
@@ -190,17 +196,32 @@ fn shell_quote(s: &str) -> String {
     out
 }
 
-/// A `sandbox-exec` runner failure, distinguished from a policy denial.
+/// A sandbox runner failure — the confining backend itself broke — distinguished from a policy
+/// denial: the same distinction, now driven by `backend` instead of hard-coded to Seatbelt
+/// (sandbox-linux.md §8.2). A single fixed prefix and exit-code pair answered `false` for
+/// *every* bwrap runner failure, which would have handed the model a denial that never
+/// happened; this reads the pair from `Backend::runner_error_prefix()` /
+/// `Backend::runner_failure_exit_codes()` instead, taking the `Backend` from the `Enforcement`
+/// this module already records. The provenance for Seatbelt's own `&[64, 65]` — a fixed prefix
+/// plus exit 65 alone misses the exit-64 usage signature the sandbox lane recorded — now lives
+/// on that method, beside the data it explains, rather than here.
 ///
-/// The sandbox lane recorded that `RUNNER_ERROR_PREFIX` + exit 65 MISSES the exit-64 usage
-/// signature, so this accepts either 64 or 65 with the prefix. Spec §13 Q4 records that this
-/// widening is a guess at a shape nobody has enumerated. The prefix is required in both cases:
-/// a program under confinement may legitimately exit 65 on its own (it is a normal, if
-/// uncommon, exit code — `EX_NOPERM`/`sysexits.h`'s neighbourhood), and that must not be
-/// misread as `sandbox-exec` itself failing.
-pub fn is_runner_failure(status: ExecStatus, stderr: &str) -> bool {
-    let exit_64_or_65 = matches!(status, ExecStatus::Exited { code } if code == 64 || code == 65);
-    exit_64_or_65 && stderr.starts_with(RUNNER_ERROR_PREFIX)
+/// A program under confinement may legitimately exit with one of its backend's own codes on its
+/// own; the prefix is required alongside the code in every case, precisely so that is not
+/// misread as the runner itself failing.
+///
+/// **Known limit, not a surprise (sandbox-linux.md §8.2, §4.1): a missing interpreter is
+/// diagnosed by `core`'s own outer `bash`, not by either backend's diagnostics** —
+/// `bash: line 1: /usr/bin/bwrap: No such file or directory`, exit 127 — which carries neither
+/// backend's prefix nor either backend's exit code, so this still answers `false` for that case.
+/// The command genuinely never ran either way, so this is a misclassification, not a leak; the
+/// intended repair is `core`'s startup availability probe (sandbox-linux.md §4.2) making the
+/// case unreachable in practice, not widening this table to match text the shell wrote instead
+/// of text the sandbox wrote.
+pub fn is_runner_failure(backend: Backend, status: ExecStatus, stderr: &str) -> bool {
+    let codes = backend.runner_failure_exit_codes();
+    matches!(status, ExecStatus::Exited { code } if codes.contains(&code))
+        && stderr.starts_with(backend.runner_error_prefix())
 }
 
 #[cfg(test)]
@@ -257,8 +278,11 @@ mod tests {
         }
     }
 
-    /// Test 8. The argv actually run begins with `SANDBOX_EXEC` on macOS; on other platforms
-    /// it is unchanged and `last_enforcement()` reports `Unenforced`.
+    /// Test 8. The argv actually run begins with `SANDBOX_EXEC` on macOS, with `BWRAP` on
+    /// Linux; on every other platform it is unchanged and `last_enforcement()` reports
+    /// `Unenforced`. Three arms, no silent skip (sandbox-linux.md plan Task 4, Global
+    /// Constraint 17): macOS and Linux each report `Partial`, and only a platform with neither
+    /// backend falls through to `Unenforced`.
     ///
     /// `SandboxedExec` deliberately exposes no accessor for the argv it actually spawned (only
     /// `last_enforcement()` and the `ExecOutcome`), so this asserts the property two ways
@@ -285,7 +309,17 @@ mod tests {
             let expected = dir.path().canonicalize().unwrap();
             assert_eq!(out.stdout.trim_end(), expected.to_str().unwrap());
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            assert!(matches!(
+                exec.last_enforcement(),
+                Some(Enforcement::Partial { .. })
+            ));
+            // The command still ran (through bwrap) and reported the confined cwd.
+            let expected = dir.path().canonicalize().unwrap();
+            assert_eq!(out.stdout.trim_end(), expected.to_str().unwrap());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             assert!(matches!(
                 exec.last_enforcement(),
@@ -340,34 +374,73 @@ mod tests {
         }
     }
 
-    /// Test 11. Exit 64 and exit 65 with `RUNNER_ERROR_PREFIX` both return true; exit 1 with
-    /// the prefix absent returns false; exit 65 without the prefix returns false — a program
-    /// may legitimately exit 65.
+    /// Test 11. Seatbelt half (unchanged behavior, now routed through `Backend`): exit 64 and
+    /// exit 65 with its `runner_error_prefix()` both return true; exit 1 with the prefix absent
+    /// returns false; exit 65 without the prefix returns false — a program may legitimately
+    /// exit 65. Linux half, added by sandbox-linux.md plan Task 4 item 4, ungated (both
+    /// backends' tables are exercised on macOS, which is the point of putting the table in
+    /// `sandbox`): `Backend::LinuxBubblewrap` with `"bwrap: cannot create new namespace"` and
+    /// exit 1 is a runner failure; the same stderr with exit 65 is not (wrong code for that
+    /// backend); a Seatbelt-prefixed message with exit 1 is not (right code for bwrap, wrong
+    /// backend for the prefix) — the two backends' tables do not leak into each other.
     #[test]
     fn runner_failure_detects_both_exit_codes() {
-        let prefixed = format!("{RUNNER_ERROR_PREFIX}something went wrong");
+        let seatbelt_prefixed = format!(
+            "{}something went wrong",
+            Backend::MacosSeatbelt.runner_error_prefix()
+        );
 
         assert!(is_runner_failure(
+            Backend::MacosSeatbelt,
             ExecStatus::Exited { code: 64 },
-            &prefixed
+            &seatbelt_prefixed
         ));
         assert!(is_runner_failure(
+            Backend::MacosSeatbelt,
             ExecStatus::Exited { code: 65 },
-            &prefixed
+            &seatbelt_prefixed
         ));
 
         assert!(!is_runner_failure(
+            Backend::MacosSeatbelt,
             ExecStatus::Exited { code: 1 },
             "no prefix here"
         ));
         assert!(!is_runner_failure(
+            Backend::MacosSeatbelt,
             ExecStatus::Exited { code: 65 },
             "no prefix here"
         ));
-        assert!(!is_runner_failure(ExecStatus::Exited { code: 64 }, ""));
         assert!(!is_runner_failure(
+            Backend::MacosSeatbelt,
+            ExecStatus::Exited { code: 64 },
+            ""
+        ));
+        assert!(!is_runner_failure(
+            Backend::MacosSeatbelt,
             ExecStatus::Signalled { signal: 9 },
-            &prefixed
+            &seatbelt_prefixed
+        ));
+
+        let bwrap_prefixed = format!(
+            "{}cannot create new namespace",
+            Backend::LinuxBubblewrap.runner_error_prefix()
+        );
+
+        assert!(is_runner_failure(
+            Backend::LinuxBubblewrap,
+            ExecStatus::Exited { code: 1 },
+            &bwrap_prefixed
+        ));
+        assert!(!is_runner_failure(
+            Backend::LinuxBubblewrap,
+            ExecStatus::Exited { code: 65 },
+            &bwrap_prefixed
+        ));
+        assert!(!is_runner_failure(
+            Backend::LinuxBubblewrap,
+            ExecStatus::Exited { code: 1 },
+            &seatbelt_prefixed
         ));
     }
 
