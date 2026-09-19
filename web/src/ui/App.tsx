@@ -604,7 +604,7 @@ export function App({ store }: AppProps): ReactElement {
         onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
         attachment={attachment}
         imageContext={imageContext}
-        onRemoveAttachment={() => store.dispatch({ type: "discard_pending_attachment" })}
+        onRemoveAttachment={(localId) => store.dispatch({ type: "discard_pending_attachment", localId })}
         models={models}
         currentModelName={currentModelName}
         onSwitchModel={modelChip.onSwitchModel}

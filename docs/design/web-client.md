@@ -2197,6 +2197,51 @@ the network, not merely that the reducer decided to render one. The unserved cas
 every real daemon serves `Blobs` unconditionally (CLAUDE.md), so there is no real daemon
 configuration left for an e2e test to exercise that path against.
 
+**Amended 2026-09-19: multi-image attach, from a single staged slot to an ordered LIST of up to
+eight.** The 2026-09-04 drag-and-drop/file-picker batch (the maintainer's own ask, "when we drop
+an image, can we review it like ChatGPT / Claude Code desktop does?") widened paste-to-attach to
+drag-and-drop and a file-picker button plus a pre-send preview strip, but kept
+`AppState.pendingAttachment: ChatImage | null` as a SINGLE slot — a second image while one was
+already staged simply replaced it, with a notice — a v1 scope decision recorded only in code
+comments (`runtime/reducer.ts`), never landed here. This amendment is the correction: that gap is
+closed, not merely widened.
+
+`AppState.pendingAttachments: readonly PendingAttachment[]` replaces the single slot, in
+paste/drop/pick order. Each entry is `{ localId, status: "uploading", base64, mime, width,
+height }` or `{ localId, status: "staged", image }` — `localId` is a monotonic counter
+(`AppState.nextAttachmentLocalId`), not the array's own position, because a `blob_stored` reply
+must name an exact entry by IDENTITY even after another entry ahead of it has been removed or has
+already resolved (`PendingAttachment`'s own doc, `runtime/reducer.ts`). `blob/put` still occupies
+the SAME single ordinary slot every other `SLOT_BOUND` method does (Global Constraint 7 is
+unchanged: at most one `blob/put` is ever on the wire at once) — what changes is that a second,
+third, … image staged while an earlier one's `blob/put` is still in flight now QUEUES locally
+(no wire call yet, no refusal, no notice) instead of being refused outright the way it would be
+if something else entirely (a running turn, a switch/new/close chain) held the slot.
+`advanceBlobPut` (pulled out of `advanceIntent`'s switch the same way `advanceTurnDiff` already
+is) resolves the in-flight entry — by `blob_stored` confirming it, or by an error dropping it —
+and then immediately sends the next queued entry's `blob/put`, if any, so N images upload one
+after another with no human intervention between them. A cap,
+`MAX_PENDING_ATTACHMENTS = 8` (`runtime/reducer.ts`), refuses a paste/drop/pick past it outright
+with a notice, rather than replacing anything — there is no protocol-level per-message image
+count to mirror (`ContentBlock`'s own `content: Vec<ContentBlock>` is unbounded, and neither §7.2
+nor this section named a limit before this amendment either), so 8 is this batch's own scope
+decision, matching the same reference products (ChatGPT, Claude Code desktop) gui.md §8 item 7
+already cited. `discard_pending_attachment` now names one entry by `localId`, removable whether
+`"uploading"` or `"staged"` (widened from the single-slot batch's own stance that an in-flight
+upload had nothing yet to discard) — the underlying `blob/put`, if any, still runs to completion,
+and its eventual confirmation is simply dropped, harmless and content-addressed, exactly the
+reasoning that control always relied on. An ordinary `submit_turn` sends every `"staged"` entry
+as its own `ContentBlock::Image`, in array order, after the text block (unchanged from the
+single-slot batch's own order), and clears `pendingAttachments` WHOLESALE on submit — including
+any entry still `"uploading"` — rather than leaving an orphaned placeholder in the composer for a
+message that has already gone out; that upload's own `blob/put` keeps running regardless
+(`pendingIntent` is untouched by submit), and its confirmation lands on nothing, the same
+harmless-orphan reasoning `discard_pending_attachment` already relies on. Zero protocol change:
+`ContentBlock::Image` already carried everything a `turn/submit` needed for any number of images
+in one message (§7.2's own ruling never bounded the list), so this whole batch is client-only —
+`events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION`, `Request::METHODS`, `Capability` arms and
+`ErrorData::VARIANTS` are all unchanged by it.
+
 ---
 
 ## 12. Objections

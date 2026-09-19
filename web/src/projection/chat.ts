@@ -685,10 +685,11 @@ export class ChatLog {
   /** INSTANT LOCAL ECHO (spec §5.3c): append `text` as a pending user item, shown immediately
    * on submit -- before any frame leaves -- and reconciled in place when its confirming
    * `UserMessage` event arrives ({@link ChatLog.pushEvent}). `images` (gui.md §8 item 7, batch
-   * G2) defaults to none -- every pre-existing call site (a plain text submit, a mid-turn steer,
-   * a queued line) still passes one argument; only `runtime/reducer.ts`'s `submit_turn` branch 4
-   * passes a staged `pendingAttachment`, already fully resolved (hash included) by the time a
-   * submit can consume it, so this is an ATTACHMENT MARKER, not a guess pending confirmation. */
+   * G2; widened to N images by the 2026-09-19 multi-image batch) defaults to none -- every
+   * pre-existing call site (a plain text submit, a mid-turn steer, a queued line) still passes
+   * one argument; only `runtime/reducer.ts`'s `submit_turn` branch 4 passes every STAGED entry of
+   * `pendingAttachments`, each already fully resolved (hash included) by the time a submit can
+   * consume it, so this is an ATTACHMENT MARKER, not a guess pending confirmation. */
   pushPendingEcho(text: string, images: readonly ChatImage[] = []): void {
     this.pendingEchoes.push(this.itemsArr.length);
     // No `seq`: nothing has been appended to the log yet -- the whole point of an instant local

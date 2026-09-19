@@ -19,21 +19,28 @@
 // The 2026-09-04 batch (the maintainer's ask: "when we drop an image, can we review it like
 // ChatGPT / Claude Code desktop does?") widens paste-to-attach three ways -- drag-and-drop onto
 // this form, a file-picker button beside Send, and a pre-send preview strip above the textarea --
-// while staying INSIDE `runtime/reducer.ts`'s existing contract (one `blob/put` per image through
-// the ordinary slot, `AppState.pendingAttachment`'s single-slot shape, refusals unchanged). All
-// three input methods decode down to the SAME `PastedImage` shape and dispatch the SAME
-// `paste_image` event this file already had -- the reducer has no way to tell which produced it,
-// and does not need to (`runtime/reducer.ts`'s own updated header comment on that case). The
-// preview strip's own decision (empty/uploading/staged) lives in `ui/attachment.ts`, the same
-// "pure decision file beside the component that renders it" split `ui/heat.ts` already
-// established one file over.
+// while staying INSIDE `runtime/reducer.ts`'s existing contract (one `blob/put` at a time through
+// the ordinary slot, refusals unchanged). All three input methods decode down to the SAME
+// `PastedImage` shape and dispatch the SAME `paste_image` event this file already had -- the
+// reducer has no way to tell which produced it, and does not need to (`runtime/reducer.ts`'s own
+// updated header comment on that case). The preview strip's own decision (empty/uploading/staged,
+// per image) lives in `ui/attachment.ts`, the same "pure decision file beside the component that
+// renders it" split `ui/heat.ts` already established one file over.
+//
+// The 2026-09-19 multi-image batch widens all three input methods again, from ONE file per
+// gesture to N: a multi-select in the file picker (`<input multiple>`), every image file in one
+// paste's `clipboardData`/one drop's `dataTransfer`, not only the first. Each decoded image still
+// dispatches its OWN `paste_image` event, in the SAME order it was found -- `runtime/store.ts`'s
+// own doc on `dispatch` is what makes looping safe: `update` applies synchronously on every call,
+// so N sequential dispatches from one `Promise.all` resolution stage N entries in the reducer's
+// `pendingAttachments`, in that exact order, with no interleaving possible from anything else.
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
 import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
-import type { AttachmentStripState } from "./attachment";
+import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
 import type { HeatInput, HeatReading, HeatState } from "./heat";
 import { heatLabel, heatReading, tokenReadout } from "./heat";
 import { ModelChip } from "./ModelChip";
@@ -139,9 +146,11 @@ function toBase64(bytes: Uint8Array): string {
  * long-standing stance: a paste/drop/pick that turns out not to be a real image falls through
  * untouched rather than showing an error for something the human never asked this control to
  * handle). The shared base every one of the three input methods (paste, drag-and-drop, and the
- * file-picker button) bottoms out at -- {@link imageFromDataTransfer} is the paste/drop-specific
- * wrapper that finds the file inside a `DataTransfer` first; the file-picker's own `<input
- * type="file">` change handler calls this directly, since it already has a `File`. */
+ * file-picker button) bottoms out at, one `File` at a time -- {@link imagesFromDataTransfer} is
+ * the paste/drop-specific wrapper that finds every image file inside a `DataTransfer` first and
+ * calls this once per file (via {@link imagesFromFiles}); the file-picker's own `<input
+ * type="file" multiple>` change handler calls {@link imagesFromFiles} directly, since it already
+ * has a `FileList`. */
 async function imageFromFile(file: File): Promise<PastedImage | null> {
   if (!file.type.startsWith("image/")) {
     return null;
@@ -160,20 +169,32 @@ async function imageFromFile(file: File): Promise<PastedImage | null> {
   return { base64: toBase64(bytes), decodedByteLength: bytes.length, mime: file.type, width, height };
 }
 
-/** The one image file (if any) a paste or drop carried -- a native `paste` event's own
+/** Decodes every image `File` in `files`, in order, dropping any that fail to decode
+ * (`imageFromFile`'s own doc on why that is a silent fall-through) -- the shared tail every one
+ * of the three input methods (paste, drag-and-drop, the file-picker button) now funnels through,
+ * the 2026-09-19 multi-image batch's own widening of what used to be a single `imageFromFile`
+ * call per gesture. `Promise.all` decodes concurrently but the RESULT stays in `files`' own
+ * order, which is what lets every caller below dispatch `paste_image` once per resolved image
+ * and still stage them in the order the human selected/pasted/dropped them. */
+async function imagesFromFiles(files: readonly File[]): Promise<PastedImage[]> {
+  const decoded = await Promise.all(files.map((file) => imageFromFile(file)));
+  return decoded.filter((image): image is PastedImage => image !== null);
+}
+
+/** Every image file (if any) a paste or drop carried, in order -- a native `paste` event's own
  * `clipboardData` and a native `drop` event's own `dataTransfer` are both plain `DataTransfer`
  * objects, so this single function serves both `handlePaste` and `handleDrop` below (the
- * "reuse `pastedImageFrom`'s decode path via a shared `imageFromDataTransfer(dt)`" ask this
- * batch's own brief names verbatim -- this IS that function, `pastedImageFrom` renamed and
- * widened to the drop case it already had every ingredient for). `null` for a `DataTransfer`
- * carrying no image (ordinary text, or a non-image file) -- `imageFromFile`'s own doc explains
- * why that is a silent fall-through, not an error. */
-async function imageFromDataTransfer(dataTransfer: DataTransfer): Promise<PastedImage | null> {
-  const file = [...dataTransfer.items].map((item) => item.getAsFile()).find((candidate): candidate is File => candidate !== null && candidate.type.startsWith("image/"));
-  if (file === undefined) {
-    return null;
-  }
-  return imageFromFile(file);
+ * "reuse `pastedImageFrom`'s decode path via a shared `imageFromDataTransfer(dt)`" ask the
+ * single-image batch's own brief named verbatim -- this IS that function, widened from "the
+ * first image file" to "every image file" by the 2026-09-19 multi-image batch). An empty array
+ * for a `DataTransfer` carrying no image at all (ordinary text, or only non-image files) --
+ * `imageFromFile`'s own doc explains why a non-image entry is a silent fall-through, not an
+ * error. */
+async function imagesFromDataTransfer(dataTransfer: DataTransfer): Promise<PastedImage[]> {
+  const files = [...dataTransfer.items]
+    .map((item) => item.getAsFile())
+    .filter((candidate): candidate is File => candidate !== null && candidate.type.startsWith("image/"));
+  return imagesFromFiles(files);
 }
 
 /** Whether a drag/drop event's `DataTransfer.types` set names a file drop worth intercepting --
@@ -282,56 +303,96 @@ function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readon
   );
 }
 
-/** THE PRE-SEND PREVIEW STRIP (this batch's own brief, item 3: "review it like ChatGPT / Claude
- * Code desktop does"). Renders above the textarea, driven entirely by `ui/attachment.ts`'s
- * `attachmentStripStateFor` decision -- this component only draws the three states, it decides
- * nothing itself.
+/** THE PRE-SEND PREVIEW STRIP (the 2026-09-04 batch's own brief, item 3: "review it like ChatGPT
+ * / Claude Code desktop does"; widened to N thumbnails by the 2026-09-19 multi-image batch).
+ * Renders above the textarea, driven entirely by `ui/attachment.ts`'s `attachmentStripStateFor`
+ * decision -- this component only draws what that decision says, it decides nothing itself.
  *
  *   - `"empty"`: renders nothing at all (no empty strip taking up a row for no reason).
- *   - `"uploading"`: a quiet placeholder -- the client's OWN measured facts (mime/dimensions),
- *     since `blob_stored` has not answered yet, no remove control (there is nothing staged to
- *     discard yet -- `runtime/reducer.ts`'s `discard_pending_attachment` doc names this same
- *     reasoning).
- *   - `"staged"`: a real thumbnail once its `fetch_blob` resolves (`imageContext`, the SAME
- *     `served`/`getObjectUrl` shape `ui/Transcript.tsx`'s `ChatImages` already renders from --
- *     reused, not duplicated), a caption naming dimensions/mime, and the remove (×) control
- *     (`data-attachment-remove`) that dispatches `onRemove`.
+ *   - `"uploading"`/`"staged"`: one {@link AttachmentChip} per entry of `attachment.items`, in
+ *     the SAME order they were staged (submit order, `contentBlocksFor`'s own doc) -- the OUTER
+ *     `data-attachment-state` still reads exactly `"uploading"` or `"staged"` (never a fourth
+ *     value; `ui/attachment.ts`'s own doc: uploading wins whenever ANY entry still is), but each
+ *     chip carries its OWN uploading/staged look, independently of its neighbours -- a human who
+ *     pastes three images and only two have confirmed does not have to wait for the third to see
+ *     the first two's real thumbnails.
  *
  * Quiet by design (the brief's own words: "heat is spent only on Send; the strip uses the
  * surface/rule tokens") -- `surface-well`/`rule`, no `--heat` or `--steel` anywhere in this
- * component. */
-function AttachmentStrip({
+ * component. Exported (this batch) so `Composer.test.ts` can render it directly via
+ * `react-dom/server`'s `renderToStaticMarkup` -- no DOM, no `@testing-library/react` (Global
+ * Constraint 13), the same "pure decision, pure markup, tested separately from the rest of a
+ * many-prop component" split `ui/heat.ts`/`HeatGauge` already draws one section up. */
+export function AttachmentStrip({
   attachment,
   imageContext,
   onRemove,
 }: {
   readonly attachment: AttachmentStripState;
   readonly imageContext: ImageRenderContext;
-  readonly onRemove: () => void;
+  readonly onRemove: (localId: number) => void;
 }): ReactElement | null {
   if (attachment.kind === "empty") {
     return null;
   }
-  if (attachment.kind === "uploading") {
+  return (
+    <div data-attachment-strip data-attachment-state={attachment.kind} className="flex flex-wrap items-center gap-2">
+      {attachment.items.map((item) => (
+        <AttachmentChip key={item.localId} item={item} imageContext={imageContext} onRemove={onRemove} />
+      ))}
+    </div>
+  );
+}
+
+/** One strip entry -- either the "uploading…" placeholder (the client's OWN measured facts,
+ * since `blob_stored` has not answered yet for this one) or a real thumbnail (`imageContext`, the
+ * SAME `served`/`getObjectUrl` shape `ui/Transcript.tsx`'s `ChatImages` already renders from --
+ * reused, not duplicated). Both carry the remove (×) control
+ * (`data-attachment-remove={item.localId}`) -- unlike the single-slot batch, an `"uploading"`
+ * entry IS removable now: `discard_pending_attachment`'s own doc explains why that is safe
+ * (the in-flight `blob/put` still runs to completion; its eventual confirmation is simply
+ * dropped, the same harmless-orphaned-blob reasoning that control always relied on). */
+function AttachmentChip({
+  item,
+  imageContext,
+  onRemove,
+}: {
+  readonly item: AttachmentStripItem;
+  readonly imageContext: ImageRenderContext;
+  readonly onRemove: (localId: number) => void;
+}): ReactElement {
+  const removeButton = (
+    <button
+      type="button"
+      onClick={() => onRemove(item.localId)}
+      data-attachment-remove={item.localId}
+      aria-label="remove attached image"
+      title="remove attached image"
+      className="shrink-0 rounded-control border border-rule px-2 py-1 font-label text-xs text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-body"
+    >
+      ×
+    </button>
+  );
+  if (item.kind === "uploading") {
     return (
-      <div data-attachment-strip data-attachment-state="uploading" className="flex items-center gap-2 rounded-card border border-dashed border-rule-strong bg-surface-well px-2 py-1.5">
+      <div className="flex items-center gap-2 rounded-card border border-dashed border-rule-strong bg-surface-well px-2 py-1.5">
         <span aria-hidden="true" className="h-10 w-10 shrink-0 animate-pulse rounded-chip bg-surface-card" />
-        <span className="min-w-0 flex-1 truncate font-label text-xs text-muted">
-          uploading… {attachment.width}×{attachment.height} {attachment.mime}
+        <span className="max-w-[9rem] truncate font-label text-xs text-muted">
+          uploading… {item.width}×{item.height} {item.mime}
         </span>
+        {removeButton}
       </div>
     );
   }
-  const { image } = attachment;
+  const { image } = item;
   // Reuses `ui/Transcript.tsx`'s own served/unserved/in-flight decision verbatim
   // (`ChatImages`'s own doc) -- `imageContext.served` is `false` only when `Blobs` itself is
   // unserved (unreachable in practice, `blobsServed`'s own doc), and `getObjectUrl` returns
   // `undefined` for the brief window between staging and the `fetch_blob` this reducer now kicks
-  // off the instant `blob_stored` confirms the attachment (`runtime/reducer.ts`'s
-  // `awaiting_blob_put` reply arm).
+  // off the instant `blob_stored` confirms the attachment (`advanceBlobPut`, `runtime/reducer.ts`).
   const objectUrl = imageContext.served ? imageContext.getObjectUrl(image.hash) : undefined;
   return (
-    <div data-attachment-strip data-attachment-state="staged" className="flex items-center gap-2 rounded-card border border-rule bg-surface-well px-2 py-1.5">
+    <div className="flex items-center gap-2 rounded-card border border-rule bg-surface-well px-2 py-1.5">
       {objectUrl !== undefined ? (
         <img
           data-chat-image="served"
@@ -346,19 +407,10 @@ function AttachmentStrip({
           img
         </span>
       )}
-      <span className="min-w-0 flex-1 truncate font-label text-xs text-muted">
+      <span className="max-w-[9rem] truncate font-label text-xs text-muted">
         {image.width}×{image.height} · {image.mime}
       </span>
-      <button
-        type="button"
-        onClick={onRemove}
-        data-attachment-remove
-        aria-label="remove attached image"
-        title="remove attached image"
-        className="shrink-0 rounded-control border border-rule px-2 py-1 font-label text-xs text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-body"
-      >
-        ×
-      </button>
+      {removeButton}
     </div>
   );
 }
@@ -386,26 +438,31 @@ export interface ComposerProps {
   readonly onSubmit: (text: string) => boolean;
   /** `Esc` mid-turn, or the Stop button: dispatches `interrupt_turn`. */
   readonly onInterrupt: () => void;
-  /** A paste carried an image file (gui.md §8 item 7, batch G2) -- dispatches `paste_image`;
-   * every refusal (oversized, `Blobs` unserved, slot busy) is the REDUCER's decision
+  /** A paste, drop, or pick carried an image file (gui.md §8 item 7, batch G2) -- dispatches
+   * `paste_image` once PER decoded image, in order (the 2026-09-19 multi-image batch's own
+   * widening: `handlePaste`/`handleDrop`/`handleFileInputChange` all now decode a WHOLE gesture's
+   * worth of files before calling this, once each, rather than only the first). Every refusal
+   * (oversized, `Blobs` unserved, slot busy, over the cap) is the REDUCER's decision
    * (`runtime/reducer.ts`'s own case), not this component's -- it always calls this the instant
    * it has a decoded image, regardless of connection/capability state. */
   readonly onAttachImage: (image: PastedImage) => void;
-  /** The pre-send preview strip's own state (the 2026-09-04 batch) -- empty/uploading/staged,
-   * precomputed by `ui/App.tsx` from `AppState.pendingIntent`/`.pendingAttachment` via
-   * `ui/attachment.ts`'s `attachmentStripStateFor`, the same "`ui/App.tsx` narrows it, this
-   * component renders it" split `heat` above already uses (Constraint 14). */
+  /** The pre-send preview strip's own state (the 2026-09-04 batch; widened to N images by the
+   * 2026-09-19 multi-image batch) -- empty/uploading/staged, precomputed by `ui/App.tsx` from
+   * `AppState.pendingAttachments` via `ui/attachment.ts`'s `attachmentStripStateFor`, the same
+   * "`ui/App.tsx` narrows it, this component renders it" split `heat` above already uses
+   * (Constraint 14). */
   readonly attachment: AttachmentStripState;
-  /** The staged attachment's own thumbnail -- the SAME `ImageRenderContext`
-   * `ui/Transcript.tsx`'s `ChatImages` already reads (`served`/`getObjectUrl`), reused verbatim
-   * rather than duplicated: the strip's thumbnail is resolved through the identical
-   * `fetch_blob`/`AppState.blobObjectUrls` path a served image in the transcript already uses
-   * (`runtime/reducer.ts`'s `awaiting_blob_put` reply arm now fetches it the instant the
-   * attachment stages, for exactly this). */
+  /** Every staged image's own thumbnail -- the SAME `ImageRenderContext` `ui/Transcript.tsx`'s
+   * `ChatImages` already reads (`served`/`getObjectUrl`), reused verbatim rather than duplicated:
+   * each chip's thumbnail is resolved through the identical `fetch_blob`/`AppState.blobObjectUrls`
+   * path a served image in the transcript already uses (`advanceBlobPut`, `runtime/reducer.ts`,
+   * fetches it the instant EACH attachment stages, for exactly this). */
   readonly imageContext: ImageRenderContext;
-  /** The strip's own remove (×) control -- dispatches `discard_pending_attachment`
-   * (`runtime/reducer.ts`): clears the staged attachment client-side only, no wire call. */
-  readonly onRemoveAttachment: () => void;
+  /** One chip's own remove (×) control -- dispatches `discard_pending_attachment` with that
+   * entry's `localId` (`runtime/reducer.ts`): clears ONE staged-or-uploading entry client-side
+   * only, no wire call (widened from the single-slot batch's own no-argument
+   * `() => void`, since there is no longer only one entry to name). */
+  readonly onRemoveAttachment: (localId: number) => void;
   /** `ui/ModelChip.tsx`'s own gate (Constraint 2): the roster `runtime/entry.ts` fetched at
    * entry, verbatim -- an empty array (unreachable in practice once `entry.kind === "ready"`,
    * `ModelChip`'s own doc explains why) renders no chip at all, never a placeholder one. */
@@ -531,13 +588,15 @@ export function Composer({
     const clipboardData = event.clipboardData;
     // Fire-and-forget: `createImageBitmap`/`file.arrayBuffer()` are both async, and a paste
     // handler cannot await before deciding whether to preventDefault a SYNCHRONOUS default paste
-    // -- so this reads the clipboard's file list synchronously (`imageFromDataTransfer` only
+    // -- so this reads the clipboard's file list synchronously (`imagesFromDataTransfer` only
     // awaits decoding, never the item list itself) before anything else can clear it, and only
     // ever acts (or preventDefaults) once decoding resolves, well after the browser's own default
     // paste (plain text, if any) already ran. An image-bearing paste with no accompanying text
-    // representation leaves nothing for the default handler to insert either way.
-    void imageFromDataTransfer(clipboardData).then((image) => {
-      if (image !== null) {
+    // representation leaves nothing for the default handler to insert either way. Every decoded
+    // image dispatches its OWN `onAttachImage` call, in order (this file's own header doc) -- a
+    // multi-file paste is one gesture, but `paste_image` stays one event per image, unchanged.
+    void imagesFromDataTransfer(clipboardData).then((images) => {
+      for (const image of images) {
         onAttachImage(image);
       }
     });
@@ -576,14 +635,14 @@ export function Composer({
       return;
     }
     event.preventDefault();
-    void imageFromDataTransfer(dataTransfer).then((image) => {
-      if (image !== null) {
+    void imagesFromDataTransfer(dataTransfer).then((images) => {
+      for (const image of images) {
         onAttachImage(image);
       }
-      // A file drop that decodes to `null` (a non-image file) is the SAME silent fall-through
+      // A dropped file that decodes to nothing usable is the SAME silent fall-through
       // `imageFromFile`'s own doc already gives a non-image paste -- `preventDefault` above still
       // stops the browser's own "navigate to the dropped file" default, which is never wanted
-      // here regardless of what the file turns out to be.
+      // here regardless of what any individual file turns out to be.
     });
   }
 
@@ -594,16 +653,19 @@ export function Composer({
   }
 
   function handleFileInputChange(event: ChangeEvent<HTMLInputElement>): void {
-    const file = event.target.files?.[0];
-    // Reset synchronously, before the async decode below, so picking the SAME file a second time
-    // (e.g. re-attaching after a remove) still fires a `change` event -- the input's own value
-    // otherwise would not change, and no event fires at all.
+    const files = [...(event.target.files ?? [])];
+    // Reset synchronously, before the async decode below, so picking the SAME file(s) a second
+    // time (e.g. re-attaching after a remove) still fires a `change` event -- the input's own
+    // value otherwise would not change, and no event fires at all.
     event.target.value = "";
-    if (file === undefined) {
+    if (files.length === 0) {
       return;
     }
-    void imageFromFile(file).then((image) => {
-      if (image !== null) {
+    // `<input multiple>` (this batch's own widening below) hands back every file the human
+    // selected, in the order the OS picker itself returned them -- `imagesFromFiles` decodes them
+    // all and this dispatches `onAttachImage` once per decoded image, in that same order.
+    void imagesFromFiles(files).then((images) => {
+      for (const image of images) {
         onAttachImage(image);
       }
     });
@@ -811,6 +873,7 @@ export function Composer({
           ref={fileInputRef}
           type="file"
           accept="image/*"
+          multiple
           onChange={handleFileInputChange}
           hidden
           tabIndex={-1}

@@ -18,7 +18,7 @@ import type { AppEvent, AppState, Effect } from "./reducer";
 // `ui/` for anything else, per `UI_RUNTIME_ALLOWED_MODULES`).
 export type { Connected } from "./connection";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, SessionStatus, SkillsCatalog, TurnState } from "./reducer";
+export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SkillsCatalog, TurnState } from "./reducer";
 export {
   attemptsOf,
   bannerFor,

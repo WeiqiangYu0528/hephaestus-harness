@@ -68,6 +68,35 @@ import type { TurnId } from "../wire/generated/TurnId";
  * MAX_BLOB_BYTES` check remains the actual limit either way. */
 export const MAX_BLOB_BYTES_CLIENT = 12 * 1024 * 1024;
 
+/** PROVENANCE: no per-message image count exists on the wire -- `ContentBlock` rides inside
+ * `content: Vec<ContentBlock>` (`crates/protocol`'s generated `ClientMessage.ts`), which is
+ * unbounded, and neither `docs/design/gui.md` §7.2 (`ContentBlock::Image`'s own ruling) nor
+ * `docs/design/web-client.md` §11.3 (the client's own image spec) names a per-message count
+ * limit anywhere -- searched at this batch's own start, 2026-09-19. Set to 8 as this batch's own
+ * scope decision, matching the de facto ceiling gui.md §8 item 7's own reference points (ChatGPT,
+ * Claude Code desktop) use for a single message's attachments -- revisit if a real protocol limit
+ * ever lands (see `docs/design/web-client.md`'s attachment section, amended in this same commit,
+ * for the full note). */
+export const MAX_PENDING_ATTACHMENTS = 8;
+
+/** One image staged for the next ordinary `submit_turn` -- gui.md §8 item 7 widened from a
+ * single slot to an ORDERED LIST by the 2026-09-19 multi-image batch (the single-slot batch's
+ * own comment on {@link AppState.pendingAttachments}, quoted here for the record: *"a paste
+ * while one is already staged simply replaces it"* -- that scope decision is what this batch
+ * lifts). `localId` is a monotonic counter this reducer mints in `paste_image`
+ * (`AppState.nextAttachmentLocalId`), never the array's own position (removal, or another queued
+ * upload confirming first, would leave a positional id pointing at the wrong entry) and never the
+ * hash (an `"uploading"` entry has none yet) -- so a `blob_stored` reply
+ * ({@link advanceBlobPut}) and the strip's own remove control (`discard_pending_attachment`) can
+ * both name an exact entry by IDENTITY, matching "match by hash/request id, not by position."
+ * `base64` survives on an `"uploading"` entry purely so a QUEUED image (one staged while an
+ * earlier upload was still in flight, Refusal 3's own widening below) has something for
+ * `advanceBlobPut` to actually send once its turn comes -- it is never re-read once `status`
+ * flips to `"staged"`. */
+export type PendingAttachment =
+  | { readonly localId: number; readonly status: "uploading"; readonly base64: string; readonly mime: string; readonly width: number; readonly height: number }
+  | { readonly localId: number; readonly status: "staged"; readonly image: ChatImage };
+
 /** The three failure states plus the two "things are fine" states a connection can be in.
  * `reconnecting`/`offline` are produced by `runtime/supervisor.ts` (Task 9); spec §8.4's three
  * disconnect sentences must be distinct and renderable independent of what drives them. */
@@ -119,15 +148,19 @@ export type PendingIntent =
    * `seq`) so {@link advanceIntent}'s `awaiting_delete` arm can tell whether the hidden session
    * was the one on screen without a second lookup. */
   | { readonly kind: "awaiting_delete"; readonly target: SessionId }
-  /** Paste-to-attach's own in-flight step (gui.md §8 item 7, batch G2): a `blob/put` sent from
-   * the `paste_image` case occupies the SAME ordinary slot every other `PendingIntent` does --
-   * no new bypass (Global Constraint 7) -- so a session switch/new/close attempted mid-upload is
-   * refused by {@link isOrdinarySlotBusy} exactly like it would be mid-`turn/submit`. `mime`/
-   * `width`/`height` are the client-measured facts from the pasted file, carried through purely
-   * so a future status line could name them; the CONFIRMED facts this client actually trusts
-   * come back on the `blob_stored` reply itself (Ruling B4: the server echoes what it measured
-   * from the real bytes, never what the client claimed). */
-  | { readonly kind: "awaiting_blob_put"; readonly mime: string; readonly width: number; readonly height: number }
+  /** Paste-to-attach's own in-flight step (gui.md §8 item 7, batch G2; widened to N queued
+   * images by the 2026-09-19 multi-image batch): a `blob/put` sent from the `paste_image` case
+   * occupies the SAME ordinary slot every other `PendingIntent` does -- no new bypass (Global
+   * Constraint 7) -- so a session switch/new/close attempted mid-upload is refused by {@link
+   * isOrdinarySlotBusy} exactly like it would be mid-`turn/submit`. `localId` names WHICH entry
+   * of `AppState.pendingAttachments` this specific `blob/put` is for -- the array is the one
+   * source of truth for that entry's own mime/width/height (and, while still queued, its
+   * base64), so this intent no longer duplicates them the way the single-slot batch's own
+   * `mime`/`width`/`height` fields did; `advanceBlobPut` (`runtime/reducer.ts`) is what reads
+   * `localId` back out of the array on the `blob_stored` reply, matching by IDENTITY rather than
+   * by position (a discard, or another queued upload finishing first, could otherwise reorder
+   * the array out from under a positional match). */
+  | { readonly kind: "awaiting_blob_put"; readonly localId: number }
   /** Task 11's own in-flight step (diffs.md §5.2/§6.3): a `turn/diff` sent from the
    * `fetch_turn_diff` case occupies the SAME ordinary slot every other `PendingIntent` does --
    * no new bypass (Global Constraint 7 of diffs-plan.md restates web-client.md §4.3's ruling:
@@ -367,15 +400,30 @@ export interface AppState {
    * naming a session this tab does not have open must not paint this tab's gauge with a number
    * that belongs to a session no one is looking at. */
   readonly latestTokens: { readonly input: number; readonly output: number; readonly cache_read: number; readonly cache_write: number } | null;
-  /** Paste-to-attach's staging slot (gui.md §8 item 7, batch G2): the ONE image, already fully
-   * resolved (a real `hash` back from `blob_stored`), waiting for the next ordinary `submit_turn`
-   * to carry it -- `null` when nothing is staged. A single slot, not a list (v1 scope decision,
-   * documented rather than silently narrowed): a paste while one is already staged simply
-   * replaces it, mirroring `queuedSubmit`'s own "one at a time" shape. Consumed (reset to `null`)
-   * the instant an ordinary submit actually sends it -- never by a mid-turn steer or a queued
-   * line, which stay text-only in this batch (a scope decision, not a protocol limit: nothing in
-   * `ContentBlock`/`turn/steer`'s params rules an image out, it is simply not this batch's job). */
-  readonly pendingAttachment: ChatImage | null;
+  /** Paste-to-attach's staging list (gui.md §8 item 7, batch G2; widened from a single slot to
+   * an ORDERED LIST of up to {@link MAX_PENDING_ATTACHMENTS} by the 2026-09-19 multi-image
+   * batch), in paste/drop/pick order -- every image staged for the next ordinary `submit_turn`,
+   * each `"uploading"` until its own `blob/put` reply confirms it `"staged"` with a real hash
+   * (`PendingAttachment`'s own doc). Empty array, never `null`, when nothing is staged (this
+   * batch's own choice: an empty list IS the honest-absence value, so there is no second
+   * null/empty distinction to keep in sync -- unlike the single-slot batch's `ChatImage | null`).
+   * A paste/drop/pick past the cap is refused outright with a notice (`paste_image`'s own Refusal
+   * 4) rather than replacing anything -- the single-slot batch's "replace... with a notice" rule
+   * does not carry over, since there is no longer only one slot to replace. Consumed (reset to
+   * `[]`) the instant an ordinary submit actually sends it -- ALL of it, uploading entries
+   * included (`submit_turn`'s branch 4's own doc explains why that is a deliberate widening, not
+   * an oversight) -- never by a mid-turn steer or a queued line, which stay text-only, unchanged
+   * from the single-slot batch (a scope decision, not a protocol limit: nothing in
+   * `ContentBlock`/`turn/steer`'s params rules an image out, it is simply not this batch's job
+   * either). */
+  readonly pendingAttachments: readonly PendingAttachment[];
+  /** The next `PendingAttachment.localId` this reducer will mint (`paste_image`'s own case) --
+   * a plain monotonic counter, not derived from `pendingAttachments.length` (which shrinks on
+   * removal and would then reissue a stale id) or from a hash (an `"uploading"` entry has none
+   * yet). Reset to 0 alongside `pendingAttachments` on a session switch
+   * (`installSessionForSwitch`) -- an id only ever needs to be unique WITHIN one session's own
+   * staged list, never across sessions. */
+  readonly nextAttachmentLocalId: number;
   /** Resolved `GET /blob/{hash}` object URLs, keyed by hash (`runtime/blobs.ts` owns the actual
    * fetch; this map is just where its result lands so `ui/Transcript.tsx` can read it through
    * the store with no IO of its own, Global Constraint 20). Never entered directly by the pure
@@ -554,16 +602,20 @@ export type AppEvent =
       readonly height: number;
     }
   /** The pre-send preview strip's own remove (×) control (the 2026-09-04 drag-and-drop/
-   * file-picker batch): discards a STAGED `pendingAttachment` client-side only -- no wire call
-   * (the blob already sits on the server, content-addressed and harmless to leave there
-   * unreferenced, the same reasoning an unused `blob/put` from a discarded paste already relied
-   * on before this control existed). Pure and total: dispatched with nothing staged is a
-   * defensive no-op, the same shape every other "nothing to do" case in this file takes, rather
-   * than a throw. Never touches `pendingIntent` -- while a `blob/put` is still in flight
-   * (`awaiting_blob_put`) there is nothing staged YET to discard; the strip's own "uploading…"
-   * state (`attachmentStripStateFor`) renders no remove control for exactly that reason, so this
-   * event is unreachable from the UI mid-upload, but the guard is written honestly anyway. */
-  | { readonly type: "discard_pending_attachment" }
+   * file-picker batch; widened to name ONE of N entries by `localId` in the 2026-09-19
+   * multi-image batch): discards ONE entry of `AppState.pendingAttachments`, staged or still
+   * `"uploading"`, client-side only -- no wire call (the blob already sits on the server,
+   * content-addressed and harmless to leave there unreferenced, the same reasoning an unused
+   * `blob/put` from a discarded paste already relied on before this control existed). Pure and
+   * total: an unmatched `localId` (nothing staged at all, or that entry already resolved and was
+   * spliced out some other way) is a defensive no-op, the same shape every other "nothing to do"
+   * case in this file takes, rather than a throw. Never touches `pendingIntent` -- discarding the
+   * entry a `blob/put` is CURRENTLY in flight for still lets that upload run to completion
+   * (`advanceBlobPut` simply finds no matching entry to stage and drops the confirmed image,
+   * this event's own doc above restated there), which is what makes removing an `"uploading"`
+   * entry safe to allow at all, unlike the single-slot batch's own stance ("the strip renders no
+   * remove control while uploading"). */
+  | { readonly type: "discard_pending_attachment"; readonly localId: number }
   /** `runtime/blobs.ts`'s `fetch_blob` effect resolved -- `objectUrl` is ready for `<img src>`. */
   | { readonly type: "blob_fetched"; readonly hash: BlobHash; readonly objectUrl: string }
   /** `runtime/blobs.ts`'s `fetch_blob` effect rejected (a non-2xx response or a network failure).
@@ -839,7 +891,8 @@ export function initialState(): AppState {
     lastRequestFailed: false,
     tokens: null,
     latestTokens: null,
-    pendingAttachment: null,
+    pendingAttachments: [],
+    nextAttachmentLocalId: 0,
     blobObjectUrls: new Map(),
     blobsRequested: new Set(),
     buildStampStale: false,
@@ -864,16 +917,26 @@ function textContent(text: string): ContentBlock[] {
   return [{ type: "text", text }];
 }
 
-/** `textContent` plus `attachment` (gui.md §8 item 7, batch G2), if one is staged: the shape an
- * ORDINARY `turn/submit` sends (`submit_turn`'s branch 4). The image block
- * echoes `attachment`'s own hash/mime/width/height back verbatim -- these are ALREADY the
- * server's own `blob_stored` values (Ruling B4), never re-measured here. A mid-turn steer or a
- * queued line still calls bare `textContent` instead: this batch's scope decision, not a
- * protocol limit (see {@link AppState.pendingAttachment}'s own doc). */
-function contentBlocksFor(text: string, attachment: ChatImage | null): ContentBlock[] {
+/** `textContent` plus one image block per STAGED entry of `attachments`, in array order (gui.md
+ * §8 item 7, batch G2; widened to N images by the 2026-09-19 multi-image batch): the shape an
+ * ORDINARY `turn/submit` sends (`submit_turn`'s branch 4). Any entry still `"uploading"` at
+ * submit time is silently skipped -- exactly the single-slot batch's own behaviour (its
+ * `pendingAttachment` stayed `null`, and therefore contributed no block, until `blob_stored`
+ * actually confirmed it), just restated over a list instead of one nullable slot. Each image
+ * block echoes the CONFIRMED entry's own hash/mime/width/height back verbatim -- these are
+ * ALREADY the server's own `blob_stored` values (Ruling B4), never re-measured here. A mid-turn
+ * steer or a queued line still calls bare `textContent` instead: this batch's scope decision, not
+ * a protocol limit (see {@link AppState.pendingAttachments}'s own doc). Text leads, images follow
+ * -- unchanged from the single-slot batch's own order (`turn/submit`'s own test pins it), which
+ * `submit_turn`'s branch 4 keeps deliberately rather than reordering merely because more than one
+ * image can ride along now. */
+function contentBlocksFor(text: string, attachments: readonly PendingAttachment[]): ContentBlock[] {
   const blocks = textContent(text);
-  if (attachment !== null) {
-    blocks.push({ type: "image", hash: attachment.hash, mime: attachment.mime, width: attachment.width, height: attachment.height });
+  for (const attachment of attachments) {
+    if (attachment.status === "staged") {
+      const { image } = attachment;
+      blocks.push({ type: "image", hash: image.hash, mime: image.mime, width: image.width, height: image.height });
+    }
   }
   return blocks;
 }
@@ -973,14 +1036,17 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // session would invoke a skill the human never meant to send here.
     queuedSkillSubmit: null,
     pendingIntent: null,
-    // A staged attachment belongs to the composer that staged it, exactly like `pendingIntent`
-    // above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own local state,
-    // deliberately untouched by this function, per its own doc), a staged image lives in
-    // `AppState` and would otherwise silently follow the human into a session it was never
-    // meant for. `blobObjectUrls`/`blobsRequested` are deliberately NOT reset here: a hash names
-    // the same bytes everywhere (content addressing), so an object URL already resolved for one
-    // session's transcript is still correct if the identical hash appears in another.
-    pendingAttachment: null,
+    // A staged attachment list belongs to the composer that staged it, exactly like
+    // `pendingIntent` above -- unlike the composer's own TEXT draft (`ui/Composer.tsx`'s own
+    // local state, deliberately untouched by this function, per its own doc), staged images live
+    // in `AppState` and would otherwise silently follow the human into a session they were never
+    // meant for. `nextAttachmentLocalId` resets alongside it (its own doc: an id only needs to be
+    // unique within one session's list). `blobObjectUrls`/`blobsRequested` are deliberately NOT
+    // reset here: a hash names the same bytes everywhere (content addressing), so an object URL
+    // already resolved for one session's transcript is still correct if the identical hash
+    // appears in another.
+    pendingAttachments: [],
+    nextAttachmentLocalId: 0,
   };
 }
 
@@ -1062,10 +1128,10 @@ function flushQueuedBeforeReady(state: AppState): [Pick<AppState, "queuedBeforeR
   return [
     { queuedBeforeReady: null, turn: "running" },
     // Bare `textContent`, not `contentBlocksFor`: a draft deferred here was typed before any
-    // session existed, long before `pendingAttachment` could have been staged against one
-    // (`AppState.pendingAttachment`'s own doc -- `blob/put` needs a session to attach to), the
-    // same "no attachment" shape a mid-turn steer or `queuedSubmit`'s own queued line already
-    // uses for the identical reason.
+    // session existed, long before anything could have been staged in `pendingAttachments`
+    // against one (`AppState.pendingAttachments`'s own doc -- `blob/put` needs a session to
+    // attach to), the same "no attachment" shape a mid-turn steer or `queuedSubmit`'s own queued
+    // line already uses for the identical reason.
     requestEffects([{ method: "turn/submit", params: { session, content: textContent(text) } }]),
   ];
 }
@@ -1201,6 +1267,14 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   // `switch` below never needs a case for this kind at all.
   if (intent.kind === "awaiting_turn_diff") {
     return advanceTurnDiff(state, intent, outcome);
+  }
+  // `awaiting_blob_put` is pulled out the SAME way, and for the same reason (`advanceBlobPut`'s
+  // own doc): the 2026-09-19 multi-image batch's queue means even a FAILED upload must advance to
+  // whatever the human staged behind it, which the generic `!outcome.ok` branch immediately below
+  // (shared by every other `PendingIntent` kind) has no way to do -- it only ever clears
+  // `pendingIntent` and stops.
+  if (intent.kind === "awaiting_blob_put") {
+    return advanceBlobPut(state, intent, outcome);
   }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
@@ -1346,27 +1420,8 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       // has a working answer for.
       return cleared.entry.kind === "ready" ? createSessionChain(cleared, defaultModel(cleared.entry.models), false) : [cleared, []];
     }
-    case "awaiting_blob_put": {
-      if (response.type !== "blob_stored") {
-        return [state, []];
-      }
-      // Ruling B4: the staged attachment is built from the SERVER's own echoed facts (hash,
-      // mime, width, height), never from `intent`'s client-measured ones -- `intent.mime`/
-      // `.width`/`.height` are only ever read by a status line, never by this state transition.
-      const attachment: ChatImage = { hash: response.hash, mime: response.mime, width: response.width, height: response.height };
-      // Pre-send preview strip (the 2026-09-04 drag-and-drop/file-picker batch): the strip wants
-      // a real thumbnail the instant the attachment stages, not only once it later rides a real
-      // chat item -- so this fetches the SAME way `stream_event`'s own image-introduction arm
-      // does (`blobsRequested`'s own dedup set, `fetch_blob` effect), reusing `ui/Transcript.tsx`'s
-      // whole blob-URL path (`ImageRenderContext`/`AppState.blobObjectUrls`) rather than growing
-      // a second one. `blobsServed` is not re-checked here: reaching `awaiting_blob_put` at all
-      // already proves a `blob/put` was constructed, which `paste_image`'s own Refusal 2 gates on
-      // the identical capability.
-      const alreadyRequested = state.blobsRequested.has(attachment.hash);
-      const blobsRequested = alreadyRequested ? state.blobsRequested : new Set(state.blobsRequested).add(attachment.hash);
-      const effects: Effect[] = alreadyRequested ? [] : [{ type: "fetch_blob", hash: attachment.hash }];
-      return [{ ...state, pendingIntent: null, pendingAttachment: attachment, blobsRequested }, effects];
-    }
+    // `awaiting_blob_put` is handled entirely by `advanceBlobPut` above, pulled out of this
+    // switch the same way `awaiting_turn_diff` already was -- there is no case for it here.
     // `/compact`'s own reply (compaction.md §9.1 item 2, compaction-plan.md Task 12): every
     // `CompactionOutcome` variant renders its own sentence ({@link compactionOutcomeSentence}) as
     // a chat notice. `Compacted`'s own `Shadow`(s) also land their own `compacted` row(s), via
@@ -1511,6 +1566,80 @@ function advanceTurnDiff(
     },
   });
   return [{ ...state, pendingIntent: null, diffs }, []];
+}
+
+/** `awaiting_blob_put`'s own reply arm, pulled out of `advanceIntent`'s switch the same way
+ * `advanceTurnDiff` already is, and for the analogous reason: the 2026-09-19 multi-image batch's
+ * queue (`paste_image`'s own widened Refusal 3) means EITHER outcome -- confirmed or failed --
+ * must advance to whatever the human staged behind this one, which the generic `!outcome.ok`
+ * branch `advanceIntent` uses for every other `PendingIntent` kind has no way to do (it only ever
+ * clears `pendingIntent` and stops). `intent.localId` names the ONE entry of
+ * `state.pendingAttachments` this specific `blob/put` was for (`PendingAttachment`'s own doc on
+ * why `localId`, not position, is the match key) -- both branches below look it up by that id,
+ * never by assuming it is still at any particular array index. */
+function advanceBlobPut(state: AppState, intent: Extract<PendingIntent, { kind: "awaiting_blob_put" }>, outcome: Outcome): [AppState, Effect[]] {
+  if (!outcome.ok) {
+    state.chat.push({ kind: "error", error: outcome.error });
+    // The failed entry is dropped rather than left showing "uploading" forever -- the
+    // single-slot batch's own behaviour on a failed paste was exactly this (the strip reverted
+    // to nothing staged, since `pendingAttachment` never left `null`); this restates it for one
+    // entry of a list instead of the whole slot.
+    const remaining = state.pendingAttachments.filter((a) => a.localId !== intent.localId);
+    return advanceAttachmentQueue(state, remaining, []);
+  }
+  const response = outcome.value;
+  if (response.type !== "blob_stored") {
+    // Unreachable against a real server (Global Constraint 7 -- the same reasoning
+    // `advanceTurnDiff`'s own sibling guard states above), kept as a defensive no-op.
+    return [state, []];
+  }
+  // Ruling B4: the staged image is built from the SERVER's own echoed facts (hash, mime, width,
+  // height), never from the entry's own client-measured ones -- unchanged from the single-slot
+  // batch.
+  const image: ChatImage = { hash: response.hash, mime: response.mime, width: response.width, height: response.height };
+  const stillPresent = state.pendingAttachments.some((a) => a.localId === intent.localId);
+  const afterConfirm: readonly PendingAttachment[] = stillPresent
+    ? state.pendingAttachments.map((a): PendingAttachment => (a.localId === intent.localId ? { localId: intent.localId, status: "staged", image } : a))
+    : state.pendingAttachments; // discarded mid-upload (`discard_pending_attachment`) -- the
+      // confirmed image is simply dropped; the blob itself stays on the server, content-addressed
+      // and harmless to leave unreferenced (that event's own long-standing reasoning, unchanged).
+  // Pre-send preview strip (the 2026-09-04 drag-and-drop/file-picker batch): the strip wants a
+  // real thumbnail the instant an image stages, not only once it later rides a real chat item --
+  // so this fetches the SAME way `stream_event`'s own image-introduction arm does
+  // (`blobsRequested`'s own dedup set, `fetch_blob` effect), reusing `ui/Transcript.tsx`'s whole
+  // blob-URL path rather than growing a second one. Skipped entirely for a discarded entry --
+  // nothing is left to show a thumbnail for.
+  const alreadyRequested = state.blobsRequested.has(image.hash);
+  const blobsRequested = !stillPresent || alreadyRequested ? state.blobsRequested : new Set(state.blobsRequested).add(image.hash);
+  const fetchEffects: Effect[] = stillPresent && !alreadyRequested ? [{ type: "fetch_blob", hash: image.hash }] : [];
+  return advanceAttachmentQueue(state, afterConfirm, fetchEffects, blobsRequested);
+}
+
+/** Starts the NEXT queued upload, if `attachments` still has an entry `"uploading"` with no
+ * `blob/put` ever sent for it yet -- the EARLIEST such entry, in array order. `paste_image`'s own
+ * widened Refusal 3 guarantees at most one entry is EVER the true in-flight one (tracked by
+ * `pendingIntent.localId`) at any instant, so once that entry is resolved (by either of
+ * {@link advanceBlobPut}'s two branches, success or failure) the earliest remaining
+ * `"uploading"` entry is always the correct next one to send -- every OTHER `"uploading"` entry
+ * in the array was, by construction, added while this one was already in flight (`paste_image`'s
+ * own accept path), so none of them has been sent yet. `effects` are the caller's own
+ * (`fetch_blob`, if any) -- this appends the next `blob/put`, if any, rather than replacing them,
+ * so both `advanceBlobPut` branches get exactly one call site for "resolve this entry, then keep
+ * the queue moving." */
+function advanceAttachmentQueue(
+  state: AppState,
+  attachments: readonly PendingAttachment[],
+  effects: Effect[],
+  blobsRequested: ReadonlySet<BlobHash> = state.blobsRequested,
+): [AppState, Effect[]] {
+  const next = attachments.find((a): a is Extract<PendingAttachment, { status: "uploading" }> => a.status === "uploading");
+  if (next === undefined) {
+    return [{ ...state, pendingIntent: null, pendingAttachments: attachments, blobsRequested }, effects];
+  }
+  return [
+    { ...state, pendingIntent: { kind: "awaiting_blob_put", localId: next.localId }, pendingAttachments: attachments, blobsRequested },
+    [...effects, ...requestEffects([{ method: "blob/put", params: { data: next.base64 } }])],
+  ];
 }
 
 /** Spec §8.3's crash-repair notice: ONE notice summarizing the count -- the repair EVENTS
@@ -2211,16 +2340,26 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
 
-      // Branch 4 (`:864-867`): otherwise, an ordinary submit. gui.md §8 item 7 (batch G2): a
-      // staged `pendingAttachment` rides along as an image block, echoed in the pending echo
-      // too (an attachment marker, not a guess -- {@link AppState.pendingAttachment}'s own doc)
-      // -- and is CONSUMED here, immediately, the same "optimistic, not after the reply" timing
-      // `turn: "running"` already uses on this exact line.
-      const attachment = state.pendingAttachment;
-      state.chat.pushPendingEcho(event.text, attachment !== null ? [attachment] : []);
+      // Branch 4 (`:864-867`): otherwise, an ordinary submit. gui.md §8 item 7 (batch G2; widened
+      // to N images by the 2026-09-19 multi-image batch): every STAGED entry of
+      // `pendingAttachments` rides along as an image block, echoed in the pending echo too (an
+      // attachment marker, not a guess -- {@link AppState.pendingAttachments}'s own doc) -- and
+      // the WHOLE list is CONSUMED here, immediately, the same "optimistic, not after the reply"
+      // timing `turn: "running"` already uses on this exact line. Clearing the list wholesale
+      // (rather than only the `"staged"` entries `contentBlocksFor` actually sent) is a
+      // deliberate widening from the single-slot batch, not an oversight: an entry still
+      // `"uploading"` at submit time belongs to THIS message (the human attached it before
+      // pressing Enter), not silently to whatever gets typed next, so it is dropped from the
+      // composer's view the same instant everything else is -- its `blob/put` still runs to
+      // completion (`pendingIntent` is untouched here), and `advanceBlobPut` finds no matching
+      // entry to stage, the identical "discarded mid-upload" no-op `discard_pending_attachment`
+      // already relies on.
+      const attachments = state.pendingAttachments;
+      const stagedImages = attachments.filter((a): a is Extract<PendingAttachment, { status: "staged" }> => a.status === "staged").map((a) => a.image);
+      state.chat.pushPendingEcho(event.text, stagedImages);
       return [
-        { ...applied, turn: "running", pendingAttachment: null },
-        requestEffects([{ method: "turn/submit", params: { session, content: contentBlocksFor(event.text, attachment) } }]),
+        { ...applied, turn: "running", pendingAttachments: [] },
+        requestEffects([{ method: "turn/submit", params: { session, content: contentBlocksFor(event.text, attachments) } }]),
       ];
     }
 
@@ -2254,46 +2393,63 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       // Refusal 3: Global Constraint 7 -- `blob/put` occupies the SAME ordinary slot every other
-      // SLOT_BOUND method does; a paste while the slot is busy is refused outright, exactly like
-      // `startChain`'s own refusal (never queued -- there is no "queued attachment" concept).
-      if (isOrdinarySlotBusy(state)) {
+      // SLOT_BOUND method does; a paste while the slot is busy for anything ELSE (a running turn,
+      // a switch/new/close chain, the entry sequence itself) is refused outright, exactly like
+      // `startChain`'s own refusal. Widened by the 2026-09-19 multi-image batch: an `awaiting_
+      // blob_put` ALREADY in flight for an EARLIER image from this same multi-select/drop gesture
+      // no longer refuses here -- it queues (the accept path below), which is the one change this
+      // batch makes to this refusal's own condition. `isOrdinarySlotBusy` still fires unchanged
+      // for every other kind of busy, since Global Constraint 7's single real wire slot is
+      // otherwise exactly as occupied as it always was.
+      const blobPutInFlight = state.pendingIntent !== null && state.pendingIntent.kind === "awaiting_blob_put";
+      if (!blobPutInFlight && isOrdinarySlotBusy(state)) {
         state.chat.push({
           kind: "notice",
           text: "cannot attach an image while a request is already in flight — try again once it finishes",
         });
         return [applied, []];
       }
-      // Multi-image scope decision (the 2026-09-04 drag-and-drop/file-picker batch, item 4):
-      // `pendingAttachment` stays a SINGLE slot in this pass -- widening it (or `ContentBlock`)
-      // to carry more than one image is a named follow-up, not decided here. A second attach
-      // while one is already staged (not merely in flight -- that case is Refusal 3 above) simply
-      // REPLACES it once this new `blob/put` resolves (`awaiting_blob_put`'s own arm below
-      // already overwrites `pendingAttachment` unconditionally), with a notice so the swap is
-      // never silent -- the same "say what happened" stance every other refusal above already
-      // takes, even though this path is an accept, not a refusal.
-      if (state.pendingAttachment !== null) {
+      // Refusal 4 (new, the multi-image batch): the cap (`MAX_PENDING_ATTACHMENTS`'s own
+      // provenance doc) -- refused outright with a notice, never a silent drop and never a
+      // replace (the single-slot batch's "replace... with a notice" rule does not carry over:
+      // there is no longer only one slot for a new image to displace).
+      if (state.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
         state.chat.push({
           kind: "notice",
-          text: "replacing the already-staged image — only one image can be attached to a message at a time",
+          text: `cannot attach more than ${MAX_PENDING_ATTACHMENTS} images to one message`,
         });
+        return [applied, []];
+      }
+      const localId = state.nextAttachmentLocalId;
+      const staged: PendingAttachment = { localId, status: "uploading", base64: event.base64, mime: event.mime, width: event.width, height: event.height };
+      const pendingAttachments = [...state.pendingAttachments, staged];
+      if (blobPutInFlight) {
+        // Queues behind the upload already in flight -- no `blob/put` sent yet for THIS entry;
+        // `advanceBlobPut`'s own queue-advance is what sends it, once the current one resolves
+        // (confirmed or failed, either way -- that function's own doc).
+        return [{ ...applied, pendingAttachments, nextAttachmentLocalId: localId + 1 }, []];
       }
       return [
         {
           ...applied,
-          pendingIntent: { kind: "awaiting_blob_put", mime: event.mime, width: event.width, height: event.height },
+          pendingAttachments,
+          pendingIntent: { kind: "awaiting_blob_put", localId },
+          nextAttachmentLocalId: localId + 1,
         },
         requestEffects([{ method: "blob/put", params: { data: event.base64 } }]),
       ];
     }
 
     // The pre-send preview strip's own remove control (this event's own doc, above) -- pure,
-    // client-side only, no wire call.
+    // client-side only, no wire call. Widened to name ONE of N entries by `localId` (the
+    // 2026-09-19 multi-image batch).
     case "discard_pending_attachment": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
-      if (applied.pendingAttachment === null) {
-        return [applied, []]; // nothing staged -- a defensive no-op (this event's own doc).
+      const pendingAttachments = applied.pendingAttachments.filter((a) => a.localId !== event.localId);
+      if (pendingAttachments.length === applied.pendingAttachments.length) {
+        return [applied, []]; // no matching entry -- a defensive no-op (this event's own doc).
       }
-      return [{ ...applied, pendingAttachment: null }, []];
+      return [{ ...applied, pendingAttachments }, []];
     }
 
     // `runtime/blobs.ts`'s `fetch_blob` effect settled (gui.md §8 item 7, batch G2) -- neither
