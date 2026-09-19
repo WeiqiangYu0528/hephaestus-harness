@@ -22,6 +22,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Effect, roster_index};
+use crate::theme;
 
 /// The picker's state: just the selection — the rows are read from `App::models` at draw
 /// time, so there is nothing to refresh and nothing to go stale. Held as
@@ -97,9 +98,9 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
 /// Draw the picker into `area` (the transcript area — the composer and status bar stay
 /// visible beneath the modal, exactly like the `/sessions` overlay — spec §5 (v2)).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = theme::dim();
     // The same modal chrome as the /sessions overlay (spec §5 (v2)): rounded dim border,
-    // bold title, accent selection marker.
+    // bold title, steel selection marker (idle affordance — the heat/steel rule).
     let modal = ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(dim)
@@ -119,7 +120,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
         for (index, choice) in app.models().iter().enumerate() {
             let selected = index == picker.selected;
             let marker = if selected {
-                Span::styled("▸ ".to_string(), Style::new().fg(crate::render::ACCENT))
+                Span::styled("▸ ".to_string(), theme::steel())
             } else {
                 Span::raw("  ".to_string())
             };

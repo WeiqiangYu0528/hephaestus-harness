@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Effect};
+use crate::theme;
 
 /// One skill the overlay would list as available: name and description, straight off a
 /// `SKILL.md`'s frontmatter (skills.md §2.2).
@@ -93,7 +94,7 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
 /// Draw the overlay into `area` — the same modal chrome as `/sessions` and `/model` (spec
 /// §5 (v2)).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = theme::dim();
     let modal = ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(dim)
@@ -116,7 +117,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
         } else {
             for entry in &state.entries {
                 lines.push(Line::from(vec![
-                    Span::styled("▸ ".to_string(), Style::new().fg(crate::render::ACCENT)),
+                    Span::styled("▸ ".to_string(), theme::steel()),
                     Span::styled(
                         format!("{}  ·  {}", entry.name, entry.description),
                         Style::new(),

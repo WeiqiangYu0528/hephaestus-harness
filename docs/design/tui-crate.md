@@ -1028,3 +1028,183 @@ TUI asks the server, like every other client, and `cli::model_roster`, `RunOptio
 `ModelChoice` retire. `endpoint_label` moves here, because the rendered label is the client's.
 Everything §5.8 rules about the *surface* — overlay picker, `/model <name>` direct, new-session
 switch, roster name in the status bar, honest empty state — is unchanged.
+
+---
+
+## 13. Restyle — The Ledger and the Forge (2026-09-19)
+
+A visual-and-copy-only pass, scoped by the coordinator's own brief: bring the TUI to the
+product identity `docs/plans/ui-product-pass.md` ("The Ledger and the Forge") already gave the
+web client. Zero behavior, protocol, or event changes; zero new dependencies
+(`cargo tree -p hephaestus-tui` is unchanged in shape — no new crate, no new line). Every
+decision below is this crate's own translation of a web decision, cited by file and line where
+one exists; the two places this crate had to invent something the web has no analogue for
+(named colors, the terminal gauge glyphs) are named as inventions, not smoothed over.
+
+### 13.1 `crates/tui/src/theme.rs` — one module, every color/style/glyph
+
+Deliverable 1's own words: "no ad-hoc `Color::` literals left in `render.rs`/`chat.rs`/
+`screens/*.rs`". Pinned by a test, not a convention: `theme::tests::color_literals_live_only_in_theme_rs`
+walks every `.rs` file under this crate's `src/`, theme.rs excepted, and fails if any of them
+spells the substring `Color::`. Before this pass that substring appeared 13 times outside
+`theme.rs` (12 in `render.rs`, 1 in `screens/session.rs`) — five named-color role constants
+(`ACCENT`/`OK`/`WARN`/`ERR`/`CODE`, all `Color::Cyan`/`Green`/`Yellow`/`Red`), the five-armed
+`surface_style` match, one stray `Color::Cyan` in the `/context` node-role tag, one
+`Color::Red` banner in `screens/session.rs`, and the doc comment that argued for all of it.
+After: zero, everywhere but `theme.rs`.
+
+**The reversal, stated as a decision, not a drift.** `render.rs`'s pre-existing doc comment
+(quoted in `theme.rs`'s own top doc comment, which now carries the argument) chose named
+`Color::*` terminal colors specifically because they "resolve through the user's terminal
+theme" — a real, general argument for portability. This pass overrides it for one reason: "The
+Ledger and the Forge" is not a general palette, it is `web/src/index.css`'s *specific* hexes
+(`#1c2126` graphite, `#ff7a1a` incandescent, …), and a TUI that kept named colors would not be
+wearing the same identity, it would be wearing a looser one that reuses some of the same words.
+So every token in `theme.rs` is `Color::Rgb`, copied byte-for-byte from `index.css`'s dark
+`:root` block. The honest cost: a terminal with no truecolor support will not render these
+hexes faithfully, and this crate took no dependency and negotiated no capability to detect or
+degrade that case — it joins the ordinary majority of truecolor TUIs and says so in `theme.rs`
+rather than leaving it to be discovered. `scripts/check_boundaries.py` is unaffected (`ratatui`
+already speaks `Color::Rgb`; nothing new was added to `EXTERNAL["tui"]`).
+
+**Dark only, not both themes.** `web/src/index.css` ships "iron at night" (dark, the identity)
+and "workbench daylight" (light, its twin) behind a `prefers-color-scheme` media query and a
+`data-theme` override. This crate ports "iron at night" only. Spec §5.5's existing ruling — "one
+deliberate palette, no theme system... a theme system with one theme is scaffolding" — already
+argued against adding toggle machinery for a need that had not spoken; porting a second,
+unreachable palette to sit beside the first would be exactly that scaffolding, worse. A
+terminal's own light/dark preference is already outside this crate's control, which is the same
+portability argument §5.5 made for named colors — spent here on which *one* identity to carry,
+not on whether to carry it at all.
+
+### 13.2 The token map
+
+24 named constants in `theme.rs`: 13 colors copied verbatim from `index.css`'s `:root` block
+(`SURFACE_PAGE`, `SURFACE_CARD`, `SURFACE_WELL`, `TEXT_BODY`, `TEXT_STRONG`, `TEXT_MUTED`,
+`HEAT`, `HEAT_CORE`, `STEEL`, `GOOD`, `BAD`, `RULE`, `RULE_STRONG`) each with its own
+`--token-name` provenance comment; 1 color hand-derived from a documented CSS formula
+(`HEAT_WARM_MIX`, `web/src/ui/Composer.tsx`'s `color-mix(in srgb, var(--heat) 50%,
+var(--steel))`, computed by hand since ratatui has no `color-mix`); 4 tool-card glyphs unchanged
+from v1 (`GLYPH_RUNNING`/`OK`/`FAILED`/`SKIPPED` — no web counterpart needed, these are
+terminal-native and were never AI-default cliché in the first place); 4 gauge-specific glyphs
+that ARE inventions with **no web counterpart** (`GAUGE_FILLED`/`EMPTY`/`UNKNOWN`/`WIDTH` — the
+web gauge is a CSS width percentage and a `color-mix` gradient, neither of which exists in a
+terminal cell grid, so this crate had to choose a ten-cell `█`/`░` bar and a per-cell gradient
+sample instead of copying anything); and 2 numeric thresholds (`HEAT_WARM_PERCENT` = 60,
+`HEAT_HOT_PERCENT` = 85) copied from `web/src/ui/heat.ts`'s own constants, which are themselves
+`crates/core/src/config.rs`'s `COMPACTION_TARGET_PERCENT`/`COMPACTION_TRIGGER_PERCENT` — the
+gauge reads the harness's own thresholds, on both clients, by the same chain of custody.
+
+Role mapping (the heat/steel rule, `web/src/ui/README.md`, verbatim: "heat means happening/do
+... steel means where/what"), applied site by site:
+
+| TUI element | Before | After | Web counterpart |
+|---|---|---|---|
+| Running tool card glyph | `ACCENT` (cyan) | `theme::heat()` | `ToolCard.tsx`'s `STATE_SURFACE.running` (`border-heat bg-tint-heat`) |
+| Ok tool card glyph | `OK` (green) | `theme::good()` | `STATE_SURFACE.ok` (`border-good`) |
+| Failed tool card glyph + message | `ERR` (red) | `theme::bad()`/`error_style()` | `STATE_SURFACE.failed` (`border-bad`) |
+| Skipped tool card glyph | `WARN` (yellow) | `theme::muted()` | `STATE_SURFACE.skipped` (`border-rule bg-surface-card` — "the one neutral") |
+| Turn-running spinner | `ACCENT` | `theme::heat()` | the seq rail's live tick (`.seq-tick-live`, `--heat`) |
+| Composer border/prompt while running | `ACCENT` | `theme::heat()` | same — live/doing |
+| Streaming response cursor `▌` | `dim()` | `theme::heat()` | `Transcript.tsx`'s streaming caret, `bg-heat animate-pulse` |
+| Approval modal border | `ACCENT` | `theme::heat()` | no direct web analogue (approvals render inline there); kept heat as "a live gate demanding action now" |
+| User gutter `❯` | `ACCENT` | `theme::steel()` | no direct web analogue; steel because it identifies *who*, not *what is happening* |
+| User message body | plain bold | `theme::strong()` (bold + `TEXT_STRONG`) | the user's words are `--text-strong` in prose, `--steel` nowhere near them |
+| Welcome wordmark "hephaestus" | `ACCENT` | `theme::steel()` | brand identity is structure, not activity |
+| Active model name (status bar) | `ACCENT` | `theme::steel()` | `ModelChip.tsx` |
+| Session/model/skills picker `▸` cursor | `ACCENT` | `theme::steel()` | idle affordance, `ui/README.md`'s own example |
+| Inline `` `code` `` in markdown-lite | `CODE` (yellow) | `theme::steel()` | naming a symbol/path is "what" |
+| Recovery hint `→ resume …` | `WARN` | `theme::hint_style()` = `theme::steel()` | guidance is an idle affordance, not an alarm |
+| General warning lines (`⚠`) | `WARN` | `theme::bad()` | `index.css`'s `[data-sanitize-flag]` failure grammar (`tint-bad`/`bad`) |
+| `/context`/`/wire` role tags | Magenta/Cyan/Green/Yellow/DarkGray | steel/steel/heat/`HEAT_CORE`/muted | **no web counterpart, and the one deliberate relaxation of the heat/steel rule** — see `theme.rs`'s top doc comment: five colors distinguishing five *participants*, not five *states* |
+| All structural dim chrome (`seq` numbers, notices, idle borders) | `Modifier::DIM` only | `theme::dim()` = `TEXT_MUTED` + `Modifier::DIM` | `--text-muted` |
+
+### 13.3 The heat gauge — the signature
+
+Product-pass "Signature" item 2, ported whole: `crates/tui/src/theme.rs`'s `HeatState`/
+`HeatReading`/`HeatInput`/`heat_reading`/`heat_label` are a line-for-line port of
+`web/src/ui/heat.ts`'s pure decision half (same five states, same two thresholds, same
+`unknown`-before-`quenched` ordering argument, same two `UnknownReason`s), kept separate from
+the drawing code for the same reason `heat.ts`'s own header doc gives: so the decision is
+exercised directly, without a widget in the way. `render.rs`'s new `heat_gauge_spans` is this
+crate's `Composer.tsx`'s `HeatGauge` — it draws what `theme.rs` decided, nothing more.
+
+Before this pass **no heat gauge existed in the TUI at all**: `App` tracked only the running
+session-spend fold (`tokens: Option<TokenTotals>`, the status bar's "N in / N out"), and
+`SessionSummary.context_window` (on the wire since ctx-window-plan.md, `PROTOCOL_VERSION` 18)
+was read nowhere — every fixture across the crate set it to `None` and nothing consumed it.
+This pass adds:
+
+- `App::latest_body_tokens: Option<u64>` — the NEWEST `Metric { Tokens }` sample's body size
+  (`input + cache_read + cache_write`), updated alongside (never replacing) the existing
+  `tokens` fold in `App::project_event`. This is `web/src/ui/heat.ts`'s own distinction,
+  restated for Rust: `AppState.latestTokens` (the gauge's fill) is not `AppState.tokens` (the
+  status bar's spend total) — same session, two different questions.
+- `App::heat_reading()` — reads `latest_body_tokens`, the current session's
+  `context_window`, and whether the newest chat item is `ChatItem::Compacted` (mirroring
+  `ui/App.tsx`'s own `justCompacted`: "computed from the chat projection's own newest compacted
+  row", not tracked as a separate flag), and calls `theme::heat_reading`.
+- `render::status_line` gained a fifth parameter, `heat: theme::HeatReading`, and a new
+  segment between the turn state and the model: `heat [██████████] NN%` (or a dashed
+  `[··········] no window` / `no usage yet` when unknown). Ten cells — the terminal-scale stand-
+  in for the web gauge's 96px track. `hot`'s fill gradient-steps per cell from `HEAT` to
+  `HEAT_CORE` (`theme::heat_gradient_step`, sampled once per cell since a terminal cell cannot
+  itself carry a CSS `linear-gradient`); `warm` is the flat hand-mixed `HEAT_WARM_MIX`; `cold`
+  and `quenched` are flat `STEEL` — all three read straight off `Composer.tsx`'s own
+  `HEAT_FILL_CLASS` table.
+
+This is new derived state, not a new protocol capability: `context_window` was already on the
+wire, `Metric { Tokens }` was already consumed, and `ChatItem::Compacted` was already a real
+chat-projection item. Nothing here changes `events::SCHEMA_VERSION`,
+`protocol::PROTOCOL_VERSION`, a `Request`/`Response`/`Notification`, or a `Capability` — the
+gauge is a pure read of state this client already held (or already had on the wire and had not
+yet looked at), exactly the standing this crate's own `/status` and `/context` views already
+have.
+
+### 13.4 Copy pass
+
+Per the brief's voice (`ui-product-pass.md` §Copy: "the system's own words: ledger, forge,
+heat, pressure; short; no exclamation marks; no chatty confirmations") — audited first: this
+crate already carried **zero** exclamation marks and **zero** chatty confirmations in any
+production string (`grep` across `src/` found only two in a test fixture literal,
+`editor.rs`'s `"original!"`). The existing voice (`command.rs`'s `HELP`, `App`'s notices and
+banners) is already terse, technical, and heavily test-pinned; this pass left it untouched
+rather than rewrite well-working, well-tested copy for marginal voice gain. Two strings
+changed, both in the one surface the product-pass names by its own vocabulary
+(`ui-product-pass.md` §Layout: "sessions as ledger rows"):
+
+1. `screens/overlay.rs`'s `/sessions` modal title: `" sessions "` → `" the ledger "`. The
+   `/sessions` command, its keybinding, and every other affordance are unchanged — only the
+   displayed title moved to the product's own name for this exact list.
+2. Its empty state: `"(no sessions yet)"` → `"the ledger is empty — n starts one"` — the
+   product-pass's own bench-panel convention, "empty bench panels say what would fill them",
+   applied to the one TUI surface that has an empty state worth naming.
+
+### 13.5 Tests
+
+284 tests before this pass; after, the count grew by the new coverage this section adds
+(`theme.rs`'s own gauge-decision suite, the crate-wide `Color::` boundary test, and the new
+`render.rs` `TestBackend`/styled-cell assertions for the gauge, a tool-card-plus-approval
+transcript, the empty state, and the picker) plus the color/text updates every existing
+color-assertion test needed to stay honest about its own new value (documented in the diff,
+not hidden): `accent ❯ gutter` → `steel ❯ gutter`, `the ✓ cell is green` → `is good-green`, `the
+⊘ cell is yellow` → `is muted — neutral, not a warning`, and the streaming-cursor test's `the
+cursor is dim` assertion replaced with an assertion that it carries `theme::HEAT` (the cursor's
+color changed, from dim to heat, as part of this pass — see 13.2's table). See the commit for
+the exact before/after count.
+
+### 13.6 What this pass did not touch
+
+No full-screen background fill: `SURFACE_PAGE`/`SURFACE_CARD`/`SURFACE_WELL` are named in
+`theme.rs` for provenance completeness but are not painted anywhere — this crate still leaves
+the terminal's own background alone, the same restraint §5.5 and the pre-existing named-color
+doc comment argued for backgrounds specifically (a full `bg()` fill was judged out of scope for
+a "visual + copy pass" that must not risk breaking terminals with transparency or unusual
+background configurations; a later pass could reach for `SURFACE_CARD` on the modal `Block`s if
+that risk is ever measured and accepted). `RULE`/`RULE_STRONG` are likewise named but unused as
+explicit foregrounds today — idle chrome still reaches for `theme::dim()`
+(`TEXT_MUTED` + `Modifier::DIM`), not a bare rule color, because the dim modifier's own
+terminal-native "quieter than the rest" signal was judged more portable than asserting a exact
+dark-graphite hairline against a background this crate does not control. Both are recorded as
+named-but-idle tokens rather than deleted, so a later pass that DOES reach for them has the
+right hex on hand.

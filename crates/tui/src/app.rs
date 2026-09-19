@@ -314,6 +314,15 @@ pub struct App<W: Write> {
     /// Token totals from `Metric { Tokens }` events, `None` until the first sample
     /// (spec §5 (v2): the status bar shows the segment only once tokens have been seen).
     tokens: Option<TokenTotals>,
+    /// The NEWEST `Metric { Tokens }` sample's body size (`input + cache_read + cache_write`),
+    /// `None` until the first sample — the heat gauge's `body_tokens` (theme-crate.md's
+    /// `HeatInput`, ported from `web/src/ui/heat.ts`'s `HeatInput.bodyTokens`). Deliberately
+    /// NOT [`App::tokens`]: that field is the running session-spend FOLD (input tokens billed
+    /// across every request), while the gauge reads the live context body's CURRENT size —
+    /// the same distinction `web/src/ui/heat.ts`'s own doc draws between
+    /// `AppState.latestTokens` (the gauge's fill) and `AppState.tokens` (the status bar's "N
+    /// in / N out" readout).
+    latest_body_tokens: Option<u64>,
     /// The trace stats fold (observability-plan.md Task 8; observability.md §6): the Rust
     /// twin of `web/src/projection/trace.ts`'s aggregate figures, fed one event at a time
     /// beside [`App::tokens`]'s own accumulation. `/status` renders it via
@@ -375,6 +384,7 @@ impl<W: Write> App<W> {
             transcript: Transcript::new(),
             chat: ChatLog::new(),
             tokens: None,
+            latest_body_tokens: None,
             trace_stats: crate::trace_stats::TraceStatsFold::default(),
             answered_approvals: Vec::new(),
             steers_in_flight: Vec::new(),
@@ -599,6 +609,23 @@ impl<W: Write> App<W> {
         self.tokens
     }
 
+    /// The heat gauge's whole reading (product-pass "Signature" item 2) — the status line's
+    /// pure decision, computed fresh from state this app already holds:
+    /// [`App::latest_body_tokens`], the current session's `context_window`
+    /// (`SessionSummary.context_window`, already on the wire — ctx-window-plan.md), and
+    /// whether the newest chat item is a `Compacted` row (`web/src/ui/App.tsx`'s own
+    /// `justCompacted`: "computed... from the chat projection's own newest compacted row",
+    /// ported here the same way rather than tracked as a separate flag).
+    pub fn heat_reading(&self) -> crate::theme::HeatReading {
+        let body_budget = self.session.as_ref().and_then(|s| s.context_window);
+        let just_compacted = matches!(self.chat.items().last(), Some(ChatItem::Compacted { .. }));
+        crate::theme::heat_reading(crate::theme::HeatInput {
+            body_tokens: self.latest_body_tokens,
+            body_budget,
+            just_compacted,
+        })
+    }
+
     /// The trace stats fold's current figures (observability-plan.md Task 8), for `/status`'s
     /// stats line.
     pub fn trace_stats(&self) -> crate::trace_stats::TraceStats {
@@ -651,6 +678,7 @@ impl<W: Write> App<W> {
         self.transcript = Transcript::new();
         self.chat = ChatLog::new();
         self.tokens = None;
+        self.latest_body_tokens = None;
         self.ui.subscribed = false;
         self.ui.scroll_top = None;
         self.ui.overlay = None;
@@ -1238,7 +1266,8 @@ impl<W: Write> App<W> {
     }
 
     /// Fold one wire event into the presentation models (spec §5 (v2)): accumulate
-    /// `Metric { Tokens }` into the status bar's totals, then project into the chat.
+    /// `Metric { Tokens }` into the status bar's totals AND the heat gauge's latest sample,
+    /// then project into the chat.
     fn project_event(&mut self, event: &Event) {
         if let EventBody::Journal(JournalEvent::Metric {
             sample:
@@ -1255,6 +1284,10 @@ impl<W: Write> App<W> {
             // Cache reads/writes fold into "in" — see `TokenTotals`'s doc.
             totals.input += input + cache_read + cache_write;
             totals.output += output;
+            // The gauge's own reading (`App::latest_body_tokens`'s doc): THIS sample's body
+            // size, replacing the last one rather than accumulating — the live context body
+            // is a size, not a spend.
+            self.latest_body_tokens = Some(input + cache_read + cache_write);
         }
         // The trace stats fold (observability-plan.md Task 8): a second, independent reader
         // of the same event, beside the `Metric { Tokens }` accumulation above.

@@ -616,7 +616,9 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
     );
     let rows = harness.snapshot();
     let all = rows.join("\n");
-    assert!(all.contains("sessions"), "{all}");
+    // The modal's title is the product's own name for this list (copy pass, tui-crate.md
+    // §13.4): "the ledger", not the raw command name.
+    assert!(all.contains("the ledger"), "{all}");
     // Humane labels (spec §5 (v2)): a relative time, a turn count, the short id — not the
     // raw id/cwd/model columns of the v1 picker.
     assert!(all.contains("just now"), "{all}");

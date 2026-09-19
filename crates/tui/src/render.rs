@@ -10,7 +10,10 @@
 //! Colour is deliberate here where the REPL refused it: the REPL's no-colour rule was a
 //! cli-crate constraint (its structure is carried by greppable line prefixes); the TUI's
 //! structure is carried by [`Style`] instead (spec §6). One deliberate palette, no theme
-//! system (spec §5.5).
+//! system (spec §5.5) — since the "Restyle — The Ledger and the Forge" amendment, that one
+//! palette is [`crate::theme`]'s "iron at night", not the earlier named-terminal-color set;
+//! see that module's top doc comment for why the reversal from named colors to truecolor RGB
+//! was made deliberately rather than by drift.
 //!
 //! **No wildcard arm on `SurfaceEvent`** (spec §6, workspace invariant): every function
 //! below that looks at a `SurfaceEvent` matches all five variants by name, so a sixth
@@ -30,11 +33,12 @@ use hephaestus_protocol::{
     Capability, CompactionOutcome, CompactionUnavailable, ContextView, ErrorData, RepairAction,
     RpcError, SessionErrorKind,
 };
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use crate::chat::{ChatItem, EchoState, ToolCard, ToolCardState};
+use crate::theme;
 
 /// The spinner frame set for the turn-running state (spec §5.4). The braille "dots" cycle —
 /// the de-facto terminal spinner (cli-spinners' `dots`) — whose fourth frame `⠸` is the one
@@ -69,48 +73,48 @@ pub enum TurnStatus {
 // The palette — ONE deliberate set of colors, defined once, no theme system (spec §5.5
 // (v2): a theme system with one theme is scaffolding; pi ships hot-reloading themes for
 // its from-scratch TUI — reports/pi.md §7 — and that is exactly the machinery v2 defers).
-// Named `Color::*` terminal colors only, never RGB: named colors resolve through the
-// user's terminal theme, so the TUI inherits whatever palette the terminal was already
-// configured to be legible in. Roles are told apart by colour, the medium the REPL
-// refused and the TUI is allowed (spec §6).
+// Since the "Restyle — The Ledger and the Forge" amendment (docs/design/tui-crate.md), every
+// colour, style, and glyph lives in `crate::theme` — see that module's top doc comment for the
+// full argument (named colors traded for truecolor RGB, deliberately, to match the web
+// client's exact hexes). Roles are told apart by colour, the medium the REPL refused and the
+// TUI is allowed (spec §6); `dim`/`error_style`/`hint_style` below are thin, semantically-
+// named wrappers over `theme`'s roles, kept local so call sites read `dim()` rather than
+// `theme::dim()` at every one of their ~50 uses.
 // ---------------------------------------------------------------------------------------
 
-/// The accent — user gutters, the running spinner, the active model, modal selection.
-pub(crate) const ACCENT: Color = Color::Cyan;
-/// Success — resolved-Ok tool cards.
-pub(crate) const OK: Color = Color::Green;
-/// Warnings and skips — `⚠` lines, the `⊘` denied-by-approver card.
-pub(crate) const WARN: Color = Color::Yellow;
-/// Errors — failed cards, `RpcError` banners.
-pub(crate) const ERR: Color = Color::Red;
-/// Inline `code` spans in markdown-lite (distinct from WARN's semantic use by position).
-pub(crate) const CODE: Color = Color::Yellow;
-
-/// The dim style for structural chrome: `seq` numbers, journal lines, labels, notices.
+/// The dim style for structural chrome: `seq` numbers, journal lines, labels, notices —
+/// [`theme::dim`].
 pub(crate) fn dim() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
+    theme::dim()
 }
 
-/// Per-role colour for a surface kind's header tag. All five variants named — no wildcard
-/// (spec §6).
+/// Per-role colour for a surface kind's header tag in the low-level `/context`/`/wire`
+/// inspector. All five variants named — no wildcard (spec §6). This is the one place the
+/// heat/steel rule is deliberately relaxed (`theme`'s top doc comment): these five colours
+/// distinguish *participants*, not *states*, so the palette's roles are reused as labels
+/// rather than as heat-vs-steel judgments — steel for the two structural roles (the system
+/// prompt, the human), heat for the assistant's own turn, heat's paler core for what a tool
+/// handed back, and muted for what history has shadowed away.
 fn surface_style(surface: &SurfaceEvent) -> Style {
     match surface {
-        SurfaceEvent::Preamble(_) => Style::new().fg(Color::Magenta),
-        SurfaceEvent::UserMessage(_) => Style::new().fg(Color::Cyan),
-        SurfaceEvent::AssistantMessage(_) => Style::new().fg(Color::Green),
-        SurfaceEvent::ToolResult(_) => Style::new().fg(Color::Yellow),
-        SurfaceEvent::Shadow(_) => Style::new().fg(Color::DarkGray),
+        SurfaceEvent::Preamble(_) => theme::steel(),
+        SurfaceEvent::UserMessage(_) => theme::steel(),
+        SurfaceEvent::AssistantMessage(_) => theme::heat(),
+        SurfaceEvent::ToolResult(_) => Style::new().fg(theme::HEAT_CORE),
+        SurfaceEvent::Shadow(_) => theme::muted(),
     }
 }
 
-/// The style for error headers and detail lines.
+/// The style for error headers and detail lines — [`theme::bad`].
 fn error_style() -> Style {
-    Style::new().fg(ERR)
+    theme::bad()
 }
 
-/// The style for `→ …` recovery hints (cli spec §5.3's suggestion marker, kept verbatim).
+/// The style for `→ …` recovery hints (cli spec §5.3's suggestion marker, kept verbatim) —
+/// steel: naming what a person could do next is guidance, not something happening right now
+/// (the heat/steel rule, `theme`'s top doc comment).
 fn hint_style() -> Style {
-    Style::new().fg(WARN)
+    theme::steel()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -592,10 +596,7 @@ pub fn render_context(view: &ContextView) -> Vec<Line<'static>> {
         lines.push(Line::default());
         let mut header = vec![
             Span::raw(format!("{}    ", format_surface_key(node.key))),
-            Span::styled(
-                node_role(&node.body).to_string(),
-                Style::new().fg(Color::Cyan),
-            ),
+            Span::styled(node_role(&node.body).to_string(), theme::steel()),
             Span::styled(format!("        seq {}", node.source.0), dim()),
         ];
         if node.shadowed {
@@ -686,8 +687,8 @@ pub fn render_repairs(repairs: &[RepairAction]) -> Vec<Line<'static>> {
 /// that does not exist invites a client to mutate a log it only meant to read (all three
 /// rules from cli spec §5.3, carried unchanged).
 pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line<'static>> {
-    /// The red header line: `✗ error <code> <kind>` (spec §5 (v2): errors carry the ERR
-    /// glyph the tool cards already taught).
+    /// The bad-red header line: `✗ error <code> <kind>` (spec §5 (v2): errors carry the same
+    /// bad color and glyph the failed tool card already taught).
     fn header(code: i32, kind: &str) -> Line<'static> {
         Line::from(Span::styled(
             format!("✗ error {code} {kind}"),
@@ -845,15 +846,17 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
 // Chat items (spec tui-crate.md §5 (v2))
 // ---------------------------------------------------------------------------------------
 
-/// The glyph a resolved-Ok card carries (spec §5 (v2)'s `✓ bash cargo test`).
-const CARD_OK: &str = "✓";
-/// The glyph a failed card carries (`✗ bash …`, message red beneath).
-const CARD_FAILED: &str = "✗";
-/// The glyph a skipped (synthetic) card carries (`⊘ name — skipped: <reason>`).
-const CARD_SKIPPED: &str = "⊘";
+/// The glyph a resolved-Ok card carries (spec §5 (v2)'s `✓ bash cargo test`) — [`theme::GLYPH_OK`].
+const CARD_OK: &str = theme::GLYPH_OK;
+/// The glyph a failed card carries (`✗ bash …`, message red beneath) — [`theme::GLYPH_FAILED`].
+const CARD_FAILED: &str = theme::GLYPH_FAILED;
+/// The glyph a skipped (synthetic) card carries (`⊘ name — skipped: <reason>`) —
+/// [`theme::GLYPH_SKIPPED`].
+const CARD_SKIPPED: &str = theme::GLYPH_SKIPPED;
 /// The glyph a still-running card carries — the first braille-spinner frame, static on the
-/// card itself (the status bar owns the animated spinner; spec §5 (v2)).
-const CARD_RUNNING: &str = "⠋";
+/// card itself (the status bar owns the animated spinner; spec §5 (v2)) —
+/// [`theme::GLYPH_RUNNING`].
+const CARD_RUNNING: &str = theme::GLYPH_RUNNING;
 
 /// Thousands-grouped decimal rendering for a token count — "1,200", not "1200" (defect fix,
 /// 2026-09-02) — matching `web/src/ui/Transcript.tsx`'s `Intl`-backed `toLocaleString("en-US")`
@@ -975,15 +978,19 @@ fn card_header(glyph: &str, glyph_style: Style, card: &ToolCard) -> Line<'static
 }
 
 /// Renders one tool-call card (spec §5 (v2)): the glyph-colored header, plus the resolved
-/// outcome indented 2 under it — Ok previews dim, the failed message red, the skip reason
-/// (the denied-by-approver case included) dim under a yellow `⊘`.
+/// outcome indented 2 under it — Ok previews dim, the failed message bad-red, the skip reason
+/// (the denied-by-approver case included) dim under a muted `⊘`. Colors are the state-is-tint
+/// grammar's terminal translation (`web/src/ui/ToolCard.tsx`'s `STATE_SURFACE`/`STATE_TEXT`,
+/// without the tint fill a terminal cell has no room for): running is heat (happening now), ok
+/// is good, failed is bad, and skipped is neutral — "did not run" is not a failure, the same
+/// ruling `ToolCard.tsx`'s own doc states for its one non-heat/steel/good/bad state.
 fn render_tool_card(card: &ToolCard) -> Vec<Line<'static>> {
     match &card.state {
         ToolCardState::Running => {
-            vec![card_header(CARD_RUNNING, Style::new().fg(ACCENT), card)]
+            vec![card_header(CARD_RUNNING, theme::heat(), card)]
         }
         ToolCardState::Ok { preview } => {
-            let mut lines = vec![card_header(CARD_OK, Style::new().fg(OK), card)];
+            let mut lines = vec![card_header(CARD_OK, theme::good(), card)];
             for text in preview {
                 lines.push(Line::from(Span::styled(format!("  {text}"), dim())));
             }
@@ -998,14 +1005,14 @@ fn render_tool_card(card: &ToolCard) -> Vec<Line<'static>> {
         }
         ToolCardState::Skipped { reason, message } => {
             // The `SyntheticReason::Denied` case is the one a user actually hits (an
-            // approver denying `date`): the yellow ⊘ plus the reason, never a silent gap.
+            // approver denying `date`): the muted ⊘ plus the reason, never a silent gap.
             let detail = if message.is_empty() {
                 synthetic_reason_tag(*reason).to_string()
             } else {
                 message.clone()
             };
             vec![
-                card_header(CARD_SKIPPED, Style::new().fg(WARN), card),
+                card_header(CARD_SKIPPED, theme::muted(), card),
                 Line::from(Span::styled(format!("  skipped: {detail}"), dim())),
             ]
         }
@@ -1081,10 +1088,11 @@ pub fn render_markdown_lite(text: &str) -> Vec<Line<'static>> {
     lines
 }
 
-/// Inline markdown-lite over one line: `` `code` `` gets the [`CODE`] color, `**bold**`
-/// gets bold. Parsing is per line — a marker pair spanning a line break (bold spanning a
-/// wrap) is unterminated on both lines and renders its markers literally, which is the
-/// honest fallback for a renderer this small.
+/// Inline markdown-lite over one line: `` `code` `` gets [`theme::steel`] (naming a symbol or
+/// path is "what", the exact half of the heat/steel rule steel owns), `**bold**` gets bold.
+/// Parsing is per line — a marker pair spanning a line break (bold spanning a wrap) is
+/// unterminated on both lines and renders its markers literally, which is the honest fallback
+/// for a renderer this small.
 fn inline_spans(text: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
@@ -1099,10 +1107,7 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
                 let after = &rest[open + 1..];
                 match after.find('`') {
                     Some(close) => {
-                        spans.push(Span::styled(
-                            after[..close].to_string(),
-                            Style::new().fg(CODE),
-                        ));
+                        spans.push(Span::styled(after[..close].to_string(), theme::steel()));
                         rest = &after[close + 1..];
                     }
                     None => {
@@ -1167,9 +1172,11 @@ pub fn render_welcome(
     };
     vec![
         Line::from(vec![
+            // Steel, not heat: the wordmark identifies the product, it is not something
+            // happening right now (the heat/steel rule, `theme`'s top doc comment).
             Span::styled(
                 "hephaestus".to_string(),
-                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+                theme::steel().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" {version}"), dim()),
         ]),
@@ -1201,11 +1208,12 @@ pub(crate) fn cwd_basename(cwd: &str) -> &str {
 pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<Line<'static>> {
     match item {
         ChatItem::User { text, echo, images } => {
-            // The accent "❯" gutter with bold text (spec §5 (v2)): the user's own words
-            // read as the strongest thing on screen. Continuations indent to the gutter's
-            // column.
-            let gutter = Span::styled("❯ ".to_string(), Style::new().fg(ACCENT));
-            let body = Style::new().add_modifier(Modifier::BOLD);
+            // The steel "❯" gutter (structure: whose words these are, not something
+            // happening) with strong-ink bold text (spec §5 (v2); `theme::strong`): the
+            // user's own words read as the strongest thing on screen. Continuations indent
+            // to the gutter's column.
+            let gutter = Span::styled("❯ ".to_string(), theme::steel());
+            let body = theme::strong();
             let mut lines = Vec::new();
             for (i, l) in text.lines().enumerate() {
                 if i == 0 {
@@ -1314,9 +1322,12 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
         // state, so this item grows in place as StreamDelta events arrive — server spec
         // §6.4.2 flushes them at append-commit time). Rendered exactly like the final
         // Assistant item — thinking dim/italic, text through markdown-lite (whose
-        // unterminated-fence handling makes a half-arrived code block safe) — plus a dim
-        // "▌" cursor so the growth reads as live typing. A still-empty item (pre-created
-        // by RequestStarted, no delta yet) renders as the "thinking…" shimmer line.
+        // unterminated-fence handling makes a half-arrived code block safe) — plus a heat
+        // "▌" cursor so the growth reads as live typing (`web/src/index.css`'s streaming
+        // caret is `bg-heat`; this is its terminal counterpart — the ONE other place besides
+        // the running tool card and the turn spinner that heat is spent, because it is the
+        // one other thing genuinely happening right now). A still-empty item (pre-created by
+        // RequestStarted, no delta yet) renders as the "thinking…" shimmer line.
         ChatItem::Streaming { thinking, text, .. } => {
             let mut lines = Vec::new();
             for l in thinking.lines() {
@@ -1335,7 +1346,7 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
                     format!("{} thinking…", SPINNER_FRAMES[0]),
                     dim(),
                 ))),
-                Some(last) => last.spans.push(Span::styled("▌".to_string(), dim())),
+                Some(last) => last.spans.push(Span::styled("▌".to_string(), theme::heat())),
             }
             lines
         }
@@ -1374,8 +1385,11 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
             .collect(),
         ChatItem::Warning(text) => text
             .lines()
-            // "⚠ ": warnings carry the WARN color and an honest glyph (spec §5 (v2)).
-            .map(|l| Line::from(Span::styled(format!("⚠ {l}"), Style::new().fg(WARN))))
+            // "⚠ ": the bad-red failure grammar plus an honest glyph (spec §5 (v2)) — the
+            // same treatment `web/src/index.css`'s `[data-sanitize-flag]` rule gives a
+            // sanitizer notice ("tint-bad fill, bad border and text"), minus the fill a
+            // terminal cell has no room for.
+            .map(|l| Line::from(Span::styled(format!("⚠ {l}"), theme::bad())))
             .collect(),
         ChatItem::Error(error) => render_error(error, current_session),
         ChatItem::Repairs(repairs) => render_repairs(repairs),
@@ -1631,20 +1645,69 @@ fn format_count(n: u64) -> String {
     }
 }
 
+/// The heat gauge's spans (product-pass "Signature" item 2 — the terminal translation of
+/// `web/src/ui/Composer.tsx`'s `HeatGauge`): `heat [<10 cells>] <reading>`. With a real reading
+/// the cells fill left to right, coloured per [`theme::HeatState`] (steel while cold/quenched,
+/// the hand-mixed [`theme::HEAT_WARM_MIX`] while warm, a per-cell [`theme::heat_gradient_step`]
+/// ramp from heat to heat-core while hot — `Composer.tsx`'s own three-state ramp, sampled once
+/// per cell since a terminal cell cannot itself carry a CSS gradient); with
+/// [`theme::HeatState::Unknown`] the track draws as [`theme::GAUGE_UNKNOWN`] dashes instead of
+/// a bar — "the dashes are the point" (`Composer.tsx`'s own comment): an unfilled solid track
+/// would read as a reading of zero, and this gauge has nothing to read.
+fn heat_gauge_spans(reading: theme::HeatReading) -> Vec<Span<'static>> {
+    let label = theme::heat_label(reading);
+    let Some(percent) = reading.percent else {
+        let dashes: String =
+            std::iter::repeat_n(theme::GAUGE_UNKNOWN, theme::GAUGE_WIDTH).collect();
+        return vec![Span::styled(
+            format!("heat [{dashes}] {label}"),
+            theme::dim(),
+        )];
+    };
+    let filled = (percent as usize * theme::GAUGE_WIDTH) / 100;
+    let filled = filled.min(theme::GAUGE_WIDTH);
+    let mut spans = vec![Span::styled("heat [".to_string(), theme::dim())];
+    for i in 0..theme::GAUGE_WIDTH {
+        if i < filled {
+            let color = match reading.state {
+                theme::HeatState::Cold | theme::HeatState::Quenched => theme::STEEL,
+                theme::HeatState::Warm => theme::HEAT_WARM_MIX,
+                theme::HeatState::Hot => {
+                    let denom = filled.saturating_sub(1).max(1) as f64;
+                    theme::heat_gradient_step(i as f64 / denom)
+                }
+                theme::HeatState::Unknown => theme::TEXT_MUTED,
+            };
+            spans.push(Span::styled(
+                theme::GAUGE_FILLED.to_string(),
+                Style::new().fg(color),
+            ));
+        } else {
+            spans.push(Span::styled(theme::GAUGE_EMPTY.to_string(), theme::dim()));
+        }
+    }
+    spans.push(Span::styled(format!("] {label}"), theme::dim()));
+    spans
+}
+
 /// The one always-visible status line (spec §5 (v2)):
-/// `<turn state> · <model or "no provider"> · <short session id> · <tokens> · /help`.
+/// `<turn state> · <heat gauge> · <model or "no provider"> · <short session id> · <tokens> ·
+/// /help`.
 ///
 /// Turn state is `idle` or spinner + `turn N · 12s`. `model` renders as `no provider` when
 /// it is the `"none"` placeholder — the honest label for a build with no configured
 /// provider (spec §5 (v2), the honesty instinct of spec §4). The token segment appears only
 /// once `Metric { Tokens }` events have been seen. The served/not-yet capability roster
 /// moved to `/status` (spec §5 (v2)); before a session exists the middle reads
-/// `connecting…`. Inputs are plain data — no `app` types.
+/// `connecting…`. `heat` is [`App::heat_reading`]'s pure decision, threaded in rather than
+/// recomputed here (this function stays plain data in, `Line` out — no `app` types). Inputs
+/// are otherwise plain data.
 pub fn status_line(
     turn: &TurnStatus,
     model: Option<&str>,
     session: Option<&SessionId>,
     tokens: Option<(u64, u64)>,
+    heat: theme::HeatReading,
 ) -> Line<'static> {
     let sep = || Span::styled(" · ".to_string(), dim());
     let mut spans = Vec::new();
@@ -1656,11 +1719,12 @@ pub fn status_line(
             elapsed_secs,
             spinner_frame,
         } => {
-            // The spinner runs in the accent while a turn is live (spec §5 (v2)).
+            // The spinner runs in heat while a turn is live (spec §5 (v2); the heat/steel
+            // rule, `theme`'s top doc comment) — happening right now.
             let frame = SPINNER_FRAMES[spinner_frame % SPINNER_FRAMES.len()];
             spans.push(Span::styled(
                 format!("{frame} turn {} · {}s", turn.0, elapsed_secs),
-                Style::new().fg(ACCENT),
+                theme::heat(),
             ));
             // The interrupt hint, shown only while there IS a turn to interrupt
             // (server-crate.md §6.4.5c; tui-crate.md §10's retirement, 2026-08-22). Dim:
@@ -1669,20 +1733,24 @@ pub fn status_line(
         }
     }
 
+    spans.push(sep());
+    spans.extend(heat_gauge_spans(heat));
+
     match (session, model) {
         (Some(id), model) => {
             spans.push(sep());
             match model {
                 // "none" is the no-provider placeholder the chat-first entry creates with
                 // (spec §5 (v2)); saying "no provider" is honest, echoing it would not be —
-                // and it stays dim, not accent: there is nothing to highlight.
+                // and it stays dim, not steel: there is nothing to highlight.
                 None | Some("none") => {
                     spans.push(Span::styled("no provider".to_string(), dim()));
                 }
-                // A real model name carries the accent (spec §5 (v2): the status bar's one
-                // colored fact besides the running spinner).
+                // A real model name carries steel — structure, naming what the session is
+                // (spec §5 (v2): the status bar's one colored fact besides the running
+                // spinner and the gauge).
                 Some(other) => {
-                    spans.push(Span::styled(other.to_string(), Style::new().fg(ACCENT)));
+                    spans.push(Span::styled(other.to_string(), theme::steel()));
                 }
             }
             spans.push(sep());
@@ -1982,7 +2050,7 @@ mod tests {
     #[test]
     fn wrapping_preserves_each_spans_style_across_the_split() {
         let thinking = dim().add_modifier(Modifier::ITALIC);
-        let accent = Style::new().fg(ACCENT);
+        let accent = theme::steel();
         let line = Line::from(vec![
             Span::styled("❯ ".to_string(), accent),
             Span::styled(
@@ -2539,7 +2607,14 @@ mod tests {
 
     // --- Status bar -----------------------------------------------------------------
 
-    // Spec §5 (v2): turn state · model (or "no provider") · short id · tokens · /help.
+    /// The unknown/no-window heat reading — the honest default for a status-line test that
+    /// is not about the gauge itself.
+    fn no_gauge() -> theme::HeatReading {
+        theme::heat_reading(theme::HeatInput::default())
+    }
+
+    // Spec §5 (v2): turn state · heat gauge · model (or "no provider") · short id · tokens ·
+    // /help.
     #[test]
     fn status_line_idle_shows_no_provider_short_id_tokens_and_help() {
         let session = SessionId::new("01JD8TESTLONGID");
@@ -2548,6 +2623,7 @@ mod tests {
             Some("none"),
             Some(&session),
             Some((12_345, 4_100)),
+            no_gauge(),
         );
         let text = line_text(&line);
         assert!(text.contains("idle"), "{text}");
@@ -2576,6 +2652,7 @@ mod tests {
             Some("claude-opus-5"),
             Some(&session),
             None,
+            no_gauge(),
         );
         let text = line_text(&line);
         assert!(text.contains("⠸ turn 4 · 12s"), "{text}");
@@ -2587,7 +2664,7 @@ mod tests {
 
     #[test]
     fn status_line_before_a_session_says_connecting() {
-        let line = status_line(&TurnStatus::Idle, None, None, None);
+        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge());
         let text = line_text(&line);
         assert!(text.contains("connecting…"), "{text}");
         assert!(text.contains("/help"), "{text}");
@@ -2602,9 +2679,76 @@ mod tests {
             Some("echo"),
             Some(&session),
             Some((734, 1_000)),
+            no_gauge(),
         );
         let text = line_text(&line);
         assert!(text.contains("734 in / 1.0k out"), "{text}");
+    }
+
+    // Deliverable: the status line with a real heat-gauge value, asserting the buffer's
+    // styled cells (the gauge's own colour, not merely its text) — the gauge is the
+    // signature (product-pass "Signature" item 2), so it is pinned, not eyeballed.
+    #[test]
+    fn status_line_renders_a_hot_heat_gauge_with_the_heat_ramp() {
+        let session = SessionId::new("01JD8TEST");
+        let reading = theme::heat_reading(theme::HeatInput {
+            body_tokens: Some(170_000),
+            body_budget: Some(200_000),
+            just_compacted: false,
+        });
+        assert_eq!(reading.state, theme::HeatState::Hot);
+        assert_eq!(reading.percent, Some(85));
+        let line = status_line(
+            &TurnStatus::Idle,
+            Some("claude-opus-5"),
+            Some(&session),
+            None,
+            reading,
+        );
+        let text = line_text(&line);
+        assert!(text.contains("heat ["), "{text}");
+        assert!(text.contains("] 85%"), "{text}");
+        // 85% of 10 cells is 8 filled cells (integer division) — the gauge's own reading,
+        // not a fabricated round number.
+        let filled = line
+            .spans
+            .iter()
+            .filter(|s| s.content.as_ref() == theme::GAUGE_FILLED.to_string())
+            .count();
+        assert_eq!(filled, 8, "{line:?}");
+        // Hot ramps from heat to heat-core across the filled run — the first filled cell
+        // carries heat itself, the last filled cell carries a step toward heat-core.
+        let filled_spans: Vec<_> = line
+            .spans
+            .iter()
+            .filter(|s| s.content.as_ref() == theme::GAUGE_FILLED.to_string())
+            .collect();
+        assert_eq!(filled_spans[0].style.fg, Some(theme::HEAT), "{line:?}");
+        assert_ne!(
+            filled_spans.last().unwrap().style.fg,
+            Some(theme::HEAT),
+            "the ramp actually moves toward heat-core: {line:?}"
+        );
+        // The empty cells stay dim/muted, never a state color.
+        let empty_count = line
+            .spans
+            .iter()
+            .filter(|s| s.content.as_ref() == theme::GAUGE_EMPTY.to_string())
+            .count();
+        assert_eq!(empty_count, 2, "{line:?}");
+    }
+
+    // The unknown state draws a dashed outline, never a bar reading zero (Composer.tsx's own
+    // "the dashes are the point").
+    #[test]
+    fn status_line_with_no_context_window_shows_the_dashed_unknown_gauge() {
+        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge());
+        let text = line_text(&line);
+        assert!(text.contains("heat [··········] no window"), "{text}");
+        assert!(
+            !text.contains(theme::GAUGE_FILLED),
+            "unknown draws no filled cell: {text}"
+        );
     }
 
     // --- Chat items (spec §5 (v2)) ----------------------------------------------------
@@ -2619,9 +2763,9 @@ mod tests {
         let lines = render_chat_item(&item, None);
         assert_eq!(line_text(&lines[0]), "❯ fix the failing test");
         assert_eq!(line_text(&lines[1]), "  then run clippy");
-        // The key styling facts (spec §5 (v2)): the gutter carries the accent, the text
+        // The key styling facts (spec §5 (v2)): the gutter carries steel, the text
         // is bold, and a confirmed item carries no echo marker.
-        assert_eq!(lines[0].spans[0].style.fg, Some(ACCENT), "accent ❯ gutter");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme::STEEL), "steel ❯ gutter");
         assert!(
             lines[0].spans[1]
                 .style
@@ -2654,8 +2798,8 @@ mod tests {
         assert_eq!(line_text(&lines[0]), "❯ [image 1024×640 image/png]");
         assert_eq!(
             lines[0].spans[0].style.fg,
-            Some(ACCENT),
-            "the accent gutter still leads even with no text at all"
+            Some(theme::STEEL),
+            "the steel gutter still leads even with no text at all"
         );
     }
 
@@ -2681,7 +2825,7 @@ mod tests {
         let lines = render_chat_item(&failed, None);
         assert_eq!(line_text(&lines[0]), "❯ run the tests ✗ not delivered");
         let marker = lines[0].spans.last().expect("marker span");
-        assert_eq!(marker.style.fg, Some(ERR), "the failure marker is red");
+        assert_eq!(marker.style.fg, Some(theme::BAD), "the failure marker is bad-red");
     }
 
     #[test]
@@ -2793,7 +2937,7 @@ mod tests {
             state,
         };
 
-        // Running: accent glyph, bold name, plain summary.
+        // Running: heat glyph, bold name, plain summary.
         let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Running)),
             None,
@@ -2801,8 +2945,8 @@ mod tests {
         assert_eq!(block_text(&lines), "⠋ bash cargo test");
         assert_eq!(
             lines[0].spans[0].style.fg,
-            Some(ACCENT),
-            "running glyph is accent"
+            Some(theme::HEAT),
+            "running glyph is heat — happening now"
         );
         assert!(
             lines[0].spans[1]
@@ -2820,7 +2964,7 @@ mod tests {
             None,
         );
         assert_eq!(block_text(&lines), "✓ bash cargo test\n  ok. 97 passed");
-        assert_eq!(lines[0].spans[0].style.fg, Some(OK), "the ✓ cell is green");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme::GOOD), "the ✓ cell is good-green");
         assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::DIM));
 
         // Failed: red ✗, the message red and indented under the header.
@@ -2831,11 +2975,12 @@ mod tests {
             None,
         );
         assert_eq!(block_text(&lines), "✗ bash cargo test\n  exit 101");
-        assert_eq!(lines[0].spans[0].style.fg, Some(ERR), "the ✗ cell is red");
-        assert_eq!(lines[1].spans[0].style.fg, Some(ERR), "the message is red");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme::BAD), "the ✗ cell is bad-red");
+        assert_eq!(lines[1].spans[0].style.fg, Some(theme::BAD), "the message is bad-red");
 
         // Skipped (the denied-by-approver case the user actually hit with `date`):
-        // yellow ⊘ plus the reason.
+        // muted ⊘ plus the reason — neutral, not a warning ("did not run" is not a failure,
+        // `web/src/ui/ToolCard.tsx`'s own doc on its one non-heat/steel/good/bad state).
         let lines = render_chat_item(
             &crate::chat::ChatItem::Tool(card(ToolCardState::Skipped {
                 reason: SyntheticReason::Denied,
@@ -2846,8 +2991,8 @@ mod tests {
         assert_eq!(block_text(&lines), "⊘ bash cargo test\n  skipped: denied");
         assert_eq!(
             lines[0].spans[0].style.fg,
-            Some(WARN),
-            "the ⊘ cell is yellow"
+            Some(theme::TEXT_MUTED),
+            "the ⊘ cell is muted — neutral, not a warning"
         );
     }
 
@@ -2873,7 +3018,7 @@ mod tests {
             .iter()
             .find(|s| s.content == "cargo test")
             .expect("code span");
-        assert_eq!(code.style.fg, Some(CODE), "inline code has the code color");
+        assert_eq!(code.style.fg, Some(theme::STEEL), "inline code carries steel");
         assert_eq!(line_text(&lines[2]), "this is important work");
         let bold = lines[2]
             .spans
@@ -2926,8 +3071,8 @@ mod tests {
         assert_eq!(line_text(&lines[0]), "hephaestus 0.1.0");
         assert_eq!(
             lines[0].spans[0].style.fg,
-            Some(ACCENT),
-            "the identity carries the accent"
+            Some(theme::STEEL),
+            "the wordmark carries steel — identity, not something happening"
         );
         assert_eq!(line_text(&lines[1]), "sonnet · hephaestus · 6 tools");
         assert_eq!(
@@ -3126,7 +3271,7 @@ mod tests {
 
     // The streaming item renders like the final Assistant item — thinking dim/italic,
     // text through markdown-lite — and a half-open fence mid-stream renders as fence-open
-    // code lines, no panic; the dim "▌" cursor marks the live tail.
+    // code lines, no panic; the heat "▌" cursor marks the live tail.
     #[test]
     fn streaming_item_renders_half_open_fence_with_cursor() {
         let lines = render_chat_item(&mid_stream_item(), None);
@@ -3146,9 +3291,9 @@ mod tests {
         let cursor = lines[3].spans.last().expect("cursor span");
         assert_eq!(cursor.content.as_ref(), "▌");
         assert_eq!(
-            cursor.style.add_modifier,
-            Modifier::DIM,
-            "the cursor is dim"
+            cursor.style.fg,
+            Some(theme::HEAT),
+            "the live cursor carries heat — the one other thing genuinely happening"
         );
     }
 

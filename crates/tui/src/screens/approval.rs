@@ -26,6 +26,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Effect};
+use crate::theme;
 
 /// One approval awaiting a human answer — the notification's three fields, kept whole.
 ///
@@ -108,7 +109,7 @@ pub fn decision_label(decision: ApprovalDecision) -> &'static str {
 ///
 /// The policy summary stays, DIM, underneath — it is the WHY, and it is secondary to the WHAT.
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = theme::dim();
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let Some(pending) = app.ui().approvals.first() else {
         return;
@@ -131,12 +132,12 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     )));
     lines.push(Line::default());
 
-    // WHAT: the tool, then its arguments, in full.
+    // WHAT: the tool, then its arguments, in full. Steel: naming what tool this is (the
+    // heat/steel rule, `theme`'s top doc comment) — the modal's own border carries heat, for
+    // the gate itself being live right now.
     lines.push(Line::from(Span::styled(
         format!("  {}", pending.prompt.name),
-        Style::new()
-            .fg(crate::render::ACCENT)
-            .add_modifier(Modifier::BOLD),
+        theme::steel().add_modifier(Modifier::BOLD),
     )));
     for line in argument_lines(
         &pending.prompt.name,
@@ -157,10 +158,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     }
     lines.push(Line::from(vec![
         Span::styled("  policy  ".to_string(), dim),
-        Span::styled(
-            pending.prompt.policy.clone(),
-            Style::new().fg(crate::render::ACCENT),
-        ),
+        Span::styled(pending.prompt.policy.clone(), theme::steel()),
     ]));
     // Breathing room above the legend when the window has the rows to spare; the first thing
     // clipped, silently and harmlessly, when it does not.
@@ -175,8 +173,9 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
 
     let modal = ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
-        // The accent, not dim: this modal is the one that blocks a running turn.
-        .border_style(Style::new().fg(crate::render::ACCENT))
+        // Heat, not dim: this modal is a live gate blocking a running turn right now — the
+        // heat/steel rule (`theme`'s top doc comment).
+        .border_style(theme::heat())
         .title(Span::styled(title, bold));
     let inner = modal.inner(modal_area);
     frame.render_widget(modal, modal_area);

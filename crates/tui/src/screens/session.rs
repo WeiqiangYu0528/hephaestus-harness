@@ -18,7 +18,7 @@ use hephaestus_events::Seq;
 use hephaestus_protocol::{HiddenFilter, Request};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
@@ -30,6 +30,7 @@ use crate::screens::approval::{self, PendingApproval};
 use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
 use crate::screens::skills::{self, SkillEntry, SkillsOverlayState};
+use crate::theme;
 use crate::trace_stats::{self, NO_TIMING_YET};
 use crate::transcript::{Block, BlockBody, Transcript};
 
@@ -462,10 +463,10 @@ fn models_text<W: Write>(app: &App<W>) -> String {
 // Drawing
 // ---------------------------------------------------------------------------------------
 
-/// The dim style for chrome (same look `render.rs` uses; its fn is private by design —
-/// one deliberate palette, spec §5.5).
+/// The dim style for chrome — [`theme::dim`], re-exported locally so call sites in this file
+/// read `dim()` (its fn is private by design — one deliberate palette, spec §5.5).
 fn dim() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
+    theme::dim()
 }
 
 /// One raw block's rendered lines — the `/wire` view (spec §5 (v2)): the v1 event lines
@@ -481,11 +482,11 @@ fn block_lines(block: &Block, current_session: Option<&str>) -> Vec<Line<'static
             .collect(),
         BlockBody::Banner(text) => text
             .lines()
-            // "!! ": the REPL's ERR prefix (cli render.rs).
+            // "!! ": the REPL's ERR prefix (cli render.rs), now bad-red.
             .map(|l| {
                 Line::from(Span::styled(
                     format!("!! {l}"),
-                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    theme::bad().add_modifier(Modifier::BOLD),
                 ))
             })
             .collect(),
@@ -623,15 +624,13 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     }
 
     // The composer (spec §5 (v2)): a rounded-border box around the input line with a "❯ "
-    // prompt inside. While a turn runs the border and prompt shift to the accent — the
-    // screen says "live" without stealing the composer (codex keeps its composer alive
-    // under running turns the same way, reports/codex.md §7). Chrome is dim otherwise.
+    // prompt inside. While a turn runs the border and prompt shift to heat — happening right
+    // now, the same rule the running tool card and the turn spinner carry (the heat/steel
+    // rule, `theme`'s top doc comment) — the screen says "live" without stealing the composer
+    // (codex keeps its composer alive under running turns the same way, reports/codex.md §7).
+    // Chrome is dim otherwise.
     let running = matches!(app.turn(), crate::app::TurnState::Running { .. });
-    let chrome = if running {
-        Style::new().fg(render::ACCENT)
-    } else {
-        dim()
-    };
+    let chrome = if running { theme::heat() } else { dim() };
     let composer_box = ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(chrome);
@@ -671,18 +670,20 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     // columns arrive with a measured need (spec §12 Q1's instinct).
     frame.set_cursor_position((inner.x + 2 + cursor.min(u16::MAX as usize) as u16, inner.y));
 
-    // The v2 status bar (spec §5 (v2)): turn state · model (or "no provider") · short
-    // session id · token totals · /help. The capability roster and versions moved to
+    // The v2 status bar (spec §5 (v2)): turn state · heat gauge · model (or "no provider") ·
+    // short session id · token totals · /help. The capability roster and versions moved to
     // /status. The model segment is the session's model RESOLVED against the roster
     // (`App::model_display`, tui-crate.md §5.8): the roster name when it matches, the
     // default's name for the "none" placeholder, and `no provider` only when the roster
-    // is empty.
+    // is empty. The heat gauge (product-pass "Signature" item 2) is `App::heat_reading`'s
+    // pure decision — the "Restyle" amendment.
     let model_display = app.model_display();
     let status = render::status_line(
         &app.turn_status(),
         model_display.as_deref(),
         app.session().map(|s| &s.id),
         app.tokens().map(|t| (t.input, t.output)),
+        app.heat_reading(),
     );
     frame.render_widget(Paragraph::new(status), status_area);
 }
@@ -1080,6 +1081,121 @@ mod tests {
         assert!(!all.contains("origin human"), "{all}");
     }
 
+    /// The foreground color of the cell at `(x, y)` in a freshly drawn full screen — unlike
+    /// [`snapshot`], which throws the style away and keeps only the symbol. Deliverable 4
+    /// (the "Restyle" amendment): the theme is pinned by asserting BUFFER cells, not
+    /// eyeballed. `ratatui::buffer::Cell` carries `fg`/`bg`/`modifier` as plain public
+    /// fields, not a combined `Style` — `fg` is all these tests need.
+    fn cell_fg(app: &mut App<Vec<u8>>, width: u16, height: u16, x: u16, y: u16) -> ratatui::style::Color {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        terminal.backend().buffer().cell((x, y)).expect("cell inside area").fg
+    }
+
+    /// The `(x, y)` of the first cell in a freshly drawn full screen whose symbol is `glyph`,
+    /// or `None` — a layout-independent way to find "the ✓ cell" without hard-coding
+    /// coordinates a future copy change would silently stale out.
+    fn find_cell(app: &mut App<Vec<u8>>, width: u16, height: u16, glyph: &str) -> Option<(u16, u16)> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if buffer.cell((x, y)).expect("cell inside area").symbol() == glyph {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
+    // Deliverable 4: "one transcript with a tool card + approval" — the theme is pinned by
+    // styled buffer cells, not text. Builds on the same resolved-tool-card scenario as
+    // `chat_view_renders_you_assistant_and_tool_card_without_wire_noise` above (a real
+    // `bash` call resolving `Ok`), then lands a fresh `approval/request` on the SAME app —
+    // the exact `server-crate.md §6.4.6` worked sequence — and checks both surfaces'
+    // signature colors: the resolved card's `✓` is good-green, and the approval modal that
+    // now covers the transcript is bordered in heat (a live gate blocking the turn).
+    #[test]
+    fn tool_card_is_good_and_a_pending_approval_modal_is_heat_bordered() {
+        let mut app = app_with(Capabilities::v1_with_controls());
+        let effects = type_line(&mut app, "run the tests");
+        perform(&mut app, &effects);
+
+        for (seq, body) in [
+            (
+                0u64,
+                json!({"journal": {"type": "turn_started", "turn": 0, "trigger": "user_input"}}),
+            ),
+            (
+                1,
+                json!({"surface": {"type": "assistant_message", "step": {"turn": 0, "step": 0},
+                        "content": [], "calls": [{"id": "t1", "slot": 0, "name": "bash",
+                                    "args": {"command": "cargo test"}}],
+                        "stop_reason": "tool_use", "source_deltas": []}}),
+            ),
+            (
+                2,
+                json!({"surface": {"type": "tool_result", "call": "t1",
+                        "step": {"turn": 0, "step": 0}, "slot": 0,
+                        "outcome": {"status": "ok",
+                                     "content": [{"type": "text", "text": "ok. 97 passed"}]}}}),
+            ),
+        ] {
+            let effects = app.update(frame_event(json!({
+                "jsonrpc": "2.0", "method": "stream/event",
+                "params": {"session": "s1", "event":
+                    {"seq": seq, "session": "s1", "at": 0, "body": body}}
+            })));
+            assert!(effects.is_empty());
+        }
+
+        // The resolved card, verified as a styled cell (the deliverable's own words: the
+        // buffer's styled cells, not eyeballed text).
+        let (x, y) =
+            find_cell(&mut app, 60, 14, "✓").expect("the resolved card's ✓ glyph is on screen");
+        assert_eq!(
+            cell_fg(&mut app, 60, 14, x, y),
+            theme::GOOD,
+            "the resolved tool card's ✓ is good-green"
+        );
+
+        // Now a fresh approval lands ON THE SAME APP — the turn is still open
+        // (`turn_ended` was never sent), so the modal takes the transcript area exactly as
+        // server-crate.md §6.4.5a describes.
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0",
+            "method": "approval/request",
+            "params": {
+                "approval": 1, "session": "s1",
+                "request": {
+                    "call": "t2", "name": "bash", "args": {"command": "date"},
+                    "summary": "runs the date command", "policy": "tool-policy"
+                }
+            }
+        })));
+        assert!(effects.is_empty());
+
+        // The modal's own rounded top-left corner — the topmost such glyph on screen, since
+        // the approval modal occupies the transcript area, above the (also-Rounded,
+        // also-heat-while-running) composer box beneath it. A single border glyph, not the
+        // title text, because `title(Span::styled(title, bold))` carries no color of its
+        // own — the border IS what carries the heat.
+        let (x, y) =
+            find_cell(&mut app, 60, 14, "╭").expect("the modal's rounded corner is on screen");
+        assert_eq!(
+            cell_fg(&mut app, 60, 14, x, y),
+            theme::HEAT,
+            "the approval modal's border is heat — a live gate, right now"
+        );
+    }
+
     // The welcome header (spec §5 (v2)): the Preamble replay renders as the accent
     // identity block — version, model/dir/tool facts, and the three keys — replacing the
     // bare "session started" line.
@@ -1110,6 +1226,16 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("session started"), "{all}");
+
+        // Deliverable 4 ("the empty state"): the wordmark's own cell, styled steel — brand
+        // identity, not something happening (the heat/steel rule). The `h` of "hephaestus"
+        // is the very first glyph the buffer scan reaches (topmost, leftmost content).
+        let (x, y) = find_cell(&mut app, 60, 10, "h").expect("the wordmark is on screen");
+        assert_eq!(
+            cell_fg(&mut app, 60, 10, x, y),
+            theme::STEEL,
+            "the wordmark's own cell is steel"
+        );
     }
 
     // The composer box (spec §5 (v2)): rounded border, "❯ " prompt, placeholder when

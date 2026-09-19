@@ -221,14 +221,17 @@ fn row_text(summary: &SessionSummary, now_ms: u64) -> String {
 /// Draw the overlay into `area` (the transcript area — the composer and status bar stay
 /// visible beneath the modal, spec §5 (v2)).
 pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
-    let dim = Style::new().add_modifier(Modifier::DIM);
+    let dim = crate::theme::dim();
     // The modal chrome matches the composer (spec §5 (v2)): a rounded dim border with the
-    // modal's name as its title, the selection marker in the accent.
+    // modal's name as its title, the selection marker in steel — structure, the selection
+    // cursor is an idle affordance, not something happening (the heat/steel rule,
+    // `crate::theme`'s top doc comment). Titled "the ledger" (copy pass, product-pass
+    // "Layout": "sessions as ledger rows") — the same modal the `/sessions` command opens.
     let modal = ratatui::widgets::Block::bordered()
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(dim)
         .title(Span::styled(
-            " sessions ",
+            " the ledger ",
             Style::new().add_modifier(Modifier::BOLD),
         ));
     let inner = modal.inner(area);
@@ -237,7 +240,12 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
     let now_ms = app.now_ms();
     if let Some(overlay) = &app.ui().overlay {
         if overlay.sessions.is_empty() {
-            lines.push(Line::from(Span::styled("  (no sessions yet)", dim)));
+            // Say what would fill it (product-pass §Copy: "empty bench panels say what
+            // would fill them").
+            lines.push(Line::from(Span::styled(
+                "  the ledger is empty — n starts one",
+                dim,
+            )));
         }
         for (index, summary) in overlay.sessions.iter().enumerate() {
             let selected = index == overlay.selected;
@@ -251,7 +259,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
                 style = style.add_modifier(Modifier::DIM);
             }
             let marker = if selected {
-                Span::styled("▸ ".to_string(), Style::new().fg(crate::render::ACCENT))
+                Span::styled("▸ ".to_string(), crate::theme::steel())
             } else {
                 Span::raw("  ".to_string())
             };
@@ -425,6 +433,36 @@ mod tests {
             .collect()
     }
 
+    /// The foreground color of the cell at `(x, y)` in a freshly drawn full screen — the
+    /// styled counterpart of [`snapshot`] (which keeps only symbols), for deliverable 4's
+    /// "the picker" render test.
+    fn cell_fg(app: &mut App<Vec<u8>>, width: u16, height: u16, x: u16, y: u16) -> ratatui::style::Color {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        terminal.backend().buffer().cell((x, y)).expect("cell inside area").fg
+    }
+
+    /// The `(x, y)` of the first cell in a freshly drawn full screen whose symbol is `glyph`.
+    fn find_cell(app: &mut App<Vec<u8>>, width: u16, height: u16, glyph: &str) -> Option<(u16, u16)> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                if buffer.cell((x, y)).expect("cell inside area").symbol() == glyph {
+                    return Some((x, y));
+                }
+            }
+        }
+        None
+    }
+
     // The humane-labels snapshot (spec §5 (v2)): relative times, turn counts, cwd
     // basenames, short ids; open sessions newest-first, closed dimmed at the bottom.
     #[test]
@@ -432,7 +470,7 @@ mod tests {
         let mut app = app_with_overlay();
         let rows = snapshot(&mut app, 70, 12);
         let all = rows.join("\n");
-        assert!(all.contains("sessions"), "{all}");
+        assert!(all.contains("ledger"), "{all}");
         // Humane labels, not raw columns.
         assert!(all.contains("30m ago"), "{all}");
         assert!(all.contains("2h ago"), "{all}");
@@ -458,6 +496,72 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| r.contains('▸')).count(), 1, "{all}");
         // The raw "model none" column of v1 is gone.
         assert!(!all.contains("none"), "{all}");
+    }
+
+    // Deliverable 4 ("the picker"): the theme is pinned by a styled buffer cell, not
+    // eyeballed. The selection marker is steel — an idle affordance, not something
+    // happening (the heat/steel rule, `crate::theme`'s top doc comment) — and the modal's
+    // own title now reads "the ledger" (the copy pass, §13.4 of the amendment).
+    #[test]
+    fn the_selection_marker_is_steel_and_the_title_is_the_ledger() {
+        let mut app = app_with_overlay();
+        let all = snapshot(&mut app, 70, 12).join("\n");
+        assert!(all.contains("the ledger"), "{all}");
+
+        let (x, y) =
+            find_cell(&mut app, 70, 12, "▸").expect("the selection marker is on screen");
+        assert_eq!(
+            cell_fg(&mut app, 70, 12, x, y),
+            crate::theme::STEEL,
+            "the selection cursor is steel"
+        );
+    }
+
+    // The modal's own border is dim structure, not a bare rule color (`theme::dim()` =
+    // `TEXT_MUTED` + the DIM modifier), and a closed session's row carries the DIM modifier
+    // too (spec §5 (v2): closed sessions sit dimmed at the bottom) — pinned by styled cells,
+    // same TestBackend pattern as the marker/title test above.
+    #[test]
+    fn the_border_is_dim_and_a_closed_row_carries_the_dim_modifier() {
+        let mut app = app_with_overlay();
+        let rows = snapshot(&mut app, 70, 12);
+        let all = rows.join("\n");
+        // The rule glyphs (spec §5 (v2): "the modal chrome matches the composer" — a rounded
+        // border) actually render.
+        assert!(all.contains('╭') && all.contains('─'), "{all}");
+        let (cy, cx) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, r)| r.find("(closed)").map(|x| (y as u16, x as u16)))
+            .expect("the closed row's \"(closed)\" tag is on screen");
+
+        let backend = TestBackend::new(70, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| crate::screens::draw(frame, &mut app))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+
+        let (bx, by) = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| buffer.cell((x, y)).expect("cell inside area").symbol() == "╭")
+            .expect("the modal's rounded top-left corner is on screen");
+        let corner = buffer.cell((bx, by)).expect("cell inside area");
+        assert_eq!(
+            corner.fg,
+            crate::theme::TEXT_MUTED,
+            "the border reads TEXT_MUTED, not a bare rule color"
+        );
+        assert!(
+            corner.modifier.contains(Modifier::DIM),
+            "the border carries the dim modifier"
+        );
+
+        let tag = buffer.cell((cx, cy)).expect("cell inside area");
+        assert!(
+            tag.modifier.contains(Modifier::DIM),
+            "the closed session's row is dimmed"
+        );
     }
 
     // Enter switches to the selected session: resume (not watching) then subscribe, and
