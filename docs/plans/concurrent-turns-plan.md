@@ -1,0 +1,1001 @@
+# Implementation Plan — Concurrent turns (the append server, turn-runner threads, background children)
+
+Executable by implementer subagents working test-first. **Fourteen tasks** in dependency order
+(Tasks 1–13, with Task 3 split into **3** and **3b** by Global Constraint 19);
+each is self-contained given the Global Constraints plus that task's own text, and each is
+independently re-launchable from a partially-built tree. The tree compiles and the workspace gate
+is green **after every task**, not only at the end.
+
+Spec: **[docs/design/concurrent-turns.md](../design/concurrent-turns.md)** (2026-09-19) —
+**authoritative**. Its rulings are decided; this plan sequences them and does not re-open them.
+Where implementing one surfaces a contradiction with a sibling spec, it goes in
+[Amendments this plan requires](#amendments-this-plan-requires) rather than being patched silently.
+
+Parent decision records: **[gui.md](../design/gui.md)** §3.2, §3.6, §4.4, §5.3, §5.6, §9 Q4;
+**[server-crate.md](../design/server-crate.md)** §2.3, §6.1, §6.2, §6.4 (all seven sub-sections);
+**[subagents.md](../design/subagents.md)** §2, §5, §6, §7, §8, §9, §10, §13 Q1/Q5/Q10;
+**[design.md](../design.md)** 1.7, 2.2, 2.5, 2.7, 2.9, 4.4.
+Siblings, all merged and shipped: [diffs.md](../design/diffs.md) §3, §4.1;
+[compaction.md](../design/compaction.md) §8.1; [hooks.md](../design/hooks.md) §6.2, §9, §10;
+[mcp.md](../design/mcp.md) §2.5; [observability.md](../design/observability.md) §4.1;
+[web-client.md](../design/web-client.md) §3.3, §4.3, §6.2, §9, §10.4;
+[events-crate.md](../design/events-crate.md) §4, §10 Q5.
+
+Hard rules: [CLAUDE.md](../../CLAUDE.md), [AGENTS.md](../../AGENTS.md). Experiment charter:
+[docs/experiments/README.md](../experiments/README.md) — the **Concurrent turns** row, appended by
+this plan's own scaffolding and **measured by Task 13**.
+
+Form and closest content precedent: [hooks-plan.md](hooks-plan.md) (a seam landed across `core`
+and `server` with a single events/protocol task in the middle and a client slice after it) and
+[subagents-plan.md](subagents-plan.md) (the `Delegate` seam this plan extends by exactly one
+method).
+
+---
+
+## What this plan owns
+
+| Scope | Owner |
+|---|---|
+| **The append server, turn-runner threads, control routing, background children, the two clients** | **this plan, Tasks 1–13 (with 3b)** |
+| Workspace isolation (worktrees, path leases) | deferred; concurrent-turns.md §5.3, trigger named |
+| Lifting `NoAsk` for children | deferred; §6.6, one remaining trigger |
+| A `wait_for_child` tool | deferred; §11 Q4 |
+| Moving session-lifecycle hook/skill IO off the dispatch thread | deferred; §3.4, §11 Q2 |
+| Remote reach, backpressure, fair scheduling | unstarted; §11 Q6, Q8 |
+
+**Not in scope, by ruling. A task that seems to need one is a plan defect to raise rather than a
+scope to reinterpret:**
+
+- **No `tokio`, `async-std`, `futures`, `rayon`, `crossbeam`, `parking_lot` or any other
+  concurrency crate.** `std::thread`, `std::sync::mpsc`, `std::sync::Arc`, `std::sync::Mutex`.
+- **No `Mutex`/`RwLock` over `SessionStore`, `Subscriptions`, `Connections`, the turn registry or
+  the approval registry, in any form.** Constraint 3.
+- **No second `rusqlite::Connection`** beyond the existing `BlobReader`. Not per turn, not for
+  blobs (§3.3 rules a channel), not "just for reads".
+- **No new protocol method, notification or `Capability` arm.** concurrent-turns.md §8.3.
+- **No sixth `SurfaceEvent` variant**, and no new `UserOrigin`, `SyntheticReason`, `ChildOutcome`
+  or `VcsStatus` arm.
+- **No new crate, no `scripts/check_boundaries.py` row, no new external dependency (Rust or npm).**
+- **No `DB_SCHEMA_VERSION` change.** Nothing new enters SQLite.
+- **No `Send` bound added to any `core` trait.** concurrent-turns.md §2.3: parts are built on the
+  thread that uses them; only handles cross.
+- **No workspace-wide cargo command inside a task.** Constraint 12.
+
+---
+
+## Global Constraints
+
+**Binding. They apply to every task; violating one is a defect even if the tests pass.**
+Code comments cite these by number, as `core`'s, `gateway`'s, `vcs`'s, `mcp`'s and `hooks`' do.
+
+### Inherited — preconditions, not suggestions
+
+1. **No async runtime**, transitively included. `cargo tree -e normal` must contain zero
+   occurrences of `tokio` for every workspace crate, before and after. A `grep`-shaped test
+   asserts it, and Task 13 re-measures it as a headline figure.
+2. **`SessionStore` stays the single writer, and it stays single-writer BY TYPE.** It is never
+   `Send`, never `Sync`, never wrapped, never moved. Exactly one thread — the dispatch thread —
+   may name one. Task 2 lands the `grep`-shaped test that pins this and it runs from then on.
+3. **No lock is added that is not in concurrent-turns.md §3.2's table.** The table has six rows,
+   two of which say "none" and three of which pre-date this plan. A task that needs a seventh has
+   found a spec defect.
+4. **`Server::handle` stays a pure `(state, frame) -> Vec<frames>` function** in
+   server-crate.md's sense — no sockets of its own, not no syscalls. A bare `Server` with no
+   transport runs a turn inline on the caller's thread and **every existing pure-`handle` test
+   keeps its exact meaning, byte for byte** (concurrent-turns.md §10). Task 3 owns the test that
+   proves the inline and threaded paths produce identical event sequences.
+5. **This plan SHRINKS CLAUDE.md's enumerated dispatch-thread IO list.** Entry 3 is struck, entry 4
+   is narrowed, entry 2 is split — **by Task 4, the task that lands the move**, not by Task 13 with
+   the other amendments (hooks-plan.md Constraint 7's rule: a stale hard-rules list is worse than a
+   late one). Deferring it would leave the list self-violating for the rest of the plan. **Entry 3
+   is struck and entry 4 narrowed — and the same edit adds one sentence naming what the list still
+   does NOT enumerate** (`vcs` capture, twice per turn; `turn/compact`'s provider round trip), so
+   the shrinkage is not read as a claim that nothing else blocks (concurrent-turns.md §12
+   Amendment 6, §3.4).
+6. **The closed surface is untouched.** `SurfaceEvent::VARIANTS` stays 5, asserted by value in
+   Task 6 — the one literal in this plan that may be, because it is a standing project invariant
+   rather than a census that drifts. `project()` continues to ignore every `JournalEvent`.
+7. **No `HashMap`/`HashSet` anywhere iteration order can reach an event, a serialized value, or a
+   rendered string** (CLAUDE.md, Determinism). The turn registry and the approval registry are
+   `BTreeMap`. This matters more than usual here: the registry's iteration order determines
+   interrupt-cascade order (§6.4), which reaches the log.
+8. **Constants cite provenance.** `max_turns` and `max_concurrent_children` each carry a
+   `PROVENANCE:` comment naming the corpus figure or, where there is none,
+   `PROVENANCE: NONE — an invented bound, flagged as such`, which is provenance. "Seemed
+   reasonable" is not.
+9. **Lints.** `#![forbid(unsafe_code)]` + `#![deny(missing_docs)]` unchanged. Edition 2024, default
+   `cargo fmt`.
+10. **Test-first**, tests inline as `#[cfg(test)] mod tests` unless a spec says otherwise; the
+    end-to-end suites live in `crates/server/tests/`.
+11. **Global Constraint 6 (`core`'s) holds unchanged**: every call an `AssistantMessage` declares
+    gets exactly one `ToolResult` at its declared slot. Backgrounding changes what the result says,
+    never whether there is one.
+
+### This plan's own
+
+12. **NEVER a workspace-wide cargo command in a task.** Each task's gate is scoped
+    (`cargo nextest run -p <crate>`, `cargo clippy -p <crate> -- -D warnings`). The single
+    workspace gate per batch is the coordinator's, run outside any task.
+13. **One agent on `events`/`protocol` at a time.** Task 6 is the ONLY task that edits
+    `crates/events/src/` or `crates/protocol/src/`; Task 7 is the only one that edits
+    `web/src/wire/generated/`. Neither may run concurrently with the other or with anything else
+    touching those trees.
+14. **Every version bump is stated as a DELTA and checked as a delta.** A test or a Done line that
+    asserts `SCHEMA_VERSION == 8` is a defect even if it passes: read each census constant on the
+    commit before Task 1 and on the commit after Task 13 and compare the two readings
+    (subagents.md §11.1's binding rule, inherited).
+15. **`core` never learns that turns are concurrent.** `crates/core/` gains exactly one
+    `Delegate` method (Task 8) and the `background` argument's plumbing. A task that adds a
+    "concurrency" concept to `core` is a defect to raise.
+16. **A background child uses no mechanism a foreground turn does not.** Same turn-runner thread,
+    same registry entry, same store handle, same control routing. If Task 8 finds itself writing a
+    second spawn path, the pipeline is wrong and the task must stop and report.
+17. **Nothing is deleted quietly.** concurrent-turns.md §4.4 deletes four mechanisms; each deletion
+    names the section that justified it in the removing task's own commit message, so a later
+    reader can tell a removal from a regression.
+18. **Predictions that come out wrong are RECORDED, not rounded.** Each task's completion note
+    compares its forced-line and census predictions to reality. `crates/tui/` is predicted
+    **non-zero** here, deliberately and with its mechanism named (§9.2) — the inverse of the
+    prediction diffs.md got wrong and mcp/hooks got right.
+19. **No task may exceed ~400 changed lines of non-test code**, and a task that discovers it will
+    says so and is split rather than landed large. The reference figure a reader can check:
+    `dispatch_submit_turn` alone is ~470 lines today (`crates/server/src/dispatch.rs`, roughly
+    2850-3320), which is why Tasks 2, 3 and 3b exist as three tasks and not one.
+20. **The tree is NOT shippable between Task 3 and Task 6.** Phase A's two stand-ins (below) are
+    wire-visible while they exist: a refusal that should be `-32010 TurnInFlight` is emitted as
+    `-32005 Storage` carrying a marker string, and `Response::TurnSubmitted` carries a
+    `TurnEndReason::Completed` it has not yet earned. Both are internal, both are `grep`-asserted
+    gone by Task 6 — but a coordinator who cuts a build in that window ships a lie on the wire.
+    Stated as a constraint so that is a decision rather than an accident.
+21. **A test fixture whose `AgentIngredients::build` has a side effect must be keyed by session
+    before any task runs two turns at once.** `QueueIngredients` holds one
+    `Mutex<VecDeque<TurnScript>>` and `build()` pops its front
+    (`crates/server/tests/streaming_e2e.rs`, `crates/gateway/examples/scripted_daemon.rs`), so two
+    concurrent `turn/submit`s draw each other's scripts. This is not a Task 11 concern (where the
+    plan first noticed it) — it is Task 3's precondition, because Task 3's central test and the
+    §0.1 falsifier both depend on the two sessions' scripts being independent.
+
+---
+
+# Phase A — concurrent turns in `server`
+
+**No protocol change in this phase, and that is an argument rather than a hope.** Everything Phase
+A lands is a change to *which thread calls what*: the frames on the wire, their order, their
+shapes and their ids are identical before and after. The two things that do change shape —
+`Response::TurnSubmitted`'s `reason` and the new `ErrorData::TurnInFlight` — are held back to
+Task 6 on purpose, and Tasks 3, 3b, 4 and 5 run against **temporary internal stand-ins** (a `#[doc(hidden)]`
+`TurnInFlight` mapped onto the existing `ErrorData::Storage` with a marker string, and
+`TurnSubmitted` filled with `TurnEndReason::Completed` at acceptance). Both stand-ins are deleted
+by Task 6, and Task 6's own tests are what prove they were stand-ins rather than behaviour. This
+keeps Constraint 13's one-agent rule satisfiable without serializing the whole plan behind it.
+
+## Task 1: the `Send` audit — `Arc` the ingredients and the clock, audit the three shared services
+
+**Files:** `crates/server/src/dispatch.rs` (`Server.ingredients`, `Server.clock`, `Server::new`,
+`Server::with_ingredients`, and every call site that reads either field), `crates/server/src/lib.rs`
+(re-exports if the signatures move), `crates/gateway/examples/scripted_daemon.rs` (its own
+`QueueIngredients` construction), and the `AgentIngredients` construction sites in
+`crates/server/tests/{memory_e2e,todo_e2e,subagents_e2e,subagents_controls_e2e,diffs_e2e,mcp,streaming_e2e,compaction_e2e,hooks}.rs`
+and `crates/tui/tests/end_to_end.rs`.
+
+**This is a pure type change with zero behaviour change**, landed first so the diff that follows is
+about threads rather than about `Box` versus `Arc`. `Server.ingredients: Box<dyn AgentIngredients>`
+becomes `Arc<dyn AgentIngredients>` and `Server.clock: Box<dyn CoreClock>` becomes
+`Arc<dyn CoreClock>`. Both traits **already** carry `Send + Sync`
+(`crates/server/src/dispatch.rs:137`, `crates/core/src/sink.rs:207`), so no bound is added
+anywhere — concurrent-turns.md §2.3's table is the checklist, and the completion note reports
+whether it was complete.
+
+**The blast radius is the twelve-fixture kind the context-window plan hit** (CLAUDE.md's own
+falsified-sub-prediction paragraph): every `QueueIngredients` construction site passes a `Box`
+today. Budget it as a wide, mechanical, low-risk diff and report the true count against a
+prediction of **≈14 construction sites across 11 files**.
+
+**The three audits, which are the real work and must produce a written answer, not a shrug:**
+
+1. `hephaestus_mcp::Pool` behind `Arc<Pool>` (`crates/server/src/mcp_ops.rs`) — read its interior
+   mutability and answer, in a doc comment on `McpAdapter`, whether two concurrent `mcp_call`s
+   against one stdio child are serialized correctly. Confirmed-safe or filed as a gap with its
+   own trigger; **not left unexamined**.
+2. `mcp::PinStore` (`crates/server/src/mcp_pins.rs`) — same question, same two possible answers.
+3. `Server.hook_reaper: Arc<Mutex<DetachedReaper>>` — assert by test that the guard is never held
+   across a blocking `wait()`, only across `push`/`try_wait`. This discipline exists today by
+   accident of there being one turn; from Task 3 it is load-bearing.
+
+**Tests first:** a compile-level assertion that `Arc<dyn AgentIngredients>` and `Arc<dyn CoreClock>`
+are `Send + Sync` (a `fn assert_send_sync<T: Send + Sync>()` call); the hook-reaper guard-scope
+test; and every existing `server` test unchanged, which is the point.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** `git diff --stat` shows `crates/server`, `crates/gateway/examples`, `crates/tui/tests`
+only. Zero behaviour change, asserted by the unchanged test suite. The two MCP audits have written
+answers in the commit message.
+
+---
+
+## Task 2: the append server — `StoreOp`, `TurnSink`, `ChannelBlobs`, and the end of the turn-share dance
+
+**Files:** `crates/server/src/controls.rs` (`Inbound` gains `Store`), a new
+`crates/server/src/turnsink.rs`, `crates/server/src/dispatch.rs` (the four turn-share fields and
+their **five** restore sites; `StoreSink`), `crates/server/src/lib.rs` (the module line).
+
+**The new vocabulary**, exactly:
+
+```rust
+/// A turn thread's request to the ONE thread that may name a `SessionStore`
+/// (concurrent-turns.md §3.1). Rides `Inbound` — the SAME channel reader threads use — because
+/// `std::sync::mpsc` has no `select` and server-crate.md §6.4.4 already rejected side channels
+/// on exactly that ground.
+pub(crate) enum StoreOp {
+    Append { session: SessionId, at: Timestamp, body: EventBody },
+    AppendBatch { session: SessionId, drafts: Vec<(Timestamp, EventBody)> },
+    Context { session: SessionId },
+    SummaryContext { session: SessionId, range: SurfaceRange, prompt: SystemPrompt },
+    Blob { hash: BlobHash },
+    /// Replies `Minted(ApprovalId)` OR `NoListener` — the nobody-is-listening guard reads
+    /// `Connections`, which stays on the dispatch thread (concurrent-turns.md §4.1).
+    MintApproval { session: SessionId, request: ApprovalRequest },
+    /// `TurnDelegate::begin`'s two store calls — `create_session` + `author_preamble` — for a
+    /// BLOCKING child, which still runs inside the parent's tool call and therefore on the
+    /// parent's TURN thread, where there is no store to borrow. Not a Task 8 concern: blocking
+    /// subagents already ship, and the tree must compile after Task 3.
+    BeginChild { parent: SessionId, req: ChildSpec },
+    // Tasks 3, 4 and 8 append to this enum; nothing else does.
+}
+```
+
+Each `StoreOp` carries the turn's own `Sender<StoreReply>`. **One reply channel per turn thread,
+created once at turn start and reused** — never one per operation: a streaming turn appends once
+per `StreamDelta` and per-call channel allocation would be the pipeline's dominant cost
+(concurrent-turns.md §3.2 row 6).
+
+**A reply that never comes is a `SinkError`, not a hang** (concurrent-turns.md §3.1): the turn
+thread's `recv()` returning `Err(RecvError)` means dispatch dropped the op's `Sender` without
+answering, and that maps to the existing `SinkError` category the turn already ends on. Never an
+`unwrap()`. A test kills the receiving end mid-turn and asserts the turn thread exits rather than
+blocking forever.
+
+`TurnSink` implements `EventSink` over `(Sender<Inbound>, Receiver<StoreReply>)`; `ChannelBlobs`
+implements `BlobSource` the same way, because `get(&self, hash) -> Option<BlobBytes>` returns owned
+bytes and keeps no borrow alive. **`BlobReader` is NOT used and NOT widened** — it cannot open a
+`:memory:` database, which most of this repo's tests use, and the exception list stays one entry
+long (§3.3; record this in `ChannelBlobs`' own doc so nobody re-derives the cheap-looking option).
+
+**The deletion this task is really about.** `Server.store`, `Server.subs`, `Server.connections` and
+`emit` are `Option`-taken into `Rc<RefCell<_>>` turn shares and restored via `unwrap_turn_share`.
+**There are FIVE restore sites, not four** — find them by function name, not by line number, since
+`dispatch.rs` is ~5 000 lines and under concurrent edit:
+
+| Function | After this task |
+|---|---|
+| `finish_create_session` | plain `&mut` — `StoreSink` survives here |
+| `dispatch_session_start_hook` | plain `&mut` — `StoreSink` survives here |
+| `dispatch_session_end_hook` | plain `&mut` — `StoreSink` survives here |
+| `dispatch_user_prompt_submit_hook` | plain `&mut` — `StoreSink` survives here |
+| **`dispatch_submit_turn`** | **the share dance goes away entirely** — this is the one the deletion is for, and it is the one an earlier draft of this task omitted |
+
+That dance exists because `StoreSink` held a static `&mut` for a turn's whole duration. A `StoreOp`
+is a statement, not a turn, so the fields go back to being plain fields and the dance goes away —
+concurrent-turns.md §4.4's fourth deletion, and the single largest simplification in the change.
+**Do it in this task, not later**, because every later task would otherwise be written against a
+shape that is about to disappear.
+
+`StoreSink` survives for the inline path (Constraint 4) and for the four session-lifecycle/hook
+dispatches above, now over plain `&mut` borrows rather than shares.
+
+**Tests first:** a `StoreOp` round trip against a real `SessionStore` producing the same `Seq` as a
+direct `append`; `ChannelBlobs::get` returning the same bytes as `SessionStore::get_blob` for a
+`:memory:` database; `TurnSink` and `ChannelBlobs` are `Send` (`assert_send`); the
+**`grep`-shaped Constraint 2 test** — no `Mutex<SessionStore>`, no `RwLock<SessionStore>`, and
+exactly one `Connection::open*` call site outside `BlobReader` — which runs from here on; and every
+existing `dispatch.rs` test green with the turn-share dance removed.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** `Rc::try_unwrap` and `unwrap_turn_share` no longer appear in `crates/server/src/`, and
+the commit message names concurrent-turns.md §4.4 as the justification (Constraint 17). No turn
+runs on a thread yet — that is Task 3.
+
+---
+
+## Task 3: turn-runner threads, the turn registry, and acceptance-time `turn/submit`
+
+**Files:** `crates/server/src/dispatch.rs` (`dispatch_submit_turn`, a new `TurnRegistry`,
+`Server::turns_idle`), **`crates/server/src/delegate.rs`** (`TurnDelegate` rebuilt over the channel
+— see below), `crates/server/src/controls.rs` (`Inbound::TurnFinished`),
+`crates/server/src/transport.rs` (`dispatch_loop`'s break condition), a new
+`crates/server/tests/concurrency_e2e.rs`, and the `QueueIngredients` fixtures this task's tests use
+(Constraint 21).
+
+**Two preconditions this task owns and an earlier draft did not name.**
+
+1. **The blocking-subagent path must move with the turn.** `dispatch_submit_turn` builds
+   `crate::delegate::TurnDelegate::new(...)` over the same four `Rc<RefCell<_>>` shares
+   `StoreSink` held, and `crates/server/src/delegate.rs` constructs a **second `StoreSink`** for
+   the child (`StoreSink`'s own doc says so). A blocking child runs inside the parent's tool call,
+   so after this task it runs on the **parent's turn thread**, where there is no store to share.
+   `TurnDelegate` is rebuilt over the parent's `TurnSink`/channel, and `begin`'s
+   `create_session` + `author_preamble` go through Task 2's `StoreOp::BeginChild`.
+   **`background: false` must produce a byte-identical event sequence after this task** — asserted,
+   because the blocking path is already shipped behaviour and this is where it silently breaks.
+2. **Nothing in this task may test two concurrent sessions**, because the fixture cannot express
+   them yet: `QueueIngredients`'s single `Mutex<VecDeque<TurnScript>>` would have the two sessions
+   draw each other's scripts (Constraint 21). Task 3b keys it by session and owns every
+   two-session test and the first throughput number. This task's tests are all single-session or
+   single-session-plus-a-refusal.
+
+`dispatch_submit_turn` stops calling `Agent::run_turn`. It:
+
+1. refuses with the **temporary internal `TurnInFlight` stand-in** (Phase A's note) if this session
+   already has a registry entry, or if the registry is at `[concurrency] max_turns`;
+2. inserts a `LiveTurn { session, turn, parent: Option<SessionId>, controls: Sender<ControlEvent>,
+   replies: Sender<StoreReply> }` into the `BTreeMap` registry (Constraint 7 — the order reaches
+   the interrupt cascade, which reaches the log);
+3. spawns a named thread (`thread::Builder::new().name(format!("turn-{session}"))`) carrying
+   `Arc<dyn AgentIngredients>`, `Arc<dyn CoreClock>`, a `TurnSink`, a `TurnControls`, the session,
+   the content and the skills — **and builds the whole `Agent` inside the thread**, so no `!Send`
+   part ever crosses (concurrent-turns.md §2.3);
+4. emits `Response::TurnSubmitted` **immediately**, at acceptance.
+
+The thread ends by sending `Inbound::TurnFinished { session, turn, outcome }`; dispatch removes the
+registry entry on receipt. `dispatch_loop`'s break condition gains `&& server.turns_idle()`.
+
+**The dispatch-side tail moves with the registry entry, and it is the half of this task a reader
+will not expect.** `dispatch_submit_turn` does store-bound work on *both* sides of
+`Agent::run_turn` that stays on dispatch: `hephaestus_vcs::capture(..., Baseline, ...)` before the
+turn, and afterwards the `McpServerObserved` append, `capture(..., Head, ...)`, the
+`WorkspaceSnapshotted` append, and the response emission. `Baseline` stays where it is (it already
+runs before the turn, and now runs at acceptance). **Everything after `Agent::run_turn` moves,
+verbatim, into the `Inbound::TurnFinished` handler**, and the state it needs —
+`repo_root`, `turn_ref_segment`, `commit_timestamp`, the MCP observation handle — is carried on
+`LiveTurn` (concurrent-turns.md §2.2's field list) rather than re-derived. It is a mechanical move,
+it keeps `diffs_e2e.rs` and `mcp.rs` green, and skipping it would silently stop appending
+`WorkspaceSnapshotted` for every threaded turn.
+
+**The inline path is kept as a named mode, not as a fallback that might silently engage**
+(Constraint 4): a `Server` with no transport attached runs the turn on the caller's thread through
+the surviving `StoreSink`. A test asserts the two paths produce **identical event sequences** for
+one scripted turn, which is what makes every existing pure-`handle` test meaningful rather than
+merely passing.
+
+**Tests first:** one scripted turn runs on a turn thread and its event sequence is **byte-identical
+to the pre-task serial baseline**; a second `turn/submit` on a busy session is refused and appends
+**no events at all** (the atomic-refusal discipline
+`submit_turn_with_unknown_skill_name_errors_with_no_new_events` already holds for skills);
+`turns_idle()` is false with a live turn and no connections; inline-vs-threaded event-sequence
+identity; `WorkspaceSnapshotted` and `McpServerObserved` still bracket a threaded turn
+(`diffs_e2e.rs`/`mcp.rs` unchanged and green — the tail move's only real assertion); a blocking
+`task` child still produces its byte-identical event sequence (`subagents_e2e.rs` unchanged);
+a dropped reply channel ends the turn rather than hanging it; and a turn thread panicking is
+observed as `TurnFinished { outcome: Failed }` with the registry entry removed rather than as a
+poisoned server.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** every existing `server` e2e suite is green **with no edits to its assertions** — that,
+not a throughput number, is what proves the turn moved threads without changing what it does.
+
+---
+
+## Task 3b: the concurrency fixture, the two-session suite, and the first throughput number
+
+**Files:** the `QueueIngredients` implementations in
+`crates/server/tests/{streaming_e2e,subagents_e2e,compaction_e2e,diffs_e2e,mcp,memory_e2e,todo_e2e}.rs`
+and `crates/gateway/examples/scripted_daemon.rs` (keying), a new
+`crates/server/tests/concurrency_e2e.rs`.
+
+**Test-only, and that is the point** — it is split from Task 3 so the thread move lands against
+unchanged fixtures (the strongest evidence it changed nothing) and the fixture change lands against
+an unchanged server.
+
+**The fixture defect, measured rather than assumed** (Constraint 21): `QueueIngredients` holds one
+`Mutex<VecDeque<TurnScript>>` and `AgentIngredients::build` pops its front — and `build` is called
+per `turn/submit`, per `session/create`, per `session/list` and inside `dispatch_compact`. With two
+turns running, the two sessions draw each other's scripts, so a two-session test is not merely
+flaky, it is meaningless. **Key the queue by `SessionId`** (a `Mutex<BTreeMap<SessionId,
+VecDeque<TurnScript>>>` with the existing single-queue constructor kept for every one-session test,
+so no existing fixture's call sites move). CLAUDE.md's own falsified-sub-prediction paragraph about
+`context_window` is the precedent for why a side-effecting `build` is a footgun; this is the second
+time it has bitten.
+
+**Tests first:** two scripted sessions submitted back to back both reach `TurnEnded`, and each
+session's appends replay **byte-identically to its serial baseline** (the §0.1 falsifier, landed
+as a test rather than deferred to Task 13); the two turns demonstrably overlap in wall clock;
+`max_turns` refuses the N+1th submit with the Phase A stand-in and appends nothing; an approval
+pending in session A does not affect session B's turn.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo test -p hephaestus-gateway --example scripted_daemon`
+(CLAUDE.md: an example's own `#[cfg(test)]` module is not run by `-p` alone).
+
+**Done:** the completion note carries this pipeline's first throughput number, with the method
+(fixed per-step delay, five runs, median and spread) stated so Task 13 can re-run it identically.
+
+---
+
+## Task 4: the control router — split `ControlInbox`, delete the three seam mechanisms, shrink CLAUDE.md's IO list
+
+**Files:** `crates/server/src/controls.rs` (the split; `classify_mid_turn`; the deferred
+`VecDeque`; `begin_turn`/`end_turn`; `ChannelApprover`; `LiveControls`),
+`crates/server/src/dispatch.rs` (`initialize_at_seam`/`subscribe_at_seam` collapsing back into
+`initialize`/`dispatch_subscribe`; the approval registry), `crates/server/src/transport.rs`
+(`dispatch_loop`'s deferred-queue branch and the `Connected` redelivery dance), `CLAUDE.md`
+(the dispatch-thread IO list), `crates/server/tests/subagents_controls_e2e.rs`,
+`crates/server/tests/multi_client_e2e.rs`.
+
+`ControlInbox` splits along the thread boundary it now straddles (concurrent-turns.md §4.1):
+dispatch keeps a `ControlRouter` (`BTreeMap<SessionId, LiveTurn>` — the Task 3 registry, now also
+the routing table — plus `BTreeMap<ApprovalId, SessionId>` plus the `ApprovalId` minter); each turn
+thread owns a `TurnControls` with its own `Receiver<ControlEvent>`, its own latch and its own
+pending approval. `ChannelApprover` and `LiveControls` are rebuilt over `TurnControls` **on the
+turn thread**, so neither gains a `Send` bound and neither crosses anything.
+
+**`ApprovalId` minting stays on dispatch** (`StoreOp::MintApproval`), so ids stay strictly
+increasing across the process — the property `controls.rs` promises today and which N independent
+minters would silently break. **The reply is two-valued**: `Minted(ApprovalId)` or `NoListener`,
+because the guard that decides whether anyone could possibly hear the broadcast reads
+`Connections`, which stays on dispatch (concurrent-turns.md §4.1). On `NoListener` the turn thread
+consults its own fallback approver (`DenyingApprover` on every production path) and no
+`ApprovalId` is minted — the rule CLAUDE.md already records, now reachable as a steady state
+rather than only as a teardown race, because §4.5 permits a turn with no connection attached.
+
+**`Inbound::Disconnected` stops aborting turns, and this is a repair rather than an addition**
+(concurrent-turns.md §4.2.1). Today `ControlInbox::evict` returns `Connections::is_idle()` — a
+**process-wide** predicate — and its callers turn that into `ControlEvent::Disconnected`, which
+`core`'s boundary poll turns into `TurnEndReason::Aborted`. With N turns that has no answer to
+*which* turn it aborts, and §4.5 requires a detached child to outlive every client. After this task
+a disconnect evicts the connection and drops its subscriptions and **ends no turn**; a client that
+wants a turn stopped sends `turn/interrupt`. **Land this with Task 5's idle-shutdown change or
+neither works**: without it §4.5 is unreachable, and without §4.5 this leaves a turn alive for a
+daemon that will time out and kill it 300 s later.
+
+**The four newly-exposed methods are refused** (concurrent-turns.md §4.2.1). Deleting the deferred
+`VecDeque` makes `log/append`, `turn/compact`, `session/delete` and `session/resume` reachable
+against a live turn for the first time. All four answer the Phase A `TurnInFlight` stand-in
+(`-32010` after Task 6) when the named session has a live turn — `session/delete` also when it has
+live descendants. This is not optional tidying: `dispatch_append` appends arbitrary drafts with no
+guard, and `dispatch_compact` runs a **provider round trip** and a `Shadow::Replace` over a context
+a turn thread is mid-step on. A task that deletes the queue without landing these refusals ships a
+regression.
+
+**Three deletions, each naming its section in the commit message** (Constraint 17): the deferred
+`VecDeque` and `dispatch_loop`'s pop-the-queue branch; `classify_mid_turn`'s service of
+`initialize`/`stream/subscribe` at the turn's seams; the immediate-and-redelivered
+`Inbound::Connected` dance. All three exist only because dispatch blocked inside a turn.
+
+**CLAUDE.md's dispatch-thread IO list shrinks in this task** (Constraint 5): entry 3 struck with
+its reason (`Tool::execute` no longer runs on the dispatch thread, so its own text is false), entry
+4 narrowed to `session/create`/`session/resume`/`session/close`, entry 2 split. This is the first
+removal from that list in the repo's history and the commit message says so.
+
+**Tests first:** a steer routed to session A while session B also runs reaches A's queue and not
+B's; two approvals pending on two sessions at once, each answered by `ApprovalId`, first-answer-wins
+per approval, with `approval/resolved` broadcast for each; a wrong `ApprovalId` still answers
+`-32007` and **does not burn** the real pending request; a mid-turn `initialize` and
+`stream/subscribe` now succeed on the ordinary path (the seam-service tests are rewritten to assert
+the ordinary path, not deleted — the *behaviour* they pinned must survive their mechanism);
+`DrainMode` validation reads the routed turn's configured mode; `multi_client_e2e.rs`'s
+fan-out ordering is unchanged under two concurrent turns; **the last connection disconnecting does
+NOT end a running turn** (the §4.2.1 repair, asserted on the turn's own event stream — no
+`TurnEnded { Aborted }`); **`MintApproval` answers `NoListener` with no connections attached and
+the turn's fallback approver decides immediately** rather than waiting out the 30-minute timeout;
+and **`log/append`, `turn/compact`, `session/delete` and `session/resume` are each refused against
+a live turn and each append nothing**, with the idle-session path for all four unchanged.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** `classify_mid_turn` no longer names `initialize` or `stream/subscribe`; CLAUDE.md's IO
+list is three entries with entry 3 gone.
+
+---
+
+## Task 5: lifecycle — interrupt cascade, `session/close` refusal, idle shutdown, crash recovery
+
+**Files:** `crates/server/src/dispatch.rs` (`Request::Interrupt`, `Request::CloseSession`),
+`crates/server/src/recovery.rs` (the unpaired-child rule), `crates/server/src/store.rs` (the
+load-time walk that feeds it), `crates/gateway/src/lib.rs` (`Listener::run`'s idle branch),
+`crates/server/tests/concurrency_e2e.rs`.
+
+- **`turn/interrupt` cascades** to every live descendant, innermost first, by walking the registry's
+  `parent` links (concurrent-turns.md §6.4). Deterministic order, `BTreeMap` (Constraint 7).
+  Each descendant gets `TurnEnded { Aborted }` in its own log and `ChildSettled { Aborted }` in its
+  parent's; no follow-up is injected into a session that is itself aborting.
+- **`session/close` — and `session/delete` — with a live turn or live descendants are refused**
+  with the Phase A stand-in for `TurnInFlight`. This is the hooks-plan defect (`CloseSession`
+  sealed the log before `SessionEnd` and that append was silently dropped) with more threads;
+  a typed refusal that says "interrupt first" is the answer, and a deferred response is a mechanism
+  this protocol does not have. `session/delete` is the harder of the two — it removes rows a turn
+  thread is still appending to — and concurrent-turns.md §6.3 step 5 depends on **both** being
+  refused for its "an orphan you can open, never a loss" property to hold.
+- **Idle shutdown**: `gateway::Listener::run`'s idle branch asks `Server::turns_idle()` rather than
+  tracking turns itself. A daemon with a live detached turn and no connections stays up. **This is
+  only reachable because Task 4 stopped a disconnect from aborting the turn** — the two changes are
+  one behaviour and this task's test asserts the pair, not the predicate alone.
+- **Crash recovery**: the ladder gains the unpaired-child rule concurrent-turns.md §8.2 makes
+  decidable — **written here against `ChildSpawned`/`ChildSettled` only, and extended to
+  `ChildDetached` by Task 8**, because Task 6 has not run yet. The task text says so explicitly so
+  the follow-up is scheduled rather than forgotten.
+
+**Tests first:** interrupting a parent aborts a two-deep lineage innermost-first, asserted on the
+event streams of all three sessions; `session/close` **and `session/delete`** on a busy session are
+each refused and append nothing; a gateway with `--idle-shutdown 1` and a running turn **whose last
+client has disconnected** does not exit, and does exit once the turn ends (the Task 4 + Task 5 pair,
+asserted together); a session loaded with a `ChildSpawned` and no `ChildSettled` gets a synthesized
+`ChildSettled { Aborted }` and the child's own log gets `TurnEnded { Interrupted }`.
+
+**Gate:** `cargo nextest run -p hephaestus-server`;
+`cargo nextest run -p hephaestus-gateway`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`;
+`cargo clippy -p hephaestus-gateway --all-targets -- -D warnings`.
+
+**Done:** `crates/gateway/src/`'s only change is the idle predicate — a single call, reported as a
+line count against a prediction of **≤5 lines**.
+
+---
+
+# Phase B — events and protocol, alone
+
+## Task 6: `events` + `protocol` — `ChildDetached`, `TurnInFlight`, the `TurnSubmitted` reshape, two bumps
+
+**Runs alone. Nothing else may touch `crates/events/src/` or `crates/protocol/src/` while it does**
+(Constraint 13).
+
+**Files:** `crates/events/src/journal.rs` (the variant, `name()`, `turn()`, `VARIANTS`),
+`crates/events/src/lib.rs` (`SCHEMA_VERSION`), `crates/protocol/src/error.rs`
+(`ErrorData::TurnInFlight`, `VARIANTS`, the code mapping), `crates/protocol/src/response.rs`
+(`TurnSubmitted` loses `reason`; both docstrings), `crates/protocol/src/lib.rs`
+(`PROTOCOL_VERSION`), `crates/server/src/dispatch.rs` + `crates/server/src/recovery.rs` (the two
+Phase A stand-ins deleted and replaced with the real types), `crates/tui/src/app.rs` +
+`crates/tui/src/screens/session.rs` + `crates/cli/src/render.rs` (the forced arms).
+
+```rust
+/// Records that a spawned child was DETACHED — the parent stopped waiting for it and its
+/// result will arrive later as a follow-up (concurrent-turns.md §6.2). Appended to the
+/// PARENT's log, between `ChildSpawned` and the `task` call's `ToolResult`. Never
+/// model-visible.
+///
+/// It earns its `SCHEMA_VERSION` bump on the recovery side, not the rendering side: with it,
+/// `server::recovery` can tell a crashed BLOCKING child (`ChildSpawned`, no `ChildDetached`,
+/// no `ChildSettled`) from a crashed BACKGROUND one (`ChildDetached`, no `ChildSettled`) —
+/// subagents.md §13 Q10, decidable for the first time.
+ChildDetached {
+    /// The detached session.
+    child: SessionId,
+    /// The tool call that spawned it.
+    call: ToolCallId,
+},
+```
+
+```rust
+/// A turn is already running where one was asked for (concurrent-turns.md §4.3). Answers
+/// `turn/submit` on a busy session, `turn/submit` when `[concurrency] max_turns` are running,
+/// and `session/close` on a session with a live turn or live descendants. The exact inverse of
+/// `NoActiveTurn`, and deliberately NOT an idempotent success or an implicit steer: the client
+/// decides which it meant.
+TurnInFlight {
+    /// The session that is busy.
+    session: SessionId,
+},
+```
+
+**`Response::TurnSubmitted` drops `reason`**, reshaped not added — `Response::VARIANTS` stays 21.
+Its docstring's own claim (*"a client that wants the detail reads it back off the stream/log rather
+than this response carrying a second copy"*) becomes true for the first time; `Response::Interrupted`'s
+*"`turn/submit`'s own response reports the aborted reason"* is struck.
+
+**Two bumps, one commit**: `events::SCHEMA_VERSION` **+1**, `protocol::PROTOCOL_VERSION` **+1**.
+`DB_SCHEMA_VERSION` **+0**.
+
+**The forced arms are the honest scope and are predicted here rather than discovered.**
+`crates/tui/` matches `Response` and `ErrorData` exhaustively with no `_` arm (the mechanism that
+falsified diffs.md's zero-line prediction by 23), so `ErrorData::TurnInFlight` forces at least one
+arm and `TurnSubmitted`'s dropped field forces at least one destructuring site.
+`crates/cli/src/render.rs`'s `Response` match still carries a `_` arm, so its cost is the
+`ErrorData` arm and any `reason` read. **Predicted: `crates/tui/` ≥2 lines, `crates/cli/` ≥1** —
+and Task 13 records the true numbers against these.
+
+**Tests first:** the two census constants move by exactly one each and `SurfaceEvent::VARIANTS` is
+asserted **by value at 5** (Constraint 6 — the one permitted literal); `ChildDetached` round-trips
+through serde and through `SessionStore::append`/`load`; `project()` ignores it; `TurnInFlight`
+maps to its code and renders; a `Response::TurnSubmitted` with no `reason` round-trips; and the two
+Phase A stand-ins are gone (a `grep`-shaped assertion, because a stand-in that survives is a lie in
+the tree).
+
+**Gate:** `cargo nextest run -p hephaestus-events`;
+`cargo nextest run -p hephaestus-protocol`; `cargo nextest run -p hephaestus-server`;
+`cargo nextest run -p hephaestus-tui`; `cargo nextest run -p hephaestus-cli`;
+`cargo clippy -p hephaestus-events -- -D warnings`;
+`cargo clippy -p hephaestus-protocol -- -D warnings`.
+
+**Done:** the delta column of concurrent-turns.md §8.1 is checkable against this commit alone.
+
+---
+
+## Task 7: the `ts-rs` regeneration, the total records, the census
+
+**Runs after Task 6 and alone with respect to `web/src/wire/generated/`** (Constraint 13).
+
+**Files:** `web/src/wire/generated/` (regenerated, committed), `web/src/wire/census.ts`,
+`web/src/projection/chat.ts` (`JOURNAL_TABLE` gains `child_detached`),
+`web/src/runtime/reducer.ts` (the `ErrorData` total record gains `turn_in_flight`),
+`web/src/runtime/methods.ts` (**unchanged** — no method moves bucket; assert it).
+
+`child_detached` enters `JOURNAL_TABLE` as **`"shown"`** (Task 11 gives it a card state;
+`"hidden"` here would be a second edit to the same key). `turn_in_flight` gets its render string.
+`TurnSubmitted`'s dropped `reason` is removed wherever the client reads it — which, per
+web-client.md §4.3's slot discipline, should be nowhere but the reply handler.
+
+**Tests first:** the `ts-rs` drift test in `crates/protocol/tests/` is green against the committed
+tree; the runtime census in `web/src/wire/census.test.ts` counts the new keys; the total records'
+missing-key and extra-key are both `tsc` errors (asserted through the existing eslint fixtures);
+`methods.ts`'s partition is byte-identical.
+
+**Gate:** `npm --prefix web run check && npm --prefix web test`;
+`cargo nextest run -p hephaestus-protocol`;
+`python3 scripts/check_boundaries.py`.
+
+**Done:** `git diff --stat` on `web/` shows `wire/generated/`, `wire/census.ts`,
+`projection/chat.ts` and `runtime/reducer.ts` only.
+
+---
+
+# Phase C — background children
+
+## Task 8: `background: true` — `Delegate::detach`, the detach receipt, the return path
+
+**Files:** `crates/core/src/delegate.rs` (the `detach` method; `DelegateRequest::background`;
+`DelegateRefusal::ConcurrencyExceeded`; `NoDelegate`'s refusal),
+`crates/core/src/dispatch.rs` (`run_delegated`'s one new branch), `crates/core/src/turn.rs` (the
+`task` tool's schema and `prompt_snippet`), `crates/server/src/delegate.rs`
+(`TurnDelegate::detach`), `crates/server/src/dispatch.rs` (`StoreOp::StartChildTurn`, the
+`TurnFinished` handler's parent-injection branch), `crates/server/src/recovery.rs` (extending
+Task 5's rule to `ChildDetached`), `crates/server/tests/subagents_e2e.rs`.
+
+**Constraint 16 is the test of this task:** `TurnDelegate::detach` asks dispatch to start a turn
+through the **same** `dispatch_submit_turn` path Task 3 built. If a second spawn path appears, the
+pipeline is wrong and the task stops and reports.
+
+**`detach` sits on `begin`'s side of the trait's split, not `run`'s.** It returns
+`Result<(), DelegateRefusal>` because it governs a *precondition* — can this turn start at all —
+exactly as `begin` does; `run` stays total because it governs an *outcome*. Do not copy the
+"TOTAL, like `run`" phrasing an earlier draft of concurrent-turns.md §6.2 carried over that
+signature: it was self-contradictory and is corrected in the spec.
+
+**`DelegateRequest` gains `background: bool` and `DelegateRefusal` gains `ConcurrencyExceeded`**
+(concurrent-turns.md §6.5), so `begin` — which already enforces `max_depth` and
+`max_children_per_turn` — can also enforce Task 9's `max_concurrent_children` instead of `detach`
+re-deriving a bound. Both are `core` types with no wire representation: **no census constant
+moves**, and the completion note says so explicitly rather than letting a reader check.
+
+**The `crates/server/src/delegate.rs` rebuild is NOT this task's** — Task 3 already moved
+`TurnDelegate` onto the channel, because blocking children ship today and the tree must compile
+after Task 3. This task adds `detach` to a delegate that already lives on a turn thread.
+
+`run_delegated` gains one branch between steps 2 and 3 of its existing five-step sequence
+(concurrent-turns.md §6.2): `detach`, then `sink.append(ChildDetached { child, call })`, then
+`record_result` with the §6.2 receipt as `ToolOutcome::Ok`. Everything else is untouched — the
+refusal path still appends no `ChildSpawned`, and Global Constraint 11 still gives the call exactly
+one `ToolResult` at its declared slot.
+
+**The return path is all on the dispatch thread** (§6.3), which is why it has no race: on
+`TurnFinished` for a session with a `parent`, dispatch appends `ChildSettled` to the **parent's**
+log — the one place this plan departs from subagents.md §8.3's "the parent's log is `core`'s to
+write", because no `core` frame is on the parent's stack — and then reads one map to choose:
+parent has a live turn ⇒ enqueue on its follow-up queue through the existing steer machinery;
+parent is idle ⇒ start a turn, `TurnTrigger::UserInput`, message `origin: Synthetic`, **empty
+skills list, no injections**.
+
+**The wake-up turn is EXEMPT from `max_turns`, and dropping it is never an option**
+(concurrent-turns.md §6.3). There is no client to refuse: `ChildSettled` is already in the parent's
+log, so an undelivered refusal is a silent loss of exactly the work this pipeline exists to
+produce. The same handler is releasing the settling child's own registry slot one step earlier, so
+the exemption is usually net-zero; a simultaneous fan-out can push the registry to `max_turns + k`
+for as long as `k` wake-ups overlap, and that bound-violated-by-a-bounded-amount is the ruling.
+A test asserts it: `max_turns` filled by human turns, one detached child settling, and the
+parent's wake-up turn **runs** rather than being dropped or erroring.
+
+**Record which `UserOrigin` the follow-up path actually forced.** §6.3 rules `Synthetic` and
+predicts no new arm either way; if the path forces `FollowUp`, that variant's doc (*"a follow-up
+the human sent"*) is amended here, together with hooks.md's recorded gap (c), which is the same
+sentence telling the same untruth about the same path. **No new arm in either case.**
+
+**Tests first:** a scripted parent issues `task` with `background: true`, gets its receipt in the
+same step, ends its turn, and is later re-woken by a new turn carrying the child's framed text;
+the same flow with the parent still running ⇒ the result lands in the **same** turn via the
+follow-up queue; `ChildSpawned` → `ChildDetached` → `ToolResult` → (later) `ChildSettled` is the
+parent's event order; `background: false` produces the byte-identical event sequence it produced
+before this task (the blocking path is not a casualty); `NoDelegate::detach` refuses honestly; and
+a detached child interrupted directly aborts alone, its parent getting `ChildSettled { Aborted }`
+plus a follow-up saying so.
+
+**Gate:** `cargo nextest run -p hephaestus-core`; `cargo nextest run -p hephaestus-server`;
+`cargo clippy -p hephaestus-core --all-targets -- -D warnings`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** `crates/core/`'s diff is the one `Delegate` method, the one `run_delegated` branch and
+the schema — Constraint 15 asserted by the diff.
+
+---
+
+## Task 9: limits, `NoAsk` under detachment, and the adversarial end-to-end
+
+**Files:** `crates/core/src/config.rs` (`max_concurrent_children`; `[concurrency] max_turns`),
+`crates/cli/src/main.rs` (the config literal — the struct-literal exhaustiveness tax that cost
+compaction one line and subagents nine, predicted again here at **≤10 lines**),
+`crates/server/src/delegate.rs` (the concurrency check), `crates/server/tests/subagents_e2e.rs`,
+`crates/server/tests/concurrency_e2e.rs`.
+
+Both constants carry `PROVENANCE:` comments verbatim from concurrent-turns.md §4.3 and §6.5
+(Constraint 8) — including `PROVENANCE: NONE — an invented bound, flagged as such` for
+`max_concurrent_children`, which **is** provenance.
+
+**`NoAsk` is re-asserted rather than re-decided** (§6.6): a test proves a *detached* child's `Ask`
+still folds to `Deny` carrying the summary verbatim, with a `DenyingApprover` behind it, and that
+no `Notification::ApprovalRequest` is ever emitted for a session the user has not opened. The
+argument that this case is *stronger* than subagents.md §5.2's belongs in the test's own comment.
+
+**Adversarial coverage**, because a concurrency change's failure modes are not reachable from the
+happy path: three children detached from one parent concurrently, all three settling; the fourth
+refused by `max_concurrent_children` as a `ToolFailure` naming the bound; a child detached from a
+parent whose turn ends between detach and settle; a child whose parent is interrupted mid-flight;
+`max_turns` reached by a mix of human turns and detached children; and a detached child at
+`max_depth` finding no `task` tool in its catalog (enforcement by absence, unchanged).
+
+**Gate:** `cargo nextest run -p hephaestus-server`; `cargo nextest run -p hephaestus-core`;
+`cargo nextest run -p hephaestus-cli`;
+`cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
+
+**Done:** the `cli` forced-line count is reported against the ≤10 prediction.
+
+---
+
+# Phase D — the web client
+
+## Task 10: `web/` runtime — per-session turn state, the sixth sidebar status
+
+**Files:** `web/src/runtime/reducer.ts` (`AppState.turn`; the `SessionStatus` union and its doc
+block; the status resolver), `web/src/runtime/store.ts`, `web/src/runtime/effects.ts`,
+`web/src/runtime/slot.ts` (**unchanged** — assert it).
+
+**Find these by symbol, never by line number.** An earlier draft cited `reducer.ts:193` and
+`reducer.ts:1456`; both are already stale on this branch, and `web/src/runtime/reducer.ts` is a
+file other work touches. Cite `SessionStatus`, `AppState.turn` and the resolver by name.
+
+`AppState.turn: TurnState` is one global flag whose docstring collapses two facts that could not
+previously disagree: the transport slot, and whether a turn is running. Split them. The **slot
+stays a single global** (web-client.md §4.3 is about request ids and is untouched — and because
+`turn/submit` now answers at acceptance, the slot is held for a round trip instead of for a turn,
+which is why the client change is small). Running-turn state becomes a per-session map fed by
+`TurnStarted`/`TurnEnded`.
+
+`SessionStatus` gains **`monitoring`**, restoring t3code's sixth state with its original meaning.
+Its doc block's *"`monitoring` is deliberately left out: nothing in this harness backgrounds a
+session"* is the sentence this pipeline falsifies, and it is rewritten with the citation rather
+than deleted. Web-only TypeScript union: **zero protocol, zero census**.
+
+The five-state resolution order is t3code's and stays verbatim (*"the ordering is the design"*);
+`monitoring` slots below `working` and above `ready`.
+
+**Tests first:** two sessions running at once both read `running`, and switching the active session
+does not clear the other's state; a sidebar row for a non-active session with a live turn resolves
+to `working`; a session whose only activity is a detached child resolves to `monitoring`; and the slot's two
+cases are tested **separately, because they now differ** — two submits on the **same** session
+(the second is refused `TurnInFlight` and queued visibly per web-client.md §8.2) versus two submits
+on **different** sessions (the slot releases after a round trip, nothing is queued, and both turns
+run concurrently). Asserting the second and calling it the first is the easy mistake here.
+
+**Gate:** `npm --prefix web run check && npm --prefix web test`;
+`python3 scripts/check_boundaries.py`.
+
+**Done:** `runtime/slot.ts` and `runtime/methods.ts` are byte-identical.
+
+---
+
+## Task 11: `web/` UI — the roster, the background-child card, the Playwright spec
+
+**Files:** `web/src/ui/Sidebar.tsx`, `web/src/ui/ToolCard.tsx`, `web/src/ui/App.tsx`,
+`web/src/ui/StatusBar.tsx`, `web/src/projection/chat.ts` (the `child_detached` row),
+`web/src/ui/DiffPanel.tsx` (the §5.2 overlap label), a new
+`web/tests/e2e/concurrency.spec.ts`, `web/tests/e2e/subagent.spec.ts`,
+`crates/gateway/examples/scripted_daemon.rs` (a two-session scripted fixture).
+
+- **The roster is the sidebar** (concurrent-turns.md §9.1 item 4), built to t3code's shape: stable
+  order, fixed-height rows, static status dots, every in-flight state collapsed to one label. **Not
+  a second panel** — a separate roster would be a second list of the same rows, which is the thing
+  subagents.md §10.1 declined for a different reason.
+- **The `task` card gains a background state**: `ChildDetached` moves the row to "running in
+  background — watch", the existing watch control is unchanged, and `ChildSettled` settles it. The
+  injected follow-up then appears in the parent's transcript as an ordinary user message, which is
+  what it is.
+- **The diff overlap label** (§5.2): a diff whose turn's `[TurnStarted, TurnEnded]` interval
+  overlaps another session's is labelled as possibly including another turn's changes. Derived
+  client-side from data already held; **zero protocol**.
+
+**Playwright, against a real scripted daemon:** two sessions submitted from one tab both run, both
+sidebars light, both transcripts fill, and the second submit is not refused; a background child
+shows the card's background state, the watch control switches the transcript to the child, and the
+result later appears in the parent; an approval raised in session A does not hijack session B.
+`screenshots.spec.ts` gains the two new states. The scripted daemon's per-session
+`QueueIngredients` keying **already landed in Task 3b** — this task consumes it and adds the
+two-session `--plan` fixture on top of it, rather than inventing the keying a second time.
+
+**Gate:** `npm --prefix web run check && npm --prefix web test`;
+`npm --prefix web run e2e`;
+`cargo test -p hephaestus-gateway --example scripted_daemon`
+(CLAUDE.md: an example's own `#[cfg(test)]` module is not run by `-p` alone).
+
+**Done:** `web/src/runtime/` is untouched by this task (Task 10 owns it), asserted by the diff.
+
+---
+
+# Phase E — the TUI
+
+## Task 12: TUI — the forced arms, per-session running state, parity
+
+**Files:** `crates/tui/src/app.rs`, `crates/tui/src/screens/session.rs`,
+`crates/tui/src/client.rs`, `crates/tui/tests/end_to_end.rs`,
+`crates/tui/tests/web_parity.rs`, `web/src/notported/tables.ts` (**assert unchanged**).
+
+The session overlay shows per-session running state — the same information the web sidebar now
+shows, in the surface the TUI already has. Esc still sends `turn/interrupt { session }` for the
+focused session, which now cascades (§6.4) rather than aborting the only turn there is.
+
+**This task is predicted NON-ZERO and the mechanism was named in advance** (Constraint 18,
+concurrent-turns.md §9.2): Task 6 already forced the `ErrorData::TurnInFlight` arm and the
+`TurnSubmitted` destructuring site, because `Response` and `ErrorData` are matched exhaustively
+here with no `_` arm — the exact mechanism that falsified diffs.md's zero prediction by 23 lines
+and that mcp.md and hooks.md each rode to a correct zero by adding no variant. **This plan adds
+one to each enum on purpose, so a zero here would mean the accounting is wrong.**
+
+**No TUI affordance is added**, so `web/src/notported/`'s `PORTED`/`NOT_PORTED` partition and
+`crates/tui/tests/web_parity.rs` do not move — asserted, not assumed. The web-only roster and
+background-child card are the reverse direction, which those tables do not model; they are recorded
+in web-client.md §9's prose by Task 13.
+
+**Tests first:** the layer-2 end-to-end suite runs two sessions concurrently against a real
+`server` and both transcripts fill; `TurnInFlight` renders as a notice and does not tear anything
+down (web-client.md §4.3's R7 instinct, TUI side); the overlay marks a session with a live turn;
+`web_parity.rs` is green with no table edit.
+
+**Gate:** `cargo nextest run -p hephaestus-tui`;
+`cargo clippy -p hephaestus-tui --all-targets -- -D warnings`.
+
+**Done:** the forced-line count is reported against Task 6's `≥2` prediction.
+
+---
+
+# Phase F — closure
+
+## Task 13: documentation closure, the twelve amendments, the experiment record
+
+**Files:** `docs/design/gui.md` (§3.6, §9 Q4), `docs/design/subagents.md` (§2.3, §2.4, §6.2, §7.2,
+§13 Q5, §13 Q10), `docs/design/server-crate.md` (§6.4.4, §6.4.5), `docs/design/web-client.md`
+(§6.2, §9), `docs/design/hooks.md` (recorded gap (c), if Task 8 touched it), `CLAUDE.md` (the
+"Server and client" paragraph and the deferred-capabilities list — **not** the IO list, which Task
+4 already owned), `docs/experiments/README.md`, `docs/design/concurrent-turns.md` and this plan
+(the closure record).
+
+Apply concurrent-turns.md §12's Amendments 1–12 **as written there**, except Amendment 6, which
+Task 4 already applied (Constraint 5). Amendment 3's narrowing of server-crate.md §6.4.4 is the
+one that most needs care: the row is **narrowed, not reversed**, and its "one ruling applied twice"
+note about subagents.md §2.1 is narrowed with it — *lifting this one lifted that one, exactly as
+predicted*, which is the sentence that closes both forward references at once.
+
+**The measurement, recorded rather than asserted:**
+
+1. Every census constant read on the commit **before** Task 1 and on the commit **after** Task 12,
+   compared as a delta and reported against §8.1's table — **never against a literal from this
+   plan** (Constraint 14).
+2. `cargo tree -p hephaestus-server -e normal | grep -c tokio` and the same for every workspace
+   member: `0`, quoted with the line count the way mcp's 73 and hooks' 34 were.
+3. `Cargo.lock`'s package count before and after: predicted **unchanged**.
+4. The throughput ratio: two scripted turns of equal length, five runs, median and spread, against
+   the 1.7× target and the 1.5× falsifier.
+5. Per-session replay identity: each session's `log/events` under concurrency byte-identical to its
+   serial baseline.
+6. The forced-line counts for `crates/tui/`, `crates/cli/`, `crates/gateway/src/` against the
+   predictions in Tasks 5, 6, 9 and 12, with every miss written up as a falsified sub-prediction
+   rather than rounded.
+
+**Gate:** `python3 scripts/check_boundaries.py`; no cargo command (this task edits no Rust).
+
+**Done:** subagents.md §2.4 no longer contains an unresolved forward reference, gui.md §9 Q4 reads
+**RESOLVED**, and the experiments README's Subagents row's half-2 split points at the Concurrent
+turns row.
+
+---
+
+## After Task 13
+
+The coordinator's single workspace gate for the batch — `cargo nextest run --workspace`, plus the
+one-off `cargo clippy --all-targets -- -D warnings`, `python3 scripts/check_boundaries.py`,
+`npm --prefix web run check`, `npm --prefix web run e2e`,
+`cargo test -p hephaestus-gateway --example scripted_daemon` — run **outside** any task
+(Constraint 12).
+
+---
+
+## Amendments this plan requires
+
+**Amendment 1 — concurrent-turns.md §12's twelve amendments are this plan's Task 13**, except
+Amendment 6 (Task 4). Listed here so a reader of the plan alone sees the documentation debt.
+
+**Amendment 2 — subagents.md §8.3's "the parent's log is `core`'s to write".** Task 8 departs from
+it for exactly one event: `ChildSettled` for a *detached* child is appended by `server`, because no
+`core` frame is on the parent's stack when it settles. The rule is **narrowed to the blocking
+path**, where it still holds verbatim, rather than deleted — and `Delegate` still never touches the
+parent's log, which is the property the rule existed to protect.
+
+**Amendment 3 — hooks.md §10's specced-and-not-wired gap (a).** *"A child session's `Agent` never
+gets the parent's `ToolHooks`"* — `crates/server/src/delegate.rs` constructs the child's hooks with
+no config. Its own trigger reads *"the next subagents pass"*, and Task 8 **is** the next subagents
+pass. Fix it there or record, in Task 8's completion note, why it was deliberately left: a detached
+child running with inert `PostCompact` and no `PreToolUse` is a *larger* silent difference than a
+blocking one, because nobody is watching it.
+
+**Amendment 4 — `Response::TurnSubmitted`'s reshape reaches `crates/gateway/examples/scripted_daemon.rs`.**
+compaction predicted zero lines for `crates/gateway/` and paid one (a struct-literal field in a
+test fixture); the same mechanism applies here to any `TurnSubmitted` literal. Predicted and
+counted rather than discovered.
+
+**Amendment 5 — `server-crate.md` §6.4.3's three-thread diagram.** It says "the dispatch thread"
+owns `Server`; it still does, but the diagram now needs a fourth box. Redrawn in Task 13 against
+concurrent-turns.md §2.2's, not invented twice.
+
+---
+
+## Sequencing against permission-modes
+
+**[permission-modes.md](../design/permission-modes.md) + [its plan](permission-modes-plan.md) were
+written the same day, in parallel, and predict the same two bumps this plan does.** Neither is
+wrong; both are stating a **delta**, which is the whole point of stating deltas (CLAUDE.md's todo
+paragraph: *"skills in fact landed during todo's own closure pass and took `SCHEMA_VERSION` on to
+5, which changes todo's delta not at all and is exactly why this project records deltas"*).
+
+> **Ruling for the coordinator: the second of the two batches to land re-derives its absolutes off
+> the tree at that moment; neither plan's parenthesised figure is a prediction and neither may be
+> asserted.** Read on 2026-09-19, before either batch: `events::SCHEMA_VERSION = 7`,
+> `protocol::PROTOCOL_VERSION = 19`. Each plan moves each by **+1**, so whichever lands first sees
+> 7→8 / 19→20 and the second sees 8→9 / 20→21. Both plans' events/protocol tasks (this plan's
+> **Task 6**, permission-modes' **Task 4**) declare "runs alone" — **that means alone with respect
+> to each other too** (Constraint 13), and they must be separated by a landed commit, not merely by
+> a different agent.
+
+**Files both plans edit. Serialize on every row; the rightmost column is the cheaper order.**
+
+| File | This plan | permission-modes | Notes |
+|---|---|---|---|
+| `crates/events/src/journal.rs`, `events/src/lib.rs` | Task 6 (`ChildDetached`, `SCHEMA_VERSION`) | Task 4 (`PermissionModeChanged`, `SCHEMA_VERSION`) | Hard serialize. Second re-derives |
+| `crates/protocol/src/{error,response,request,rpc,lib}.rs` | Task 6 (`TurnInFlight`, `TurnSubmitted` reshape, `PROTOCOL_VERSION`) | Task 4 (`session/setMode`, `Response::ModeSet`, `PROTOCOL_VERSION`) | Hard serialize. Note permission-modes also moves `Request::METHODS` **+1** and `Response::VARIANTS` **+1**, which this plan predicts at ±0 — **that is not a conflict, it is two independent deltas**, and a closure pass that reads the counter without knowing the other batch landed will mis-attribute it |
+| `web/src/wire/generated/`, `wire/census.ts` / `kinds.ts` | Task 7 | Task 5 | Regenerate after whichever events/protocol task is second; do not merge two generated trees by hand |
+| `crates/server/src/delegate.rs` | Task 3 (channel rebuild), Task 8 (`detach`) | Task 7 (`NoAsk::new(ModePolicy::new(...))`) | The same constructor line. Land permission-modes' one-line change **after** this plan's Task 3, or it is rewritten under it |
+| `crates/server/src/dispatch.rs`, `store.rs` | Tasks 1–5, 8 | Task 6 (the mode fold on `LoadedSession`) | The largest overlap. Do not interleave |
+| `web/src/runtime/methods.ts` | Task 10 **asserts byte-identical** | Task 8 adds `session/setMode` to `SLOT_BOUND` | **Direct contradiction if interleaved.** If permission-modes lands first, this plan's assertion becomes "unchanged *by this plan*", and Task 10's Done line must say so |
+| `web/src/notported/tables.ts`, `affordances.ts` | Task 12 **asserts unchanged** | Task 9 edits both | Same shape, same fix |
+| `web/src/projection/chat.ts` (`JOURNAL_TABLE`) | Task 7 (`child_detached`) | Task 8 (`permission_mode_changed`) | Two keys in one total record; serialize or resolve one trivial conflict |
+| `crates/tui/src/{app.rs,screens/session.rs,render.rs}` | Tasks 6, 12 | Tasks 4, 10 | The TUI status line and the session screen. Both plans predict non-zero here for different reasons |
+
+**Also in flight on this branch and touched by neither plan's task list**: `web/src/runtime/reducer.ts`,
+`web/src/ui/Sidebar.tsx`, `crates/tui/src/{lib,render}.rs` are uncommitted-dirty right now. Both
+plans' client tasks assume a clean base; the coordinator commits that work before either batch
+starts.
+
+## Open questions this plan does not answer
+
+They are concurrent-turns.md §11's, unchanged and not re-argued here: the per-append round trip's
+real cost (Q1), session-lifecycle IO on the dispatch thread (Q2), when children get to ask (Q3),
+`wait_for_child` (Q4), a TUI roster (Q5), backpressure (Q6), what `max_turns` is worth (Q7), fair
+scheduling (Q8), cross-session compaction pressure (Q9), provider rate limits under N turns (Q10),
+and whether the four newly-exposed methods should be refused or deferred to a step boundary (Q11).
+
+One is a question about **this plan** rather than about the design: **should Phase A's two
+temporary stand-ins exist at all, or should Task 6 run first?** Running events/protocol first would
+delete the stand-ins but would put the wire change in the tree before anything exercised it, and
+would serialize Tasks 1–5 behind a task that cannot be written until their shape is known. The
+stand-ins are chosen, they are `grep`-asserted gone by Task 6, and the choice is recorded here so a
+reader can disagree with it.
