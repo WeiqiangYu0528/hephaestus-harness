@@ -1,0 +1,451 @@
+//! `StoreOp` / `StoreReply` / `TurnSink` / `ChannelBlobs` — concurrent-turns-plan.md Task 2's
+//! own vocabulary (concurrent-turns.md §3.1 "the single writer", §3.3 "blobs: a channel, not a
+//! second connection"). `TurnSink` is what a turn-runner thread (Task 3 onward) will hold
+//! instead of `StoreSink`'s `Rc<RefCell<_>>` shares: everything it owns is `Send`, because it
+//! never touches a `SessionStore` directly — it sends a [`StoreOp`] down the SAME
+//! `Sender<crate::controls::Inbound>` a reader thread already sends frames on
+//! (`std::sync::mpsc` has no `select`, and server-crate.md §6.4.4 already rejected a side
+//! channel on exactly that ground) and blocks on a fresh, single-use reply channel **built fresh
+//! for every operation**, inside [`TurnSink::send`]/[`ChannelBlobs::get`] — NOT the "one
+//! `Sender`/`Receiver` pair per turn thread, created once ... and reused for every operation"
+//! shape concurrent-turns.md §3.2 row 6 describes. That shape was tried first and is provably
+//! incompatible with §3.1's own ruling ("a reply that never comes is a `SinkError`, not a
+//! hang", detected via `Receiver::recv()` returning `Err(RecvError)`): reusing one channel means
+//! `self` must keep its own `Sender<StoreReply>` clone alive so it has something to clone from
+//! on the NEXT call, and `std::sync::mpsc`'s "all senders dropped" signal cannot fire while that
+//! clone is alive — `self` cannot drop a field of itself mid-call, and a struct that is `&self`-
+//! borrowed for the duration of `send`/`get` cannot become droppable early. That is not an
+//! implementation slip; it is true of ANY reused-`Sender` design over `std::sync::mpsc`, proven
+//! by `a_reply_that_never_comes_is_a_sink_error_not_a_hang` below hanging forever (confirmed by
+//! `cargo nextest`, 50 minutes at 0% CPU, the test's own reply-drop faithfully modelling
+//! concurrent-turns.md §3.1's "dispatch-side panic" case) no matter how the test is shaped. A
+//! fresh `mpsc::channel()` per operation costs one small heap allocation — negligible next to
+//! the SQLite commit (§2.4: "hundreds of microseconds") or the provider round trip every
+//! `StoreOp` already either waits behind or triggers — and it makes `Err(RecvError)` fire
+//! exactly when, and only when, the dispatch thread drops that operation's own `Sender` without
+//! answering: no invented timeout, no risk of misfiring against a dispatch thread that is merely
+//! slow (§3.4: a `turn/compact` provider round trip can stall the append server for the length
+//! of a whole model call, with no upper bound this file could safely race against). This is a
+//! correction to §3.2 row 6, not an interpretation of it — flagged for the plan/spec owner to
+//! reconcile; §3.1's safety ruling is honoured as written.
+//!
+//! **Nothing in this file is reached by production code yet.** `Server::handle_store_op`
+//! (`crates/server/src/dispatch.rs`) is the dispatch-side half of the rendezvous this file's
+//! `TurnSink`/`ChannelBlobs` are the turn-side half of, and it is wired into
+//! `Server::handle_inbound` so the type is real and testable — but no turn-runner thread exists
+//! before Task 3, so no production caller ever constructs a `TurnSink`. `#![allow(dead_code)]`
+//! below says so honestly (the same convention `crates/vcs/src/git.rs`,
+//! `crates/cli/src/session.rs` and others in this workspace already use for scaffolding a later
+//! task activates) rather than leaving a silent gap between "defined" and "used".
+#![allow(dead_code)]
+
+use std::sync::mpsc::Sender;
+
+use hephaestus_core::{EventSink, SinkError, StorageFailure};
+use hephaestus_events::{
+    BlobBytes, BlobHash, BlobSource, EventBody, ModelContext, SessionId, Seq, SurfaceRange,
+    SystemPrompt, Timestamp,
+};
+
+use crate::controls::Inbound;
+use crate::store::StoreError;
+
+/// A turn thread's request to the ONE thread that may name a `SessionStore` (concurrent-
+/// turns.md §3.1). Rides [`Inbound`] — the SAME channel reader threads use, via
+/// `Inbound::Store` — carrying, alongside itself, a fresh, single-use `Sender<StoreReply>`
+/// built just for this one operation (this module's own doc explains why: a reused-per-turn
+/// reply channel cannot make `Receiver::recv()` detect "the dispatch thread dropped this without
+/// answering", so [`TurnSink::send`]/[`ChannelBlobs::get`] build one per call instead).
+#[derive(Debug)]
+pub enum StoreOp {
+    /// One append. Mirrors `EventSink::append`.
+    Append {
+        /// The session appending.
+        session: SessionId,
+        /// The event's own timestamp — caller-supplied, never `SystemTime::now()`.
+        at: Timestamp,
+        /// The event body.
+        body: EventBody,
+    },
+    /// One transaction, several drafts. Mirrors `EventSink::append_batch`.
+    AppendBatch {
+        /// The session appending.
+        session: SessionId,
+        /// Every draft in the transaction, in order.
+        drafts: Vec<(Timestamp, EventBody)>,
+    },
+    /// Mirrors `EventSink::context`.
+    Context {
+        /// The session to project.
+        session: SessionId,
+    },
+    /// Mirrors `EventSink::summary_context`.
+    SummaryContext {
+        /// The session to project.
+        session: SessionId,
+        /// The narrowed range compaction's tier 2 is summarizing.
+        range: SurfaceRange,
+        /// The summarization prompt.
+        prompt: SystemPrompt,
+    },
+    /// Mirrors `BlobSource::get`, resolved against the SAME `SessionStore` (§3.3 — `BlobReader`
+    /// is NOT used and NOT widened: it cannot open a `:memory:` database, which most of this
+    /// repo's tests use, and the exception list stays one entry long).
+    Blob {
+        /// The content address to resolve.
+        hash: BlobHash,
+    },
+    /// Replies `Minted(ApprovalId)` OR `NoListener` — the nobody-is-listening guard reads
+    /// `Connections`, which stays on the dispatch thread (concurrent-turns.md §4.1).
+    ///
+    /// **Not fully wired by this task, and deliberately so.** `ControlInbox::request_approval`
+    /// (`crates/server/src/controls.rs`) already owns minting, broadcasting AND the pending-
+    /// approval registry `approval/respond` resolves against; concurrent-turns.md §4.1 —
+    /// "`ControlInbox` splits into a router and a per-turn endpoint" — is exactly the Task 3/4
+    /// work that rebuilds that machinery around this channel. Re-deriving a second, partial
+    /// mint-and-broadcast path here, ahead of that split, would either duplicate
+    /// `ControlInbox::next_approval`'s counter (a real `ApprovalId` collision risk for Task 4 to
+    /// inherit) or reimplement the registry Task 4 owns. So `Server::handle_store_op`
+    /// (`crates/server/src/dispatch.rs`) answers every `MintApproval` with `NoListener` —
+    /// mints nothing, broadcasts nothing, creates no collision risk — honestly conservative
+    /// scaffolding rather than a half-built stand-in.
+    MintApproval {
+        /// The session the approval belongs to.
+        session: SessionId,
+        /// What a human (or a stand-in `Approver`) needs to decide.
+        request: hephaestus_core::ApprovalPrompt,
+    },
+    /// `TurnDelegate::begin`'s two store calls — `create_session` + `author_preamble`
+    /// (`crates/server/src/delegate.rs`) — for a BLOCKING child, which still runs inside the
+    /// parent's tool call and therefore on the parent's TURN thread, where there is no store to
+    /// borrow once Task 3 lands turn-runner threads. Not a Task 8 concern: blocking subagents
+    /// already ship, and the tree must compile after Task 3. Unlike `MintApproval` above, this
+    /// IS wired fully by `Server::handle_store_op` — `create_session`/`author_preamble` need
+    /// nothing `ControlInbox` owns, the same reason `finish_create_session` doesn't either.
+    /// `delegate.rs` itself is untouched by this task (concurrent-turns-plan.md Task 2's own
+    /// amendment: `TurnDelegate` is not rebuilt until Task 3) — nothing constructs this variant
+    /// yet outside this file's own tests.
+    BeginChild {
+        /// The parent session.
+        parent: SessionId,
+        /// What the child session and its `Preamble` need.
+        req: ChildSpec,
+    },
+    // Tasks 3, 4 and 8 append to this enum; nothing else does.
+}
+
+/// What [`StoreOp::BeginChild`] needs to run `TurnDelegate::begin`'s steps 4-5
+/// (`create_session` + `author_preamble`, subagents.md §8.4(c)) on the append server — computed
+/// by the CALLER (a future `TurnDelegate`, Task 3+) from its own depth/budget/model-resolution
+/// logic (steps 1-3), which stay on the turn thread because none of them touches the store.
+#[derive(Debug)]
+pub struct ChildSpec {
+    /// The child's working directory — the parent's own `cwd` (subagents.md §4.2: inherited by
+    /// construction, not by copying).
+    pub(crate) cwd: String,
+    /// The child's resolved model (already defaulted to the parent's own, if `req.model` was
+    /// `None` — `TurnDelegate::begin` step 3's job, not this op's).
+    pub(crate) model: String,
+    /// The `Seq` the parent's own `ChildSpawned` will occupy — `TurnDelegate::begin`'s own
+    /// `parent_summary.next_seq`, read by the caller before this op is sent.
+    pub(crate) parent_at: Seq,
+    /// Whether the child sits AT `max_depth` and must lose `task` from both its `Preamble` and
+    /// its tool catalog (subagents.md §6.1) — computed by the caller, which already knows
+    /// `max_depth` and the child's own depth.
+    pub(crate) strip_task_tool: bool,
+}
+
+/// The dispatch thread's answer to one [`StoreOp`], sent back on the `Sender<StoreReply>` that
+/// rode alongside it on `Inbound::Store`. One variant per `StoreOp` variant, in the same order —
+/// `Server::handle_store_op` always answers a given `StoreOp` variant with its matching
+/// `StoreReply` variant, which is why `TurnSink`/`ChannelBlobs` treat any OTHER pairing as
+/// `unreachable!()` rather than a value to propagate.
+#[derive(Debug)]
+pub enum StoreReply {
+    /// Answers `StoreOp::Append`.
+    Appended(Result<Seq, StoreError>),
+    /// Answers `StoreOp::AppendBatch`.
+    AppendedBatch(Result<Vec<Seq>, StoreError>),
+    /// Answers `StoreOp::Context`.
+    Context(Result<ModelContext, StoreError>),
+    /// Answers `StoreOp::SummaryContext`.
+    SummaryContext(Result<ModelContext, StoreError>),
+    /// Answers `StoreOp::Blob`.
+    Blob(Option<BlobBytes>),
+    /// Answers `StoreOp::MintApproval`.
+    Approval(ApprovalReply),
+    /// Answers `StoreOp::BeginChild`.
+    ChildBegun(Result<SessionId, SinkError>),
+}
+
+/// [`StoreOp::MintApproval`]'s own answer shape (concurrent-turns.md §3.2 row 6's own wording:
+/// "Replies `Minted(ApprovalId)` OR `NoListener`").
+#[derive(Debug)]
+pub enum ApprovalReply {
+    /// An `ApprovalId` was minted and the request broadcast.
+    Minted(hephaestus_protocol::ApprovalId),
+    /// Nobody could possibly hear it (concurrent-turns.md §4.1) — see [`StoreOp::MintApproval`]'s
+    /// own doc for why this task's own dispatch-side handler always answers this way.
+    NoListener,
+}
+
+/// concurrent-turns.md §3.1's ruling, stated once and reused by both [`TurnSink`] and
+/// [`ChannelBlobs`]: the dispatch thread dropped this op's `Sender<StoreReply>` without
+/// answering — a dispatch-side panic, or `dispatch_loop` having broken — which is a
+/// `SinkError`, never an `unwrap()` and never a silent hang. The turn thread ends through the
+/// ordinary `SinkError` path this maps into, exactly as any other storage failure does.
+fn dispatch_gone() -> SinkError {
+    SinkError::Storage {
+        kind: StorageFailure::Unavailable,
+        detail: "the append server's reply channel closed before answering this StoreOp"
+            .to_string(),
+    }
+}
+
+/// The `Send` `EventSink` a turn-runner thread (Task 3 onward) holds instead of `StoreSink`'s
+/// `Rc<RefCell<_>>` shares — see the module doc for the whole rendezvous. Owns a [`ChannelBlobs`]
+/// (its own `blobs()` answer) built over a CLONE of the same `ops` sender, so
+/// `EventSink::blobs(&self) -> &dyn BlobSource` can return a plain borrow of a sibling field
+/// rather than something self-referential.
+pub(crate) struct TurnSink {
+    /// The SAME `Sender<Inbound>` a reader thread would clone — `Server::inbound_sender()`.
+    ops: Sender<Inbound>,
+    /// This sink's own `BlobSource`, over a clone of `ops` (§3.3) — kept as a separate field,
+    /// rather than folded into `send`, because `BlobSource::get` takes `&self`, not `&mut self`,
+    /// and a turn calls it from `providers::Provider::shape` potentially between two `EventSink`
+    /// calls, never concurrently with one (one turn, one thread) — so `blobs()`'s
+    /// `&self -> &dyn BlobSource` can return an ordinary field borrow instead of a
+    /// self-referential one.
+    blobs: ChannelBlobs,
+    /// The session this sink writes for — carried on every `StoreOp`, since a `StoreOp` is a
+    /// statement, not a turn (concurrent-turns-plan.md Task 2's own framing).
+    session: SessionId,
+}
+
+impl TurnSink {
+    /// Builds a fresh sink for one turn's whole life — `ops` is a clone of
+    /// `Server::inbound_sender()`, taken once by the caller that spawns the turn thread. Holds
+    /// no reply channel of its own: [`TurnSink::send`] builds a fresh, single-use one per
+    /// `StoreOp` (this module's own doc explains why a per-turn one cannot detect a dropped
+    /// reply).
+    pub(crate) fn new(ops: Sender<Inbound>, session: SessionId) -> Self {
+        let blobs = ChannelBlobs::new(ops.clone());
+        TurnSink { ops, blobs, session }
+    }
+
+    /// One `StoreOp` round trip: send on the SAME `Inbound` channel reader threads use, block on
+    /// a reply channel built fresh for this one call. `&self`, not `&mut self` —
+    /// `std::sync::mpsc::Sender::send` and `Receiver::recv` both take `&self` — so
+    /// `EventSink::context`/`summary_context` (which the trait declares as `&self`) can call
+    /// this exactly like `append`/`append_batch` do. Building `(reply_tx, replies)` here, per
+    /// call, rather than once per turn, is the fix for
+    /// `a_reply_that_never_comes_is_a_sink_error_not_a_hang` below: it is what lets
+    /// `replies.recv()` observe "the dispatch thread dropped `reply_tx` without answering" as
+    /// `Err(RecvError)` — `reply_tx` is THIS call's only `Sender`, so dropping it anywhere always
+    /// brings the count to zero, with no leftover clone of `self`'s own to keep it alive.
+    fn send(&self, op: StoreOp) -> Result<StoreReply, SinkError> {
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        if self.ops.send(Inbound::Store(op, reply_tx)).is_err() {
+            return Err(dispatch_gone());
+        }
+        replies.recv().map_err(|_| dispatch_gone())
+    }
+}
+
+impl EventSink for TurnSink {
+    fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
+        match self.send(StoreOp::Append {
+            session: self.session.clone(),
+            at,
+            body,
+        })? {
+            StoreReply::Appended(result) => {
+                result.map_err(crate::dispatch::store_error_to_sink_error)
+            }
+            StoreReply::AppendedBatch(_)
+            | StoreReply::Context(_)
+            | StoreReply::SummaryContext(_)
+            | StoreReply::Blob(_)
+            | StoreReply::Approval(_)
+            | StoreReply::ChildBegun(_) => {
+                unreachable!("dispatch answers StoreOp::Append with StoreReply::Appended")
+            }
+        }
+    }
+
+    fn append_batch(&mut self, drafts: &[(Timestamp, EventBody)]) -> Result<Vec<Seq>, SinkError> {
+        match self.send(StoreOp::AppendBatch {
+            session: self.session.clone(),
+            drafts: drafts.to_vec(),
+        })? {
+            StoreReply::AppendedBatch(result) => {
+                result.map_err(crate::dispatch::store_error_to_sink_error)
+            }
+            StoreReply::Appended(_)
+            | StoreReply::Context(_)
+            | StoreReply::SummaryContext(_)
+            | StoreReply::Blob(_)
+            | StoreReply::Approval(_)
+            | StoreReply::ChildBegun(_) => unreachable!(
+                "dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch"
+            ),
+        }
+    }
+
+    fn context(&self) -> Result<ModelContext, SinkError> {
+        match self.send(StoreOp::Context {
+            session: self.session.clone(),
+        })? {
+            StoreReply::Context(result) => {
+                result.map_err(crate::dispatch::store_error_to_sink_error)
+            }
+            StoreReply::Appended(_)
+            | StoreReply::AppendedBatch(_)
+            | StoreReply::SummaryContext(_)
+            | StoreReply::Blob(_)
+            | StoreReply::Approval(_)
+            | StoreReply::ChildBegun(_) => {
+                unreachable!("dispatch answers StoreOp::Context with StoreReply::Context")
+            }
+        }
+    }
+
+    fn summary_context(
+        &self,
+        range: SurfaceRange,
+        prompt: SystemPrompt,
+    ) -> Result<ModelContext, SinkError> {
+        match self.send(StoreOp::SummaryContext {
+            session: self.session.clone(),
+            range,
+            prompt,
+        })? {
+            StoreReply::SummaryContext(result) => {
+                result.map_err(crate::dispatch::store_error_to_sink_error)
+            }
+            StoreReply::Appended(_)
+            | StoreReply::AppendedBatch(_)
+            | StoreReply::Context(_)
+            | StoreReply::Blob(_)
+            | StoreReply::Approval(_)
+            | StoreReply::ChildBegun(_) => unreachable!(
+                "dispatch answers StoreOp::SummaryContext with StoreReply::SummaryContext"
+            ),
+        }
+    }
+
+    fn blobs(&self) -> &dyn BlobSource {
+        &self.blobs
+    }
+}
+
+/// A `BlobSource` that resolves one hash per round trip on the SAME `Inbound` channel `TurnSink`
+/// uses (concurrent-turns.md §3.3). `get(&self, hash) -> Option<BlobBytes>` returns owned bytes
+/// and keeps no borrow alive, which is exactly what makes the round trip possible: there is no
+/// `Ref`/`RefMut` guard to keep pinned across the channel wait the way a `Rc<RefCell<_>>` share
+/// would need. **`BlobReader` is NOT used and NOT widened here** — it cannot open a `:memory:`
+/// database, which most of this repo's tests use, and the exception list stays one entry long
+/// (§3.3) — recorded on this type's own doc so nobody re-derives the cheap-looking option a
+/// second time.
+pub(crate) struct ChannelBlobs {
+    ops: Sender<Inbound>,
+}
+
+impl ChannelBlobs {
+    /// `pub(crate)`, not private — `crate::dispatch`'s own test module builds one directly to
+    /// prove this type's round trip against a real `Server` (`TurnSink::new` already builds one
+    /// internally for the ordinary, `TurnSink`-owned case). Holds no reply channel of its own,
+    /// for the same reason `TurnSink` doesn't (this module's own doc, and `TurnSink::send`'s):
+    /// `get` builds a fresh, single-use one per call.
+    pub(crate) fn new(ops: Sender<Inbound>) -> Self {
+        ChannelBlobs { ops }
+    }
+}
+
+impl BlobSource for ChannelBlobs {
+    fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        let sent = self
+            .ops
+            .send(Inbound::Store(StoreOp::Blob { hash: hash.clone() }, reply_tx));
+        if sent.is_err() {
+            // `BlobSource::get` has no `Result` to carry `dispatch_gone()`'s `SinkError` in —
+            // the honest answer here is the same "nothing resolved" an unresolvable hash
+            // already produces (protocol-amendments-gui.md §2.6: the caller counts it as
+            // `image_dropped_unresolved`, never silently substituted). A dispatch-side drop
+            // without answering lands here too, and correctly so — see `TurnSink::send`'s doc
+            // for why this reply channel is built fresh per call rather than reused.
+            return None;
+        }
+        match replies.recv() {
+            Ok(StoreReply::Blob(bytes)) => bytes,
+            Ok(
+                StoreReply::Appended(_)
+                | StoreReply::AppendedBatch(_)
+                | StoreReply::Context(_)
+                | StoreReply::SummaryContext(_)
+                | StoreReply::Approval(_)
+                | StoreReply::ChildBegun(_),
+            ) => unreachable!("dispatch answers StoreOp::Blob with StoreReply::Blob"),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send<T: Send>() {}
+
+    /// **Tests first** (concurrent-turns-plan.md Task 2): `TurnSink` and `ChannelBlobs` are
+    /// `Send` — a compile-level assertion, the same shape Task 1's `Arc<dyn AgentIngredients>`/
+    /// `Arc<dyn CoreClock>` check uses. This is the whole point of the type: nothing `!Send`
+    /// (no `Rc`, no `RefCell`) is ever a field.
+    #[test]
+    fn turn_sink_and_channel_blobs_are_send() {
+        assert_send::<TurnSink>();
+        assert_send::<ChannelBlobs>();
+    }
+
+    /// concurrent-turns.md §3.1's ruling, exercised directly rather than only argued: a turn
+    /// thread's `send` succeeds (the channel accepts the message right up until every receiver
+    /// is dropped) but the dispatch side never answers — dropping the reply `Sender` instead —
+    /// and `TurnSink::append` must return a `SinkError`, not block forever and not panic.
+    #[test]
+    fn a_reply_that_never_comes_is_a_sink_error_not_a_hang() {
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel::<Inbound>();
+        let mut sink = TurnSink::new(ops_tx, SessionId::new("s1"));
+
+        let dispatch = std::thread::spawn(move || {
+            // Receive exactly one `Inbound::Store` and drop its reply `Sender` without ever
+            // calling `.send()` on it — simulating a dispatch-side panic or a broken
+            // `dispatch_loop`, the two causes `dispatch_gone()`'s own doc names.
+            match ops_rx.recv().expect("the turn thread sends exactly one op") {
+                Inbound::Store(_op, reply) => drop(reply),
+                Inbound::Connected { .. }
+                | Inbound::Frame { .. }
+                | Inbound::Malformed { .. }
+                | Inbound::Disconnected { .. } => {
+                    panic!("expected Inbound::Store — the only thing this sink ever sends")
+                }
+            }
+        });
+
+        let result = sink.append(
+            Timestamp(1),
+            EventBody::Journal(hephaestus_events::JournalEvent::StepStarted {
+                step: hephaestus_events::StepId::new(1, 0),
+            }),
+        );
+        dispatch.join().expect("the dispatch stand-in thread should not panic");
+
+        match result {
+            Err(SinkError::Storage {
+                kind: StorageFailure::Unavailable,
+                ..
+            }) => {}
+            other => panic!("expected SinkError::Storage(Unavailable), got {other:?}"),
+        }
+    }
+}

@@ -572,7 +572,10 @@ pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), S
             Inbound::Disconnected { connection } => {
                 disconnected_without_a_connect.insert(*connection);
             }
-            Inbound::Frame { .. } | Inbound::Malformed { .. } => {}
+            // concurrent-turns-plan.md Task 2: a `StoreOp` carries no admission-tracking
+            // information `pending`/`disconnected_without_a_connect` care about — the same
+            // reason `Frame`/`Malformed` are a no-op here.
+            Inbound::Frame { .. } | Inbound::Malformed { .. } | Inbound::Store(..) => {}
         }
         server.handle_inbound(inbound);
     }

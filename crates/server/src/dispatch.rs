@@ -31,7 +31,9 @@
 //! module stays exactly as pure as this doc's first paragraph claims. Only [`LiveSkillSource`],
 //! via [`LiveIngredients`], overrides it.
 
-use std::cell::RefCell;
+// concurrent-turns-plan.md Task 2: `Ref`/`RefMut` join `RefCell` — `SinkCell::{read,write}`'s
+// `Shared` arm names them directly (`StoreSink`'s own doc explains the enum they back).
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -96,6 +98,11 @@ use crate::controls::{
 };
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
+// concurrent-turns-plan.md Task 2: the append-server vocabulary — `Server::handle_store_op`
+// (this file) is `Inbound::Store`'s dispatch-side handler, and `StoreSink::from_mut`'s doc
+// explains why `crate::turnsink::TurnSink` itself is named here only in this comment, not
+// constructed: no turn-runner thread exists before Task 3.
+use crate::turnsink::{ApprovalReply, ChildSpec, StoreOp, StoreReply};
 // diffs-plan.md Task 7: `Stage` is aliased to avoid colliding with any future `events::Stage`
 // import in this module (none exists today, but `vcs_map.rs` — the ONLY place the two `Stage`
 // types meet — already needs the distinction, so this file adopts the same alias for
@@ -1233,8 +1240,10 @@ impl Connections {
 /// admit more than `ConnectionId::LOCAL` in production (`gateway::Listener::run`'s per-project
 /// daemon); `serve`/`serve_stdio` still exercise the N=1 case.
 pub struct Server {
-    /// `Some` outside a turn; `.take()`n by `dispatch_submit_turn`/`finish_create_session`
-    /// (plan Task 5, spec §1.4) into a turn-scoped `Rc<RefCell<SessionStore>>` — the same
+    /// `Some` outside a turn; `.take()`n by `dispatch_submit_turn` ONLY (concurrent-turns-
+    /// plan.md Task 2 narrowed this from also `finish_create_session`/the three hook dispatches/
+    /// `dispatch_compact`, which now borrow it plainly via `StoreSink::from_mut` instead — see
+    /// that constructor's own doc) into a turn-scoped `Rc<RefCell<SessionStore>>` — the same
     /// share `StoreSink` and `subscribe_at_seam`/`initialize_at_seam` (invoked mid-turn through
     /// `ControlInbox::classify_mid_turn`) both borrow dynamically, since `StoreSink` already
     /// holds an exclusive static `&mut` for the turn's whole duration and nothing else could
@@ -1802,7 +1811,115 @@ impl Server {
                     self.subs_mut().drop_connection(connection);
                 }
             }
+            Inbound::Store(op, reply) => self.handle_store_op(op, reply),
         }
+    }
+
+    /// The append server's own half of concurrent-turns.md §3.1's request/reply rendezvous
+    /// (concurrent-turns-plan.md Task 2) — `Server::handle_inbound`'s `Inbound::Store` arm.
+    /// `Append`/`AppendBatch`/`Context`/`SummaryContext`/`Blob` run against
+    /// `self.store_mut()`/`self.store()` exactly as every OTHER synchronous, non-turn caller in
+    /// this file does, fanning out through the SAME `notify_subscribers` an ordinary append
+    /// already uses (Global Constraint 2: no second connection, no second writer). No control
+    /// connection is naturally "the one that asked" for a channel-borne op the way a client
+    /// request's own `connection` is, so fan-out uses a no-op `emit` — the `LOCAL`-with-no-
+    /// `local_writer` fallback `fan_out_events` falls back to `emit` for is moot here: nothing
+    /// reaches this path outside a `local_writer`-attached `serve` build before Task 3 gives a
+    /// turn thread a reason to run at all.
+    ///
+    /// `MintApproval` and `BeginChild` are the two variants this task's own vocabulary defines
+    /// but does not fully wire — see [`crate::turnsink::StoreOp`]'s own doc on each for why.
+    /// Best-effort reply: a dropped `reply` means the turn thread that sent this op already
+    /// gave up (concurrent-turns.md §3.1's own ruling is what the TURN side does with a silent
+    /// send failure, not what this side does about it).
+    fn handle_store_op(&mut self, op: StoreOp, reply: std::sync::mpsc::Sender<StoreReply>) {
+        let out = match op {
+            StoreOp::Append { session, at, body } => {
+                let draft = EventDraft { at, body };
+                let result = self.store_mut().append(&session, std::slice::from_ref(&draft));
+                if let Ok(seqs) = &result {
+                    self.notify_subscribers(&session, seqs, &mut |_| {});
+                }
+                StoreReply::Appended(result.map(|seqs| {
+                    *seqs
+                        .first()
+                        .expect("append with one draft mints exactly one seq or returns Err")
+                }))
+            }
+            StoreOp::AppendBatch { session, drafts } => {
+                let event_drafts: Vec<EventDraft> = drafts
+                    .into_iter()
+                    .map(|(at, body)| EventDraft { at, body })
+                    .collect();
+                let result = self.store_mut().append(&session, &event_drafts);
+                if let Ok(seqs) = &result {
+                    self.notify_subscribers(&session, seqs, &mut |_| {});
+                }
+                StoreReply::AppendedBatch(result)
+            }
+            StoreOp::Context { session } => StoreReply::Context(self.store().context(&session)),
+            StoreOp::SummaryContext {
+                session,
+                range,
+                prompt,
+            } => StoreReply::SummaryContext(self.store().summary_context(&session, range, prompt)),
+            StoreOp::Blob { hash } => StoreReply::Blob(self.store().get(&hash)),
+            // See `StoreOp::MintApproval`'s own doc: minting nothing and broadcasting nothing
+            // is the deliberately conservative answer until Task 4's `ControlInbox` split.
+            StoreOp::MintApproval { .. } => StoreReply::Approval(ApprovalReply::NoListener),
+            StoreOp::BeginChild { parent, req } => {
+                StoreReply::ChildBegun(self.handle_begin_child(&parent, req))
+            }
+        };
+        let _ = reply.send(out);
+    }
+
+    /// `TurnDelegate::begin`'s steps 4-5 (subagents.md §8.4(c)) — `create_session` +
+    /// `author_preamble` — for [`StoreOp::BeginChild`], factored out of
+    /// [`Server::handle_store_op`] so its own `?`-heavy body doesn't have to share a `match`
+    /// arm's expression position with the five siblings around it.
+    fn handle_begin_child(&mut self, parent: &SessionId, req: ChildSpec) -> Result<SessionId, SinkError> {
+        let (child, _child_seq) = self
+            .store_mut()
+            .create_session(
+                &req.cwd,
+                &req.model,
+                Some(hephaestus_events::ParentLink {
+                    session: parent.clone(),
+                    at: req.parent_at,
+                }),
+                None,
+            )
+            .map_err(store_error_to_sink_error)?;
+        let mut tools = self.ingredients.catalog();
+        if req.strip_task_tool {
+            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
+        }
+        let prompt = build_system_prompt(Path::new(&req.cwd), self.home_dir.as_deref(), &tools);
+        let store = self
+            .store
+            .as_mut()
+            .expect("store is Some outside a turn (plan Task 5)");
+        let subs = self
+            .subs
+            .as_mut()
+            .expect("subs is Some outside a turn (plan Task 5)");
+        let connections = self
+            .connections
+            .as_mut()
+            .expect("connections is Some outside a turn (plan Task 5)");
+        let clock = self.clock.as_ref();
+        let noop: &mut dyn FnMut(ServerMessage) = &mut |_| {};
+        let mut sink = StoreSink::from_mut(
+            store,
+            subs,
+            connections,
+            self.local_writer.clone(),
+            noop,
+            child.clone(),
+        );
+        hephaestus_core::author_preamble(&mut sink, clock, prompt, &tools)?;
+        Ok(child)
     }
 
     /// Overrides the approval wait's `APPROVAL_TIMEOUT` (30 min, see
@@ -2448,47 +2565,35 @@ impl Server {
         // exactly as the old post-call drain ordered it, and for the (usual) unwatched
         // create it emits nothing, exactly as before.
         //
-        // `StoreSink` holds turn-scoped `Rc<RefCell<_>>` shares even here, off any actual
-        // turn (plan Task 5): its field types are uniform across both construction sites, and
-        // this one synchronous call is the whole loan — the shares are unwrapped back into
-        // plain ownership below the instant it returns, exactly like `dispatch_submit_turn`'s
-        // (longer-lived) loan.
-        let store_share = Rc::new(RefCell::new(
-            self.store
-                .take()
-                .expect("store is Some outside a turn (plan Task 5)"),
-        ));
-        let subs_share = Rc::new(RefCell::new(
-            self.subs
-                .take()
-                .expect("subs is Some outside a turn (plan Task 5)"),
-        ));
-        let connections_share = Rc::new(RefCell::new(
-            self.connections
-                .take()
-                .expect("connections is Some outside a turn (plan Task 5)"),
-        ));
-        // Plan Task 7: `emit` joins the take/share/restore dance the three fields above
-        // already do — the same shape `dispatch_submit_turn` uses, off any actual turn (this
-        // whole synchronous call is the loan, exactly like `store`/`subs`/`connections`
-        // already comment above).
-        let emit_share = Rc::new(RefCell::new(emit));
+        // concurrent-turns-plan.md Task 2: a plain `&mut` borrow, not the `Rc<RefCell<_>>`
+        // take/share/restore dance `dispatch_submit_turn` still needs — nothing in this
+        // synchronous call (`author_preamble`, straight-line) calls back into `Server` while
+        // `sink` is alive, so `self.store`/`self.subs`/`self.connections` stay `Some(..)`
+        // throughout and there is no restore step to forget (`StoreSink::from_mut`'s own doc).
         let preamble_result = {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(
-                Rc::clone(&store_share),
-                Rc::clone(&subs_share),
-                Rc::clone(&connections_share),
+            let store = self
+                .store
+                .as_mut()
+                .expect("store is Some outside a turn (plan Task 5)");
+            let subs = self
+                .subs
+                .as_mut()
+                .expect("subs is Some outside a turn (plan Task 5)");
+            let connections = self
+                .connections
+                .as_mut()
+                .expect("connections is Some outside a turn (plan Task 5)");
+            let mut sink = StoreSink::from_mut(
+                store,
+                subs,
+                connections,
                 self.local_writer.clone(),
-                Rc::clone(&emit_share),
+                &mut *emit,
                 session.clone(),
             );
             hephaestus_core::session::author_preamble(&mut sink, clock, prompt, &tools)
         };
-        self.store = Some(unwrap_turn_share(store_share));
-        self.subs = Some(unwrap_turn_share(subs_share));
-        self.connections = Some(unwrap_turn_share(connections_share));
-        let emit = unwrap_turn_share(emit_share);
 
         if let Err(sink_err) = preamble_result {
             emit(error_data(Some(id), map_sink_error(sink_err, session)));
@@ -2580,30 +2685,29 @@ impl Server {
         if self.hooks.handlers_for(HookPoint::SessionStart).is_empty() {
             return;
         }
-        let store_share = Rc::new(RefCell::new(
-            self.store
-                .take()
-                .expect("store is Some outside a turn (plan Task 5)"),
-        ));
-        let subs_share = Rc::new(RefCell::new(
-            self.subs
-                .take()
-                .expect("subs is Some outside a turn (plan Task 5)"),
-        ));
-        let connections_share = Rc::new(RefCell::new(
-            self.connections
-                .take()
-                .expect("connections is Some outside a turn (plan Task 5)"),
-        ));
-        let emit_share = Rc::new(RefCell::new(emit));
+        // concurrent-turns-plan.md Task 2: a plain `&mut` borrow — see `StoreSink::from_mut`'s
+        // doc. No nested call here reaches back into `Server`, so `self.store`/`self.subs`/
+        // `self.connections` stay `Some(..)` throughout.
         {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(
-                Rc::clone(&store_share),
-                Rc::clone(&subs_share),
-                Rc::clone(&connections_share),
+            let store = self
+                .store
+                .as_mut()
+                .expect("store is Some outside a turn (plan Task 5)");
+            let subs = self
+                .subs
+                .as_mut()
+                .expect("subs is Some outside a turn (plan Task 5)");
+            let connections = self
+                .connections
+                .as_mut()
+                .expect("connections is Some outside a turn (plan Task 5)");
+            let mut sink = StoreSink::from_mut(
+                store,
+                subs,
+                connections,
                 self.local_writer.clone(),
-                Rc::clone(&emit_share),
+                emit,
                 session.clone(),
             );
             let payload = hephaestus_hooks::payload::session_start(session.as_str(), cwd, source);
@@ -2625,9 +2729,6 @@ impl Server {
                 &payload,
             );
         }
-        self.store = Some(unwrap_turn_share(store_share));
-        self.subs = Some(unwrap_turn_share(subs_share));
-        self.connections = Some(unwrap_turn_share(connections_share));
     }
 
     /// `SessionEnd` (hooks.md §3.1, Task 10), fired from `session/close`, detached — mirrors
@@ -2644,30 +2745,29 @@ impl Server {
         if self.hooks.handlers_for(HookPoint::SessionEnd).is_empty() {
             return;
         }
-        let store_share = Rc::new(RefCell::new(
-            self.store
-                .take()
-                .expect("store is Some outside a turn (plan Task 5)"),
-        ));
-        let subs_share = Rc::new(RefCell::new(
-            self.subs
-                .take()
-                .expect("subs is Some outside a turn (plan Task 5)"),
-        ));
-        let connections_share = Rc::new(RefCell::new(
-            self.connections
-                .take()
-                .expect("connections is Some outside a turn (plan Task 5)"),
-        ));
-        let emit_share = Rc::new(RefCell::new(emit));
+        // concurrent-turns-plan.md Task 2: a plain `&mut` borrow — see `StoreSink::from_mut`'s
+        // doc. No nested call here reaches back into `Server`, so `self.store`/`self.subs`/
+        // `self.connections` stay `Some(..)` throughout.
         {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(
-                Rc::clone(&store_share),
-                Rc::clone(&subs_share),
-                Rc::clone(&connections_share),
+            let store = self
+                .store
+                .as_mut()
+                .expect("store is Some outside a turn (plan Task 5)");
+            let subs = self
+                .subs
+                .as_mut()
+                .expect("subs is Some outside a turn (plan Task 5)");
+            let connections = self
+                .connections
+                .as_mut()
+                .expect("connections is Some outside a turn (plan Task 5)");
+            let mut sink = StoreSink::from_mut(
+                store,
+                subs,
+                connections,
                 self.local_writer.clone(),
-                Rc::clone(&emit_share),
+                emit,
                 session.clone(),
             );
             let payload = hephaestus_hooks::payload::session_end(
@@ -2685,21 +2785,19 @@ impl Server {
                 &self.hook_reaper,
             );
         }
-        self.store = Some(unwrap_turn_share(store_share));
-        self.subs = Some(unwrap_turn_share(subs_share));
-        self.connections = Some(unwrap_turn_share(connections_share));
     }
 
     /// `UserPromptSubmit` (hooks.md §3.1, §10, Task 10), called from `dispatch_submit_turn`
     /// before the `Agent` is built. Mirrors [`Server::dispatch_session_start_hook`]'s own
     /// temporary-`StoreSink` shape (a SEPARATE method, rather than inlined into
-    /// `dispatch_submit_turn` itself, precisely so the ordinary call-site auto-reborrow of
-    /// `emit: &mut dyn FnMut(ServerMessage)` applies — inlining this dance directly into
-    /// `dispatch_submit_turn`'s own body, which still needs `emit` for the rest of the
-    /// function, hits `E0499`/`E0505`: a `Rc<RefCell<&'a mut dyn FnMut(_)>>` built from a
-    /// nested scope cannot be proven to release its borrow before the enclosing function's own
-    /// later uses of `emit`, because the borrow checker cannot shrink a lifetime buried inside
-    /// a heap-allocated `Rc`. A function boundary is what makes the reborrow provably scoped).
+    /// `dispatch_submit_turn` itself, so the ordinary call-site auto-reborrow of
+    /// `emit: &mut dyn FnMut(ServerMessage)` applies). **This function's own sink now uses
+    /// `StoreSink::from_mut` (concurrent-turns-plan.md Task 2) — see `StoreSink::from_mut`'s
+    /// doc — but `dispatch_submit_turn` itself is unchanged and keeps `StoreSink::new`'s
+    /// `Rc<RefCell<_>>` shares**, so the ORIGINAL reason this stayed a separate method still
+    /// applies to that caller: inlining either dance directly into `dispatch_submit_turn`'s own
+    /// body, which still needs `emit` for the rest of the function, risks `E0499`/`E0505` —
+    /// a function boundary is what makes the reborrow provably scoped.
     ///
     /// Returns `Err(reason)` when the fold says the turn must be refused (hooks.md §3.1: "May
     /// block? Yes — refuse the turn" — `Deny` and `Ask` are folded identically here, because
@@ -2727,30 +2825,29 @@ impl Server {
             return Ok(None);
         }
         let prompt_text = crate::hooks::prompt_text_of(content);
-        let store_share = Rc::new(RefCell::new(
-            self.store
-                .take()
-                .expect("store is Some outside a turn (plan Task 5)"),
-        ));
-        let subs_share = Rc::new(RefCell::new(
-            self.subs
-                .take()
-                .expect("subs is Some outside a turn (plan Task 5)"),
-        ));
-        let connections_share = Rc::new(RefCell::new(
-            self.connections
-                .take()
-                .expect("connections is Some outside a turn (plan Task 5)"),
-        ));
-        let emit_share = Rc::new(RefCell::new(emit));
+        // concurrent-turns-plan.md Task 2: a plain `&mut` borrow — see `StoreSink::from_mut`'s
+        // doc. No nested call here reaches back into `Server`, so `self.store`/`self.subs`/
+        // `self.connections` stay `Some(..)` throughout.
         let verdicts = {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(
-                Rc::clone(&store_share),
-                Rc::clone(&subs_share),
-                Rc::clone(&connections_share),
+            let store = self
+                .store
+                .as_mut()
+                .expect("store is Some outside a turn (plan Task 5)");
+            let subs = self
+                .subs
+                .as_mut()
+                .expect("subs is Some outside a turn (plan Task 5)");
+            let connections = self
+                .connections
+                .as_mut()
+                .expect("connections is Some outside a turn (plan Task 5)");
+            let mut sink = StoreSink::from_mut(
+                store,
+                subs,
+                connections,
                 self.local_writer.clone(),
-                Rc::clone(&emit_share),
+                emit,
                 session.clone(),
             );
             let payload =
@@ -2765,10 +2862,6 @@ impl Server {
                 &payload,
             )
         };
-        self.store = Some(unwrap_turn_share(store_share));
-        self.subs = Some(unwrap_turn_share(subs_share));
-        self.connections = Some(unwrap_turn_share(connections_share));
-        let _ = unwrap_turn_share(emit_share);
 
         let verdicts = verdicts.map_err(|e| map_sink_error(e, session.clone()))?;
         match hephaestus_hooks::verdict::fold(&verdicts) {
@@ -3676,37 +3769,33 @@ impl Server {
             None => hephaestus_core::PassRequest::Measured(tokens),
         };
 
-        // The off-turn take/share/restore dance (`finish_create_session`'s own precedent,
-        // just above): `StoreSink` needs the same turn-scoped `Rc<RefCell<_>>` shares a real
-        // turn uses, so a compaction's own appends fan out to `stream/event` exactly like any
-        // other (compaction.md §6.2: "they fan out through machinery that exists").
-        let store_share = Rc::new(RefCell::new(
-            self.store
-                .take()
-                .expect("store is Some outside a turn (plan Task 5)"),
-        ));
-        let subs_share = Rc::new(RefCell::new(
-            self.subs
-                .take()
-                .expect("subs is Some outside a turn (plan Task 5)"),
-        ));
-        let connections_share = Rc::new(RefCell::new(
-            self.connections
-                .take()
-                .expect("connections is Some outside a turn (plan Task 5)"),
-        ));
-        // Plan Task 7: `emit` takes the same off-turn take/share/restore dance as the three
-        // fields above (`finish_create_session`'s own precedent, named in this function's own
-        // doc comment).
-        let emit_share = Rc::new(RefCell::new(emit));
+        // concurrent-turns-plan.md Task 2: a plain `&mut` borrow, not the off-turn take/share/
+        // restore dance `finish_create_session` used to use (`StoreSink::from_mut`'s doc) —
+        // `hephaestus_core::pass` below is a straight-line call with no reentrance into
+        // `Server`, so `self.store`/`self.subs`/`self.connections` stay `Some(..)` throughout.
+        // A compaction's own appends still fan out to `stream/event` exactly like any other
+        // (compaction.md §6.2: "they fan out through machinery that exists") — `StoreSink`
+        // itself is unchanged by which constructor built it.
         let pass_result = {
             let clock = self.clock.as_ref();
-            let mut sink = StoreSink::new(
-                Rc::clone(&store_share),
-                Rc::clone(&subs_share),
-                Rc::clone(&connections_share),
+            let store = self
+                .store
+                .as_mut()
+                .expect("store is Some outside a turn (plan Task 5)");
+            let subs = self
+                .subs
+                .as_mut()
+                .expect("subs is Some outside a turn (plan Task 5)");
+            let connections = self
+                .connections
+                .as_mut()
+                .expect("connections is Some outside a turn (plan Task 5)");
+            let mut sink = StoreSink::from_mut(
+                store,
+                subs,
+                connections,
                 self.local_writer.clone(),
-                Rc::clone(&emit_share),
+                &mut *emit,
                 session.clone(),
             );
             let mut breaker = hephaestus_core::SummaryBreaker::new();
@@ -3722,10 +3811,6 @@ impl Server {
                 request,
             )
         };
-        self.store = Some(unwrap_turn_share(store_share));
-        self.subs = Some(unwrap_turn_share(subs_share));
-        self.connections = Some(unwrap_turn_share(connections_share));
-        let emit = unwrap_turn_share(emit_share);
 
         match pass_result {
             Ok(outcome) => emit(ok(
@@ -4558,8 +4643,14 @@ pub(crate) fn build_system_prompt(
 /// `Rc::try_unwrap` plus the `unreachable!` every turn-scoped share ends with (plan Task 5):
 /// every temporary clone (`StoreSink`'s, and — on a controls-bearing server — `TurnContext`'s)
 /// is dropped before this runs, so the unwrap is total; a leaked clone here is a defect, not a
-/// runtime condition. Shared by `dispatch_submit_turn` and `finish_create_session`, which run
-/// the identical take-share-restore dance for `Server::store`/`subs`/`connections`.
+/// runtime condition.
+///
+/// **`dispatch_submit_turn` is this function's ONLY caller as of concurrent-turns-plan.md
+/// Task 2** (`finish_create_session`, the three hook dispatches and `dispatch_compact` used to
+/// share the identical take-share-restore dance and now use `StoreSink::from_mut`'s plain `&mut`
+/// borrow instead — see that constructor's own doc for why they never needed the share in the
+/// first place). `dispatch_submit_turn` keeps it: its `TurnDelegate` is not rebuilt until Task 3,
+/// and wiring a channel round trip into a still-single-threaded call would deadlock.
 fn unwrap_turn_share<T>(shared: Rc<RefCell<T>>) -> T {
     match Rc::try_unwrap(shared) {
         Ok(cell) => cell.into_inner(),
@@ -5131,20 +5222,39 @@ fn sessionless_sentinel() -> SessionId {
 /// Task 8's nested child `StoreSink` (the same shares, one layer deeper) is that second
 /// consumer: a static `&mut` cannot be shared between a parent sink and a child sink built
 /// over it, so `emit` becomes `Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>`, wrapped and
-/// unwrapped by `dispatch_submit_turn`/`finish_create_session`/`dispatch_compact` with the
-/// same `unwrap_turn_share` dance the other three fields already use. Constraint 9's
-/// discipline now names a fourth field: the emit borrow is taken LAST, after the store borrow
-/// has already been dropped, and is never held across one — see `flush_appended`.
+/// unwrapped by `dispatch_submit_turn`'s own take/share/restore dance.
+///
+/// **[`SinkCell`] (concurrent-turns-plan.md Task 2): the `Rc<RefCell<_>>` story above is now
+/// ONE of two shapes, not the only one.** `dispatch_submit_turn` keeps it unchanged — its
+/// `TurnDelegate` is not rebuilt until Task 3, and wiring a channel round trip into a still-
+/// single-threaded call here would deadlock, so [`StoreSink::new`] (the `Rc<RefCell<_>>`
+/// constructor every existing caller already uses) is untouched, byte for byte. But
+/// `finish_create_session`, the three hook dispatches and `dispatch_compact` never had
+/// `dispatch_submit_turn`'s reason for the share in the first place: none of them calls back
+/// into `Server` while its sink is alive (no mid-turn seam interleaves with a synchronous hook
+/// spawn or a `hephaestus_core::pass` call), so the `Option::take()`/restore dance they used to
+/// copy from `dispatch_submit_turn` bought them nothing. [`StoreSink::from_mut`] is their new
+/// constructor: a plain, statically-checked `&mut` borrow of `self.store`/`self.subs`/
+/// `self.connections` (via `.as_mut().expect(..)`, never `.take()`), so those fields stay
+/// `Some(..)` for the whole call and no restore step exists to forget. `SinkCell<'a, T>` is
+/// what lets both constructors build the SAME `StoreSink` type: `Shared(Rc<RefCell<T>>)` for
+/// `new`, `Borrowed(&'a mut T)` for `from_mut`, unified behind [`SinkCell::read`]/
+/// [`SinkCell::write`] so every method below (`append`, `context`, `flush_appended`, …) is
+/// written once and works over either. `emit` gets its own, non-generic [`EmitCell`] instead of
+/// reusing `SinkCell<'a, T>` — `Shared` needs `Rc<RefCell<&'a mut dyn FnMut(_)>>` (an owned
+/// share of a borrowed trait object) while `Borrowed` needs only `&'a mut dyn FnMut(_)`, one
+/// indirection rather than two, so unifying them behind one generic parameter would force the
+/// plain case to carry a pointless extra `&mut` layer.
 // subagents-plan.md Task 8: `pub(crate)`, not private — `server::delegate::TurnDelegate`
 // (`crates/server/src/delegate.rs`) is a second constructor of this type, over the identical
 // four shares, for the child session's own sink.
 pub(crate) struct StoreSink<'a> {
-    store: Rc<RefCell<SessionStore>>,
-    subs: Rc<RefCell<Subscriptions>>,
+    store: SinkCell<'a, SessionStore>,
+    subs: SinkCell<'a, Subscriptions>,
     /// Plan Task 4 (its own `&'a mut` promoted to `Rc<RefCell<_>>` by Task 5, for the same
     /// reason as `store` above): the fan-out registry, so `flush_appended` can reach every
     /// OTHER subscribed connection's own writer, not just the turn's own `emit`.
-    connections: Rc<RefCell<Connections>>,
+    connections: SinkCell<'a, Connections>,
     /// Plan Task 4: an owned clone of `Server::local_writer`, taken once at construction —
     /// unlike `store`/`subs`/`connections`, this field never changes for the life of one turn
     /// (only `serve`, between calls, ever attaches or detaches it), so a clone here is simpler
@@ -5154,8 +5264,89 @@ pub(crate) struct StoreSink<'a> {
     /// `subs`/`connections` above, for the same reason — a second consumer (Task 8's nested
     /// child sink) that must borrow dynamically because a static `&mut` cannot share. See the
     /// struct doc and `flush_appended` for Constraint 9's discipline as applied to this field.
-    emit: Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>,
+    emit: EmitCell<'a>,
     session: SessionId,
+}
+
+/// Where a [`StoreSink`]'s `store`/`subs`/`connections` field actually lives — see the struct's
+/// own doc for why there are two shapes now. `Borrowed` reborrows a FRESH, short-lived `&mut T`
+/// out of the stored `&'a mut T` on every [`SinkCell::write`] call (never consumes the original
+/// `'a` borrow), so a `Borrowed` cell supports exactly as many sequential accesses as a
+/// `Shared` one's repeated `borrow_mut()` calls do.
+enum SinkCell<'a, T> {
+    Shared(Rc<RefCell<T>>),
+    Borrowed(&'a mut T),
+}
+
+/// A live read borrow out of a [`SinkCell`] — a `Ref` for `Shared`, a plain `&T` for
+/// `Borrowed` — so [`StoreSink`]'s read-only methods (`context`, `summary_context`, `get`) can
+/// use either uniformly via `Deref`.
+enum SinkCellRef<'g, T> {
+    Shared(Ref<'g, T>),
+    Borrowed(&'g T),
+}
+
+impl<T> std::ops::Deref for SinkCellRef<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            SinkCellRef::Shared(r) => r,
+            SinkCellRef::Borrowed(r) => r,
+        }
+    }
+}
+
+/// The write-borrow counterpart of [`SinkCellRef`], for `append`/`append_batch`/
+/// `flush_appended`.
+enum SinkCellMut<'g, T> {
+    Shared(RefMut<'g, T>),
+    Borrowed(&'g mut T),
+}
+
+impl<T> std::ops::Deref for SinkCellMut<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            SinkCellMut::Shared(r) => r,
+            SinkCellMut::Borrowed(r) => r,
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for SinkCellMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        match self {
+            SinkCellMut::Shared(r) => r,
+            SinkCellMut::Borrowed(r) => r,
+        }
+    }
+}
+
+impl<'a, T> SinkCell<'a, T> {
+    fn read(&self) -> SinkCellRef<'_, T> {
+        match self {
+            SinkCell::Shared(rc) => SinkCellRef::Shared(rc.borrow()),
+            // Explicit double-deref-then-reborrow, not a bare `r` — `r: &&'a mut T` here (a
+            // reference to the stored field), and this spells out the SAME reborrow
+            // `flush_appended`'s own `&mut **self.emit.borrow_mut()` already relies on, rather
+            // than leaning on a multi-step coercion to get there.
+            SinkCell::Borrowed(r) => SinkCellRef::Borrowed(&**r),
+        }
+    }
+
+    fn write(&mut self) -> SinkCellMut<'_, T> {
+        match self {
+            SinkCell::Shared(rc) => SinkCellMut::Shared(rc.borrow_mut()),
+            SinkCell::Borrowed(r) => SinkCellMut::Borrowed(&mut **r),
+        }
+    }
+}
+
+/// [`StoreSink`]'s `emit` field storage — see the struct doc for why this is bespoke rather
+/// than a second [`SinkCell`] instance.
+enum EmitCell<'a> {
+    Shared(Rc<RefCell<&'a mut dyn FnMut(ServerMessage)>>),
+    Borrowed(&'a mut dyn FnMut(ServerMessage)),
 }
 
 impl<'a> StoreSink<'a> {
@@ -5169,11 +5360,33 @@ impl<'a> StoreSink<'a> {
         session: SessionId,
     ) -> Self {
         StoreSink {
-            store,
-            subs,
-            connections,
+            store: SinkCell::Shared(store),
+            subs: SinkCell::Shared(subs),
+            connections: SinkCell::Shared(connections),
             local_writer,
-            emit,
+            emit: EmitCell::Shared(emit),
+            session,
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 2's own construction path — see [`SinkCell`]'s doc on
+    /// [`StoreSink`] for which five call sites use this and why `dispatch_submit_turn` does
+    /// not.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_mut(
+        store: &'a mut SessionStore,
+        subs: &'a mut Subscriptions,
+        connections: &'a mut Connections,
+        local_writer: Option<std::sync::mpsc::Sender<ServerMessage>>,
+        emit: &'a mut dyn FnMut(ServerMessage),
+        session: SessionId,
+    ) -> Self {
+        StoreSink {
+            store: SinkCell::Borrowed(store),
+            subs: SinkCell::Borrowed(subs),
+            connections: SinkCell::Borrowed(connections),
+            local_writer,
+            emit: EmitCell::Borrowed(emit),
             session,
         }
     }
@@ -5183,45 +5396,54 @@ impl<'a> StoreSink<'a> {
     /// [`fan_out_appended`], the SAME fan-out `Server::notify_subscribers` uses for the
     /// non-turn paths (plan Task 4), so the two cannot drift apart. Takes fresh, short-lived
     /// borrows (Constraint 9): none is held across `self.emit`/`Sender::send`, and `append`'s
-    /// own `borrow_mut()` has already been dropped by the time this runs. Plan Task 7:
-    /// `self.emit` is now itself an `Rc<RefCell<_>>` (the same promotion `store`/`subs`/
-    /// `connections` already carry), and its own borrow is taken LAST — as the final argument
-    /// below, evaluated after `store`'s borrow has already ended at the previous statement's
-    /// `;` — so it is never held across a store borrow either.
+    /// own commit borrow has already been dropped by the time this runs. Branches once on
+    /// `self.emit`'s own shape (concurrent-turns-plan.md Task 2) rather than trying to unify it
+    /// behind [`SinkCell`] — see [`EmitCell`]'s doc — so each arm's own `fan_out_events` call
+    /// takes that borrow LAST, after `store`'s borrow has already ended at the previous
+    /// statement's `;`, exactly as before this task.
     fn flush_appended(&mut self, seqs: &[Seq]) {
-        if seqs.is_empty() || !self.subs.borrow().watched(&self.session) {
+        if seqs.is_empty() || !self.subs.read().watched(&self.session) {
             return;
         }
-        // Constraint 9, held for real (not just by inherited discipline — plan Task 5's own
-        // `Rc<RefCell<_>>` fields make this the first place a store borrow could ACTUALLY
-        // span an `emit` and panic): collect while `store` is borrowed, in a block whose own
-        // closing brace drops that `RefMut` — a bare `&mut *self.store.borrow_mut()` passed
-        // straight into a function call would instead keep the borrow alive for that WHOLE
-        // call, including whatever it does with `emit` internally. Only after the block ends
-        // does the send loop (`fan_out_events`, touching `subs`/`connections`, never `store`)
-        // run.
-        let events = collect_appended_events(&mut self.store.borrow_mut(), &self.session, seqs);
-        fan_out_events(
-            &events,
-            &mut self.subs.borrow_mut(),
-            &mut self.connections.borrow_mut(),
-            self.local_writer.as_ref(),
-            &self.session,
-            // Plan Task 7: this `borrow_mut()` is taken last, of every borrow in this call —
-            // and the store's own borrow (above) is long since dropped by now.
-            &mut **self.emit.borrow_mut(),
-        );
+        // Constraint 9, held for real: collect while `store` is borrowed, in a statement whose
+        // own `;` drops that borrow — a bare `&mut *self.store.write()` passed straight into a
+        // function call would instead keep the borrow alive for that WHOLE call, including
+        // whatever it does with `emit` internally. Only after this statement ends does the send
+        // loop (`fan_out_events`, touching `subs`/`connections`, never `store`) run.
+        let events = collect_appended_events(&mut self.store.write(), &self.session, seqs);
+        match &mut self.emit {
+            EmitCell::Shared(rc) => {
+                fan_out_events(
+                    &events,
+                    &mut self.subs.write(),
+                    &mut self.connections.write(),
+                    self.local_writer.as_ref(),
+                    &self.session,
+                    &mut **rc.borrow_mut(),
+                );
+            }
+            EmitCell::Borrowed(f) => {
+                fan_out_events(
+                    &events,
+                    &mut self.subs.write(),
+                    &mut self.connections.write(),
+                    self.local_writer.as_ref(),
+                    &self.session,
+                    &mut **f,
+                );
+            }
+        }
     }
 }
 
 impl EventSink for StoreSink<'_> {
     fn append(&mut self, at: Timestamp, body: EventBody) -> Result<Seq, SinkError> {
         let draft = EventDraft { at, body };
-        // Constraint 9: `borrow_mut()` for the commit only — the guard drops at the end of
-        // this statement, before `flush_appended` (which takes its own fresh borrows) runs.
+        // Constraint 9: the commit borrow ends at this statement's `;`, before
+        // `flush_appended` (which takes its own fresh borrows) runs.
         let seqs = self
             .store
-            .borrow_mut()
+            .write()
             .append(&self.session, std::slice::from_ref(&draft))
             .map_err(store_error_to_sink_error)?;
         let seq = *seqs
@@ -5239,11 +5461,11 @@ impl EventSink for StoreSink<'_> {
                 body: body.clone(),
             })
             .collect();
-        // Same discipline as `append`: the commit's `borrow_mut()` ends here, before
-        // `flush_appended` takes its own.
+        // Same discipline as `append`: the commit borrow ends here, before `flush_appended`
+        // takes its own.
         let seqs = self
             .store
-            .borrow_mut()
+            .write()
             .append(&self.session, &event_drafts)
             .map_err(store_error_to_sink_error)?;
         self.flush_appended(&seqs);
@@ -5252,7 +5474,7 @@ impl EventSink for StoreSink<'_> {
 
     fn context(&self) -> Result<hephaestus_events::ModelContext, SinkError> {
         self.store
-            .borrow()
+            .read()
             .context(&self.session)
             .map_err(store_error_to_sink_error)
     }
@@ -5263,7 +5485,7 @@ impl EventSink for StoreSink<'_> {
         prompt: SystemPrompt,
     ) -> Result<hephaestus_events::ModelContext, SinkError> {
         self.store
-            .borrow()
+            .read()
             .summary_context(&self.session, range, prompt)
             .map_err(store_error_to_sink_error)
     }
@@ -5273,16 +5495,16 @@ impl EventSink for StoreSink<'_> {
     }
 }
 
-/// `StoreSink` cannot hand back a plain `&dyn BlobSource` pointing INTO its
-/// `Rc<RefCell<SessionStore>>` — a `Ref` guard cannot outlive the call that produced it, and
-/// `blobs()`'s signature returns a reference borrowed from `&self`, not an owned guard. So
-/// `StoreSink` implements the trait itself, taking the (short-lived, per-call) borrow inside
-/// `get`, and `blobs()` above just returns `self`. `SessionStore` is still the implementor
-/// Ruling B6 names; this is the same `Rc<RefCell<_>>` adapter pattern `append`/`context` above
-/// already use (Constraint 9: borrow, use, drop — never held across a return).
+/// `StoreSink` cannot hand back a plain `&dyn BlobSource` pointing INTO its own `store` field —
+/// a `Ref`/`&T` borrow cannot outlive the call that produced it, and `blobs()`'s signature
+/// returns a reference borrowed from `&self`, not an owned guard. So `StoreSink` implements the
+/// trait itself, taking the (short-lived, per-call) borrow inside `get`, and `blobs()` above
+/// just returns `self`. `SessionStore` is still the implementor Ruling B6 names; this is the
+/// same short-lived-borrow adapter pattern `append`/`context` above already use (Constraint 9:
+/// borrow, use, drop — never held across a return).
 impl BlobSource for StoreSink<'_> {
     fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
-        self.store.borrow().get(hash)
+        self.store.read().get(hash)
     }
 }
 
@@ -5297,7 +5519,11 @@ impl BlobSource for StoreSink<'_> {
 /// either, and neither can actually arise from `append`/`context` in practice (`append` never
 /// creates a session or runs recovery) — conservatively `Unavailable`, same as every other
 /// environmental variant, rather than a silent catch-all.
-fn store_error_to_sink_error(err: StoreError) -> SinkError {
+// concurrent-turns-plan.md Task 2: `pub(crate)`, not private — `crate::turnsink::TurnSink`'s
+// `EventSink` methods (a different module) need the identical `StoreError -> SinkError` mapping
+// `StoreSink`'s own methods already use, so the turn-side and the dispatch-side of the append
+// server's rendezvous can never answer the same failure two different ways.
+pub(crate) fn store_error_to_sink_error(err: StoreError) -> SinkError {
     let detail = err.to_string();
     match err {
         StoreError::Append(error) => SinkError::Invariant(error),
@@ -5372,6 +5598,166 @@ mod tests {
         Server::new(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
         )
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 2): a `StoreOp` round trip against a real
+    /// `SessionStore` mints the SAME kind of `Seq` a direct append would — the next one in the
+    /// session's single, gap-free sequence (concurrent-turns.md §3.1) — driven by hand, exactly
+    /// as `crate::turnsink::TurnSink::send` would, over `Server::inbound_sender()`'s clone of
+    /// the SAME channel a reader thread uses. `crate::turnsink`'s own tests cover `TurnSink`'s
+    /// blocking round trip in isolation, over a raw channel with no `Server` behind it at all;
+    /// this one proves the DISPATCH side (`Server::handle_store_op`) against a real store.
+    #[test]
+    fn store_op_append_mints_the_next_seq_in_the_same_gap_free_sequence_as_a_direct_append() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        // The reference: two ordinary appends through the ordinary protocol path.
+        let direct = server.handle(msg(
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![turn_started_draft(2), step_started_draft(3)],
+            },
+        ));
+        let direct_seqs = match expect_result(&direct) {
+            Response::Appended { seqs, .. } => seqs.clone(),
+            other => panic!("expected Appended, got {other:?}"),
+        };
+        let last_direct_seq = *direct_seqs.last().expect("two drafts, two seqs");
+
+        // The StoreOp round trip: hand-drive `Inbound::Store` — no turn-runner thread exists
+        // yet to do it for us.
+        let ops = server.inbound_sender();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let draft = user_message_draft(4);
+        ops.send(Inbound::Store(
+            StoreOp::Append {
+                session: session.clone(),
+                at: draft.at,
+                body: draft.body,
+            },
+            reply_tx,
+        ))
+        .expect("the channel is open");
+        let inbound = server
+            .next_inbound()
+            .expect("the op just sent is waiting on the channel");
+        server.handle_inbound(inbound);
+
+        let store_op_seq = match reply_rx.recv().expect("dispatch answers the op") {
+            StoreReply::Appended(Ok(seq)) => seq,
+            other => panic!("expected StoreReply::Appended(Ok(_)), got {other:?}"),
+        };
+
+        // `Seq` is `PRIMARY KEY (session, seq)`, minted per session and totally ordered
+        // (concurrent-turns.md §3.1's own note) — a `StoreOp` append immediately after two
+        // direct ones lands at exactly `last_direct_seq + 1`, proving it went through the
+        // identical single-writer sequence, not a second one.
+        assert_eq!(store_op_seq.0, last_direct_seq.0 + 1);
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 2): `ChannelBlobs::get` returns the same
+    /// bytes `SessionStore::get` (the `BlobSource` impl `StoreOp::Blob`'s own dispatch-side
+    /// handler calls) would, for a `:memory:` database — the case §3.3 names as the reason
+    /// `BlobReader` cannot be widened into this role. Needs a genuine second thread: unlike the
+    /// `Append` round trip above, `ChannelBlobs::get` blocks on its OWN reply channel the same
+    /// way `TurnSink` does, so nothing can drive both sides from one call stack.
+    #[test]
+    fn channel_blobs_get_matches_a_direct_session_store_get_for_a_memory_database() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        // Put a blob through the ordinary protocol path first, so there is something real to
+        // resolve on both sides of the comparison — `blob::probe` refuses anything that isn't a
+        // recognised image, so this reuses the same `TEST_PNG_1X1` fixture the blob tests below
+        // already establish as valid.
+        let put = server.handle(msg(
+            2,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash = match expect_result(&put) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored, got {other:?}"),
+        };
+        let direct = server.store().get(&hash);
+        assert!(direct.is_some(), "a just-put blob must resolve directly");
+
+        // Needs a genuine second thread: unlike the `Append` round trip above, `ChannelBlobs::
+        // get` blocks on its OWN reply channel the same way `TurnSink` does, so nothing can
+        // drive both sides from one call stack.
+        let ops = server.inbound_sender();
+        let blobs = crate::turnsink::ChannelBlobs::new(ops);
+        let hash_for_thread = hash.clone();
+        let via_channel = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || blobs.get(&hash_for_thread));
+            let inbound = server
+                .next_inbound()
+                .expect("the get() call above just sent one Inbound::Store");
+            server.handle_inbound(inbound);
+            handle
+                .join()
+                .expect("the blob-resolving thread should not panic")
+        });
+
+        assert_eq!(via_channel, direct);
+    }
+
+    /// The Global Constraint 2 grep-shaped test (concurrent-turns-plan.md Task 2, spec §3.2):
+    /// no `Mutex` or `RwLock` wrapping `SessionStore` anywhere in this crate, and exactly one
+    /// read-write `Connection::open` call site in PRODUCTION code (`SessionStore::open` — the
+    /// single writer) beside exactly one read-only `Connection::open_with_flags` call site
+    /// (`BlobReader` — the one sanctioned exception, §3.3). "Production" means the part of a
+    /// file before its own `mod tests` (this crate's own convention, CLAUDE.md "tests inline as
+    /// `#[cfg(test)] mod tests`) — a test-only `Connection::open_in_memory()` fixture is not a
+    /// second writer, so it is counted separately and asserted absent from the PRODUCTION half
+    /// rather than folded into the two counts above.
+    #[test]
+    fn constraint_2_no_lock_over_session_store_and_one_writer_connection() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut open_with_flags = 0usize;
+        let mut plain_open = 0usize;
+        let mut open_in_memory = 0usize;
+        // Built at runtime, not spelled out as one literal: this file is itself scanned below
+        // (it lives in `crates/server/src/`), so a needle written out in full here would make
+        // this very test fail against its own source.
+        let mutex_needle = format!("{}<SessionStore>", "Mutex");
+        let rwlock_needle = format!("{}<SessionStore>", "RwLock");
+        for entry in std::fs::read_dir(&src_dir).expect("crates/server/src exists") {
+            let entry = entry.expect("readable dir entry");
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("readable source file");
+            assert!(
+                !text.contains(&mutex_needle) && !text.contains(&rwlock_needle),
+                "Global Constraint 2 (concurrent-turns-plan.md): {} wraps SessionStore in a lock",
+                path.display(),
+            );
+            let production = text.split("\nmod tests").next().unwrap_or(&text);
+            open_with_flags += production.matches("Connection::open_with_flags").count();
+            plain_open += production.matches("Connection::open(").count();
+            open_in_memory += production.matches("Connection::open_in_memory").count();
+        }
+        assert_eq!(
+            open_with_flags, 1,
+            "BlobReader's own read-only connection (store.rs) should be the only \
+             `open_with_flags` call site in production code"
+        );
+        assert_eq!(
+            plain_open, 1,
+            "SessionStore::open should be the ONLY read-write `Connection::open` call site — \
+             Global Constraint 2, no second writer"
+        );
+        assert_eq!(
+            open_in_memory, 0,
+            "a production `Connection::open_in_memory` would be a second connection nothing \
+             here accounts for"
+        );
     }
 
     /// A `Server` wired with a real, working `Agent` — `EchoIngredients` — over a file-backed
@@ -11737,6 +12123,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Store(..) => "store".to_string(),
                 })
             ),
         }
@@ -13246,6 +13633,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Store(..) => "store".to_string(),
                 })
             ),
         }
@@ -14303,6 +14691,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Store(..) => "store".to_string(),
                 })
             ),
         }

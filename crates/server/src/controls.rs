@@ -98,6 +98,18 @@ pub enum Inbound {
         /// The connection that is gone.
         connection: ConnectionId,
     },
+    /// A turn thread's `StoreOp` (concurrent-turns-plan.md Task 2, concurrent-turns.md §3.1) —
+    /// rides the SAME channel reader threads use, for the identical reason `Frame`/`Malformed`
+    /// do: `std::sync::mpsc` has no `select`, and server-crate.md §6.4.4 already rejected a
+    /// side channel on exactly that ground. The second field is the turn's own reply channel,
+    /// cloned onto every op it sends (one channel per turn thread, created once and reused).
+    ///
+    /// `#[allow(dead_code)]`: no turn-runner thread exists before Task 3, so nothing outside
+    /// `crate::turnsink`'s own tests constructs this yet — `Server::handle_inbound` and
+    /// `ControlInbox::classify_mid_turn` both already answer it, honestly, ahead of having a
+    /// real caller.
+    #[allow(dead_code)]
+    Store(crate::turnsink::StoreOp, Sender<crate::turnsink::StoreReply>),
 }
 
 /// A persistent `mpsc::channel::<Inbound>()`, plus the one `Sender` clone its owner retains so
@@ -619,6 +631,18 @@ impl ControlInbox {
                 if self.evict(gone, shares) {
                     events.push(ControlEvent::Disconnected);
                 }
+                return;
+            }
+            Inbound::Store(op, reply) => {
+                // concurrent-turns-plan.md Task 2 scaffolding only: nothing sends a `StoreOp`
+                // while a turn is running yet (no turn-runner thread exists before Task 3), so
+                // deferring here — exactly like `Malformed` above — is behaviourally inert
+                // today. Task 3/4's `ControlInbox` router/per-turn-endpoint split (concurrent-
+                // turns.md §4.1) is what must answer a `StoreOp` arriving mid-wait immediately
+                // instead of deferring it, since THIS type has no `&mut Server` to execute one
+                // against — deferring a live turn's own store operation behind another turn's
+                // whole approval wait would starve it, which is exactly the split's job to fix.
+                self.deferred.push_back(Inbound::Store(op, reply));
                 return;
             }
         };

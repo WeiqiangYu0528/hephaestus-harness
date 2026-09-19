@@ -26,6 +26,20 @@ pub mod schema;
 pub mod store;
 pub mod subscriptions;
 pub mod transport;
+// concurrent-turns-plan.md Task 2: the MODULE stays crate-private, the same visibility
+// `delegate`/`compaction_map` above have — nothing outside this crate ever writes
+// `crate::turnsink::...`, since the path itself is unreachable with `mod` (not `pub mod`)
+// here. `TurnSink`/`ChannelBlobs` stay `pub(crate)` accordingly: both are consumed entirely by
+// `dispatch.rs` and `controls.rs`. `StoreOp`/`StoreReply`/`ApprovalReply`/`ChildSpec` are `pub`
+// on the TYPE itself, not on this module path — required because `controls::Inbound` (`pub`,
+// re-exported at the crate root) carries a `StoreOp`/`StoreReply` payload on its `Store`
+// variant, and `pub enum Inbound { Store(pub(crate) payload) }` is a private-in-public defect
+// (clippy's `private_interfaces`: a field of a `pub` item may not be less visible than the
+// item). Still unreachable from outside the crate in practice, since the module path is
+// private and `ChildSpec`'s own fields stay `pub(crate)` — nothing outside `server` can name
+// `crate::turnsink::StoreOp` or construct one, exactly as before this comment's last revision;
+// only clippy's bookkeeping about the field's *declared* visibility changed.
+mod turnsink;
 mod vcs_map;
 
 pub use blob::*;

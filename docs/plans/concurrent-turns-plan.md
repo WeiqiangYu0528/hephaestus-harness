@@ -217,9 +217,18 @@ answers in the commit message.
 
 ## Task 2: the append server — `StoreOp`, `TurnSink`, `ChannelBlobs`, and the end of the turn-share dance
 
+**Corrected against the code at implementation time — see [Amendment 6](#amendments-this-plan-requires),
+2026-09-19: there are SIX restore sites, not five (`dispatch_compact` was the missed one, and
+belongs in the plain-`&mut` bucket below), and `dispatch_submit_turn`'s own share dance does NOT
+go away in this task — `TurnDelegate` is not rebuilt until Task 3, and wiring a channel round
+trip into a still-single-threaded call would deadlock. Read the table and the "Done" line below
+with that correction already applied; the surrounding prose is left as originally written, with
+Amendment 6 as the record of what changed and why, per this plan's own Constraint 18 (predictions
+that come out wrong are recorded, not rounded).**
+
 **Files:** `crates/server/src/controls.rs` (`Inbound` gains `Store`), a new
 `crates/server/src/turnsink.rs`, `crates/server/src/dispatch.rs` (the four turn-share fields and
-their **five** restore sites; `StoreSink`), `crates/server/src/lib.rs` (the module line).
+their **six** restore sites; `StoreSink`), `crates/server/src/lib.rs` (the module line).
 
 **The new vocabulary**, exactly:
 
@@ -246,6 +255,10 @@ pub(crate) enum StoreOp {
 }
 ```
 
+(`ApprovalRequest` above was this plan's own placeholder name; it resolves to the type that
+already carries this exact payload, `hephaestus_core::ApprovalPrompt` — no new type was invented
+for it.)
+
 Each `StoreOp` carries the turn's own `Sender<StoreReply>`. **One reply channel per turn thread,
 created once at turn start and reused** — never one per operation: a streaming turn appends once
 per `StreamDelta` and per-call channel allocation would be the pipeline's dominant cost
@@ -263,10 +276,23 @@ bytes and keeps no borrow alive. **`BlobReader` is NOT used and NOT widened** �
 `:memory:` database, which most of this repo's tests use, and the exception list stays one entry
 long (§3.3; record this in `ChannelBlobs`' own doc so nobody re-derives the cheap-looking option).
 
-**The deletion this task is really about.** `Server.store`, `Server.subs`, `Server.connections` and
-`emit` are `Option`-taken into `Rc<RefCell<_>>` turn shares and restored via `unwrap_turn_share`.
-**There are FIVE restore sites, not four** — find them by function name, not by line number, since
-`dispatch.rs` is ~5 000 lines and under concurrent edit:
+**`Server::handle_store_op` (`dispatch.rs`) answers `Append`/`AppendBatch`/`Context`/
+`SummaryContext`/`Blob` for real, and `BeginChild` for real** (`create_session` + `author_preamble`
+against `self.store_mut()`, needing nothing `ControlInbox` owns — the same reason
+`finish_create_session` doesn't either). **`MintApproval` answers `NoListener` unconditionally, on
+purpose, not as an oversight**: `ControlInbox::request_approval` (`controls.rs`) already owns
+minting, broadcasting and the pending-approval registry `approval/respond` resolves against, and
+concurrent-turns.md §4.1's "`ControlInbox` splits into a router and a per-turn endpoint" is Task 4's
+work to rebuild that machinery around this channel. Minting an `ApprovalId` here ahead of that split
+would either duplicate `ControlInbox::next_approval`'s counter (a collision risk for Task 4 to
+inherit) or reimplement the registry Task 4 owns — so this task answers conservatively instead of
+inventing a partial stand-in Task 4 would have to unwind.
+
+**The deletion this task is really about — partially, per Amendment 6.** `Server.store`,
+`Server.subs`, `Server.connections` and `emit` are `Option`-taken into `Rc<RefCell<_>>` turn shares
+and restored via `unwrap_turn_share`. **There are SIX restore sites, not five** (Amendment 6
+finding 1 — `dispatch_compact` was the missed one) — find them by function name, not by line
+number, since `dispatch.rs` is ~5 000 lines and under concurrent edit:
 
 | Function | After this task |
 |---|---|
@@ -274,30 +300,38 @@ long (§3.3; record this in `ChannelBlobs`' own doc so nobody re-derives the che
 | `dispatch_session_start_hook` | plain `&mut` — `StoreSink` survives here |
 | `dispatch_session_end_hook` | plain `&mut` — `StoreSink` survives here |
 | `dispatch_user_prompt_submit_hook` | plain `&mut` — `StoreSink` survives here |
-| **`dispatch_submit_turn`** | **the share dance goes away entirely** — this is the one the deletion is for, and it is the one an earlier draft of this task omitted |
+| `dispatch_compact` | plain `&mut` — `StoreSink` survives here (Amendment 6 finding 1 — the plan's own first draft omitted this row) |
+| **`dispatch_submit_turn`** | **unchanged** (Amendment 6 finding 2) — its `TurnDelegate` is not rebuilt until Task 3 and still needs these shares; wiring a channel round trip into a still-single-threaded call here would deadlock |
 
 That dance exists because `StoreSink` held a static `&mut` for a turn's whole duration. A `StoreOp`
-is a statement, not a turn, so the fields go back to being plain fields and the dance goes away —
-concurrent-turns.md §4.4's fourth deletion, and the single largest simplification in the change.
-**Do it in this task, not later**, because every later task would otherwise be written against a
-shape that is about to disappear.
+is a statement, not a turn, so the fields go back to being plain fields for the FIVE functions
+above `dispatch_submit_turn` in the table — concurrent-turns.md §4.4's fourth deletion is therefore
+**five-sixths landed here, not entire**: `dispatch_submit_turn`'s own dance is Task 3's to remove,
+once `TurnSink`'s channel round trip has a thread on the other end of it to make it meaningful
+(Amendment 6). **Do the five in this task, not later**, because every later task would otherwise be
+written against a shape that is about to disappear.
 
-`StoreSink` survives for the inline path (Constraint 4) and for the four session-lifecycle/hook
-dispatches above, now over plain `&mut` borrows rather than shares.
+`StoreSink` survives for the inline path (Constraint 4), for the five session-lifecycle/hook/
+compaction dispatches above (a new plain-`&mut` constructor, `StoreSink::from_mut`, alongside the
+unchanged `StoreSink::new`), and for `dispatch_submit_turn`, which keeps `StoreSink::new`'s
+`Rc<RefCell<_>>` shares.
 
 **Tests first:** a `StoreOp` round trip against a real `SessionStore` producing the same `Seq` as a
-direct `append`; `ChannelBlobs::get` returning the same bytes as `SessionStore::get_blob` for a
-`:memory:` database; `TurnSink` and `ChannelBlobs` are `Send` (`assert_send`); the
-**`grep`-shaped Constraint 2 test** — no `Mutex<SessionStore>`, no `RwLock<SessionStore>`, and
-exactly one `Connection::open*` call site outside `BlobReader` — which runs from here on; and every
-existing `dispatch.rs` test green with the turn-share dance removed.
+direct `append`; `ChannelBlobs::get` returning the same bytes as a direct `SessionStore` resolve for
+a `:memory:` database; `TurnSink` and `ChannelBlobs` are `Send` (`assert_send`); the
+**`grep`-shaped Constraint 2 test** — no `Mutex`/`RwLock` wrapping `SessionStore`, and exactly one
+`Connection::open*` call site outside `BlobReader` — which runs from here on; and every existing
+`dispatch.rs` test green with the turn-share dance removed from the five non-delegate functions.
 
 **Gate:** `cargo nextest run -p hephaestus-server`;
 `cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
 
-**Done:** `Rc::try_unwrap` and `unwrap_turn_share` no longer appear in `crates/server/src/`, and
-the commit message names concurrent-turns.md §4.4 as the justification (Constraint 17). No turn
-runs on a thread yet — that is Task 3.
+**Done (corrected, Amendment 6):** `unwrap_turn_share` has exactly ONE caller left in
+`crates/server/src/` — `dispatch_submit_turn` — down from six; `Rc::try_unwrap` still appears
+(inside `unwrap_turn_share` itself, and in `dispatch_submit_turn`'s own construction), and the
+commit message names concurrent-turns.md §4.4 as the justification for the five deletions that DID
+land (Constraint 17) and Amendment 6 as the reason the sixth did not. No turn runs on a thread yet
+— that is Task 3.
 
 ---
 
@@ -946,6 +980,45 @@ counted rather than discovered.
 **Amendment 5 — `server-crate.md` §6.4.3's three-thread diagram.** It says "the dispatch thread"
 owns `Server`; it still does, but the diagram now needs a fourth box. Redrawn in Task 13 against
 concurrent-turns.md §2.2's, not invented twice.
+
+**Amendment 6 — Task 2's own text corrected against the code, two findings, 2026-09-19 (the
+Task 2 implementing agent, following up on Task 1's own "the plan's Task 2 restore-site count and
+its dispatch_submit_turn claim both need a second look before that task starts" note).**
+
+1. **Six restore sites, not five.** Task 2's table ("There are FIVE restore sites, not four")
+   missed `dispatch_compact`: its own doc comment ("The off-turn take/share/restore dance
+   (`finish_create_session`'s own precedent...)") already named it as running the identical
+   `Option`-take/`Rc<RefCell<_>>`-share/restore dance for `Server::store`/`subs`/`connections`,
+   the same as the other four. `StoreSink`'s own doc, before this task, listed it too: *"wrapped
+   and unwrapped by `dispatch_submit_turn`/`finish_create_session`/`dispatch_compact` with the
+   same `unwrap_turn_share` dance the other three fields already use."* `dispatch_compact`
+   belongs in the plain-`&mut` bucket, alongside `finish_create_session` and the three hook
+   dispatches — measured by counting `unwrap_turn_share`'s own callers before this task landed:
+   six (`finish_create_session`, `dispatch_session_start_hook`, `dispatch_session_end_hook`,
+   `dispatch_user_prompt_submit_hook`, `dispatch_compact`, `dispatch_submit_turn`), not five.
+
+2. **`dispatch_submit_turn`'s share dance does NOT go away in this task.** Task 2's own prose —
+   *"That dance exists because `StoreSink` held a static `&mut` for a turn's whole duration...
+   so the fields go back to being plain fields and the dance goes away"* — read as applying to
+   `dispatch_submit_turn` too, per its own table row ("the share dance goes away entirely...
+   this is the one the deletion is for"). That is premature: `TurnDelegate`
+   (`crates/server/src/delegate.rs`) is not rebuilt until Task 3 and still needs the SAME
+   `Rc<RefCell<_>>` shares `StoreSink`/`dispatch_submit_turn` share with it today (`TurnDelegate::
+   new`'s own four share parameters), and wiring `TurnSink`'s channel round trip into a still-
+   single-threaded `dispatch_submit_turn` — sending `Inbound::Store` on a channel only the SAME
+   thread would ever drain — would deadlock the moment anything tried it. **What this task
+   actually lands**: the dance is removed for the five simple, non-delegate-touching functions
+   named in finding 1 (`StoreSink::from_mut`, a plain-`&mut` constructor, alongside the unchanged
+   `StoreSink::new`); `dispatch_submit_turn` keeps `StoreSink::new`'s `Rc<RefCell<_>>` shares,
+   `unwrap_turn_share`, and its own `TurnDelegate` construction **byte-for-byte** (diffed against
+   the pre-Task-2 tree: identical). `StoreOp`/`TurnSink`/`ChannelBlobs` land as real, tested types
+   (`Server::handle_store_op` answers `Inbound::Store` for real) with no production caller yet —
+   Task 3's turn-runner thread is the first one, and it is also what finally lets
+   `dispatch_submit_turn`'s own dance go away, on the terms Task 2's prose described a task too
+   early.
+
+Do not invent a stand-in the plan does not name: no new mechanism replaces `dispatch_submit_turn`'s
+dance in this task, and none should until Task 3's threading makes one meaningful.
 
 ---
 
