@@ -8,6 +8,7 @@ import type { ContextView } from "./ContextView";
 import type { Event } from "./Event";
 import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
+import type { PermissionMode } from "./PermissionMode";
 import type { RepairAction } from "./RepairAction";
 import type { ScannedRootView } from "./ScannedRootView";
 import type { Seq } from "./Seq";
@@ -300,4 +301,18 @@ catalog_digest_at_session_start: string | null,
  * added since this session started, and the model has not seen it yet" (skills.md
  * §4.5, Global Constraint 19's live-vs-frozen split).
  */
-catalog_digest_now: string, };
+catalog_digest_now: string, } | { "type": "mode_set", 
+/**
+ * The session whose mode was set.
+ */
+session: SessionId, 
+/**
+ * The mode now recorded.
+ */
+mode: PermissionMode, 
+/**
+ * `true` when a turn was open, so `mode` is logged now and applies at the next turn
+ * (§7.1) rather than to the running one. The client renders that state rather than
+ * lying about it, which is the whole reason this field exists and is not `()`.
+ */
+pending: boolean, };

@@ -15,6 +15,7 @@ import type { McpFingerprint } from "../wire/generated/McpFingerprint";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { McpToolDigest } from "../wire/generated/McpToolDigest";
 import type { ObjectId } from "../wire/generated/ObjectId";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
@@ -277,6 +278,12 @@ function hookSettled(
     },
     seqNum,
   );
+}
+
+/** `JournalEvent::PermissionModeChanged` (permission-modes-plan.md Task 5/8, permission-modes.md
+ * §5.3, §5.4) -- `pending` defaults to `false`, the ordinary between-turns case. */
+function permissionModeChanged(from: PermissionMode, to: PermissionMode, pending = false, seqNum = 0): Event {
+  return evt({ journal: { type: "permission_mode_changed", from, to, pending } }, seqNum);
 }
 
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
@@ -1140,6 +1147,51 @@ describe("HookInvoked / HookSettled projection (hooks-plan.md Task 9, hooks.md �
   });
 });
 
+describe("PermissionModeChanged projection (permission-modes-plan.md Task 5/8, permission-modes.md §5.3/§5.4)", () => {
+  it("an ordinary (non-pending) mode change pushes its own row directly, from/to carried verbatim", () => {
+    const log = new ChatLog();
+    log.pushEvent(permissionModeChanged("ask", "plan"));
+    expect(bare(log)).toEqual([{ kind: "permission_mode_changed", from: "ask", to: "plan", pending: false }]);
+  });
+
+  it("both directions (ask -> plan, plan -> ask) project to distinct rows", () => {
+    const askToPlan = new ChatLog();
+    askToPlan.pushEvent(permissionModeChanged("ask", "plan"));
+    expect(askToPlan.items()[0]).toMatchObject({ from: "ask", to: "plan" });
+
+    const planToAsk = new ChatLog();
+    planToAsk.pushEvent(permissionModeChanged("plan", "ask"));
+    expect(planToAsk.items()[0]).toMatchObject({ from: "plan", to: "ask" });
+  });
+
+  it("a pending: true event starts the row with pending true, and its pending: false twin resolves the SAME row rather than pushing a second one (spec §5.3's 'collapses to one row')", () => {
+    const log = new ChatLog();
+    log.pushEvent(permissionModeChanged("ask", "plan", true, 0));
+    expect(bare(log)).toEqual([{ kind: "permission_mode_changed", from: "ask", to: "plan", pending: true }]);
+
+    log.pushEvent(permissionModeChanged("ask", "plan", false, 1));
+    expect(bare(log)).toEqual([{ kind: "permission_mode_changed", from: "ask", to: "plan", pending: false }]);
+  });
+
+  it("a pending: false event with nothing outstanding pushes its own row (no phantom join)", () => {
+    const log = new ChatLog();
+    log.pushEvent(permissionModeChanged("plan", "ask", false, 0));
+    expect(bare(log)).toEqual([{ kind: "permission_mode_changed", from: "plan", to: "ask", pending: false }]);
+  });
+
+  it("other chat activity between the pending request and its twin does not stop the join (reverse scan, mirroring findCompacting)", () => {
+    const log = new ChatLog();
+    log.pushEvent(preamble(1, 0));
+    log.pushEvent(permissionModeChanged("ask", "plan", true, 1));
+    log.pushEvent(userMessage("human", "hello", 2));
+    log.pushEvent(permissionModeChanged("ask", "plan", false, 3));
+
+    const modeItems = log.items().filter((item) => item.kind === "permission_mode_changed");
+    expect(modeItems).toHaveLength(1);
+    expect(modeItems[0]).toMatchObject({ pending: false });
+  });
+});
+
 describe("test 8: the JournalEvent census", () => {
   // diffs-plan.md Task 11: `WorkspaceSnapshotted` is the 30th `JournalEvent` variant
   // (`JournalEvent::VARIANTS` 29 -> 30, diffs.md §4.2) and an EIGHTH non-hidden arm -- 30 - 8 = 22
@@ -1157,11 +1209,14 @@ describe("test 8: the JournalEvent census", () => {
   // `mcp_server_observed` as a FOURTEENTH non-hidden arm (`JournalEvent::VARIANTS` 33 -> 34) --
   // 21 hidden unchanged, 12 + 1 = 13 shown. hooks-plan.md Task 9 (hooks.md §7.3) adds
   // `hook_invoked` as a TWENTY-SECOND hidden entry and `hook_settled` as a FOURTEENTH non-hidden
-  // arm (`JournalEvent::VARIANTS` 34 -> 36) -- 22 hidden, 14 shown.
-  it("JOURNAL_KINDS has 36 entries and this module's own table matches it exactly, 22 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(36);
+  // arm (`JournalEvent::VARIANTS` 34 -> 36) -- 22 hidden, 14 shown. permission-modes-plan.md
+  // Task 5/8 (permission-modes.md §5.3, §5.4, review 1's ruling "event shown in the web
+  // transcript") adds `permission_mode_changed` as a FIFTEENTH non-hidden arm
+  // (`JournalEvent::VARIANTS` 36 -> 37) -- 22 hidden (unchanged), 15 shown.
+  it("JOURNAL_KINDS has 37 entries and this module's own table matches it exactly, 22 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(37);
     expect(HIDDEN_JOURNAL_COUNT).toBe(22);
-    expect(SHOWN_JOURNAL_COUNT).toBe(14);
+    expect(SHOWN_JOURNAL_COUNT).toBe(15);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });

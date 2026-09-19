@@ -17,6 +17,7 @@ import type { McpStatus } from "./McpStatus";
 import type { McpToolDigest } from "./McpToolDigest";
 import type { MetricSample } from "./MetricSample";
 import type { ParentLink } from "./ParentLink";
+import type { PermissionMode } from "./PermissionMode";
 import type { Recovery } from "./Recovery";
 import type { ScannedRootRecord } from "./ScannedRootRecord";
 import type { Seq } from "./Seq";
@@ -498,4 +499,20 @@ updated_input_ignored: boolean,
  * hooks-plan.md Task 7 landed and is corrected here (hooks-plan.md Task 13's own
  * "Extra item").
  */
-duration_ms: number, };
+duration_ms: number, } | { "type": "permission_mode_changed", 
+/**
+ * The mode in force before this change. A second copy of a fact the log already
+ * carries via the fold (permission-modes.md §5.3) — the alternative is a stateful
+ * fold inside a per-row renderer, in two clients, to print `ask -> plan`; carried
+ * anyway as a deliberate duplication rather than left for review to find.
+ */
+from: PermissionMode, 
+/**
+ * The mode requested.
+ */
+to: PermissionMode, 
+/**
+ * A turn was open when this was requested, so `to` does NOT take effect here — the
+ * turn-start append that follows carries the same `to` with `pending: false` (§5.3).
+ */
+pending: boolean, };

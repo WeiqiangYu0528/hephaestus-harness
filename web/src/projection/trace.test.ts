@@ -12,6 +12,7 @@ import type { HookDecision } from "../wire/generated/HookDecision";
 import type { HookHandlerId } from "../wire/generated/HookHandlerId";
 import type { HookPoint } from "../wire/generated/HookPoint";
 import type { LatencyPhase } from "../wire/generated/LatencyPhase";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
 import type { SyntheticReason } from "../wire/generated/SyntheticReason";
@@ -152,6 +153,12 @@ function hookSettled(point: HookPoint, handler: string, turn: number | null, dec
     seqNum,
     atMs,
   );
+}
+
+// permission-modes-plan.md Task 5/8, trace.ts's `JOURNAL_ROLE` comment: a mode change is a no-op
+// in this fold -- it gets a row in the TRANSCRIPT (chat.ts), not the trace pane.
+function permissionModeChanged(from: PermissionMode, to: PermissionMode, pending: boolean, seqNum: number, atMs: number): Event {
+  return evt({ journal: { type: "permission_mode_changed", from, to, pending } }, seqNum, atMs);
 }
 
 function feed(log: TraceLog, events: readonly Event[]): void {
@@ -715,6 +722,43 @@ describe("hook_invoked / hook_settled are no-ops (hooks.md §7.3)", () => {
     expect(log.rows()).toEqual([]);
     expect(log.spans("time")).toBeNull();
     expect(log.stats().unattributedMetric).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4, trace.ts's `JOURNAL_ROLE`
+// comment): `permission_mode_changed` is a no-op in this fold -- it gets a row in the
+// TRANSCRIPT (chat.ts), not the trace pane, the identical split `hook_settled` above has.
+// ---------------------------------------------------------------------------------------
+
+describe("permission_mode_changed is a no-op (permission-modes.md §5.3/§5.4)", () => {
+  it("a mode change around an ordinary turn yields no extra row, no extra span, and changes no stats figure", () => {
+    const s = step(1, 1);
+
+    const withoutModeChange = new TraceLog();
+    feed(withoutModeChange, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      toolCallDispatched("c1", s, "bash", { command: "echo hi" }, 5, 20),
+      toolResultOk("c1", s, "hi", 6, 30),
+      stepEnded(s, 7, 40),
+      turnEnded(1, "completed", 8, 45),
+    ]);
+
+    const withModeChange = new TraceLog();
+    feed(withModeChange, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      permissionModeChanged("ask", "plan", false, 3, 15),
+      toolCallDispatched("c1", s, "bash", { command: "echo hi" }, 5, 20),
+      toolResultOk("c1", s, "hi", 6, 30),
+      stepEnded(s, 7, 40),
+      turnEnded(1, "completed", 8, 45),
+    ]);
+
+    expect(withModeChange.rows()).toEqual(withoutModeChange.rows());
+    expect(withModeChange.spans("time")?.spans).toEqual(withoutModeChange.spans("time")?.spans);
+    expect(withModeChange.stats()).toEqual(withoutModeChange.stats());
   });
 });
 

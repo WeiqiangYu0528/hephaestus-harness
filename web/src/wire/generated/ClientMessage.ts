@@ -10,6 +10,7 @@ import type { EventDraft } from "./EventDraft";
 import type { HiddenFilter } from "./HiddenFilter";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
 import type { ParentLink } from "./ParentLink";
+import type { PermissionMode } from "./PermissionMode";
 import type { RequestId } from "./RequestId";
 import type { Seq } from "./Seq";
 import type { SessionEndReason } from "./SessionEndReason";
@@ -225,4 +226,12 @@ hash: BlobHash, } } | { "method": "skill/list", "params": {
 /**
  * The session whose project directory is scanned.
  */
-session: SessionId, } });
+session: SessionId, } } | { "method": "session/setMode", "params": { 
+/**
+ * The session whose mode is being set.
+ */
+session: SessionId, 
+/**
+ * The mode requested.
+ */
+mode: PermissionMode, } });

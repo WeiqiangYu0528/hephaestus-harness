@@ -50,6 +50,7 @@ export const JOURNAL_KINDS = [
   "mcp_server_observed",
   "hook_invoked",
   "hook_settled",
+  "permission_mode_changed",
 ] as const;
 
 /** Mirrors `Request::METHODS` (`crates/protocol/src/request.rs`) -- every method this
@@ -78,6 +79,7 @@ export const REQUEST_METHODS = [
   "blob/put",
   "blob/get",
   "skill/list",
+  "session/setMode",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
@@ -158,9 +160,10 @@ export const RESPONSE_KINDS = [
   "turn_diff",
   "compacted",
   "skills",
+  "mode_set",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 19;
+export const PROTOCOL_VERSION = 20;

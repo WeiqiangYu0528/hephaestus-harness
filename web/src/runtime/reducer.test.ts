@@ -112,6 +112,10 @@ function readyState(): AppState {
     last_step: null,
     hidden: false,
     context_window: null,
+    // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
+    // honest default here too, the same "not measured by this fixture" shape `context_window`'s
+    // own default already uses.
+    mode: null,
   };
   return {
     ...initialState(),
@@ -1320,6 +1324,10 @@ function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_step: null,
     hidden: false,
     context_window: null,
+    // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
+    // honest default here too, the same "not measured by this fixture" shape `context_window`'s
+    // own default already uses.
+    mode: null,
     ...overrides,
   };
 }
@@ -3086,6 +3094,10 @@ describe("open_skill_menu (skills.md §10.2, skills-plan.md Task 16)", () => {
       last_step: null,
       hidden: false,
       context_window: null,
+      // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
+      // honest default here too, the same "not measured by this fixture" shape
+      // `context_window`'s own default already uses.
+      mode: null,
     };
     const [state] = update(withCatalog, { type: "switch_session", target: sessionId("s2") });
     // The switch chain's first step is an unsubscribe; drive it through to installation the same

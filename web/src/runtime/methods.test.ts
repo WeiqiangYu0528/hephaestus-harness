@@ -66,6 +66,10 @@ function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_step: null,
     hidden: false,
     context_window: null,
+    // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
+    // honest default here too, the same "not measured by this fixture" shape `context_window`'s
+    // own default already uses.
+    mode: null,
     ...overrides,
   };
 }
@@ -147,12 +151,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 16 + 3 + 3 = 22 = REQUEST_METHODS.length (gui.md §8 item 8's UI half re-buckets session/delete NEVER -> SLOT_BOUND, was 15 + 3 + 4 = 22 -- REQUEST_METHODS itself is unchanged: a re-bucketing moves one method across the partition's own internal boundary, not into or out of the universe it partitions)", () => {
-    expect(SLOT_BOUND.length).toBe(16);
+  it("the arithmetic: 17 + 3 + 3 = 23 = REQUEST_METHODS.length (permission-modes-plan.md Task 5/8 adds session/setMode to SLOT_BOUND, was 16 + 3 + 3 = 22 -- UNLIKE session/delete's earlier re-bucketing, this one DOES grow REQUEST_METHODS itself: session/setMode is a brand-new protocol method, not a method moving between buckets, so both the numerator (SLOT_BOUND) and the universe (REQUEST_METHODS) grow by exactly one)", () => {
+    expect(SLOT_BOUND.length).toBe(17);
     expect(CONTROL.length).toBe(3);
     expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(22);
-    expect(REQUEST_METHODS.length).toBe(22);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(23);
+    expect(REQUEST_METHODS.length).toBe(23);
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -204,9 +208,15 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).toContain("log/context");
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, nineteen methods, disjoint from NEVER", () => {
+  it("SLOT_BOUND names session/setMode, and CONTROL/NEVER do not -- permission-modes-plan.md Task 5/8's decision (permission-modes.md §6.1, §6.2: dispatch_set_mode appends and answers synchronously, so nothing on the server blocks waiting for a client's answer and CONTROL is the wrong bucket), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("session/setMode");
+    expect(CONTROL).not.toContain("session/setMode");
+    expect(NEVER).not.toContain("session/setMode");
+  });
+
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(19);
+    expect(wire.size).toBe(20);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -227,8 +237,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, skill/list, and log/events, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, skill/list, and log/events from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, skill/list, log/events, and session/setMode, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, skill/list, log/events, and session/setMode from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -370,8 +380,11 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // but no reducer case sends it yet -- the composer's `/` menu that would is Task 16's own
     // file. `log/events` is SLOT_BOUND too (observability-plan.md Task 5) but this walk never
     // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
-    // intent, exercised by `reducer.test.ts`'s own export describe block instead. All five
-    // carved out BY NAME, deliberately, rather than silently loosening the assertion.
+    // intent, exercised by `reducer.test.ts`'s own export describe block instead. `session/setMode`
+    // is SLOT_BOUND too (permission-modes-plan.md Task 5/8) but no reducer case sends it yet --
+    // the chip that would (permission-modes-plan.md Task 9) is a later task's own file list, this
+    // one's job being only to bucket the method the moment it reaches the wire. All six carved out
+    // BY NAME, deliberately, rather than silently loosening the assertion.
     // `session/delete` is NOT carved out: the delete step just above is exactly what drives it.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
@@ -379,6 +392,7 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     expectedReached.delete("turn/compact");
     expectedReached.delete("skill/list");
     expectedReached.delete("log/events");
+    expectedReached.delete("session/setMode");
     expect(reached).toEqual(expectedReached);
     // Nothing beyond the fourteen went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).

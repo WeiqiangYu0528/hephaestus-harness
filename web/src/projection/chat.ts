@@ -26,6 +26,7 @@ import type { HookHandlerId } from "../wire/generated/HookHandlerId";
 import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { McpStatus } from "../wire/generated/McpStatus";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -302,6 +303,23 @@ export type ChatItem = Stamped<
       readonly decision: HookDecision;
       readonly reason: string;
     }
+  /** `JournalEvent::PermissionModeChanged` (permission-modes-plan.md Task 5/8, review 1's ruling
+   * "event shown in the web transcript" -- permission-modes.md §5.3/§5.4): one row per completed
+   * mode change. `from`/`to` are carried through verbatim (Global Constraint 14's `projection/`
+   * row bans presentation, so the `PermissionMode` -> label mapping is `ui/Transcript.tsx`'s job,
+   * exactly where `mcpStatusText`/`hookOutcomeText` already live for the identical reason).
+   * `pending` starts `true` when a turn was open at the moment the mode was set (so `to` is not
+   * in force yet) and flips to `false` IN PLACE, on the same row, once the turn-start capture's
+   * matching `pending: false` twin arrives (`pushEvent`'s own case, `findPendingModeChange`) --
+   * one row, never two, for a change a person made once (spec §5.3's "collapses to one row").
+   * `pending` stays `false` from the start for an ordinary between-turns change, which never has
+   * a twin to wait for. */
+  | {
+      readonly kind: "permission_mode_changed";
+      readonly from: PermissionMode;
+      readonly to: PermissionMode;
+      readonly pending: boolean;
+    }
 >;
 
 /** `WorkspaceSnapshotted.files` -> one `+A -R` pair (diffs.md §6.1 item 1's "N files changed,
@@ -483,6 +501,10 @@ function descriptionOf(args: unknown): string {
 // hooks-plan.md Task 9 (hooks.md §7.3) adds `hook_invoked` as a TWENTY-SECOND hidden entry and
 // `hook_settled` as a FOURTEENTH non-hidden arm (`JournalEvent::VARIANTS` 34 -> 36) -- 22 hidden,
 // 14 shown.
+//
+// permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4, review 1's ruling "event
+// shown in the web transcript"): `permission_mode_changed` is a FIFTEENTH non-hidden arm
+// (`JournalEvent::VARIANTS` 36 -> 37) -- 22 hidden (unchanged), 15 shown.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -548,6 +570,11 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // hooks-plan.md Task 9 (hooks.md §7.3): one row per settled hook -- see this table's own
   // header comment (the paragraph starting "hooks-plan.md Task 9") for the accounting.
   hook_settled: "shown",
+  // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4): review 1's own ruling,
+  // "event shown in the web transcript" -- one row per completed mode change, collapsing a
+  // pending pair into one (see this table's own header comment, the paragraph starting
+  // "permission-modes-plan.md Task 5/8", for the accounting).
+  permission_mode_changed: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -869,6 +896,22 @@ export class ChatLog {
     }
     this.itemsArr.splice(index, 1);
     this.pendingEchoes = this.pendingEchoes.map((i) => (i > index ? i - 1 : i));
+  }
+
+  /** The index of the most recent outstanding `permission_mode_changed` row (`pending === true`),
+   * if any -- a reverse scan (no `Map`, Global Constraint 9), mirroring {@link findCompacting}.
+   * At most one is ever outstanding: Global Constraint 17 (permission-modes-plan.md) fixes the
+   * mode for a whole turn, and the turn-start capture appends its `pending: false` twin before
+   * that turn's own first step, so a second `session/setMode` cannot land while one is still
+   * open. */
+  private findPendingModeChange(): number | undefined {
+    for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+      const item = this.itemsArr[i];
+      if (item !== undefined && item.kind === "permission_mode_changed" && item.pending) {
+        return i;
+      }
+    }
+    return undefined;
   }
 
   /** Consumes (removes) `call`'s recorded `ToolCallDispatched` timestamp, if any, returning the
@@ -1313,11 +1356,34 @@ export class ChatLog {
           reason: journal.stderr_summary,
         });
         return;
+      // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4): a `pending: true`
+      // event starts the row; the turn-start capture's matching `pending: false` twin (same `to`,
+      // spec §7.1) resolves that SAME row in place rather than pushing a second one --
+      // `findPendingModeChange` is the join, mirroring `findCompacting`'s bracket shape one
+      // event-pair over. A `pending: false` event with nothing outstanding (an ordinary
+      // between-turns mode change, no turn was open to defer it) pushes its own row directly.
+      case "permission_mode_changed": {
+        if (journal.pending) {
+          this.push({ kind: "permission_mode_changed", from: journal.from, to: journal.to, pending: true });
+          return;
+        }
+        const pendingIndex = this.findPendingModeChange();
+        if (pendingIndex === undefined) {
+          this.push({ kind: "permission_mode_changed", from: journal.from, to: journal.to, pending: false });
+          return;
+        }
+        const item = this.itemsArr[pendingIndex];
+        if (item === undefined || item.kind !== "permission_mode_changed") {
+          return; // unreachable: `findPendingModeChange` only ever returns a matching index.
+        }
+        this.itemsArr[pendingIndex] = { ...item, from: journal.from, to: journal.to, pending: false };
+        return;
+      }
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
       // `todo_updated`, `skill_indexed`, `skill_expanded` and `hook_invoked` above, is exactly
       // `HIDDEN_JOURNAL_COUNT` entries, and this switch names every one of them explicitly so a
-      // 37th variant is a compile error here too).
+      // 38th variant is a compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":

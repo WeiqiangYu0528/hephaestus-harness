@@ -44,6 +44,10 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_step: null,
     hidden: false,
     context_window: null,
+    // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
+    // honest default here too, the same "not measured by this fixture" shape `context_window`'s
+    // own default already uses.
+    mode: null,
     ...overrides,
   };
 }

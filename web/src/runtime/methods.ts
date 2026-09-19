@@ -79,7 +79,19 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * so no capability changes and none is added. `methods.test.ts`'s layer-1 walk drives it
  * directly (unlike `blob/get`/`turn/diff`/`turn/compact`/`skill/list`/`log/events`, which it
  * carves out by name): a session-lifecycle walk that creates a second session and deletes it is
- * exactly the shape that test already exercises for close, extended by one more step. */
+ * exactly the shape that test already exercises for close, extended by one more step.
+ *
+ * `session/setMode` (permission-modes-plan.md Task 5/8, permission-modes.md §6.1, §6.2): the
+ * seventh method to go through this exact shape. Bucketed here rather than `CONTROL` for the
+ * identical reasoning `turn/diff`/`turn/compact`/`log/events`/`session/delete` each already
+ * state -- this file's own rule at the top (`:32-34`) is that `CONTROL` exists ONLY for the
+ * deadlock where the server blocks waiting on a client's answer, and nothing blocks on a mode
+ * change: `dispatch_set_mode` appends and answers `Response::ModeSet` synchronously, the same
+ * ordinary-request shape `turn/compact` already has. The chip that sends it
+ * (permission-modes-plan.md Task 9) is a later task's own file list, not this one's, but the
+ * method itself reaches the wire the moment Task 4/5 land, so it must be bucketed now or the
+ * partition below fails the moment it runs. `methods.test.ts`'s layer-1 walk drives it directly,
+ * the same way it now drives `session/delete`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -88,6 +100,7 @@ export const SLOT_BOUND = [
   "session/resume",
   "session/close",
   "session/delete",
+  "session/setMode",
   "stream/subscribe",
   "stream/unsubscribe",
   "turn/submit",

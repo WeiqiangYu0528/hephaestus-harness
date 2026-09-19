@@ -25,6 +25,7 @@ import {
   latestSeq,
   mcpDefinitionChangedText,
   mcpStatusText,
+  permissionModeChangedText,
   skillNoteLabel,
 } from "./Transcript";
 import type { ChatItem } from "../runtime/store";
@@ -33,6 +34,7 @@ import type { HookDecision } from "../wire/generated/HookDecision";
 import type { HookHandlerId } from "../wire/generated/HookHandlerId";
 import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { McpStatus } from "../wire/generated/McpStatus";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { Seq } from "../wire/generated/Seq";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
@@ -250,6 +252,25 @@ describe("hookReasonText -- the hook_settled row's second line (hooks.md §6.3, 
   it("the sanitizer fires on a bidi override (U+202E) inside the reason", () => {
     const { flags } = sanitize(hookReasonText("blocked ‮gpj.exe"), "strict");
     expect(flags.bidi).toBe(true);
+  });
+});
+
+describe("permissionModeChangedText -- the permission_mode_changed row's text (permission-modes.md §5.3, Global Constraint 22)", () => {
+  it("both directions read their own distinct sentence, in the spec's own words", () => {
+    expect(permissionModeChangedText("ask", "plan", false)).toBe("permission mode · ask → plan");
+    expect(permissionModeChangedText("plan", "ask", false)).toBe("permission mode · plan → ask");
+  });
+
+  it("pending appends the 'next turn' affordance; a resolved change carries no such suffix", () => {
+    expect(permissionModeChangedText("ask", "plan", true)).toBe("permission mode · ask → plan (next turn)");
+    expect(permissionModeChangedText("ask", "plan", false)).not.toContain("next turn");
+  });
+
+  it("every PermissionMode arm has a label -- a total record, so a third arm is a compile error, not a silent gap", () => {
+    const modes: PermissionMode[] = ["ask", "plan"];
+    for (const mode of modes) {
+      expect(permissionModeChangedText(mode, mode, false)).toContain(mode);
+    }
   });
 });
 
@@ -519,5 +540,28 @@ describe("hook_settled row's markup (hooks-plan.md Task 9, hooks.md §7.3, form 
   it("keeps exactly one role=listitem per hook_settled item -- the alert line is a child, never a second item", () => {
     const listitems = collectByAttr(tree(hookItem("deny")), "role").filter((props) => props.role === "listitem");
     expect(listitems).toHaveLength(1);
+  });
+});
+
+// permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4): the `permission_mode_changed`
+// row's markup, tested the same way `hook_settled`'s own markup immediately above is.
+describe("permission_mode_changed row's markup (permission-modes-plan.md Task 5/8, permission-modes.md §5.3/§5.4)", () => {
+  function modeItem(pending: boolean): ChatItem {
+    return { kind: "permission_mode_changed", from: "ask", to: "plan", pending };
+  }
+
+  function tree(item: ChatItem) {
+    return TranscriptList({ items: [item], imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+  }
+
+  it("renders one META listitem carrying data-chat-kind and a data-pending attribute", () => {
+    const [row] = collectByAttr(tree(modeItem(false)), "data-chat-kind").filter((props) => props["data-chat-kind"] === "permission_mode_changed");
+    expect(row).toBeDefined();
+    expect(row?.["data-pending"]).toBe(false);
+  });
+
+  it("data-pending reflects the item's own pending flag", () => {
+    const [row] = collectByAttr(tree(modeItem(true)), "data-chat-kind").filter((props) => props["data-chat-kind"] === "permission_mode_changed");
+    expect(row?.["data-pending"]).toBe(true);
   });
 });

@@ -301,6 +301,12 @@ const JOURNAL_ROLE: { readonly [K in JournalEvent["type"]]: JournalRole } = {
   // no such ruling exists yet, so both stay "ignored" here rather than guessed at.
   hook_invoked: "ignored",
   hook_settled: "ignored",
+  // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4): `web/` renders
+  // `permission_mode_changed` in the TRANSCRIPT (chat.ts's own total record), not the trace
+  // pane -- this milestone gives a mode change no span and no step-list row here, the identical
+  // "logged in one place, rendered in the other" split `hook_settled` immediately above already
+  // establishes.
+  permission_mode_changed: "ignored",
 };
 census(JOURNAL_ROLE, JOURNAL_KINDS, "trace.ts JOURNAL_ROLE");
 
@@ -925,10 +931,11 @@ export class TraceLog {
       case "mcp_server_observed":
       case "hook_invoked":
       case "hook_settled":
+      case "permission_mode_changed":
         return;
     }
     // No `default` arm: every case above returns, so `journal` narrows to `never` here; a
-    // thirty-seventh `JournalEvent` variant is a compile error at this call.
+    // thirty-eighth `JournalEvent` variant is a compile error at this call.
     assertNever(journal);
   }
 

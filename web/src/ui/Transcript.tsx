@@ -36,6 +36,7 @@ import type { BlobHash } from "../wire/generated/BlobHash";
 import type { HookDecision } from "../wire/generated/HookDecision";
 import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { McpStatus } from "../wire/generated/McpStatus";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
@@ -362,6 +363,29 @@ export function hookReasonText(reason: string): string {
   return trimmed.length > 0 ? trimmed : "no reason given";
 }
 
+/** `PermissionMode` -> its label (permission-modes-plan.md Task 5/8, Global Constraint 22): a
+ * total, mapped-type record over the two-arm wire enum, so a third `PermissionMode` arm is a
+ * TYPE ERROR here, not a silently-wrong sentence -- the same compile-time guarantee `Renderers`
+ * itself uses for `ChatItem["kind"]`, applied to a narrower closed set nested inside one row.
+ * `ui/ModeChip.tsx` (permission-modes-plan.md Task 9) is a SEPARATE total record over the same
+ * enum for its own three-label set (`ask`/`plan`/`plan · next turn`) -- this one is the
+ * transcript row's own two-word vocabulary, not shared, because Constraint 22 asks for a fixed
+ * closed set at EACH review surface, not one string reused across two different UI affordances. */
+const PERMISSION_MODE_LABEL: { readonly [K in PermissionMode]: string } = {
+  ask: "ask",
+  plan: "plan",
+};
+
+/** The `permission_mode_changed` row's text (permission-modes.md §5.3's own worked example:
+ * "permission mode · ask → plan"). `pending` appends the affordance spec §7.1 requires: the mode
+ * was set while a turn was open, so `to` is not in force yet -- it takes effect at the next turn
+ * (`projection/chat.ts`'s own `pending` doc). Exported and tested the same way
+ * `mcpStatusText`/`hookOutcomeSentence` are, immediately above. */
+export function permissionModeChangedText(from: PermissionMode, to: PermissionMode, pending: boolean): string {
+  const suffix = pending ? " (next turn)" : "";
+  return `permission mode · ${PERMISSION_MODE_LABEL[from]} → ${PERMISSION_MODE_LABEL[to]}${suffix}`;
+}
+
 /** Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag (skills.md §5.3) --
  * `crates/tui/src/render.rs::skill_name_from_wrapper`, ported. `null` for anything else (the
  * catalog message, §4.3's `<available_skills>`, carries no such wrapper; so does a malformed
@@ -651,6 +675,18 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
             {sanitize(hookReasonText(item.reason), "strict").text}
           </div>
         ) : null}
+      </div>
+    ),
+    // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4, Global Constraint 22):
+    // the same quiet meta-row idiom as `turn_note`/`session_start` (`META`) -- no `sanitize`
+    // call, mirroring `turn_note` immediately above rather than `hook_settled`/
+    // `mcp_server_observed`: `from`/`to`/`pending` are all closed, client-authored vocabulary
+    // (a two-arm wire enum and a boolean), never server-supplied prose, so there is nothing here
+    // for the sanitizer to catch. `data-pending` lets a test (or a future stylesheet) key off
+    // the in-force-vs-deferred state without parsing the sentence.
+    permission_mode_changed: (item) => (
+      <div role="listitem" data-chat-kind="permission_mode_changed" data-pending={item.pending} className={META}>
+        {permissionModeChangedText(item.from, item.to, item.pending)}
       </div>
     ),
     notice: (item) => (
