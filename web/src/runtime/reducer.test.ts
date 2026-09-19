@@ -31,6 +31,7 @@ import type { BlobHash } from "../wire/generated/BlobHash";
 import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { ScannedRootView } from "../wire/generated/ScannedRootView";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -1365,6 +1366,24 @@ function todoItem(content: string, status: TodoItem["status"]): TodoItem {
   return { content, status };
 }
 
+/** `readyState()` with a REAL mode (that fixture's own `summary` defaults `mode` to `null`, the
+ * "not loaded" shape Ruling P7 gives a bare `session/list` row) -- most `set_mode`/fold tests
+ * need one loaded to toggle or advance against. */
+function readyStateWithMode(mode: PermissionMode): AppState {
+  return { ...readyState(), mode };
+}
+
+/** `JournalEvent::PermissionModeChanged` (permission-modes-plan.md Task 9, permission-modes.md
+ * §5.3/§6.3): mirrors `todoUpdatedEvent`'s own shape immediately above. */
+function permissionModeChangedEvent(seq: number, from: PermissionMode, to: PermissionMode, pending: boolean, session: SessionId = sessionId("s1")): Event {
+  return {
+    seq: seq as never,
+    session,
+    at: 0 as never,
+    body: { journal: { type: "permission_mode_changed", from, to, pending } },
+  };
+}
+
 describe("AppState.todos -- the store's own selector (todo-plan.md Task 7, docs/design/todo.md §6.2)", () => {
   it("is null before any todo_updated has ever arrived", () => {
     expect(readyState().todos).toBeNull();
@@ -2219,6 +2238,62 @@ describe("the sidebar's own upsert: a brand-new session appears even before sess
 });
 
 // ---------------------------------------------------------------------------------------
+// `AppState.mode`'s own SEED (permission-modes-plan.md Task 9, permission-modes.md §12.1's
+// Ruling P13: "seeded from `SessionSummary.mode` on `SessionCreated`/`SessionResumed`") -- the
+// fold's own advancement (`PermissionModeChanged`) is covered by a separate describe block
+// below, mirroring the ctx-window-plan.md block immediately above this one (same shortcut
+// pattern: set `pendingIntent` directly rather than replaying an entire switch/new chain).
+// ---------------------------------------------------------------------------------------
+
+describe("AppState.mode's own seed (permission-modes.md §12.1: SessionSummary.mode on create/resume)", () => {
+  it("is null before any session's mode is known", () => {
+    expect(initialState().mode).toBeNull();
+  });
+
+  it("the entry sequence's own cold-start session_created reply seeds state.mode", () => {
+    const [afterModels] = update(
+      { ...initialState(), connected: connected(), entry: { kind: "awaiting_models" } },
+      { type: "rpc_reply", outcome: { ok: true, value: { type: "models", models: [model()] } } },
+    );
+    const [afterList] = update(afterModels, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    const created = summary({ id: sessionId("fresh"), mode: "plan" });
+    const [afterCreate] = update(afterList, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: created } } });
+    expect(afterCreate.mode).toBe("plan");
+    expect(afterCreate.modePendingTo).toBeNull();
+  });
+
+  it("a switch/new/model chain's own session_created reply seeds state.mode (installSessionForSwitch)", () => {
+    const state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_create", isModelSwitch: false } };
+    const created = summary({ id: sessionId("s3"), mode: "plan" });
+    const [afterCreated] = update(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: created } } });
+    expect(afterCreated.mode).toBe("plan");
+    expect(afterCreated.modePendingTo).toBeNull();
+  });
+
+  it("a switch/new/model chain's own session_resumed reply seeds state.mode too", () => {
+    const target = sessionId("s2");
+    const state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_resume", fromSeq: 0 as never } };
+    const [afterResumed] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: target, mode: "plan" }), repaired: [] } },
+    });
+    expect(afterResumed.mode).toBe("plan");
+    expect(afterResumed.modePendingTo).toBeNull();
+  });
+
+  it("a session switch RESETS a stale mode/modePendingTo from the session just left, exactly like todos/tokens", () => {
+    const dirtied: AppState = { ...readyState(), mode: "plan", modePendingTo: "ask" };
+    const state: AppState = { ...dirtied, pendingIntent: { kind: "awaiting_resume", fromSeq: 0 as never } };
+    const [afterResumed] = update(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: sessionId("s2"), mode: "ask" }), repaired: [] } },
+    });
+    expect(afterResumed.mode).toBe("ask");
+    expect(afterResumed.modePendingTo).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------
 // Paste-to-attach and the `GET /blob/{hash}` accelerator's client half (gui.md §8 item 7,
 // batch G2; widened from one staged image to an ordered LIST of up to `MAX_PENDING_ATTACHMENTS`
 // by the 2026-09-19 multi-image batch -- see `AppState.pendingAttachments`'s own doc).
@@ -2957,6 +3032,130 @@ describe("compact (compaction.md §9.1 item 2, compaction-plan.md Task 12)", () 
     const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
     expect(state.pendingIntent).toBeNull();
     expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `set_mode` (permission-modes-plan.md Task 9, permission-modes.md §12.1): the mode chip's own
+// click/keyboard toggle, mirroring `compact`'s own describe block above (SLOT_BOUND, refused
+// rather than queued when busy, one-shot `pendingIntent` with no extra fields to correlate a
+// reply against).
+// ---------------------------------------------------------------------------------------
+
+describe("set_mode (permission-modes-plan.md Task 9, permission-modes.md §12.1)", () => {
+  it("sends session/setMode with the OPPOSITE of the current mode, and installs the pendingIntent", () => {
+    const [state, effects] = update(readyStateWithMode("ask"), { type: "set_mode" });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "plan" } } },
+    ]);
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+  });
+
+  it("toggles the other direction too -- plan asks for ask", () => {
+    const [, effects] = update(readyStateWithMode("plan"), { type: "set_mode" });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "ask" } } },
+    ]);
+  });
+
+  it("refuses while the ordinary slot is busy (a turn running), without sending session/setMode", () => {
+    const busy: AppState = { ...readyStateWithMode("ask"), turn: "running" };
+    const [state, effects] = update(busy, { type: "set_mode" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is a no-op with no session yet", () => {
+    const [state, effects] = update(initialState(), { type: "set_mode" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("is a no-op when the session's own mode is not loaded yet (Ruling P7's null window) -- there is nothing to toggle against", () => {
+    const [state, effects] = update(readyState(), { type: "set_mode" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("on a mode_set reply with pending: false, advances mode and clears modePendingTo/pendingIntent", () => {
+    const awaiting: AppState = { ...readyStateWithMode("ask"), pendingIntent: { kind: "awaiting_set_mode" } };
+    const [state, effects] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "mode_set", session: sessionId("s1"), mode: "plan", pending: false } },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.mode).toBe("plan");
+    expect(state.modePendingTo).toBeNull();
+  });
+
+  it("on a mode_set reply with pending: true, records modePendingTo but leaves mode UNCHANGED (§5.3's fold rule)", () => {
+    const awaiting: AppState = { ...readyStateWithMode("ask"), pendingIntent: { kind: "awaiting_set_mode" } };
+    const [state, effects] = update(awaiting, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "mode_set", session: sessionId("s1"), mode: "plan", pending: true } },
+    });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.mode).toBe("ask");
+    expect(state.modePendingTo).toBe("plan");
+  });
+
+  it("a reply of the wrong shape (not mode_set) is a defensive no-op, same as every other PendingIntent arm", () => {
+    const awaiting: AppState = { ...readyStateWithMode("ask"), pendingIntent: { kind: "awaiting_set_mode" } };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+  });
+
+  it("an RpcError reply renders the generic chat error and clears pendingIntent", () => {
+    const awaiting: AppState = { ...readyStateWithMode("ask"), pendingIntent: { kind: "awaiting_set_mode" } };
+    const error: RpcError = { code: -32600, message: "bad frame", data: null };
+    const [state] = update(awaiting, { type: "rpc_reply", outcome: { ok: false, error } });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `AppState.mode`'s own FOLD (permission-modes.md §5.3: "`to` if `!pending`, unchanged if
+// `pending`"), driven off `JournalEvent::PermissionModeChanged` -- mirrors `AppState.todos`'s own
+// describe block (`todoUpdatedEvent`'s twin, gated to the active session the same way).
+// ---------------------------------------------------------------------------------------
+
+describe("AppState.mode -- the fold (permission-modes.md §5.3), advanced by PermissionModeChanged", () => {
+  it("a PermissionModeChanged with pending: false advances mode and clears modePendingTo", () => {
+    const [next] = update(readyStateWithMode("ask"), { type: "stream_event", event: permissionModeChangedEvent(1, "ask", "plan", false) });
+    expect(next.mode).toBe("plan");
+    expect(next.modePendingTo).toBeNull();
+  });
+
+  it("a PermissionModeChanged with pending: true leaves mode UNCHANGED and records modePendingTo -- §5.3's own fold rule", () => {
+    const [next] = update(readyStateWithMode("ask"), { type: "stream_event", event: permissionModeChangedEvent(1, "ask", "plan", true) });
+    expect(next.mode).toBe("ask");
+    expect(next.modePendingTo).toBe("plan");
+  });
+
+  it("the matching pending: false twin then advances mode and clears modePendingTo (spec §7.1's two-event shape)", () => {
+    let state = readyStateWithMode("ask");
+    [state] = update(state, { type: "stream_event", event: permissionModeChangedEvent(1, "ask", "plan", true) });
+    expect(state.modePendingTo).toBe("plan");
+    expect(state.mode).toBe("ask");
+    [state] = update(state, { type: "stream_event", event: permissionModeChangedEvent(2, "ask", "plan", false) });
+    expect(state.mode).toBe("plan");
+    expect(state.modePendingTo).toBeNull();
+  });
+
+  it("applies uniformly to a change made by ANOTHER client -- the fold does not care who issued it, and this client never sent a session/setMode of its own (no awaiting_set_mode pendingIntent anywhere in this test)", () => {
+    const [next] = update(readyStateWithMode("ask"), { type: "stream_event", event: permissionModeChangedEvent(1, "ask", "plan", false) });
+    expect(next.mode).toBe("plan");
+  });
+
+  it("a PermissionModeChanged for a session other than the one on screen (a stray fan-out frame) does not leak in", () => {
+    const foreign = permissionModeChangedEvent(1, "ask", "plan", false, sessionId("s2"));
+    const [next] = update(readyStateWithMode("ask"), { type: "stream_event", event: foreign });
+    expect(next.mode).toBe("ask");
+    expect(next.modePendingTo).toBeNull();
   });
 });
 

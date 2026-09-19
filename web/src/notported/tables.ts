@@ -19,10 +19,15 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-four of
- * the forty-eight affordances (gui.md §8 item 8's UI half, 2026-09-19, moves `key:overlay-d-delete`
- * in from `NOT_PORTED` most recently -- see that row's own comment below; observability-plan.md
- * Task 5 moves `/export` in from `NOT_PORTED`
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-five of
+ * the forty-nine affordances (permission-modes-plan.md Task 9 widens both the numerator and the
+ * denominator by one, most recently: `key:shift-tab-mode` is a BRAND NEW hand-declared key
+ * affordance -- Task 10's own future TUI keybinding, permission-modes.md §12.2's Ruling P14 --
+ * landed straight into `PORTED` rather than `NOT_PORTED`, the same "widen the denominator" shape
+ * `/compact`/`/skills`/`/skill` below already established, applied to a KEY affordance instead of
+ * a generated slash command this time; gui.md §8 item 8's UI half, 2026-09-19, moved
+ * `key:overlay-d-delete` in from `NOT_PORTED` before that -- see that row's own comment below;
+ * observability-plan.md Task 5 moved `/export` in from `NOT_PORTED`
  * too, per Amendment 3 -- see that row's own comment below; skills-plan.md Task 14/17 widened
  * both the numerator and the
  * denominator by two: `Command::Skills`/`Command::Skill` widened `TUI_SLASH_COMMANDS`, and
@@ -42,7 +47,8 @@ import type { TuiAffordance } from "./affordances";
  * variant, so `TUI_SLASH_COMMANDS` widened by one too -- the "widening the denominator" shape
  * `key:overlay-d-delete` above already established, applied to `PORTED` rather than
  * `NOT_PORTED` this time since compaction.md §9.1 ships `/compact` in BOTH clients), plus
- * `/skills` and `/skill` (skills-plan.md Task 14/17, same shape again). Each value names the
+ * `/skills` and `/skill` (skills-plan.md Task 14/17, same shape again), plus `key:shift-tab-mode`
+ * (permission-modes-plan.md Task 9, same shape a third time). Each value names the
  * web form -- the SAME column §9's own table carries. */
 export const PORTED = {
   // --- generated slash commands (6 of the 12 -- the rest are NOT_PORTED below) ---
@@ -78,7 +84,7 @@ export const PORTED = {
   // `skill/list` plumbing without needing to revisit this table.
   "/skills": "the composer's `/` menu, populated from `skill/list` (`Capability::Skills`-gated, greyed entries carry their skip reason), skills.md §10.2",
   "/skill": "the same `/` menu resolving a chosen (or typed) name to one `SkillInvocation` on `turn/submit`, no other content, skills.md §7.1/§7.2/§10.2",
-  // --- key affordances (7 -- key:overlay-d-delete joins the other six, gui.md §8 item 8's UI half) ---
+  // --- key affordances (8 -- key:shift-tab-mode joins the other seven, permission-modes-plan.md Task 9) ---
   "key:enter-send": "same, §6.3",
   "key:esc-close-overlay": "same, §6.3",
   "key:esc-interrupt": "same, plus a visible Stop button",
@@ -94,6 +100,14 @@ export const PORTED = {
   // the reason; that ruling is superseded here, not silently dropped (see `tables.test.ts`'s own
   // "moved from NOT_PORTED to PORTED" describe block, the same shape `/model`'s row already set).
   "key:overlay-d-delete": "the sidebar row's own delete affordance -- a two-step inline confirm (never the browser's `confirm()`), `data-session-delete`/`-confirm`/`-cancel`, available for an open or closed session, gui.md §8 item 8's UI half (landed 2026-09-19)",
+  // permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13): the composer
+  // strip's own mode chip (`ui/ModeChip.tsx`, `data-mode-chip`/`data-mode`/`data-mode-pending`),
+  // to the left of the model chip -- click or keyboard (Enter/Space, a plain `<button>`) toggles
+  // Ask <-> Plan, disabled while the ordinary slot is busy. `Shift+Tab` is the TUI's OWN
+  // keybinding for the identical toggle (permission-modes.md §12.2's Ruling P14, Task 10 -- not
+  // yet landed at the time this row is written; the web form exists first and this row is what
+  // keeps Task 10 from needing to touch this table at all).
+  "key:shift-tab-mode": "the composer strip's mode chip (`ui/ModeChip.tsx`) -- click or keyboard toggles ask <-> plan, disabled while the ordinary slot is busy, permission-modes.md §12.1",
   // --- behaviour affordances (17) ---
   "behavior:chat-first-entry": "same, §6.1 -- no gate screen",
   "behavior:continue-resume": "the default on load, §6.1",
@@ -127,10 +141,12 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Fourteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
- * joined `PORTED` above, compaction-plan.md Task 13, and again to forty-eight when `/skills`/
- * `/skill` joined `PORTED` too, skills-plan.md Task 14/17 -- this table's own count is
- * unchanged both times, since neither addition landed here; `/export` then MOVED OUT to
+ * Fourteen of the forty-nine affordances (the denominator widened to forty-six when `/compact`
+ * joined `PORTED` above, compaction-plan.md Task 13, again to forty-eight when `/skills`/
+ * `/skill` joined `PORTED` too, skills-plan.md Task 14/17, and again to forty-nine when
+ * `key:shift-tab-mode` joined `PORTED` too, permission-modes-plan.md Task 9 -- this table's own
+ * count is unchanged all three times, since none of the three additions landed here; `/export`
+ * then MOVED OUT to
  * `PORTED`, observability-plan.md Task 5, per Amendment 3 -- see that row's own comment; most
  * recently `key:overlay-d-delete` MOVED OUT to `PORTED` too, gui.md §8 item 8's UI half,
  * 2026-09-19, the fourth row now to expire this exact way): web-client.md §9's seventeen rows,

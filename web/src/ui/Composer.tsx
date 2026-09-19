@@ -40,9 +40,11 @@ import { useEffect, useRef, useState } from "react";
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
 import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
 import type { HeatInput, HeatReading, HeatState } from "./heat";
 import { heatLabel, heatReading, tokenReadout } from "./heat";
+import { ModeChip } from "./ModeChip";
 import { ModelChip } from "./ModelChip";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
@@ -474,6 +476,19 @@ export interface ComposerProps {
    * `AppEvent` `/model <name>` already produces (`ui/ModelChip.tsx`'s `modelChipHandlers`),
    * never a second path. */
   readonly onSwitchModel: (name: string) => void;
+  /** `AppState.mode` verbatim (permission-modes-plan.md Task 9) -- threaded down to `ModeChip`,
+   * which renders nothing at all for `null` (Ruling P7's "not yet loaded" window). */
+  readonly mode: PermissionMode | null;
+  /** `AppState.modePendingTo` verbatim -- non-`null` while a requested mode change has not taken
+   * effect yet (permission-modes.md §7.1). */
+  readonly modePendingTo: PermissionMode | null;
+  /** `isOrdinarySlotBusy(state)` (`runtime/reducer.ts`), precomputed by `ui/App.tsx` the same way
+   * `models`/`skillsCatalog` already are (Constraint 14) -- the ONE reason `ModeChip` disables
+   * itself. */
+  readonly modeChipDisabled: boolean;
+  /** Dispatches `set_mode` (`runtime/reducer.ts`) -- the same `AppEvent` `ModeChip`'s own click/
+   * keyboard toggle always produces, never a second path. */
+  readonly onToggleMode: () => void;
   /** skills-plan.md Task 16 (skills.md §10.2): the last `skill/list` reply for the active
    * session, `null` before the `/` menu has ever opened this session -- threaded down from
    * `state.skills` (`ui/App.tsx`, Constraint 14). */
@@ -513,6 +528,10 @@ export function Composer({
   models,
   currentModelName,
   onSwitchModel,
+  mode,
+  modePendingTo,
+  modeChipDisabled,
+  onToggleMode,
   skillsCatalog,
   onOpenSkillMenu,
   heat,
@@ -908,6 +927,11 @@ export function Composer({
           much shorter line. */}
       <div data-composer-strip className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <HeatGauge reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
+        {/* permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13): the mode
+            chip sits to the LEFT of the model chip -- `ModeChip` returns `null` on an unloaded
+            mode (Ruling P7) the same way `ModelChip` returns `null` on an empty roster
+            (Constraint 2), so neither chip's own absence disturbs the other's placement. */}
+        <ModeChip mode={mode} pendingTo={modePendingTo} disabled={modeChipDisabled} onToggle={onToggleMode} />
         <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
       </div>
     </form>

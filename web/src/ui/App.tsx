@@ -22,6 +22,7 @@ import {
   diffKey,
   echoAttribute,
   entryNoticeFor,
+  isOrdinarySlotBusy,
   noComposerNoticeFor,
   resolveSlashLine,
   sessionStatus,
@@ -608,6 +609,10 @@ export function App({ store }: AppProps): ReactElement {
         models={models}
         currentModelName={currentModelName}
         onSwitchModel={modelChip.onSwitchModel}
+        mode={state.mode}
+        modePendingTo={state.modePendingTo}
+        modeChipDisabled={isOrdinarySlotBusy(state)}
+        onToggleMode={() => store.dispatch({ type: "set_mode" })}
         skillsCatalog={state.skills}
         onOpenSkillMenu={() => store.dispatch({ type: "open_skill_menu" })}
         heat={heat}

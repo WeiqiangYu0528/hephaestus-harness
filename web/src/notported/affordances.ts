@@ -42,6 +42,16 @@ export const TUI_KEY_AFFORDANCES = [
   // as "deliberately NOT ported per gui.md §133's ruling" moves to `PORTED` below. See
   // `tables.ts`'s own `PORTED` entry for the web form.
   "key:overlay-d-delete",
+  // permission-modes-plan.md Task 9/10 (permission-modes.md §12.2's Ruling P14): `Shift+Tab`
+  // cycles the mode on the TUI side (Task 10's own file, `crates/tui/src/screens/session.rs`,
+  // not this plan's -- registered here NOW because §12.2 rules the affordance a KEYBINDING with
+  // no `/mode` slash command, so there is no generated `Command` variant to widen
+  // `TUI_SLASH_COMMANDS` the way `/compact`/`/skills` did; the `Exclude`/`Record` pair below is
+  // what makes forgetting this hand-declared row a `tsc` error the moment Task 10 lands). Joins
+  // the ported half here, not the not-ported half below: the web client's own mode chip
+  // (`ui/ModeChip.tsx`, this task) is the web form Task 10's own TUI keybinding is ported
+  // against, the same "PORTED, with the web form named" shape `key:overlay-d-delete` above set.
+  "key:shift-tab-mode",
   // Not ported (§9's not-ported table).
   "key:alt-left-right",
   "key:kill-to-eol",

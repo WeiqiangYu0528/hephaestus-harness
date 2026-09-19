@@ -74,6 +74,19 @@ function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   };
 }
 
+/** permission-modes-plan.md Task 9's own driving fixture: `summary()` above defaults `mode` to
+ * `null` (Ruling P7's "not loaded" shape, the honest default for a bare `session/list` row), but
+ * the layer-1 walk's own `set_mode` step (below) needs a REAL mode to toggle against -- the same
+ * `Some` a real `session_created`/`session_resumed` reply always carries. A separate helper
+ * rather than widening `summary()`'s own default: every OTHER caller of `summary()` in this file
+ * relies on the `null` default staying `null`. */
+function summaryWithMode(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    ...summary(overrides),
+    mode: "ask",
+  };
+}
+
 function fakeSocket(): { socket: Socket; sent: string[] } {
   const sent: string[] = [];
   const socket: Socket = {
@@ -237,8 +250,8 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
 // separately and would NOT count toward the slot-bound measurement even if one appeared.
 // ---------------------------------------------------------------------------------------
 
-describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, skill/list, log/events, and session/setMode, and nothing beyond them", () => {
-  it("drives a full session lifecycle (paste-to-attach included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, skill/list, log/events, and session/setMode from send_request effects", () => {
+describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/diff, turn/compact, skill/list, and log/events, and nothing beyond them", () => {
+  it("drives a full session lifecycle (paste-to-attach and the mode chip's own toggle included) and collects exactly SLOT_BOUND minus blob/get, turn/diff, turn/compact, skill/list, and log/events from send_request effects", () => {
     const sentRequestMethods: string[] = [];
     const sentControlMethods: string[] = [];
 
@@ -358,13 +371,31 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
       outcome: { ok: true, value: { type: "session_deleted", session: sessionId("s2"), seq: 0 as never } },
     });
     state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s2") } } });
-    const recreated = summary({ id: sessionId("s3") });
+    // `mode: "ask"` (via `summaryWithMode`, not the bare `summary()` every earlier step in this
+    // walk uses): the mode chip's own toggle, driven just below, needs a REAL mode to toggle
+    // against -- `summary()`'s own `null` default (Ruling P7's "not loaded" shape) would make
+    // `set_mode` a silent no-op instead.
+    const recreated = summaryWithMode({ id: sessionId("s3") });
     state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: recreated } } });
     state = step(state, {
       type: "rpc_reply",
       outcome: { ok: true, value: { type: "subscribed", session: sessionId("s3"), from_seq: 0 as never } },
     });
     expect(state.pendingIntent).toBeNull();
+    expect(state.mode).toBe("ask");
+
+    // The mode chip's own toggle (permission-modes-plan.md Task 9): `session/setMode` on the
+    // ordinary slot -- unlike `blob/get`/`turn/diff`/`turn/compact`/`skill/list`/`log/events`
+    // below, this one IS driven directly, the same way `session/delete` above is, now that
+    // `runtime/reducer.ts`'s `set_mode` case gives it a real caller.
+    state = step(state, { type: "set_mode" });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "mode_set", session: sessionId("s3"), mode: "plan", pending: false } },
+    });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.mode).toBe("plan");
 
     const reached = new Set(sentRequestMethods);
     // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code
@@ -380,19 +411,17 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // but no reducer case sends it yet -- the composer's `/` menu that would is Task 16's own
     // file. `log/events` is SLOT_BOUND too (observability-plan.md Task 5) but this walk never
     // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
-    // intent, exercised by `reducer.test.ts`'s own export describe block instead. `session/setMode`
-    // is SLOT_BOUND too (permission-modes-plan.md Task 5/8) but no reducer case sends it yet --
-    // the chip that would (permission-modes-plan.md Task 9) is a later task's own file list, this
-    // one's job being only to bucket the method the moment it reaches the wire. All six carved out
-    // BY NAME, deliberately, rather than silently loosening the assertion.
-    // `session/delete` is NOT carved out: the delete step just above is exactly what drives it.
+    // intent, exercised by `reducer.test.ts`'s own export describe block instead. All FIVE
+    // carved out BY NAME, deliberately, rather than silently loosening the assertion.
+    // `session/delete` and `session/setMode` are NOT carved out: the delete/toggle steps above
+    // are exactly what drive them (permission-modes-plan.md Task 9 removes the SIXTH carve-out
+    // this comment used to name, now that `set_mode` gives `session/setMode` a real caller).
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");
     expectedReached.delete("turn/compact");
     expectedReached.delete("skill/list");
     expectedReached.delete("log/events");
-    expectedReached.delete("session/setMode");
     expect(reached).toEqual(expectedReached);
     // Nothing beyond the fourteen went out as an ORDINARY request, and no CONTROL method was
     // produced by any of the above (none of switch/new/close/submit ever should be).

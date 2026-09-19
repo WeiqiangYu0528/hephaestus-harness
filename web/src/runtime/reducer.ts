@@ -47,6 +47,7 @@ import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
 import type { HiddenFilter } from "../wire/generated/HiddenFilter";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { ScannedRootView } from "../wire/generated/ScannedRootView";
@@ -178,6 +179,16 @@ export type PendingIntent =
    * names the session itself), so there is nothing to remember between the request and its
    * reply. */
   | { readonly kind: "awaiting_compact" }
+  /** The mode chip's own in-flight step (permission-modes-plan.md Task 9, permission-modes.md
+   * §6.1/§6.2/§12.1): a `session/setMode` sent from the `set_mode` case occupies the SAME
+   * ordinary slot every other `PendingIntent` does -- no new bypass (Global Constraint 4 of
+   * permission-modes-plan.md: `session/setMode` performs no IO beyond the append every method
+   * already performs, and `methods.ts`'s own bucketing doc states the reason it is `SLOT_BOUND`
+   * rather than `CONTROL` -- nothing on the server blocks waiting for a client's answer). No
+   * extra fields, mirroring `awaiting_compact`'s own shape rather than `awaiting_turn_diff`'s:
+   * `Response::ModeSet` names everything this reducer needs (`mode`, the target just requested,
+   * and `pending`), so there is nothing to remember between the request and its reply. */
+  | { readonly kind: "awaiting_set_mode" }
   /** The composer's own `/` menu's first-open-per-open fetch (skills.md §10.2, skills-plan.md
    * Task 16): a `skill/list` sent from the `open_skill_menu` case occupies the SAME ordinary
    * slot every other `PendingIntent` does -- no new bypass (Global Constraint 7: skills.md
@@ -466,6 +477,34 @@ export interface AppState {
    * mirror the log, exactly like {@link AppState.tokens}. `ui/TodoPanel.tsx` is the one place
    * this drives a render decision. */
   readonly todos: readonly TodoItem[] | null;
+  /** The active session's standing permission posture (permission-modes-plan.md Task 9,
+   * permission-modes.md §5.3/§12.1's own ruling P13): a FOLD, not a round-trip the UI trusts --
+   * seeded from `SessionSummary.mode` the instant a session becomes known (the entry sequence's
+   * own bootstrap AND {@link installSessionForSwitch}'s switch/new/resume chain), then advanced
+   * by `JournalEvent::PermissionModeChanged` off the stream this client is already subscribed to,
+   * exactly the "pure client-side fold" shape observability.md already established
+   * (`AppState.todos`'s own doc, restated here for the identical reason). `null` before a
+   * session's own mode is known at all (Ruling P7: `Response::SessionCreated`/`SessionResumed`
+   * always carry `Some`, so this is `null` only in the brief window before either lands) --
+   * {@link ModeChip} renders NOTHING for `null`, never a guessed `"ask"` (Global Constraint 10,
+   * this task's own "Tests first" item 3). Per §5.3's fold rule, this value only ever advances on
+   * a `PermissionModeChanged { pending: false }` -- a `pending: true` change leaves it UNCHANGED
+   * ({@link modePendingTo} is where that outstanding request's own target lives instead). Reset
+   * on a session switch ({@link installSessionForSwitch}), the same reason {@link todos}/
+   * {@link tokens} already are: a stale mode from the session just left must not paint the new
+   * one's chip. */
+  readonly mode: PermissionMode | null;
+  /** The target of an outstanding `PermissionModeChanged { pending: true }` on the active
+   * session -- `null` whenever nothing is pending. Set either by this client's OWN
+   * `awaiting_set_mode` reply (`Response::ModeSet { pending: true }`) or by the SAME fold
+   * `stream_event` runs for {@link mode} (so another client's mid-turn change shows here too,
+   * permission-modes.md §7.1) -- cleared the instant the turn-start capture's matching
+   * `{ pending: false }` twin arrives, the same instant {@link mode} itself advances to it. Never
+   * re-derived from {@link mode}: the two are deliberately separate fields because the fold rule
+   * is "unchanged if pending" for `mode` while THIS field is exactly the thing that changed.
+   * `ui/ModeChip.tsx`'s own `"<mode> · next turn"` label (Global Constraint 22) is the one reader.
+   * Reset to `null` on a session switch, alongside {@link mode}. */
+  readonly modePendingTo: PermissionMode | null;
   /** skills-plan.md Task 16 (skills.md §7.2, §10.2): the last `skill/list` reply for the ACTIVE
    * session -- see {@link SkillsCatalog}'s own doc for the `null`-before-first-open and
    * reset-on-switch rules. `ui/SkillMenu.tsx` (via `ui/Composer.tsx`) is the one place this
@@ -644,6 +683,15 @@ export type AppEvent =
    * exactly what a `/compact` command sends per that ruling. Carries no argument: the harness
    * owns the cut, so there is nothing for a human to type. */
   | { readonly type: "compact" }
+  /** The mode chip's own click/keyboard toggle (permission-modes-plan.md Task 9, permission-
+   * modes.md §12.1): issues `session/setMode` on the ordinary slot with the OPPOSITE of
+   * {@link AppState.mode} -- a plain two-arm toggle, not a menu of choices (there are only ever
+   * two `PermissionMode` arms, Global Constraint's own two-arm enum), resolved HERE rather than
+   * by the caller so `ui/ModeChip.tsx` stays a dumb render of whatever `AppState.mode` already
+   * says, exactly the split `switch_model`'s own resolution-in-the-reducer already uses. A silent
+   * no-op with no session yet, or with {@link AppState.mode} still `null` (nothing loaded to
+   * toggle against, Ruling P7) -- there is nothing to send. */
+  | { readonly type: "set_mode" }
   /** The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): dispatched by
    * `ui/Composer.tsx` every time the menu transitions from closed to open (the first time the
    * draft starts with `/` for this session, and again on every re-open) -- issues `skill/list` on
@@ -898,6 +946,8 @@ export function initialState(): AppState {
     buildStampStale: false,
     diffs: new Map(),
     todos: null,
+    mode: null,
+    modePendingTo: null,
     skills: null,
     queuedSkillSubmit: null,
   };
@@ -1028,6 +1078,14 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // must not paint the new one's panel -- same reasoning as `tokens`/`lastTurnEndReason` just
     // above.
     todos: null,
+    // permission-modes-plan.md Task 9 (permission-modes.md §12.1's own fold, Ruling P7): SEEDED
+    // from the fresh session's own summary, never left `null` the way `todos` is -- `summary.mode`
+    // is `Some` by construction here (`Response::SessionCreated`/`SessionResumed` always carry
+    // it), so there is no "wait for the first event" window the way `todos`'s own "no mirror yet"
+    // `null` has. No outstanding pending change survives a switch either (a fresh session has no
+    // in-flight `session/setMode` of its own).
+    mode: summary.mode,
+    modePendingTo: null,
     // skills-plan.md Task 16: a stale catalog from the session just left must not populate the
     // new one's `/` menu -- same reasoning as `todos` immediately above.
     skills: null,
@@ -1081,9 +1139,18 @@ function entrySequenceInFlight(entry: EntryState): boolean {
  * itself. Every sidebar/`/new`/`/model`/close action checks this before issuing its own first
  * request, mirroring `App::issue_request`'s own refuse-rather-than-queue stance for anything
  * that is not a submit. */
-function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent" | "entry">): boolean {
+export function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent" | "entry">): boolean {
   return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
 }
+
+/** PROVENANCE: NONE -- not a measured value, the only possible total mapping over a two-arm
+ * enum. `ui/ModeChip.tsx`'s own toggle click/keyboard dispatches `set_mode` with no payload
+ * (`AppEvent`'s own doc: resolved HERE, not by the caller); this is what resolves it against
+ * {@link AppState.mode}. A mapped-type `Record`, not a ternary, so a third `PermissionMode` arm
+ * (refused today, permission-modes.md §3.1) would be a TYPE ERROR here rather than a silently
+ * wrong toggle target -- the same Global Constraint 22 discipline `ui/Transcript.tsx`'s own
+ * `PERMISSION_MODE_LABEL` and `ui/ModeChip.tsx`'s own label record already apply. */
+const TOGGLE_TARGET: { readonly [K in PermissionMode]: PermissionMode } = { ask: "plan", plan: "ask" };
 
 /** UI fix-up (2026-09-03, items 1+2): whether it is actually safe to append a NEW
  * client-authored item at the chat log's tail -- `entry.kind === "ready"` names a SESSION, but
@@ -1437,6 +1504,34 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       }
       state.chat.push({ kind: "notice", text: compactionOutcomeSentence(response.outcome) });
       return [{ ...state, pendingIntent: null }, []];
+    }
+    // The mode chip's own reply (permission-modes-plan.md Task 9, permission-modes.md §6.1/§6.2):
+    // `Response::ModeSet.mode` is the mode just requested, carried back verbatim whether or not
+    // it took effect immediately -- `pending` is what tells the two apart (§7.1). `pending: false`
+    // advances the fold's own effective value right here, matching what the SAME change's own
+    // `PermissionModeChanged { pending: false }` journal event will separately re-apply the
+    // instant it streams back (idempotent -- both paths agree on the same value). `pending: true`
+    // records only the outstanding target ({@link AppState.modePendingTo}) so the chip can render
+    // "<mode> · next turn" until the turn-start capture appends the matching non-pending twin
+    // (folded by `stream_event` above, not here) -- no chat notice either way, the same "quiet"
+    // reply shape `awaiting_skills`'s own doc states for menu-populating data, since the chip
+    // itself is the confirmation a human watching for one needs.
+    case "awaiting_set_mode": {
+      if (response.type !== "mode_set") {
+        // Unreachable against a real server, the same defensive-no-op shape every other
+        // `response.type !== ...` guard in this file uses (Global Constraint 7 guarantees no
+        // other ordinary request can interleave with this `PendingIntent`).
+        return [state, []];
+      }
+      return [
+        {
+          ...state,
+          pendingIntent: null,
+          mode: response.pending ? state.mode : response.mode,
+          modePendingTo: response.pending ? response.mode : null,
+        },
+        [],
+      ];
     }
     // The composer's own `/` menu's own reply (skills.md §10.2, skills-plan.md Task 16): a plain
     // passthrough into {@link AppState.skills} -- no chat item, no notice, exactly like
@@ -1956,15 +2051,24 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // or its `--continue` resume) carries a summary `session/list` could never have mentioned
       // yet (see `upsertSession`'s own doc) -- upserted here for the same reason.
       let sessions = state.sessions;
+      // permission-modes-plan.md Task 9's own cold-start seed (permission-modes.md §12.1): the
+      // entry sequence's OWN `session/create`/`session/resume` reply is the first place this
+      // client EVER learns the session's mode -- `installSessionForSwitch` seeds it too, but that
+      // function is only reached from `advanceIntent`'s switch/new/resume chain, never from the
+      // first-connect bootstrap `advance` (`runtime/entry.ts`) drives here. Left unchanged
+      // (`state.mode`) for the OTHER two reply shapes this branch matches (`sessions` names no
+      // mode for the active session at all yet -- entry is not even `"ready"` during bootstrap).
+      let mode = state.mode;
       if (event.outcome.ok) {
         const response = event.outcome.value;
         if (response.type === "sessions") {
           sessions = sortedSessions(response.sessions);
         } else if (response.type === "session_created" || response.type === "session_resumed") {
           sessions = sortedSessions(upsertSession(state.sessions, response.summary));
+          mode = response.summary.mode;
         }
       }
-      const afterEntry: AppState = { ...applied, entry: entryState, sessions };
+      const afterEntry: AppState = { ...applied, entry: entryState, sessions, mode, modePendingTo: null };
       // UI fix-up (2026-09-03): covers the (rare in practice, but not provably impossible) case
       // where this reply is what flips `entry.kind` to `"ready"` and this client is ALREADY
       // caught up the instant it does -- {@link flushQueuedBeforeReady} is a no-op otherwise, so
@@ -1993,6 +2097,8 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let tokens = state.tokens;
       let latestTokens = state.latestTokens;
       let todos = state.todos;
+      let mode = state.mode;
+      let modePendingTo = state.modePendingTo;
       let blobsRequested = state.blobsRequested;
       let pendingIntent = state.pendingIntent;
       let sessions = state.sessions;
@@ -2176,6 +2282,25 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       ) {
         todos = body.journal.todos;
       }
+      // permission-modes-plan.md Task 9 (permission-modes.md §5.3's fold, §12.1's chip): `to` if
+      // `!pending`, unchanged if `pending` -- the fold rule verbatim, applied uniformly to a
+      // change issued by ANY client (this client's OWN `awaiting_set_mode` reply already applied
+      // the identical value optimistically, below in `advanceIntent`; this is what re-applies it,
+      // harmlessly, the instant the SAME event streams back here too, and is the ONLY path that
+      // ever applies a change some OTHER client made). Gated to the ACTIVE session, the same
+      // `event.event.session === state.entry.summary.id` check `todo_updated` immediately above
+      // already uses: a fan-out change on a session this tab does not have open must not paint
+      // this tab's chip.
+      if (
+        "journal" in body &&
+        body.journal.type === "permission_mode_changed" &&
+        state.entry.kind === "ready" &&
+        event.event.session === state.entry.summary.id
+      ) {
+        const change = body.journal;
+        mode = change.pending ? mode : change.to;
+        modePendingTo = change.pending ? change.to : null;
+      }
       // UI fix-up (2026-09-03, item 1): THE common flush site -- `seqHigh` (just computed above)
       // is exactly what {@link sessionCaughtUpToReady} reads, so the event that finally closes
       // the gap (ordinarily this session's own `Preamble`, seq 0, the very first event any
@@ -2197,6 +2322,8 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         tokens,
         latestTokens,
         todos,
+        mode,
+        modePendingTo,
         blobsRequested,
         pendingIntent,
         sessions,
@@ -2808,6 +2935,31 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const session = state.entry.summary.id;
       const effects = requestEffects([{ method: "turn/compact", params: { session, range: null, strategy: null } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_compact" } }, effects];
+    }
+
+    // The mode chip's own toggle (permission-modes-plan.md Task 9, permission-modes.md §12.1):
+    // `session/setMode` on the ordinary slot, refused (never queued) when it is busy -- the same
+    // stance `compact`/`open_skill_menu` above already take, since `session/setMode` is bucketed
+    // `SLOT_BOUND` too (`runtime/methods.ts`), not `CONTROL` (nothing on the server blocks
+    // waiting for a client's answer to a mode change, that file's own doc). A silent no-op with
+    // no session yet, or with {@link AppState.mode} still `null` (Ruling P7's brief
+    // not-yet-loaded window) -- there is nothing to toggle against.
+    case "set_mode": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready" || state.mode === null) {
+        return [applied, []];
+      }
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const session = state.entry.summary.id;
+      const target = TOGGLE_TARGET[state.mode];
+      const effects = requestEffects([{ method: "session/setMode", params: { session, mode: target } }]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_set_mode" } }, effects];
     }
 
     // The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): `skill/list`

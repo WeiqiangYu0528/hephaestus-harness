@@ -1,7 +1,7 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (34 PORTED + 14 NOT_PORTED = 48, the whole
+// own report has to state precisely (35 PORTED + 14 NOT_PORTED = 49, the whole
 // `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
 // 44 to 45; `behavior:streaming-markdown` then moved `NOT_PORTED` -> `PORTED` 2026-08-30,
 // `tables.ts`'s own second inversion, alongside `behavior:mouse-support`; `/compact` then
@@ -11,8 +11,13 @@
 // 14/17, skills.md §10.1's own ruling that both clients get the affordance in the same change;
 // `/export` then moved `NOT_PORTED` -> `PORTED`, observability-plan.md Task 5, Amendment 3;
 // `key:overlay-d-delete` then moved `NOT_PORTED` -> `PORTED` too, gui.md §8 item 8's UI half,
-// 2026-09-19, the sidebar's own delete affordance landing --
-// the denominator (48) is unchanged each time, since the row already existed, just on the other side).
+// 2026-09-19, the sidebar's own delete affordance landing -- the denominator (48) was unchanged
+// by each of those, since the row already existed, just on the other side. `key:shift-tab-mode`
+// is DIFFERENT: it is a brand new hand-declared key affordance (permission-modes-plan.md Task 9,
+// permission-modes.md §12.2's Ruling P14), landing straight into `PORTED`, so THIS addition
+// widens the denominator itself, 48 to 49 -- the same "widen both sides" shape `/compact`/
+// `/skills`/`/skill` already used for a generated slash command, applied here to a hand-declared
+// key affordance instead).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -23,15 +28,15 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
   it("PORTED + NOT_PORTED covers exactly ALL_TUI_AFFORDANCES, with no overlap", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
-    expect(portedCount).toBe(34);
+    expect(portedCount).toBe(35);
     expect(notPortedCount).toBe(14);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
-    expect(ALL_TUI_AFFORDANCES.length).toBe(48);
+    expect(ALL_TUI_AFFORDANCES.length).toBe(49);
   });
 
-  it("slash + key + behavior affordances sum to the whole set (14 + 12 + 22 = 48)", () => {
+  it("slash + key + behavior affordances sum to the whole set (14 + 13 + 22 = 49)", () => {
     expect(TUI_SLASH_COMMANDS.length).toBe(14);
-    expect(TUI_KEY_AFFORDANCES.length).toBe(12);
+    expect(TUI_KEY_AFFORDANCES.length).toBe(13);
     expect(TUI_BEHAVIOR_AFFORDANCES.length).toBe(22);
     expect(TUI_SLASH_COMMANDS.length + TUI_KEY_AFFORDANCES.length + TUI_BEHAVIOR_AFFORDANCES.length).toBe(
       ALL_TUI_AFFORDANCES.length,

@@ -26,6 +26,7 @@ export {
   canStopButton,
   echoAttribute,
   initialState,
+  isOrdinarySlotBusy,
   noComposerNoticeFor,
   SESSION_STATUS_COLOR,
   sessionStatus,
