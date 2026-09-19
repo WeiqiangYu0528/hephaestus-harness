@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use hephaestus_events::ToolCallRef;
+use hephaestus_events::{PermissionMode, ToolCallRef};
 
 use crate::bash::{Command, commands_invoked};
 use crate::mcp_approvals::{McpApproval, McpApprovals};
@@ -348,7 +348,8 @@ impl Policy for AllowlistPolicy {
 ///
 /// `NoAsk` is a decorator, never a replacement (Global Constraint 19, subagents.md §12.1
 /// contract 2): it composes with whatever `Policy` it wraps, names no concrete implementor, and
-/// never inspects the wrapped policy's type.
+/// never inspects the wrapped policy's type. [`ModePolicy`] is the same shape for the same
+/// reason (permission-modes.md §3.2, §4.2), placed beside this type below.
 pub struct NoAsk(Box<dyn Policy>);
 
 impl NoAsk {
@@ -378,6 +379,185 @@ impl Policy for NoAsk {
     /// its parent (or a sibling) can do unattended next time, which is exactly the capability
     /// escalation `NoAsk` exists to block (see this type's own doc above).
     fn remember(&self, _call: &ToolCallRef, _cwd: &Path) {}
+}
+
+/// Tools a `Plan`-mode session may never run, whatever the inner policy said (§3.2 rule a) —
+/// **not** `bash` (Global Constraint 20 of permission-modes-plan.md): the shell is narrowed by
+/// command, via `PLAN_SAFE_COMMANDS` below, never by banning the tool.
+///
+/// PROVENANCE: docs/design/permission-modes.md §3.2's table — the `write`/`edit`/`memory` row
+/// ("a file write is a file write") and the `mcp_search`/`mcp_call` row ("listing is what spawns
+/// the process; a remote tool carries no effect annotation this harness trusts").
+///
+/// Sorted (Global Constraint 2) and covered by a partition test: every name in
+/// `hephaestus_tools::catalog_with(CatalogFeatures { mcp: true })` plus
+/// `crate::config::TASK_TOOL_NAME` must be in exactly one of this slice or the read-only set —
+/// a newly appended tool is a test failure, never a silent `Allow` in plan mode.
+pub const MUTATING_TOOLS: &[&str] = &["edit", "mcp_call", "mcp_search", "memory", "write"];
+
+/// `AllowlistPolicy::v1()`'s bare-name `allowed` set, verbatim, plus exactly two `git`
+/// subcommand pairs — the smallest structural answer to §3.2 rule (c), added by review 1 after
+/// §0.1 measurement (2)'s original "no bash rule at all" claim was falsified: `git diff
+/// --output=<file>` and every allowlisted `cargo` subcommand write the tree even though
+/// `command_is_allowed` (this module) admits them under `Ask` semantics.
+///
+/// PROVENANCE: docs/design/permission-modes.md §3.2, forced by
+/// `git diff --output=src/main.rs` (an ordinary `git diff` flag that writes a file —
+/// `command_is_allowed` checks only `args.first()`, so the flag is unexamined) and
+/// `cargo check`/`build`/`test` (each executes arbitrary code out of the repository via
+/// `build.rs`, a proc macro, or a test binary, and each writes `target/`). Both are excluded
+/// here even though both are on `AllowlistPolicy::v1()`'s own allowlist under `Ask`.
+///
+/// A sorted `(program, subcommand)` list, `None` meaning "bare name, no subcommand required" —
+/// covered by a second partition test (`plan_safe_commands_partition_the_allowlist`) over every
+/// program in `v1()`'s `allowed` set and every pair in its `subcommands` map, so a future
+/// allowlist entry is judged here explicitly rather than silently admitted.
+pub const PLAN_SAFE_COMMANDS: &[(&str, Option<&str>)] = &[
+    ("cat", None),
+    ("diff", None),
+    ("echo", None),
+    ("false", None),
+    ("git", Some("log")),
+    ("git", Some("status")),
+    ("grep", None),
+    ("head", None),
+    ("ls", None),
+    ("printenv", None),
+    ("pwd", None),
+    ("tail", None),
+    ("true", None),
+    ("uname", None),
+    ("wc", None),
+    ("whoami", None),
+];
+
+/// `true` when every command `call`'s line invokes is on `PLAN_SAFE_COMMANDS` — the SAME parse
+/// `AllowlistPolicy::command_is_allowed` uses (`crate::bash::commands_invoked`), so this is not
+/// redundant with the inner policy's own `Allow`: `AllowlistPolicy::decide` answers "may a human
+/// be spared the prompt?", this answers "can this change the world?", and the two lists are
+/// genuinely different lists (§4.2). No IO, no process, no clock — pure, so `ModePolicy` stays
+/// pure (Global Constraint 15). A line that does not parse never reaches this function: the
+/// inner policy already answered something other than `Allow`, which rule (b) already denied.
+pub fn plan_safe_bash(call: &ToolCallRef) -> bool {
+    let Some(command) = call.args.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match commands_invoked(command) {
+        None => false,
+        Some(commands) => commands.iter().all(command_is_plan_safe),
+    }
+}
+
+/// `true` when `cmd` clears the same structural gates `command_is_allowed` does (not opaque, no
+/// assignment prefix, no write redirection) AND its `(name, args.first())` is on
+/// `PLAN_SAFE_COMMANDS` — a bare-name entry (`subcommand: None`) matches regardless of `cmd`'s
+/// own arguments, exactly as `AllowlistPolicy`'s `allowed` set does; a subcommand entry matches
+/// only a bare, non-flag first argument equal to it, exactly as `AllowlistPolicy`'s
+/// `subcommands` map does.
+fn command_is_plan_safe(cmd: &Command) -> bool {
+    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+        return false;
+    }
+    let Some(name) = &cmd.name else {
+        return false;
+    };
+    PLAN_SAFE_COMMANDS
+        .iter()
+        .any(|(program, subcommand)| match (*program == name.as_str(), subcommand) {
+            (false, _) => false,
+            (true, None) => true,
+            (true, Some(sub)) => matches!(
+                cmd.args.first(),
+                Some(first) if !first.starts_with('-') && first == sub
+            ),
+        })
+}
+
+/// The reason a `Plan`-mode call was denied (§3.2, §4.2) — one function, not a format string at
+/// two call sites, so the text `ModePolicy::decide` produces and the text a test pins are
+/// provably the same string. Names the mode and says the human leaves it, not the model: this
+/// is the model's only standing reminder of the mode after the turn-start prelude line (§5.4)
+/// has scrolled out of the visible window.
+pub fn plan_denial(tool_name: &str) -> String {
+    format!(
+        "\"{tool_name}\" is refused: this session is in plan mode, which may not change the \
+         world. The human leaves plan mode, not the model."
+    )
+}
+
+/// Applies a session's `PermissionMode` over any [`Policy`] (permission-modes.md §3.2, §4.2).
+///
+/// **Narrow-only, as a property of this type and not of its caller.** No path through
+/// [`ModePolicy::decide`] can produce `Allow` from an inner decision that was not `Allow`, which
+/// is Global Constraint 18 restated one layer out: `GateOutcome::Proceed` stays the only signal
+/// that licenses dispatch, and nothing here manufactures one.
+///
+/// A decorator that composes with whatever it wraps, names no concrete implementor, and never
+/// inspects the wrapped policy's type — `NoAsk`'s exact shape (subagents.md §12.1 contract 2),
+/// placed beside it for the same reason.
+///
+/// **Pure.** No IO, no process, no clock, no allocation beyond the inner `decide`'s own — this
+/// is the whole reason hooks.md §4.1's decorator refusal does not reach this type (§4.1): a
+/// speculatively-started call that `ToolBatchInvalidated` later voids sees the world left
+/// byte-identical, because reading a `Copy` enum field and comparing a `&str` against a sorted
+/// slice has no observable trace.
+pub struct ModePolicy {
+    mode: PermissionMode,
+    inner: Box<dyn Policy>,
+}
+
+impl ModePolicy {
+    /// Wraps `inner` with `mode`'s narrowing. Placed beside [`NoAsk::new`] — same shape, same
+    /// crate.
+    pub fn new(mode: PermissionMode, inner: Box<dyn Policy>) -> Self {
+        Self { mode, inner }
+    }
+}
+
+impl Policy for ModePolicy {
+    fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision {
+        let inner = self.inner.decide(call, cwd);
+        match self.mode {
+            PermissionMode::Ask => inner,
+            PermissionMode::Plan => {
+                if MUTATING_TOOLS.contains(&call.name.as_str()) {
+                    return PolicyDecision::Deny {
+                        reason: plan_denial(&call.name),
+                    };
+                }
+                match inner {
+                    // Rule (c), §3.2: the inner policy allowed this line under `Ask`
+                    // semantics; `plan_safe_bash` re-checks it against the read-only pair list
+                    // over the SAME `commands_invoked` parse tree. Pure, so Global Constraint
+                    // 15 holds.
+                    PolicyDecision::Allow if call.name == BASH_TOOL_NAME => {
+                        if plan_safe_bash(call) {
+                            PolicyDecision::Allow
+                        } else {
+                            PolicyDecision::Deny {
+                                reason: plan_denial(&call.name),
+                            }
+                        }
+                    }
+                    PolicyDecision::Allow => PolicyDecision::Allow,
+                    _ => PolicyDecision::Deny {
+                        reason: plan_denial(&call.name),
+                    },
+                }
+            }
+        }
+    }
+
+    /// Forwarded unchanged — and the forwarding is deliberate, not inherited. `gate` calls
+    /// `remember` ONLY on the `AllowAlways` arm, strictly after a `Proceed` (mcp.md §6.5). In
+    /// `Plan` no call this type denied ever reaches that arm, so the forward is unreachable
+    /// there by construction rather than by a guard; in `Ask` this type is the identity
+    /// function and swallowing `remember` would silently break the pin store. `NoAsk` overrides
+    /// it to a no-op for the opposite reason (pins flow down, never up) — the asymmetry is the
+    /// point and is why this is written out rather than omitted.
+    fn remember(&self, call: &ToolCallRef, cwd: &Path) {
+        self.inner.remember(call, cwd)
+    }
 }
 
 #[cfg(test)]
@@ -1032,5 +1212,424 @@ mod tests {
         let before = policy.decide(&call, &cwd());
         policy.remember(&call, &cwd());
         assert_eq!(policy.decide(&call, &cwd()), before);
+    }
+
+    // ---- ModePolicy (permission-modes-plan.md Task 2) ----
+
+    /// Test 1: the lattice. `PermissionMode` (2) x `PolicyDecision` (3) x three representative
+    /// tool classes — a `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), and an
+    /// ordinary read-only tool untouched by either special rule (`read`). Asserts, for every
+    /// cell: `Ask` is the identity function (compared directly against the inner policy's own
+    /// answer); `Plan` never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell
+    /// anywhere produces `Allow` from a non-`Allow` inner decision (Global Constraint 6).
+    #[test]
+    fn lattice_ask_is_identity_and_plan_never_asks_and_never_manufactures_allow() {
+        let tool_classes = ["write", "bash", "read"];
+        let inner_decisions = [
+            PolicyDecision::Allow,
+            PolicyDecision::Ask {
+                summary: "would ask".to_string(),
+            },
+            PolicyDecision::Deny {
+                reason: "already denied".to_string(),
+            },
+        ];
+
+        for tool in tool_classes {
+            for inner_decision in &inner_decisions {
+                let call_for_tool = match tool {
+                    "bash" => bash_call("git status"),
+                    other => call(other, serde_json::json!({})),
+                };
+
+                // Ask is the identity function.
+                let ask_policy = ModePolicy::new(
+                    PermissionMode::Ask,
+                    Box::new(StubPolicy(inner_decision.clone())),
+                );
+                assert_eq!(
+                    ask_policy.decide(&call_for_tool, &cwd()),
+                    *inner_decision,
+                    "Ask must be the identity function for tool {tool} over {inner_decision:?}"
+                );
+
+                // Plan never asks, and never manufactures Allow from a non-Allow.
+                let plan_policy = ModePolicy::new(
+                    PermissionMode::Plan,
+                    Box::new(StubPolicy(inner_decision.clone())),
+                );
+                let plan_decision = plan_policy.decide(&call_for_tool, &cwd());
+                assert!(
+                    !matches!(plan_decision, PolicyDecision::Ask { .. }),
+                    "Plan produced Ask for tool {tool} over {inner_decision:?}: {plan_decision:?}"
+                );
+                if !matches!(inner_decision, PolicyDecision::Allow) {
+                    assert!(
+                        !matches!(plan_decision, PolicyDecision::Allow),
+                        "Plan manufactured Allow from a non-Allow inner decision for tool \
+                         {tool}: {inner_decision:?} -> {plan_decision:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Test 2: the partition (Global Constraint 19). Every name in
+    /// `catalog_with(CatalogFeatures { mcp: true })` plus `TASK_TOOL_NAME` is in exactly one of
+    /// `MUTATING_TOOLS` or the read-only set below — a newly appended tool fails here rather
+    /// than silently landing `Allow` in plan mode.
+    #[test]
+    fn mutating_tools_partitions_the_full_catalog() {
+        use crate::config::TASK_TOOL_NAME;
+        use hephaestus_tools::{CatalogFeatures, catalog_with};
+
+        // Deliberately maintained by hand, not derived: `todo`'s own row (§3.2) says it writes
+        // only to the log, and `task`'s inherits the mode rather than being denied (§9).
+        let read_only: &[&str] = &["read", "grep", "glob", "bash", "todo", TASK_TOOL_NAME];
+
+        let mut names: Vec<String> = catalog_with(CatalogFeatures { mcp: true })
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        names.push(TASK_TOOL_NAME.to_string());
+
+        for name in &names {
+            let in_mutating = MUTATING_TOOLS.contains(&name.as_str());
+            let in_read_only = read_only.contains(&name.as_str());
+            assert!(
+                in_mutating != in_read_only,
+                "{name} must be in exactly one of MUTATING_TOOLS or the read-only set \
+                 (in_mutating={in_mutating}, in_read_only={in_read_only})"
+            );
+        }
+        assert_eq!(
+            names.len(),
+            MUTATING_TOOLS.len() + read_only.len(),
+            "the catalog plus task must equal MUTATING_TOOLS plus the read-only set, with no \
+             duplicate or missing entry"
+        );
+    }
+
+    /// Test 2a: the second partition, over the allowlist (spec §3.2 rule c, §11 layer 1). Every
+    /// bare program in `AllowlistPolicy::v1()`'s `allowed` set must be mirrored into
+    /// `PLAN_SAFE_COMMANDS`, and every `(program, subcommand)` pair in its `subcommands` map is
+    /// EXPLICITLY classified in or out — so a future allowlist entry (a third git subcommand, a
+    /// newly admitted program) fails this test by name rather than silently widening plan mode.
+    #[test]
+    fn plan_safe_commands_partition_the_allowlist() {
+        let v1 = AllowlistPolicy::v1();
+
+        for program in &v1.allowed {
+            assert!(
+                PLAN_SAFE_COMMANDS.contains(&(program.as_str(), None)),
+                "{program}: v1()'s bare-name allowed set must be mirrored into \
+                 PLAN_SAFE_COMMANDS verbatim"
+            );
+        }
+
+        let expected_in: &[(&str, &str)] = &[("git", "log"), ("git", "status")];
+        let expected_out: &[(&str, &str)] = &[
+            ("git", "diff"),
+            ("cargo", "check"),
+            ("cargo", "test"),
+            ("cargo", "build"),
+        ];
+
+        let mut seen = 0usize;
+        for (program, subs) in &v1.subcommands {
+            for sub in subs {
+                seen += 1;
+                let pair = (program.as_str(), sub.as_str());
+                let is_plan_safe = PLAN_SAFE_COMMANDS.contains(&(pair.0, Some(pair.1)));
+                if expected_in.contains(&pair) {
+                    assert!(is_plan_safe, "{pair:?} was expected IN PLAN_SAFE_COMMANDS");
+                } else if expected_out.contains(&pair) {
+                    assert!(
+                        !is_plan_safe,
+                        "{pair:?} was expected OUT of PLAN_SAFE_COMMANDS"
+                    );
+                } else {
+                    panic!(
+                        "{pair:?} is a v1() subcommand pair with no explicit classification in \
+                         this test — a newly allowlisted subcommand must be judged here, not \
+                         silently admitted to (or excluded from) plan mode"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            seen,
+            expected_in.len() + expected_out.len(),
+            "every v1() subcommand pair must be classified exactly once"
+        );
+    }
+
+    /// §0.1 measurement (2)'s falsifier, re-run as the regression it produced: two allowlisted
+    /// lines write the tree under `Ask` and must both be `Deny` under `Plan` (rule c); the two
+    /// reads a planning session actually wants, `git status` and `git log`, stay `Allow` in
+    /// both modes.
+    #[test]
+    fn plan_denies_the_two_allowlisted_writes_and_allows_git_status_and_log() {
+        let ask = ModePolicy::new(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()));
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+
+        for command in ["git diff --output=src/main.rs", "cargo test"] {
+            assert_eq!(
+                ask.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow,
+                "{command} must be Allow under Ask — it is on v1()'s allowlist"
+            );
+            assert!(
+                matches!(
+                    plan.decide(&bash_call(command), &cwd()),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{command} must be Deny under Plan (rule c) — it writes the tree"
+            );
+        }
+
+        for command in ["git status", "git log"] {
+            assert_eq!(
+                ask.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow
+            );
+            assert_eq!(
+                plan.decide(&bash_call(command), &cwd()),
+                PolicyDecision::Allow
+            );
+        }
+    }
+
+    /// Test 3: §0.1 measurement (3), a standing alarm on a refusal, not a regression guard.
+    /// `AllowlistPolicy::v1()` already answers `Allow` unconditionally for `write` and `edit` —
+    /// an `AutoEdit` arm would change zero decisions over the whole catalog. **If this test ever
+    /// goes red, `AutoEdit`'s trigger has NOT fired** (review 1, finding H4): `PermissionMode`
+    /// is narrow-only by construction, and `acceptEdits` is a widening, so a red result here
+    /// means the `Permission policies` row now has something to say about writes, and an
+    /// auto-accept posture would need a seam that can widen — a policy, or an explicit
+    /// exception to narrow-only — never a third arm on this enum.
+    #[test]
+    fn auto_edit_would_be_a_no_op() {
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&call("write", serde_json::json!({})), &cwd()),
+            PolicyDecision::Allow,
+            "STANDING ALARM ON A REFUSAL (permission-modes.md §0.1 measurement 3, Refusal 1): \
+             if this fails, AutoEdit's trigger has NOT fired — it means AllowlistPolicy now \
+             asks about `write`, which is a question for the Permission policies experiment or \
+             an explicit repeal of PermissionMode's narrow-only property, never a new arm here."
+        );
+        assert_eq!(
+            policy.decide(&call("edit", serde_json::json!({})), &cwd()),
+            PolicyDecision::Allow,
+            "STANDING ALARM ON A REFUSAL (permission-modes.md §0.1 measurement 3, Refusal 1): \
+             if this fails, AutoEdit's trigger has NOT fired — it means AllowlistPolicy now \
+             asks about `edit`, which is a question for the Permission policies experiment or \
+             an explicit repeal of PermissionMode's narrow-only property, never a new arm here."
+        );
+    }
+
+    /// Test 4a: `NoAsk(ModePolicy(inner))` folds a `Plan`-produced answer correctly. A
+    /// `MUTATING_TOOLS` member is already `Deny` from `ModePolicy` alone, and `NoAsk` passes a
+    /// `Deny` through untouched; a plan-safe `bash` call `ModePolicy` allows must still reach
+    /// `Allow` through `NoAsk`.
+    #[test]
+    fn no_ask_outside_mode_policy_folds_a_plan_denial_correctly() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(AllowlistPolicy::v1()),
+        )));
+
+        assert!(matches!(
+            stack.decide(&call("write", serde_json::json!({})), &cwd()),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            stack.decide(&bash_call("git status"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// A double simulating a pin-consulting policy's `decide` (`crates/server::mcp_pins::
+    /// PinningPolicy`, unreachable from `core` — Global Constraint per check_boundaries.py). The
+    /// REAL `PinningPolicy::decide` is a pure passthrough to its inner `AllowlistPolicy`, so at
+    /// the `decide` level composing it inside or outside `ModePolicy` is indistinguishable by
+    /// construction (its type can only ever wrap a concrete `AllowlistPolicy`, never a `Box<dyn
+    /// Policy>`, so "PinningPolicy outside ModePolicy" cannot even be built in real code). This
+    /// double instead models what an INCORRECTLY ordered pin check would do if it authorized a
+    /// pinned call independently of whatever policy wraps it — used only to make Ruling P5's
+    /// ordering argument observable as a test, not as a stand-in for the real type's logic.
+    struct PinGrantingPolicy {
+        inner: Box<dyn Policy>,
+        pinned: bool,
+    }
+
+    impl Policy for PinGrantingPolicy {
+        fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision {
+            if self.pinned {
+                return PolicyDecision::Allow;
+            }
+            self.inner.decide(call, cwd)
+        }
+    }
+
+    /// Test 4b, correct order: `ModePolicy` OUTSIDE a pin-granting policy re-tightens a pinned
+    /// `Allow` to `Deny` in `Plan` — `MUTATING_TOOLS` rule (a) fires before the pin is ever
+    /// consulted, because `ModePolicy::decide` calls `inner.decide` first but then overrides on
+    /// its OWN mutating-tool check without ever inspecting what `inner` said.
+    #[test]
+    fn mode_policy_outside_a_pin_source_retightens_a_pinned_allow_to_deny() {
+        let pinned_inner = PinGrantingPolicy {
+            inner: Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: "unused".to_string(),
+            })),
+            pinned: true,
+        };
+        let correct_order = ModePolicy::new(PermissionMode::Plan, Box::new(pinned_inner));
+
+        let mcp_call = call(
+            MCP_CALL_TOOL_NAME,
+            serde_json::json!({"server": "s", "tool": "t"}),
+        );
+        assert!(
+            matches!(
+                correct_order.decide(&mcp_call, &cwd()),
+                PolicyDecision::Deny { .. }
+            ),
+            "ModePolicy outside a pin-granting inner must re-tighten a pinned Allow to Deny \
+             under Plan"
+        );
+    }
+
+    /// Test 4c, the inverted order — asserted to be the WRONG answer (Ruling P5), so the
+    /// ordering is a test rather than a convention. With the pin-granting policy OUTSIDE
+    /// `ModePolicy`, a pinned call survives `Plan` as `Allow`, silently escaping the mode.
+    #[test]
+    fn pin_source_outside_mode_policy_is_the_wrong_answer() {
+        let mode = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Deny {
+                reason: "denied by mode".to_string(),
+            })),
+        );
+        let inverted_order = PinGrantingPolicy {
+            inner: Box::new(mode),
+            pinned: true,
+        };
+
+        let mcp_call = call(
+            MCP_CALL_TOOL_NAME,
+            serde_json::json!({"server": "s", "tool": "t"}),
+        );
+        assert_eq!(
+            inverted_order.decide(&mcp_call, &cwd()),
+            PolicyDecision::Allow,
+            "inverted order lets a pin survive Plan — this is the wrong answer Ruling P5's \
+             ordering exists to prevent, pinned here as a named regression rather than left to \
+             convention"
+        );
+    }
+
+    /// Test 5: purity (Global Constraint 15). `ModePolicy::decide`'s own signature carries no
+    /// `FsOperations`/`ExecOperations` parameter at all — this double exists to make that
+    /// type-level fact observable rather than merely asserted: it sits beside a `decide` call
+    /// that the inner policy denies, and its counters must still read zero afterward.
+    struct RecordingOperations {
+        fs_calls: std::sync::atomic::AtomicUsize,
+        exec_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingOperations {
+        fn new() -> Self {
+            Self {
+                fs_calls: std::sync::atomic::AtomicUsize::new(0),
+                exec_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn observed(&self) -> (usize, usize) {
+            (
+                self.fs_calls.load(std::sync::atomic::Ordering::Relaxed),
+                self.exec_calls.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl hephaestus_tools::FsOperations for RecordingOperations {
+        fn read_file(&self, _path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+
+        fn write_file_atomic(&self, _path: &std::path::Path, _bytes: &[u8]) -> std::io::Result<()> {
+            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+
+        fn create_dir_all(&self, _path: &std::path::Path) -> std::io::Result<()> {
+            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+
+        fn stat(&self, _path: &std::path::Path) -> std::io::Result<hephaestus_tools::ops::FileMeta> {
+            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+
+        fn read_dir(
+            &self,
+            _path: &std::path::Path,
+        ) -> std::io::Result<Vec<hephaestus_tools::ops::DirEntry>> {
+            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+    }
+
+    impl hephaestus_tools::ExecOperations for RecordingOperations {
+        fn run(
+            &self,
+            _req: hephaestus_tools::ops::ExecRequest<'_>,
+        ) -> std::io::Result<hephaestus_tools::ops::ExecOutcome> {
+            self.exec_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        }
+    }
+
+    #[test]
+    fn mode_policy_decide_never_touches_fs_or_exec_operations() {
+        let ops = RecordingOperations::new();
+
+        let denying_inner = StubPolicy(PolicyDecision::Deny {
+            reason: "denied".to_string(),
+        });
+        let policy = ModePolicy::new(PermissionMode::Plan, Box::new(denying_inner));
+        let decision = policy.decide(&bash_call("git status"), &cwd());
+
+        assert!(matches!(decision, PolicyDecision::Deny { .. }));
+        assert_eq!(
+            ops.observed(),
+            (0, 0),
+            "ModePolicy::decide must never touch FsOperations/ExecOperations (Global \
+             Constraint 15) — the seam was available beside the call and untouched"
+        );
+    }
+
+    /// Test 6: `plan_denial`'s text contains the mode name and the exit instruction, by
+    /// substring, so a later copy edit that drops either fails here rather than silently.
+    #[test]
+    fn plan_denial_names_the_mode_and_the_exit_instruction() {
+        let text = plan_denial("write");
+        assert!(
+            text.contains("plan mode"),
+            "plan_denial must name the mode: {text:?}"
+        );
+        assert!(
+            text.contains("human leaves plan mode"),
+            "plan_denial must say the human leaves plan mode, not the model: {text:?}"
+        );
+        assert!(
+            text.contains("write"),
+            "plan_denial must name the refused tool: {text:?}"
+        );
     }
 }

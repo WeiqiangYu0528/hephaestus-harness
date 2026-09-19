@@ -28,6 +28,7 @@ pub mod hooks;
 pub mod ingredients;
 pub mod instructions;
 pub mod mcp_approvals;
+pub mod mode_prelude;
 pub mod orchestrator;
 pub mod policy;
 pub mod prompt;
@@ -92,8 +93,12 @@ pub use instructions::{
     ReadOutcome, ResolvedRoot, Root, RootChain, read_memory, read_text, resolve_for_cwd,
 };
 pub use mcp_approvals::{McpApproval, McpApprovals};
+pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_prelude_needed};
 pub use orchestrator::{GateOutcome, gate};
-pub use policy::{AllowlistPolicy, Policy, PolicyDecision};
+pub use policy::{
+    AllowlistPolicy, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy, PolicyDecision,
+    plan_denial, plan_safe_bash,
+};
 pub use prompt::{
     HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,
     assemble_system_prompt_layered, read_project_instructions,
