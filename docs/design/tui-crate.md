@@ -1208,3 +1208,66 @@ terminal-native "quieter than the rest" signal was judged more portable than ass
 dark-graphite hairline against a background this crate does not control. Both are recorded as
 named-but-idle tokens rather than deleted, so a later pass that DOES reach for them has the
 right hex on hand.
+
+## 14. Permission modes — the keybinding and the status segment (2026-09-19)
+
+[docs/design/permission-modes.md](permission-modes.md) §12.2 Ruling P14, permission-modes-plan.md
+Task 10. No protocol, event, or capability change of its own — this crate's whole cost is the
+keybinding table below, one `render::status_line` parameter, one `ChatItem` variant, and the
+fold that keeps both current off the `PermissionModeChanged` stream (`App::project_event`) and
+off `Response::ModeSet` (the one case the event never arrives for — setting a session to the
+mode it is already in appends nothing, permission-modes.md §6.2).
+
+### 14.1 Keybinding table
+
+| Key | Where it is checked | Effect |
+|---|---|---|
+| `Shift+Tab` (delivered as `KeyCode::BackTab` — measured against crossterm rather than assumed, permission-modes-plan.md Task 10) | `screens/session.rs`'s `match key.code`, below the four overlay guards (approval, `/sessions`, `/model`, `/skills`) — inert while any owns the keyboard | Cycles the active session's `PermissionMode`, `Ask` <-> `Plan`, via `session/setMode` (`App::cycle_mode`) |
+
+No `/mode` slash command (§5.3's table is unchanged) and no `Command` variant — a two-arm cycle
+takes no argument, and `crates/tui/src/command.rs` stays untouched by this task by the spec's own
+ruling (permission-modes.md §12.2: "a real, measured saving, not a stylistic one"). The other
+half of the affordance's registration — `web/src/notported/affordances.ts`'s
+`TUI_KEY_AFFORDANCES` entry and its `PORTED` row in `web/src/notported/tables.ts` — is `web/`'s
+own file, out of this crate's scope, and is not this section's business to describe further.
+
+### 14.2 The status segment
+
+`render::status_line` gained a sixth parameter, `mode: Option<(PermissionMode, bool)>` — `None`
+before a session exists or against an older server that never sent one, `Some((mode, pending))`
+once both are known (`App::session().mode`, `App::mode_pending()`). Rendered immediately after
+the turn state and *before* the heat gauge (§13.3): Ruling P14 placed the segment "immediately
+after the turn state" against the pre-gauge status line (tui-crate.md at the plan's own citation
+commit); the gauge was inserted later, between the turn state and the model, and this pass keeps
+the mode ahead of it rather than letting the newer segment silently claim the older ruling's
+position. Dim (`theme::dim()`), not steel and not a new token — re-checked against the restyle
+(§13) rather than copied from the plan's pre-restyle text, which said "the accent belongs to the
+model" back when "accent" meant the single pre-restyle `ACCENT` cyan; post-restyle the model
+segment carries `theme::steel()`, and dim keeps the mode segment visually subordinate to it,
+exactly the ordering the ruling argued for. Reads `ask`/`plan` (`render::mode_label`, shared with
+the transcript row below so the two surfaces cannot drift), and only when the mode is not `Ask` —
+a default session costs zero columns. While `pending` (a mid-turn `session/setMode` awaiting the
+next turn, permission-modes.md §7.1), the segment reads `plan · next turn` rather than a bare
+`plan`, mirroring the web chip's own `· next turn` vocabulary (permission-modes.md §12.1) instead
+of inventing a second one.
+
+### 14.3 The transcript row
+
+`ChatItem::ModeChanged { from, to, pending }` (`chat.rs`) — a session's permission mode is a
+thing the human did, shown rather than hidden, the same reasoning that already keeps the
+approval prompt and the interrupt visible (permission-modes.md §12.1's web row, ported). Renders
+`permission mode · ask → plan`, with the same `· next turn` qualifier while `pending`
+(`render::render_chat_item`). The mid-turn pair — the `pending: true` request and the turn-start
+`pending: false` event that makes it live (permission-modes.md §5.3's "two-event shape") —
+collapses to ONE row, updated in place (`ChatLog::push_event`'s `mode_pending_index`, the same
+shape `Compacted`/`Compacting`'s own fold bracket already uses), rather than rendering the pair
+as two lines.
+
+### 14.4 What this task did not touch
+
+`crates/tui/src/command.rs` and `crates/tui/tests/web_parity.rs`: no `Command` variant, no new
+slash command, no change to the ported/not-ported affordance census — permission-modes-plan.md
+Task 10's own "Done" criterion. No new `theme.rs` token: the mode segment and the transcript row
+both reach for the existing `theme::dim()`. No change to `events::SCHEMA_VERSION`,
+`protocol::PROTOCOL_VERSION`, a capability, or any wire shape — those all landed already, in
+permission-modes-plan.md Task 4.

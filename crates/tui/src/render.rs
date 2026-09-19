@@ -25,9 +25,9 @@
 
 use hephaestus_events::{
     AppendError, CompactionStrategy, ContentBlock, DrainMode, ErrorClass, Event, EventBody,
-    JournalEvent, Lane, NodeBody, Seq, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement,
-    StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome, TurnEndReason,
-    TurnId, UserOrigin,
+    JournalEvent, Lane, NodeBody, PermissionMode, Seq, SessionId, Shadow, ShadowCause, ShadowOp,
+    ShadowReplacement, StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, ToolOutcome,
+    TurnEndReason, TurnId, UserOrigin,
 };
 use hephaestus_protocol::{
     Capability, CompactionOutcome, CompactionUnavailable, ContextView, ErrorData, RepairAction,
@@ -115,6 +115,19 @@ fn error_style() -> Style {
 /// (the heat/steel rule, `theme`'s top doc comment).
 fn hint_style() -> Style {
     theme::steel()
+}
+
+/// A [`PermissionMode`]'s short label — permission-modes.md §12.1's own chip vocabulary
+/// (lowercase, mono: "ask"/"plan"), shared by the status line's mode segment and the
+/// transcript's `ModeChanged` row so the two surfaces cannot drift into naming the same mode
+/// two different ways. Exhaustive, no wildcard (workspace invariant): a third arm is a
+/// compile error here, the same way `permission-modes.md` §12.2's own trigger for a `/mode`
+/// command reads it.
+fn mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::Plan => "plan",
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1397,6 +1410,20 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
         // `/log` and `/seq` answers render as raw event lines even in the chat view — the
         // provenance walk stays usable without toggling `/wire` (spec §5 (v2)).
         ChatItem::RawEvent(event) => render_event(event),
+        // A thing the human did (permission-modes.md §12.1's web row, ported verbatim:
+        // "permission mode · ask → plan"), with the same "· next turn" qualifier the status
+        // segment uses while `pending` — one vocabulary, two surfaces.
+        ChatItem::ModeChanged { from, to, pending } => {
+            let mut text = format!(
+                "permission mode · {} → {}",
+                mode_label(*from),
+                mode_label(*to)
+            );
+            if *pending {
+                text.push_str(" · next turn");
+            }
+            vec![Line::from(Span::styled(text, dim()))]
+        }
     }
 }
 
@@ -1691,8 +1718,8 @@ fn heat_gauge_spans(reading: theme::HeatReading) -> Vec<Span<'static>> {
 }
 
 /// The one always-visible status line (spec §5 (v2)):
-/// `<turn state> · <heat gauge> · <model or "no provider"> · <short session id> · <tokens> ·
-/// /help`.
+/// `<turn state> · <mode> · <heat gauge> · <model or "no provider"> · <short session id> ·
+/// <tokens> · /help`.
 ///
 /// Turn state is `idle` or spinner + `turn N · 12s`. `model` renders as `no provider` when
 /// it is the `"none"` placeholder — the honest label for a build with no configured
@@ -1702,12 +1729,22 @@ fn heat_gauge_spans(reading: theme::HeatReading) -> Vec<Span<'static>> {
 /// `connecting…`. `heat` is [`App::heat_reading`]'s pure decision, threaded in rather than
 /// recomputed here (this function stays plain data in, `Line` out — no `app` types). Inputs
 /// are otherwise plain data.
+///
+/// `mode` is `Some((mode, pending))` from the session's own fold
+/// ([`App::session`]'s `mode` field, [`App::mode_pending`]) — `None` before a session exists,
+/// same as `session`/`model` above. Rendered immediately after the turn state
+/// (permission-modes.md §12.2 Ruling P14: "it modifies what the turn can do" — placed ahead
+/// of the heat gauge, which named no position of its own when that ruling was written and so
+/// does not get to claim this one), dim rather than accented (the accent belongs to the
+/// model segment below), and **only when the mode is not `Ask`** — a default session costs
+/// zero columns.
 pub fn status_line(
     turn: &TurnStatus,
     model: Option<&str>,
     session: Option<&SessionId>,
     tokens: Option<(u64, u64)>,
     heat: theme::HeatReading,
+    mode: Option<(PermissionMode, bool)>,
 ) -> Line<'static> {
     let sep = || Span::styled(" · ".to_string(), dim());
     let mut spans = Vec::new();
@@ -1730,6 +1767,24 @@ pub fn status_line(
             // (server-crate.md §6.4.5c; tui-crate.md §10's retirement, 2026-08-22). Dim:
             // it is chrome, and the spinner is already this segment's one colored fact.
             spans.push(Span::styled(" · Esc interrupt".to_string(), dim()));
+        }
+    }
+
+    // The permission-mode segment (permission-modes.md §12.2 Ruling P14) — exhaustive over
+    // `PermissionMode`, no wildcard, so a third arm forces a decision here rather than
+    // silently rendering nothing (the same discipline `mode_label` states).
+    if let Some((mode, pending)) = mode {
+        match mode {
+            PermissionMode::Ask => {}
+            PermissionMode::Plan => {
+                spans.push(sep());
+                let text = if pending {
+                    format!("{} · next turn", mode_label(PermissionMode::Plan))
+                } else {
+                    mode_label(PermissionMode::Plan).to_string()
+                };
+                spans.push(Span::styled(text, dim()));
+            }
         }
     }
 
@@ -2624,6 +2679,7 @@ mod tests {
             Some(&session),
             Some((12_345, 4_100)),
             no_gauge(),
+            None,
         );
         let text = line_text(&line);
         assert!(text.contains("idle"), "{text}");
@@ -2653,6 +2709,7 @@ mod tests {
             Some(&session),
             None,
             no_gauge(),
+            None,
         );
         let text = line_text(&line);
         assert!(text.contains("⠸ turn 4 · 12s"), "{text}");
@@ -2664,7 +2721,7 @@ mod tests {
 
     #[test]
     fn status_line_before_a_session_says_connecting() {
-        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge());
+        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge(), None);
         let text = line_text(&line);
         assert!(text.contains("connecting…"), "{text}");
         assert!(text.contains("/help"), "{text}");
@@ -2680,6 +2737,7 @@ mod tests {
             Some(&session),
             Some((734, 1_000)),
             no_gauge(),
+            None,
         );
         let text = line_text(&line);
         assert!(text.contains("734 in / 1.0k out"), "{text}");
@@ -2704,6 +2762,7 @@ mod tests {
             Some(&session),
             None,
             reading,
+            None,
         );
         let text = line_text(&line);
         assert!(text.contains("heat ["), "{text}");
@@ -2742,13 +2801,85 @@ mod tests {
     // "the dashes are the point").
     #[test]
     fn status_line_with_no_context_window_shows_the_dashed_unknown_gauge() {
-        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge());
+        let line = status_line(&TurnStatus::Idle, None, None, None, no_gauge(), None);
         let text = line_text(&line);
         assert!(text.contains("heat [··········] no window"), "{text}");
         assert!(
             !text.contains(theme::GAUGE_FILLED),
             "unknown draws no filled cell: {text}"
         );
+    }
+
+    // --- The permission-mode segment (permission-modes.md §12.2 Ruling P14) -----------
+
+    /// `Ask` — the default — costs zero columns, whether the field is `None` (no session, or
+    /// an older/pre-mode server) or `Some((Ask, _))` (an explicit fold that landed back on
+    /// the default): both must render identically to no mode at all.
+    #[test]
+    fn status_line_hides_the_mode_segment_in_ask() {
+        let session = SessionId::new("01JD8TEST");
+        let baseline = status_line(
+            &TurnStatus::Idle,
+            Some("echo"),
+            Some(&session),
+            None,
+            no_gauge(),
+            None,
+        );
+        let explicit_ask = status_line(
+            &TurnStatus::Idle,
+            Some("echo"),
+            Some(&session),
+            None,
+            no_gauge(),
+            Some((PermissionMode::Ask, false)),
+        );
+        assert_eq!(line_text(&baseline), line_text(&explicit_ask));
+        assert!(
+            !line_text(&baseline).contains("plan"),
+            "{}",
+            line_text(&baseline)
+        );
+    }
+
+    /// `Plan`, applied: the segment reads `plan`, dim, immediately after the turn state and
+    /// before the heat gauge (Ruling P14's placement — "immediately after the turn state").
+    #[test]
+    fn status_line_shows_the_plan_mode_segment_after_the_turn_state() {
+        let session = SessionId::new("01JD8TEST");
+        let line = status_line(
+            &TurnStatus::Idle,
+            Some("echo"),
+            Some(&session),
+            None,
+            no_gauge(),
+            Some((PermissionMode::Plan, false)),
+        );
+        let text = line_text(&line);
+        assert!(text.contains("idle · plan · heat ["), "{text}");
+        assert!(!text.contains("next turn"), "{text}");
+        let plan_span = line
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "plan")
+            .unwrap_or_else(|| panic!("no bare 'plan' span: {line:?}"));
+        assert_eq!(plan_span.style, dim(), "{line:?}");
+    }
+
+    /// A mid-turn `session/setMode` still awaiting the next turn (permission-modes.md §7.1,
+    /// §12.1's chip vocabulary): `plan · next turn`, one span, not `plan` plus a separate hint.
+    #[test]
+    fn status_line_shows_next_turn_while_a_mode_change_is_pending() {
+        let line = status_line(
+            &TurnStatus::Idle,
+            None,
+            None,
+            None,
+            no_gauge(),
+            Some((PermissionMode::Plan, true)),
+        );
+        let text = line_text(&line);
+        assert!(text.contains("plan · next turn"), "{text}");
     }
 
     // --- Chat items (spec §5 (v2)) ----------------------------------------------------
@@ -3108,6 +3239,32 @@ mod tests {
             None,
         ));
         assert_eq!(text, "turn 3 ended: aborted");
+    }
+
+    /// `ChatItem::ModeChanged` (permission-modes.md §12.1's web row, ported): applied renders
+    /// `permission mode · ask → plan`; still-pending gets the same `· next turn` qualifier the
+    /// status segment uses.
+    #[test]
+    fn mode_changed_renders_ask_to_plan_and_the_pending_qualifier() {
+        let text = block_text(&render_chat_item(
+            &crate::chat::ChatItem::ModeChanged {
+                from: PermissionMode::Ask,
+                to: PermissionMode::Plan,
+                pending: false,
+            },
+            None,
+        ));
+        assert_eq!(text, "permission mode · ask → plan");
+
+        let text = block_text(&render_chat_item(
+            &crate::chat::ChatItem::ModeChanged {
+                from: PermissionMode::Ask,
+                to: PermissionMode::Plan,
+                pending: true,
+            },
+            None,
+        ));
+        assert_eq!(text, "permission mode · ask → plan · next turn");
     }
 
     // Defect fix, 2026-09-02 (compaction.md §9.1 item 4): the compacted row's human wording,

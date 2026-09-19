@@ -18,9 +18,9 @@
 use std::io::Write;
 
 use hephaestus_events::{
-    ApprovalDecision, ContentBlock, DrainMode, Event, EventBody, JournalEvent, MetricSample, Seq,
-    SessionId, SteerChannel, StepId, SurfaceEvent, Timestamp, TurnEndReason, TurnId, TurnTrigger,
-    UserMessage, UserOrigin,
+    ApprovalDecision, ContentBlock, DrainMode, Event, EventBody, JournalEvent, MetricSample,
+    PermissionMode, Seq, SessionId, SteerChannel, StepId, SurfaceEvent, Timestamp, TurnEndReason,
+    TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ErrorData, EventDraft, HiddenFilter, ModelProfileView,
@@ -349,6 +349,16 @@ pub struct App<W: Write> {
     /// sugar and the `/skills` overlay both have an honestly empty catalog to work from
     /// rather than nothing at all (skills.md §10.1).
     known_skills: Vec<String>,
+    /// Whether the most recently seen `JournalEvent::PermissionModeChanged` is still
+    /// outstanding (permission-modes.md §6.2/§7.1's `pending`: a mode change requested
+    /// mid-turn is logged now and takes effect at the next turn). `self.session`'s own
+    /// `mode` field is mutated to the event's `to` on every such event regardless of
+    /// `pending` (permission-modes.md §12.1's chip fold: "seeded from `SessionSummary.mode`
+    /// … then advanced by `PermissionModeChanged`" — the DECLARED value, not `core`'s own
+    /// §5.3 model-context fold, which is a different, narrower question this client never
+    /// has to answer). `false` — never `None` — because a fresh session (`App::set_session`)
+    /// has nothing outstanding.
+    mode_pending: bool,
 }
 
 impl<W: Write> App<W> {
@@ -390,6 +400,7 @@ impl<W: Write> App<W> {
             steers_in_flight: Vec::new(),
             export: None,
             known_skills: Vec::new(),
+            mode_pending: false,
         }
     }
 
@@ -632,6 +643,13 @@ impl<W: Write> App<W> {
         self.trace_stats.stats()
     }
 
+    /// Whether the session's most recently declared permission-mode change is still
+    /// outstanding (permission-modes.md §6.2's `pending`) — `render::status_line`'s
+    /// `· next turn` qualifier reads this alongside [`App::session`]'s own `mode` field.
+    pub fn mode_pending(&self) -> bool {
+        self.mode_pending
+    }
+
     /// Push a notice into BOTH views (spec §5 (v2): the chat and `/wire` views are two
     /// renderings of one conversation; local notices belong to both).
     pub fn push_notice(&mut self, text: impl Into<String>) {
@@ -683,6 +701,9 @@ impl<W: Write> App<W> {
         self.ui.scroll_top = None;
         self.ui.overlay = None;
         self.ui.model_picker = None;
+        // A fresh install has nothing outstanding — the new `summary.mode` is the whole
+        // story until the first `PermissionModeChanged` on this session's stream.
+        self.mode_pending = false;
     }
 
     /// Switch to `target` (the `/sessions` overlay's Enter — spec §5 (v2)): unsubscribe the
@@ -1075,6 +1096,31 @@ impl<W: Write> App<W> {
         vec![Effect::SendControl(Request::Interrupt { session })]
     }
 
+    /// `Shift+Tab` (permission-modes.md §12.2 Ruling P14): cycle the active session's
+    /// permission mode, `Ask` <-> `Plan`, via `session/setMode` — the two-arm cycle §12.2
+    /// argues needs no `/mode` slash command (this enum stays two arms; a third would make
+    /// cycling ambiguous, its own named trigger for revisiting that).
+    ///
+    /// The toggle reads [`App::session`]'s own `mode` field — the DECLARED value
+    /// [`App::project_event`]'s fold keeps current, which already IS the latest `to` this
+    /// client has seen, pending or not. That is deliberate, not an oversight: a second press
+    /// while a mid-turn change is still `pending` toggles away from the just-requested
+    /// target, which is exactly `session/setMode`'s own cancellation reading (Ruling P9a) —
+    /// the server alone decides idempotence against its effective target; this client only
+    /// ever sends what it currently shows.
+    pub fn cycle_mode(&mut self) -> Vec<Effect> {
+        let Some(summary) = &self.session else {
+            self.push_notice("no session yet — still connecting");
+            return Vec::new();
+        };
+        let session = summary.id.clone();
+        let next = match summary.mode.unwrap_or_default() {
+            PermissionMode::Ask => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Ask,
+        };
+        self.issue_request(Request::SetMode { session, mode: next })
+    }
+
     /// Remember the decision sent for `approval`, so the `ApprovalRecorded` reply — which
     /// carries only the id (server spec §6.4.7) — can name it. Called by the approval
     /// modal at the moment the key is pressed.
@@ -1288,6 +1334,20 @@ impl<W: Write> App<W> {
             // size, replacing the last one rather than accumulating — the live context body
             // is a size, not a spend.
             self.latest_body_tokens = Some(input + cache_read + cache_write);
+        }
+        // The mode chip's fold (permission-modes.md §12.1, ported from the web client's own
+        // ruling): advance on EVERY `PermissionModeChanged`, pending or not — this is the
+        // DECLARED value, so another client's change (or this client's own, echoed back on
+        // the stream it is subscribed to) shows here exactly the way a third client would
+        // see it. `core`'s own §5.3 fold (`to` only when `!pending`) answers a different
+        // question — what the MODEL is told — and is not this client's to recompute.
+        if let EventBody::Journal(JournalEvent::PermissionModeChanged { to, pending, .. }) =
+            &event.body
+        {
+            if let Some(summary) = &mut self.session {
+                summary.mode = Some(*to);
+            }
+            self.mode_pending = *pending;
         }
         // The trace stats fold (observability-plan.md Task 8): a second, independent reader
         // of the same event, beside the `Metric { Tokens }` accumulation above.
@@ -1798,12 +1858,25 @@ impl<W: Write> App<W> {
                         Some(SkillsOverlayState::new(entries, skipped_entries));
                 }
             }
-            // `session/setMode`'s answer (permission-modes-plan.md Task 4, docs/design/
-            // permission-modes.md §6.2): no TUI affordance issues the request yet — the mode
-            // chip and its `Shift+Tab` binding are a later task's (permission-modes.md §12.2).
-            // Matched by name, like `BlobStored`/`Blob`/`TurnDiff` above, so a real caller
-            // arriving later is a compile error here, not a silent gap — not a `_` arm.
-            Response::ModeSet { .. } => {}
+            // `session/setMode`'s answer (permission-modes-plan.md Task 10,
+            // docs/design/permission-modes.md §6.2): `App::cycle_mode` is the one caller.
+            // Folds the reply into the same two fields `PermissionModeChanged` folds into
+            // (`App::project_event`) — needed on its own for the ONE case that event never
+            // arrives for: setting a session to the mode it is ALREADY in is a success with
+            // `pending: false` and **no event appended** (§6.2, idempotent-on-reconnect).
+            // Every other reply this covers, the matching streamed event covers again,
+            // harmlessly (same values) — this client's own subscription echoes its own
+            // appends back, exactly like `set_session`'s `mode` seed does at session start.
+            Response::ModeSet {
+                session: _,
+                mode,
+                pending,
+            } => {
+                if let Some(summary) = &mut self.session {
+                    summary.mode = Some(mode);
+                }
+                self.mode_pending = pending;
+            }
         }
     }
 }

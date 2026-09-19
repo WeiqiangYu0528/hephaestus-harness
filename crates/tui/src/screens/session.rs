@@ -104,6 +104,14 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
     match key.code {
         KeyCode::Enter => submit(app),
         KeyCode::Esc => escape(app),
+        // `Shift+Tab` cycles the session's permission mode (permission-modes.md §12.2
+        // Ruling P14) — below the four overlay guards above, so it is inert while any modal
+        // owns the keyboard. Matched on `BackTab` alone, no `key.modifiers` check: crossterm
+        // delivers Shift+Tab as `KeyCode::BackTab` on most terminals rather than `Tab` with a
+        // SHIFT modifier (review 1's own measurement, tui-crate.md §13's restyle note) — and
+        // `EditorAction::from_key` (`editor.rs`) has no `BackTab` arm, so this was reaching
+        // the composer as a silent no-op before this arm existed.
+        KeyCode::BackTab => app.cycle_mode(),
         KeyCode::PageUp => {
             scroll(app, true);
             Vec::new()
@@ -678,12 +686,21 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     // is empty. The heat gauge (product-pass "Signature" item 2) is `App::heat_reading`'s
     // pure decision — the "Restyle" amendment.
     let model_display = app.model_display();
+    // The mode segment (permission-modes.md §12.2 Ruling P14): `Some((mode, pending))` once
+    // a session exists and the server told this client a mode — `None` otherwise, same as
+    // `session`/`model_display` above, so an older server (or no session yet) renders no
+    // segment rather than a fabricated default.
+    let mode = app
+        .session()
+        .and_then(|s| s.mode)
+        .map(|mode| (mode, app.mode_pending()));
     let status = render::status_line(
         &app.turn_status(),
         model_display.as_deref(),
         app.session().map(|s| &s.id),
         app.tokens().map(|t| (t.input, t.output)),
         app.heat_reading(),
+        mode,
     );
     frame.render_widget(Paragraph::new(status), status_area);
 }
@@ -694,8 +711,10 @@ mod tests {
     use crossterm::event::KeyModifiers;
     // `ContentBlock` lives in `hephaestus_events` (the events crate owns the content
     // vocabulary; `protocol` re-exports only its own types).
-    use hephaestus_events::{ContentBlock, SessionId, Timestamp};
-    use hephaestus_protocol::{Capabilities, Capability, ServerMessage, SessionSummary};
+    use hephaestus_events::{ContentBlock, PermissionMode, SessionId, Timestamp, ToolCallId};
+    use hephaestus_protocol::{
+        ApprovalId, ApprovalPrompt, Capabilities, Capability, ServerMessage, SessionSummary,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -2086,5 +2105,130 @@ mod tests {
         assert!(all.contains("step (0,0) slot 0"), "{all}");
         assert!(all.contains("origin human"), "{all}");
         assert!(all.contains("fix the failing test"), "{all}");
+    }
+
+    // --- Shift+Tab: the permission-mode keybinding (permission-modes.md §12.2 Ruling P14) --
+
+    /// `BackTab` sends `session/setMode`, toggling away from the session's current mode — the
+    /// fresh-session default `Ask` toggles to `Plan`.
+    #[test]
+    fn shift_tab_sends_setmode_toggling_ask_to_plan() {
+        let mut app = app();
+        let effects = app.update(key(KeyCode::BackTab));
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::SetMode {
+                session: SessionId::new("s1"),
+                mode: PermissionMode::Plan,
+            })],
+            "{effects:?}"
+        );
+    }
+
+    /// The toggle is a real cycle: `Plan` back to `Ask`.
+    #[test]
+    fn shift_tab_toggles_plan_back_to_ask() {
+        let mut app = app();
+        let mut summary = summary();
+        summary.mode = Some(PermissionMode::Plan);
+        app.set_session(summary);
+        let effects = app.update(key(KeyCode::BackTab));
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::SetMode {
+                session: SessionId::new("s1"),
+                mode: PermissionMode::Ask,
+            })],
+            "{effects:?}"
+        );
+    }
+
+    /// `Response::ModeSet` folds into the session's own state — the ONE case a streamed
+    /// `PermissionModeChanged` never arrives for (setting a session to the mode it is
+    /// already in appends no event, permission-modes.md §6.2), so the reply itself has to
+    /// carry the update.
+    #[test]
+    fn mode_set_reply_folds_into_session_state() {
+        let mut app = app();
+        let effects = app.update(key(KeyCode::BackTab));
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "mode_set", "session": "s1", "mode": "plan", "pending": true}
+        })));
+        assert!(effects.is_empty());
+        assert_eq!(app.session().unwrap().mode, Some(PermissionMode::Plan));
+        assert!(app.mode_pending());
+    }
+
+    /// `Shift+Tab` reaches nothing while any of the four overlay guards is up (spec §12.2:
+    /// "below the four overlay guards, so it is inert while [any] is open") — one case each,
+    /// mirroring the same guard order `handle_key` checks in.
+    #[test]
+    fn shift_tab_is_inert_under_each_overlay() {
+        let mut app = app();
+
+        app.ui_mut().approvals.push(PendingApproval {
+            approval: ApprovalId(0),
+            session: SessionId::new("s1"),
+            prompt: ApprovalPrompt {
+                call: ToolCallId::new("toolu_1"),
+                name: "bash".to_string(),
+                args: json!({"command": "date"}),
+                summary: "run `date`".to_string(),
+                policy: "tool-policy".to_string(),
+            },
+        });
+        assert!(app.update(key(KeyCode::BackTab)).is_empty());
+        app.ui_mut().approvals.clear();
+
+        app.ui_mut().overlay = Some(OverlayState::default());
+        assert!(app.update(key(KeyCode::BackTab)).is_empty());
+        app.ui_mut().overlay = None;
+
+        app.ui_mut().model_picker = Some(ModelPickerState::new(0));
+        assert!(app.update(key(KeyCode::BackTab)).is_empty());
+        app.ui_mut().model_picker = None;
+
+        app.ui_mut().skills_overlay = Some(SkillsOverlayState::new(Vec::new(), Vec::new()));
+        assert!(app.update(key(KeyCode::BackTab)).is_empty());
+        app.ui_mut().skills_overlay = None;
+
+        // The control, proving the guarded cases above were not vacuously empty for some
+        // other reason (e.g. a missing session): the same key with nothing open sends.
+        assert!(!app.update(key(KeyCode::BackTab)).is_empty());
+    }
+
+    /// A streamed `PermissionModeChanged` — this client's own change echoed back, or
+    /// another client's — folds into `App::session().mode`/`App::mode_pending` (so a second
+    /// TUI or the web client stays in sync) and renders as ONE transcript row.
+    #[test]
+    fn permission_mode_changed_event_folds_state_and_renders_one_row() {
+        let mut app = app();
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": 1, "session": "s1", "at": 0,
+                "body": {"journal": {
+                    "type": "permission_mode_changed",
+                    "from": "ask", "to": "plan", "pending": false
+                }}
+            }}
+        })));
+        assert!(effects.is_empty());
+        assert_eq!(app.session().unwrap().mode, Some(PermissionMode::Plan));
+        assert!(!app.mode_pending());
+        assert!(
+            matches!(
+                app.chat().last(),
+                Some(ChatItem::ModeChanged {
+                    from: PermissionMode::Ask,
+                    to: PermissionMode::Plan,
+                    pending: false
+                })
+            ),
+            "{:?}",
+            app.chat().last()
+        );
     }
 }

@@ -17,8 +17,8 @@
 //! invariant: no `HashMap` anywhere order can reach output).
 
 use hephaestus_events::{
-    ContentBlock, Delta, Event, EventBody, JournalEvent, ShadowCause, StepId, SurfaceEvent,
-    SyntheticReason, ToolCallId, TurnEndReason, TurnId, UserOrigin,
+    ContentBlock, Delta, Event, EventBody, JournalEvent, PermissionMode, ShadowCause, StepId,
+    SurfaceEvent, SyntheticReason, ToolCallId, TurnEndReason, TurnId, UserOrigin,
 };
 use hephaestus_protocol::{ContextView, RepairAction, RpcError};
 
@@ -216,6 +216,24 @@ pub enum ChatItem {
     /// `render::render_event` even in the chat view so the provenance walk stays usable
     /// without toggling `/wire` (spec §5 (v2)).
     RawEvent(Event),
+    /// A session's permission mode changed — `Shift+Tab`'s own outcome, or another client's
+    /// (permission-modes.md §12.1's web row, ported: "a thing the human did", shown rather
+    /// than hidden, the same reasoning that keeps the approval prompt and the interrupt
+    /// visible). `pending` mirrors the event's own field: a change requested mid-turn is
+    /// logged now and takes effect at the next turn (permission-modes.md §7.1), so this item
+    /// renders the "next turn" qualifier instead of implying it is already in force. The
+    /// mid-turn pair — the `pending: true` request and the turn-start `pending: false` that
+    /// makes it live — is ONE item, updated in place ([`ChatLog::push_event`]'s
+    /// `mode_pending_index`), the same collapse permission-modes.md §12.1 rules for the web
+    /// journal row.
+    ModeChanged {
+        /// The mode in force before this change.
+        from: PermissionMode,
+        /// The mode requested.
+        to: PermissionMode,
+        /// Whether the change is still outstanding.
+        pending: bool,
+    },
 }
 
 /// The chat view's item list. Append-mostly: the in-place mutations are
@@ -248,6 +266,13 @@ pub struct ChatLog {
     /// every bracket open/close so a stale index is never read across passes — mirrors
     /// `web/src/projection/chat.ts`'s `openCompactedIndex`.
     open_compacted_index: Option<usize>,
+    /// Index into `items` of an open (`pending: true`) `ChatItem::ModeChanged`, `None` when
+    /// none is outstanding (permission-modes.md §12.1: "the pending pair collapsed to one
+    /// row"). Set by the request-time `pending: true` event, overwritten in place by a LATER
+    /// `pending: true` event for the same open row (Ruling P9a's mid-turn cancellation — a
+    /// second request before the first took effect updates the same row rather than adding
+    /// one), and cleared by the turn-start `pending: false` event that resolves it.
+    mode_pending_index: Option<usize>,
 }
 
 impl ChatLog {
@@ -593,6 +618,29 @@ impl ChatLog {
                     self.open_compacted_index = None;
                     self.remove_compacting();
                     self.push(ChatItem::Warning(format!("compaction rejected: {reason}")));
+                }
+                // A thing the human did, shown rather than hidden (permission-modes.md
+                // §12.1's web ruling, ported): collapse the mid-turn pending pair into ONE
+                // item, mirroring the `Compacted`/`Compacting` fold above rather than the
+                // plain one-event-one-item default most journal rows get.
+                JournalEvent::PermissionModeChanged { from, to, pending } => {
+                    let item = ChatItem::ModeChanged {
+                        from: *from,
+                        to: *to,
+                        pending: *pending,
+                    };
+                    match self.mode_pending_index {
+                        Some(index) => self.items[index] = item,
+                        None => {
+                            self.push(item);
+                            if *pending {
+                                self.mode_pending_index = Some(self.items.len() - 1);
+                            }
+                        }
+                    }
+                    if !*pending {
+                        self.mode_pending_index = None;
+                    }
                 }
                 // Everything else the journal logs — turn/step bookkeeping, dispatch
                 // timing, metrics (accumulated by the app layer into the status bar),
