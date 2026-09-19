@@ -431,6 +431,18 @@ The argv:
 - **`sandbox-exec` is deprecated** in Apple's man page and has been for years, while remaining
   the mechanism every macOS harness in `reports/` uses. §10 Q1.
 
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendment 9, sandbox-linux-plan.md
+Task 6).* The `--` bullet states an argv-hygiene rule, and the Linux backend supplies its
+**second instance** — recorded next to the first because the two are safe for *different*
+reasons and a reader who generalizes from one alone will get the other wrong. `bwrap` consumes
+`--bind`'s two operands **positionally**, so a writable root whose path begins `--` is never read
+as a bwrap option and needs no separator of its own (sandbox-linux.md §3.4) — the protection
+comes from the grammar, not from a guard either backend's builder performs. The command's own
+arguments are the case that still needs the fence, and the Linux argv ends `… -- <command…>` for
+exactly the reason this bullet gives. Stated once, so it is not re-derived per backend: *a value
+that could be read as an option is fenced positionally* — `-p`'s profile string, `-D`'s
+assignments, `--bind`'s operand pair and the trailing `--` are four applications of one rule.
+
 Exit codes pass through unchanged — measured: `exit 7` → 7, unknown command → 127. `core` needs
 no translation layer.
 
@@ -444,6 +456,7 @@ blocked it" from "the sandbox itself broke". The measured signatures:
 | Policy denial | the *child's* message, ending `Operation not permitted` (EPERM) | the child's own |
 | Bad profile / missing param | `sandbox-exec: …` on the first line | 65 |
 | No command supplied | `Usage: sandbox-exec [options] command [args]`, **no `RUNNER_ERROR_PREFIX`** | 64, measured |
+| Missing interpreter — **[derived, never observed here]** | `core`'s *own outer shell*: `bash: line 1: /usr/bin/sandbox-exec: No such file or directory`, **no `RUNNER_ERROR_PREFIX`** | 127 |
 
 **`RUNNER_ERROR_PREFIX` does not cover the last row.** It is `sandbox-exec`'s own diagnostic
 prefix for the exit-65 case, and the exit-64 usage message never carries it — `core`'s classifier
@@ -453,6 +466,21 @@ An empty `command` reaching this crate is a caller bug in `core` (§4.4's argv b
 consequence of missing the classification is a confusing denial-shaped failure, not an
 unsandboxed run — but it is still worth `core` checking exit 64 as its own signature rather than
 assuming the prefix.
+
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendment 8, sandbox-linux-plan.md
+Task 6).* The table gains a third row that **no backend's signature covers**, and it belongs in
+this paragraph because it is the same argument one step further: a missing interpreter. `core`
+shell-quotes the confined argv into a single string for an outer `bash -c`, so an absent
+`/usr/bin/sandbox-exec` — or an absent `/usr/bin/bwrap` on the Linux backend — is diagnosed by
+*that shell*, not by the runner: `No such file or directory`, exit **127**, carrying neither
+backend's prefix nor either backend's exit codes (sandbox-linux.md §4.1, §8.2). The command still
+never runs, so the fail-closed claim of §5.3 is untouched; only the *classification* is wrong,
+and the failure is denial-shaped rather than leak-shaped. It has never fired on macOS because
+`sandbox-exec` is always present, which is why the row is tagged derived rather than measured —
+a second backend that is **not** installed by default (§10 Q1's amendment) is what turns a
+never-fires hole into a scheduled one. The repair is not to widen the table to match text the
+*shell* wrote — a different contract from matching text the *sandbox* wrote — but the startup
+availability probe sandbox-linux.md §4.2 specifies. Neither is built as of this amendment.
 
 **This crate does not classify anything**, because classification requires the child's output
 and this crate never spawns. It exports the facts `core` needs to do it — the `sandbox-exec:`
@@ -554,6 +582,16 @@ currently produce is the strongest available statement that it is not being prod
 
 This is dsh's "a policy fence, not a kernel boundary" in one concrete, reproducible sentence,
 and it is why the label is `Partial` rather than a footnote under `Full`.
+
+*Re-checked 2026-09-19, and left standing ([sandbox-linux.md](sandbox-linux.md) §11 amendment 1,
+sandbox-linux-plan.md Task 6).* The ruling's second sentence — *"No v1 backend ever returns
+`Full`"* — survives the arrival of a second backend: `Backend::LinuxBubblewrap` reports `Partial`
+too, and `Enforcement::Full` is still constructed nowhere in the crate. **No edit was needed;
+this paragraph exists because the invariant was checked rather than assumed**, which is the only
+thing that distinguishes an invariant from a sentence nobody has re-read. The test that pins it
+was widened rather than duplicated: `full_is_only_legitimate_when_backend_caveats_is_empty` is
+now folded into `every_backend_reports_caveats_and_none_is_empty`, an exhaustive walk over
+`Backend` that a third arm cannot silently miss (`crates/sandbox/src/honesty.rs`, `df546b6`).
 
 ### 5.3 What "never a silent no-op" can and cannot mean
 
@@ -738,6 +776,24 @@ for `Full` and `Unenforced`). Both are useful; the doc comment on each names the
 > **Ruling: one branch, `cfg(target_os = "macos")`. Everything else returns the command
 > unchanged with `Unenforced { UnsupportedPlatform { os: std::env::consts::OS } }`.**
 
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendments 2 and 3,
+sandbox-linux-plan.md Tasks 1–3, commit `df546b6`).* **The ruling above is historical and is
+superseded in its arity only.** `confine` now carries **two** branches — `cfg!(target_os =
+"macos")` and `cfg!(target_os = "linux")` — and everything else still returns the command
+unchanged with `Unenforced { UnsupportedPlatform { os: std::env::consts::OS } }`. This section's
+title is likewise historical: Linux is no longer among "platforms that are not macOS" in the
+sense this heading meant. **The three reasons below are unchanged and unweakened.** They argued
+against a *stub*, not against a *backend*, and reason 2 named this exact event as the trigger —
+a second backend arriving is what the single-arm `match` was waiting for, and it arrived as a
+second arm rather than as the `SandboxBackend` trait reason 2 declined, because two arms still do
+not need a dispatch layer. What did move onto a type is the *per-backend facts*: §5.6's ruling,
+applied again, put `interpreter()`, `runner_error_prefix()` and `runner_failure_exit_codes()` on
+`Backend` so that `core` reads a table instead of writing a `_` arm (sandbox-linux.md §6.1).
+**And the new arm is enforcing in shape only until it is measured**: as of this amendment the
+enforcement suite has never been run against bwrap on a Linux host, so reason 1's warning about
+"a silent no-op wearing the name of a sandbox" is what sandbox-linux-plan.md Global Constraints
+19/19a exist to prevent, and their bill is unpaid. See sandbox-linux.md §0's result block.
+
 There are no Landlock or bwrap function stubs, no `todo!()`, and no trait with one
 implementation. Reasons, in order of weight:
 
@@ -767,6 +823,32 @@ otherwise be re-derived:
   bind-mount-based bwrap policy has different escapes, so a Linux backend adds its own caveats
   rather than inheriting these.
 
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendment 3, sandbox-linux-plan.md
+Task 6).* Two of the three bullets above are corrected by the backend that was written against
+them. The first is unchanged and was strengthened by measurement (sandbox-linux.md §1.2:
+`landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` returns **ABI 6** on
+`6.12.76-linuxkit`, and ABI 4 added TCP bind/connect rules — so *"cannot express the network"* is
+true of the generations codex targets and carries an expiry date; the conclusion that this costs
+nothing under §3's vocabulary is unaffected and in fact strengthened).
+
+- **"bwrap may be setuid, so `PR_SET_NO_NEW_PRIVS` breaks it"** — true of codex, and it **does
+  not bind here**, because this crate never spawns and therefore never sets `NO_NEW_PRIVS`
+  (Global Constraint 3; sandbox-linux.md §3.1). A setuid `bwrap` is in fact a *benefit* at this
+  seam: it works on hosts where unprivileged user namespaces are disabled, which
+  sandbox-linux.md §4.2 argues is the likely failure mode in the field.
+- **"`Caveat::HardLinkTraversal` is macOS-specific in its *phrasing*"** — sharpened, and in the
+  opposite direction from what this bullet predicted. The phrasing is already backend-neutral
+  (*"hard links out of a writable root are not blocked"*), and the **outcome** is predicted
+  identical, so the Linux backend **reuses the variant rather than adding one** — for a mechanism
+  that has nothing to do with the macOS one (Seatbelt escapes because a hard link is a path its
+  `subpath` filter never sees; bwrap escapes because read-only-ness is a property of the *mount*
+  traversed, and `--ro-bind / /` plus `--bind R R` are two mounts of one filesystem). Same
+  escape, unrelated reasons. `Caveat` still gains a variant — `DeviceNodeWrites`, for a
+  *different* gap (sandbox-linux.md §5.2) — so the bullet's conclusion about the variant count
+  survives and its reason does not. **[predicted] on both halves**: the enforcement suite has not
+  been run on Linux, so neither the shared caveat nor the new one is measured
+  (sandbox-linux.md §0's result block, §1.5).
+
 ---
 
 ## 7. Seams for `core`
@@ -791,6 +873,37 @@ Written down here so `core`'s brief inherits them instead of rediscovering them:
   exit-64 no-command case carries no prefix at all (§4.5) — `core` needs exit-64 as its own check,
   not an assumption that every runner failure is prefixed.
 - **Escalation does not call `confine`** (§2.1).
+
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendments 5 and 7,
+sandbox-linux-plan.md Tasks 4 and 6).* Two bullets above are corrected — one because a second
+backend falsified it, one because checking the tree found it had never been true.
+
+- **"Classify denials" — the signature is *per-backend*, and §4.5's table is macOS's, not the
+  rule.** `core::sandboxed::is_runner_failure` hard-coded `RUNNER_ERROR_PREFIX` and `&[64, 65]`,
+  which answers `false` for **every** bwrap runner failure and hands the model a denial that
+  never happened. It now takes the `Backend` from the `Enforcement` `core` already records and
+  reads `Backend::runner_error_prefix()` / `runner_failure_exit_codes()`, so a third backend is a
+  compile error rather than a silently wrong table (commit `a679364`; sandbox-linux.md §6.1,
+  §8.2). dsh reached the same shape from the other direction and ships it as per-backend
+  `DENIAL_SIGNATURES` / `RUNNER_FAILURE_RULES` (`reports/deepseek-harness.md:63`). **This spec
+  predicted the ownership and not the arity**: §4.5's *"`core` owns the rule"* was right; *"the
+  rule"* was one rule too few. Note also that the exit code discriminates far less on the Linux
+  half — Seatbelt's 64/65 are rare values, bwrap's **1** is the commonest exit code there is, so
+  the prefix does all the work there, which is why sandbox-linux-plan.md Global Constraint 19a
+  forbids shipping that pair unmeasured. It is still unmeasured as of this amendment.
+- **"Record the label" is specced and *not wired*, and has been since the macOS backend landed.**
+  Checked against the tree on 2026-09-19 (sandbox-linux.md §8.4):
+  `core::sandboxed::SandboxedExec::last_enforcement()` has **no non-test caller**;
+  `ErrorSource::Sandbox { label: String }` (`crates/events/src/error.rs:73`) is **constructed
+  nowhere** — a live wire type with no producer; and `ToolCallDispatched` carries no sandbox
+  field at all. So the first obligation in this list is written in the present tense about
+  something that does not happen. **Not repaired by the Linux backend** — it touches an event's
+  contents, it is `core`'s work, and nothing about it is backend-specific — but it stops being
+  claimed. Its trigger is the same task that owes the startup availability probe
+  (sandbox-linux.md §4.2, §4.3), since both are *"`core` learns to say what the sandbox
+  reported"*. One argument rested on this and is corrected rather than quietly kept: a second
+  backend's zero cost to `events::SCHEMA_VERSION` is stronger than "the label is a `String`" —
+  the label reaches no wire field at all.
 
 ---
 
@@ -924,10 +1037,36 @@ on every line. A sandbox that stops `rm -rf ~` while permitting the exfiltration
 a genuinely useful thing and a genuinely limited one, and both halves of that sentence are in
 the type system.
 
-On Linux the same call returns `argv == command` and:
+*Corrected 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendment 4,
+sandbox-linux-plan.md Task 6).* This paragraph previously closed with a Linux example claiming
+that *"on Linux the same call returns `argv == command`"* and printed an `unenforced (linux)`
+label. **That is false as of commit `df546b6`** and is replaced rather than annotated, because a
+worked example is read as a specimen of current behaviour and an out-of-date one teaches the
+wrong thing. Linux now takes its own arm. The example that replaces it, and the platform that
+still behaves the way the old text described:
+
+On **Linux**, the same call returns the bwrap argv — `/usr/bin/bwrap --unshare-user --ro-bind / /
+--bind <root0> <root0> --bind <root1> <root1> -- <command…>` (sandbox-linux.md §3, §7) — and:
 
 ```
-unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend is
+partial (linux-bubblewrap): reads unrestricted; network uncontrolled; hard links out of a
+writable root are not blocked; writes to device nodes outside a writable root are not blocked;
+file writes confined to 2 roots
+```
+
+**[predicted], and the tag is the point**: the caveat set above has never been reproduced on a
+Linux host (sandbox-linux.md §0's result block), so this label is what the code *emits*, not yet
+what has been *measured*. The extra clause against the macOS label is `DeviceNodeWrites`
+(sandbox-linux.md §5.2) — a read-only bind mount does not gate writes to character or block
+device nodes, so every device node the invoking user can open is writable through the `--ro-bind`,
+where Seatbelt needs a nine-entry carve-out (§4.2) to permit the eight benign ones.
+
+On a platform with **neither** backend — and on Linux with `/usr/bin/bwrap` absent, which fails
+per call rather than per host (sandbox-linux.md §4.1) — the call still returns `argv == command`
+and:
+
+```
+unenforced (<os>): reads unrestricted; network uncontrolled; no sandbox backend is
 implemented for this platform; the command ran with the full authority of the invoking user
 ```
 
@@ -946,6 +1085,20 @@ entitlements and applies to bundled apps — not to confining an arbitrary child
 macOS harness in `reports/` uses it anyway. Nothing to decide today; the risk is that a future
 macOS removes it, and the mitigation is that §8's layer-2 tests fail loudly rather than
 degrading. Worth a human deciding whether that risk is acceptable for a v1 cut-line item.
+
+*Amended 2026-09-19 ([sandbox-linux.md](sandbox-linux.md) §11 amendment 6,
+sandbox-linux-plan.md Task 6) — the same concern has a Linux sibling, and the two fail
+differently enough that stating them together is the point.* `bwrap` is **not** deprecated; it is
+**not installed by default** on most distributions. So `sandbox-exec` may *vanish* from a host
+that has it, while `bwrap` may *never have been there* — and the second failure mode is the
+common case rather than the tail risk, which inverts the mitigation. A vanishing interpreter is
+caught by §8's layer-2 tests on the maintainer's own machine; a never-present one is caught by
+nobody until a user runs a tool call, at which point it surfaces as exit 127 from `core`'s outer
+shell (§4.5's amended table). That asymmetry is what the startup availability probe
+(sandbox-linux.md §4.2) is for, and neither backend has one. A third difference worth recording
+in the same breath: a `stat` on the interpreter can see a missing *package*, but **cannot** see a
+present `bwrap` on a kernel that denies unprivileged user namespaces — the Ubuntu 24.04 AppArmor
+case (sandbox-linux.md §10 Q3), which stays unmeasurable from this project's macOS host.
 
 **Q2 — Missing writable roots are rejected rather than pre-created or tolerated.**
 Codex carries `missing_path_behavior` per entry. This spec rejects at construction (§3.1)

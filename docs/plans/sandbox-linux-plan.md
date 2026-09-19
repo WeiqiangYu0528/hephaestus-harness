@@ -99,6 +99,8 @@ consumer counts as a use), and this item adds a second platform for that to hide
 
 ## Task 1: `bwrap.rs` — the argv builder
 
+**LANDED 2026-09-19, commit `df546b6`** (with Tasks 2 and 3, one commit).
+
 **Files:** `crates/sandbox/src/bwrap.rs` (new), `crates/sandbox/src/lib.rs` (edit: `mod bwrap;`
 and the `pub use` for `BWRAP` only).
 
@@ -210,6 +212,10 @@ is where bwrap's side is observed.
 ---
 
 ## Task 2: `honesty.rs` — a second backend in the vocabulary
+
+**LANDED 2026-09-19, commit `df546b6`.** The predicted caveat pair and the predicted bwrap
+runner signature both shipped **[predicted]**, as Global Constraints 19/19a require — and Task 5
+never ran, so they are still predicted. See sandbox-linux.md §0.1.
 
 **Files:** `crates/sandbox/src/honesty.rs` (edit).
 
@@ -391,6 +397,8 @@ knows to budget for them:
 
 ## Task 3: `confine` — the second arm
 
+**LANDED 2026-09-19, commit `df546b6`.**
+
 **Files:** `crates/sandbox/src/lib.rs` (edit).
 
 **Depends on:** Tasks 1, 2.
@@ -454,6 +462,11 @@ macOS"* to name the reason: the bwrap policy has no out-of-band text — it **is
 ---
 
 ## Task 4: `core` — the denial classifier, which is where the hypothesis breaks
+
+**LANDED 2026-09-19, commit `a679364`.** The pre-registered break is confirmed: `SandboxedExec::run`'s
+production body changed by **0** executable lines (two comment-only hunks) and `is_runner_failure`
+changed completely. `crates/core/src/lib.rs` needed no edit after all — its `pub use` names items,
+not signatures.
 
 **Files:** `crates/core/src/sandboxed.rs` (edit), `crates/core/src/lib.rs` (edit: the re-export
 line only).
@@ -549,6 +562,20 @@ which is the point of putting the table in `sandbox`.
 ---
 
 ## Task 5: the enforcement suite, re-pointed — the measurement
+
+**NOT RUN — BLOCKED ON THE DOCKER DAEMON; THE RECIPE IS UNVERIFIED (2026-09-19).** Docker Desktop
+on the maintainer's macOS host starts, answers one command, then exits and loses its socket —
+three restart-and-probe cycles over roughly ten minutes, zero successful container runs. Nothing
+below was executed: `crates/sandbox/tests/seatbelt_enforcement.rs` is **unrenamed and untouched**
+(still 11 tests), tests 12 and 13 were never written, the three one-token stderr substitutions
+(tests 2, 3, 5) were never made, and `/usr/bin/bwrap` has still never been run from this project.
+**Everything this task was to measure therefore stays [predicted]** — the caveat set (Global
+Constraint 19), the runner signature `"bwrap: "` / exit `&[1]` (19a), the `EROFS` denial string
+and the `read_only()` posture. The §9 container recipe in the spec is written and unrun, so a
+failure on the first real attempt should be read as a bug in the recipe as readily as in the
+backend. This task is the outstanding work item for this plan; closing it needs one host with a
+working Docker or Podman daemon and nothing else. Task 6 recorded the state rather than waiting
+for it (sandbox-linux.md §0.1).
 
 **Files:** `crates/sandbox/tests/seatbelt_enforcement.rs` → **renamed**
 `crates/sandbox/tests/enforcement.rs` (edit), `crates/sandbox/src/honesty.rs` (edit, **only** if
@@ -704,6 +731,10 @@ skipped** — report it, and do not mark a predicted caveat measured.
 ---
 
 ## Task 6: docs closure
+
+**LANDED 2026-09-19** — this commit. Executed with Task 5 unrun, which changes what it could
+honestly do; see the Amendments section for the three acceptance criteria it therefore could not
+meet and what was written instead.
 
 **Files:** `docs/design/sandbox-crate.md` (edit), `docs/experiments/README.md` (edit),
 `docs/design/sandbox-linux.md` (edit: §5 caveat tags, §1.5, §8.2's predicted runner
@@ -866,4 +897,58 @@ Not part of this plan:
 *(Appended during execution. Each entry: what was found, what changed, and which ruling or
 prediction it falsifies.)*
 
-None yet — this plan has not been executed.
+None yet — this plan has not been executed.### Amendment 1 — the `grep -n 'cfg(target_os' bwrap.rs` acceptance check is a false positive (2026-09-19, Task 1 / `df546b6`)
+
+Task 1's acceptance criteria include a literal `grep -n 'cfg(target_os' crates/sandbox/src/bwrap.rs`
+expected to return nothing, as the mechanical check on Global Constraint 17. **It returns a hit,
+and the constraint holds anyway.** `bwrap.rs`'s module doc comment *names* the constraint —
+`` `cfg(target_os = …)` `` in backticks, prose describing why the file carries none — and a
+textual grep cannot tell a doc comment from an attribute. There is no `#[cfg]` attribute of any
+kind in the file, which is what the constraint actually forbids. Recorded rather than fixed:
+the alternative is either a doc comment that cannot name the rule it is explaining, or an
+acceptance check that greps for `#[cfg(target_os` (attribute form) instead. **The second is the
+correct repair** and is what a future plan of this shape should write; nothing in the tree was
+touched to make a grep happier. Found by the Task 1–3 verifier, not by the implementer.
+
+### Amendment 2 — Task 5 did not run, and three of Task 6's acceptance criteria are consequently unmeetable (2026-09-19, Task 6)
+
+The Docker daemon failure (Task 5's header above) leaves Task 6 with acceptance criteria written
+on the assumption that the measurement happened. They are **not** waived and **not** quietly
+dropped; each is recorded with what was written instead.
+
+| Task 6 acceptance criterion | State | What Task 6 did |
+|---|---|---|
+| Every one of spec §11's amendments applied; `grep -n 'On Linux the same call returns' docs/design/sandbox-crate.md` returns nothing | **MET** | All nine applied as dated paragraphs; the §9 example replaced (grep returns nothing). Two of the nine assert Linux behaviour and carry **[predicted]** in the parent, which the criterion did not anticipate and which is the honest form. |
+| Every `[predicted]` tag in `sandbox-linux.md` §5 resolved to `[measured]` or deleted; *"a `[predicted]` left standing after Task 5 ran is a documentation defect"* | **UNMEETABLE — and the criterion's own precondition is the reason** | Task 5 did not run, so every §5 tag stands. The criterion is conditional on its own clause and was read that way: upgrading a tag here would have been the documentation defect. §5 gains a dated note saying the ruling is **overdue**, not satisfied. |
+| The experiments row carries a result, and its *Measurement* clause matches what the suite actually does | **MET, with the Measurement clause's status corrected** | The row carries a **partial** result. Its Measurement clause describes a suite that was never re-pointed, so the clause is now marked as the pre-registration it is, rather than as a description of the tree. |
+| CLAUDE.md's deferred list no longer names Linux sandboxing | **DELIBERATELY NOT DONE** | Linux sandboxing **stays** on the deferred list. Its hypothesis is not confirmed (sandbox-linux.md §0.1); graduating a row whose behavioural half has never been observed is exactly the move CLAUDE.md's deferred-capability rule exists to prevent. The paragraph instead records the partial landing, the measured delta table, and the one outstanding task. |
+| `python3 scripts/check_boundaries.py` green | **MET** | Unchanged and untouched by this plan; last run green by the coordinator at `a679364`. |
+
+Two further deviations from the written Task 6 file list, both narrowings:
+
+- **`README.md`'s `sandbox` row and CLAUDE.md's crate-table row were not edited.** Both describe
+  the crate as *"macOS Seatbelt, file writes only"*. That is now incomplete in the source and
+  **still accurate about what has been measured**, and a one-line summary is the worst place to
+  carry a `[predicted]` qualifier. They change when Task 5 does.
+- **`docs/design.md` was not edited.** Its 2.6 ruling already says *"macOS Seatbelt first,
+  Landlock/bwrap later, behind the orchestrator seam"* — nothing in this item contradicts it, and
+  no amendment in spec §11 names it.
+
+### Amendment 3 — the Version accounting predictions were all correct, which is itself the finding (2026-09-19, Task 6)
+
+Every row of the PREDICTED table above matched the tree: `Backend` 1 → **2**, `Backend` public
+methods 2 → **5**, `Caveat` 1 → **2**, `Unenforced` 1 → **2**, public consts 2 → **3**, one new
+file, `Enforcement` / `Network` / `Reads` / `PolicyError` / all three version constants / crates /
+boundary rows / external dependencies **+0**, `cargo tree -p hephaestus-sandbox -e normal` still
+**1 line**, `Cargo.lock` still **166** packages (the 166-vs-161 baseline correction in the table
+above was the right call). `crates/core/src/sandboxed.rs` came in at **+101/−28** against a
+predicted **≈45 lines**, which is the one number that missed and it missed by writing more test
+and more doc comment than predicted, not more production code — production `SandboxedExec::run`
+was **0** as predicted. The twelve-crate zero row held, for the structural reason it gave rather
+than by luck: nothing outside `core` can name these types at all.
+
+This series has a history of per-crate zero predictions failing (`tui` +23, `gateway` +1, `cli`
++9), and the row that predicted this one argued it was structural rather than probabilistic. It
+was. **The table's predictive record on this item is not evidence that prediction is easy — it is
+evidence that the untested half is the behavioural half**, which is precisely the half Task 5
+owns and precisely the half that has no numbers in it.

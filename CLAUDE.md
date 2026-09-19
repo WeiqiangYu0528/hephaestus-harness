@@ -334,7 +334,8 @@ rules in short form.)
   deliberately.
 - v1 is Unix-only (`tools` assumes a Unix host); there is no `cfg(windows)` fallback.
 - Deferred capabilities (**plugins — all that is left of the extension API proper, since hooks
-  landed 2026-09-04; see the hooks block below**, skills, Linux sandboxing) are **experiments**:
+  landed 2026-09-04; see the hooks block below**, skills, **Linux sandboxing — which has now
+  partially landed and deliberately has NOT graduated; see its block below**) are **experiments**:
   each needs a hypothesis and a measurement plan in
   [docs/experiments/README.md](docs/experiments/README.md) before any implementation. TUI (implemented — docs/design/tui-crate.md) has graduated all the way out:
   its hypothesis is confirmed — the end-to-end suite passed against unchanged `protocol` and
@@ -647,6 +648,38 @@ rules in short form.)
   **Six of the spec's rulings are coordinator defaults the maintainer has not yet seen** — none
   ratified, none reversed, all six still binding and reversible (hooks.md §13.1) — and the
   `UserPromptSubmit` fold above joins them as a seventh.
+
+  **Linux sandboxing has NOT left the deferred list, and the reason it has not is the record**
+  (sandbox-linux-plan.md Tasks 1-4 and 6) — spec
+  [docs/design/sandbox-linux.md](docs/design/sandbox-linux.md), plan
+  [docs/plans/sandbox-linux-plan.md](docs/plans/sandbox-linux-plan.md), partial result recorded in
+  the same README's **Linux sandboxing** row (2026-09-19). A second backend shipped behind the
+  unchanged `confine` seam — `crates/sandbox/src/bwrap.rs` emitting
+  `bwrap --unshare-user --ro-bind / / [--bind R R]… -- <command…>`, `Backend::LinuxBubblewrap`
+  reporting `Partial`, and `core::sandboxed::is_runner_failure` re-pointed from Seatbelt's
+  hard-coded `"sandbox-exec: "` + `&[64, 65]` onto per-backend `Backend` accessors — and its whole
+  version cost is a **delta of zero on the wire**: `events::SCHEMA_VERSION`,
+  `protocol::PROTOCOL_VERSION` and `DB_SCHEMA_VERSION` all unchanged by it, no new crate, no new
+  external dependency (`EXTERNAL["sandbox"]` still `set()`, `cargo tree -p hephaestus-sandbox -e
+  normal` still **1 line**, `Cargo.lock` still **166** packages), no
+  `scripts/check_boundaries.py` row, no new method, capability, notification, `ErrorData`,
+  `SurfaceEvent` or `JournalEvent` variant, and **zero lines** in every crate except `sandbox` and
+  `core`. Inside those two: `Backend` arms 1 -> 2, `Backend` public methods 2 -> 5, `Caveat` 1 -> 2,
+  `Unenforced` 1 -> 2, public consts 2 -> 3, one new source file, and
+  `crates/core/src/sandboxed.rs` +101/-28 — of which `SandboxedExec::run`'s production body is
+  **0**, the falsifier clause that was predicted to hold for the seam and to fail for the
+  classifier, and it did exactly that. **So why it stays deferred**: the enforcement suite has
+  never been run against a real `/usr/bin/bwrap`. Docker Desktop's daemon on the maintainer's host
+  started, answered one command and then lost its socket, three times over ten minutes, so the
+  spec's container recipe is **written and unrun**, `crates/sandbox/tests/seatbelt_enforcement.rs`
+  is unrenamed and untouched at 11 tests, and the backend's **entire caveat set** plus its runner
+  signature (`"bwrap: "`, exit 1 — which `core` now uses to tell "the sandbox broke" from "the
+  policy denied it") are **[predicted]**, never observed. The plan's Global Constraints 19/19a
+  forbid calling any of that measured, and this paragraph obeys them: a hypothesis whose
+  behavioural half is untested does not graduate, however clean its delta table is. **The
+  outstanding work is one container run** (plan Task 5) on any host with a working Docker or
+  Podman daemon; `README.md`'s and the crate table's `sandbox` rows keep saying "macOS Seatbelt"
+  until it happens, because a one-line summary is the worst place to carry a `[predicted]` tag.
 
 ## Where the docs are
 

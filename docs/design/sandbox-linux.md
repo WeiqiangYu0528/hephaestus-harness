@@ -18,6 +18,16 @@ constants cite their motivating incident), 1.7 (additions must earn their place)
 Status: spec, pre-implementation. Plan:
 [docs/plans/sandbox-linux-plan.md](../plans/sandbox-linux-plan.md).
 
+**Status, amended 2026-09-19 (plan Task 6): PARTIALLY IMPLEMENTED, AND NOT YET MEASURED ON
+LINUX.** Plan Tasks 1–3 landed at `df546b6` (`crates/sandbox`: `bwrap.rs`, the second `Backend`
+arm, `confine`'s Linux branch) and Task 4 at `a679364` (`crates/core/src/sandboxed.rs`: the
+per-backend denial classifier). **Task 5 — the enforcement suite in a Linux container, which is
+the only thing that turns any of §3, §5 or §8.2 from [predicted] into [measured] — did not run**,
+because the maintainer's Docker daemon would not stay up (§1.5). Every `[predicted]` tag in this
+document therefore still stands, the §9 container recipe is still unrun, and the code that ships
+is a backend whose enforcement nobody has observed. §0's result block says exactly which clauses
+are closed and which are open; plan Global Constraints 19 and 19a are the unpaid bill.
+
 **Provenance of every empirical claim below.** The maintainer's host is macOS (Darwin 25.6,
 arm64). There is no Linux host attached to this project. Findings are therefore tagged in three
 tiers and the tier is never quietly upgraded:
@@ -69,6 +79,66 @@ This document exists to answer one pre-registered experiment
 > classify anything … `core` owns the rule"*, and the rule turns out to be **per-backend**, which
 > is exactly the shape dsh ships as `DENIAL_SIGNATURES` / `RUNNER_FAILURE_RULES`
 > (`reports/deepseek-harness.md:63`). The parent spec predicted the ownership and not the arity.
+
+### 0.1 Result — PARTIAL, 2026-09-19 (plan Task 6)
+
+**Headline: the hypothesis is NOT confirmed. Its mac-side, structural half is measured and
+holds; its Linux-side, behavioural half is untested and stays open, because plan Task 5 never
+ran.** The one break the pre-registration named in advance — the denial classifier — is
+confirmed, and it is the only clause whose answer changed.
+
+**Why Task 5 did not run, stated plainly rather than as a scheduling note.** Docker Desktop's
+daemon on the maintainer's macOS host starts, answers exactly one command, then exits and takes
+its socket with it — three probes over roughly ten minutes on 2026-09-19, no successful container
+run. So §9's recipe is still **written and unrun** (§1.5 already said so before implementation;
+it is still true after it), bwrap has still never been executed from this project, and nothing in
+§3.6, §5 or §8.2 has been observed. The honest consequence is not "Task 5 is pending"; it is
+**"the backend ships enforcing-in-shape and unmeasured, and plan Global Constraint 19 forbids
+calling its caveat list a measurement."**
+
+| Falsifier clause (§0) | Verdict | Evidence |
+|---|---|---|
+| 1 — the backend cannot be expressed as an argv, so `confine`'s return type changes | **HELD — [measured]** | `bwrap_argv` returns `Vec<String>`; `confine`'s signature and `ConfinedCommand` are byte-identical before and after `df546b6`. The Linux arm sets `profile: None`, because bwrap's policy *is* the argv — there is no out-of-band text at all. |
+| 2 — `EXTERNAL["sandbox"]` gains its first entry, or `cargo tree -p hephaestus-sandbox -e normal` grows past 1 line | **HELD — [measured]** | Tree still **1 line**; `EXTERNAL["sandbox"]` still `set()`; `Cargo.toml` and `Cargo.lock` untouched (lock still **166** packages); `scripts/check_boundaries.py` green and unedited. bwrap is an external *binary*, the same relationship `sandbox-exec` has had since day one. |
+| 3 — `SandboxedExec::run`'s production body changes by more than 0 executable lines | **HELD for the seam — [measured]** | `a679364` touches `impl ExecOperations for SandboxedExec` in exactly two hunks, **both comment-only**: the two `//` lines that said "macOS"/"non-macOS" about a branch that always keyed on `enforcement.is_enforced()`, never on platform. Zero executable lines. The clause's own carve-out for prose is what licensed them. |
+| 3′ — the named half-failure: `is_runner_failure` | **BROKEN, exactly as pre-registered — [measured]** | The free function beside `SandboxedExec` hard-coded `RUNNER_ERROR_PREFIX` + `&[64, 65]` and answered `false` for every bwrap runner failure. It now takes `Backend` and reads `runner_error_prefix()` / `runner_failure_exit_codes()` (§6.1, §8.2), so a third backend is a compile error at its call sites. **This is the result**: parent §4.5 ruled the ownership (`core` owns the rule) and got the **arity** wrong — the rule is per-backend, which is the shape dsh already ships. |
+| 4 — `Network` or `Reads` gains a second variant | **HELD — [measured]** | Both still exactly 1 variant (`policy.rs:104`, `:114`); `PolicyError` still 2; `Enforcement` still 3. The vocabulary did not have to widen to describe Linux, which is the experiment's own positive result. |
+| 5 — the Task 5 suite cannot be re-pointed without rewriting a test *body* | **OPEN — NOT RUN** | `crates/sandbox/tests/seatbelt_enforcement.rs` is **unrenamed and untouched**, still 11 tests. Tests 1–9 were never re-pointed, tests 12 and 13 were never written, and the three one-token stderr substitutions (tests 2, 3, 5) were never made. No evidence exists for or against this clause. |
+
+**What remains [predicted], and must not be read as anything else:**
+
+- **The whole caveat set** (§5). `HardLinkTraversal` shared (§5.1) and `DeviceNodeWrites` new
+  (§5.2) are both predictions; the mount-remount probe and the `/dev/shm` posture of §5.3 are
+  unprobed. `Backend::LinuxBubblewrap.caveats()` ships the predicted pair, which Global
+  Constraint 19 permits only until Task 5 runs — **at which point the list is edited to match, in
+  either direction.** A caveat list is a claim, and this one is still an unaudited claim.
+- **The runner signature** (`"bwrap: "`, exit `&[1]`) — Global Constraint 19a, and the weaker of
+  the two halves, because exit **1** is the commonest exit code there is, so the prefix does all
+  the discriminating. `core` now *depends* on that pair to tell "the sandbox broke" from "the
+  policy denied it".
+- **The `EROFS` denial string** (§8.3) and the §3.6 `read_only()` posture — the assertions three
+  of the suite's tests hard-code today (`:108`, `:129`, `:180`).
+- **Everything §2.3 already fenced**: the linuxkit measurements license claims about *kernel
+  capability*, never about a distribution's policy, and the Ubuntu 24.04 AppArmor userns gate
+  (§10 Q3) stays unmeasurable from this host.
+
+**What is measured and is worth recording even so**, because it is the half a Linux host could
+never have told us: the seam took a second backend without moving (clauses 1, 2, 4), the crate's
+dependency posture is unchanged, the cross-target gate (`cargo check` / `clippy --target
+x86_64-unknown-linux-gnu -p hephaestus-sandbox --all-targets -- -D warnings`) type-checks and
+lints the Linux arm from macOS in ~13 s / ~27 s, and the classifier break happened where §0 said
+it would and nowhere else. **Version accounting, measured against the tree** — every prediction
+in the plan's table came out right: `Backend` arms 1 → **2**, `Backend` public methods 2 → **5**,
+`Caveat` 1 → **2**, `Unenforced` 1 → **2** (with zero production constructors), public consts 2 →
+**3** (`BWRAP`), one new file (`bwrap.rs`), `Enforcement` / `Network` / `Reads` / `PolicyError` /
+`events::SCHEMA_VERSION` / `protocol::PROTOCOL_VERSION` / `server::DB_SCHEMA_VERSION` / crates /
+boundary rows / external dependencies **all +0**. Suites: `hephaestus-sandbox` **63** tests,
+`hephaestus-core` **405** (468 with sandbox), both green, clippy clean on host and cross-target.
+
+**What would close this record**: one container run of §9's recipe with `--security-opt
+seccomp=unconfined` (§1.3), on any host with a working Docker or Podman daemon. Until then this
+document's Linux claims are engineering predictions with a test plan attached, and the plan's
+Task 5 is the outstanding work item — not a formality.
 
 ---
 
@@ -154,6 +224,20 @@ was written about, and `cargo test` masks on every platform.
   crate depending on `landlock = "0.4"` failed: `unable to update registry crates-io … transfer
   too slow: failed to transfer more than 10 bytes in 30s`. §2.2's cost for the rejected option is
   therefore **[predicted]**, and §10 Q1 says measuring it is step one if that question reopens.
+
+*Amended 2026-09-19 (plan Task 6), and the amendment is that this list got longer rather than
+shorter.* The first bullet said *"the plan's Task 4 is what runs it"* — mis-numbered; the
+container run is plan **Task 5**. It did not run either, and for a new reason rather than the old
+one:
+
+- **The Docker daemon itself would not stay up.** On 2026-09-19 `docker` answered exactly one
+  command per daemon start and then lost its socket (`Cannot connect to the Docker daemon at
+  unix:///…/docker.sock`), across three restart-and-probe cycles over roughly ten minutes. The
+  earlier failure was a *registry* failure (Docker Hub unreachable, first bullet above) and left
+  cached images usable; this one leaves nothing usable. So §9's recipe is **still written and
+  still unrun**, `bwrap` has **still** never been executed from this project, and the
+  `--security-opt seccomp=unconfined` requirement §1.3 measured has never been exercised against
+  a real backend. Everything §0.1 lists as OPEN traces to this bullet.
 
 ---
 
@@ -562,6 +646,16 @@ Without those three, this is a stub — *"a lie with a schedule"* (parent §6) �
 > did not measure. Every caveat below is tagged [predicted]; the plan's Task 4 either reproduces
 > each as a passing test or deletes it.**
 
+*Amended 2026-09-19 (plan Task 6). The ruling above is unchanged and is now **overdue**.* The
+predicted caveat list shipped in `Backend::LinuxBubblewrap.caveats()` at `df546b6`, and the task
+that was to reproduce or delete each item — plan Task 5 — **did not run** (§1.5, §0.1). So every
+`[predicted]` tag in this section is still accurate and none may be upgraded: the sentence *"the
+plan's Task 5 either reproduces each as a passing test or deletes it"* is an unpaid obligation,
+not a completed step. Per plan Global Constraint 19 the shipped list is licensed **only** as the
+predicted list; the first Task 5 run is licensed to delete from it and obliged to add to it, and
+whichever happens is what this section then records. A reader who needs one sentence: **the Linux
+backend's caveat list is a hypothesis that is currently being displayed to users as a label.**
+
 The safe direction is established by the parent §5.5's own asymmetry argument, applied one level
 down: **an invented caveat under-claims enforcement (safe); an omitted caveat over-claims it
 (the failure this crate exists to prevent).** So predicting generously and deleting on
@@ -818,6 +912,16 @@ happened**. That is a correctness bug, not a cosmetic one: parent §4.5's whole 
 "confinement blocked it" from "the sandbox itself broke", and codex's `OnRequest` posture returns
 the former to the model.
 
+*Amended 2026-09-19 (plan Task 4, commit `a679364`).* **The repair below landed; the table it
+reads is still [predicted].** `is_runner_failure` now takes the `Backend` as its first argument
+and reads the two accessors, so the code block above is historical. Both call sites are in
+`crates/core/src/sandboxed.rs`'s own tests, because the function still has no production caller —
+the same unwired-seam finding §8.4 records one level up. What did **not** change is the bwrap
+pair's status: `"bwrap: "` / `&[1]` were never observed, plan Task 5 never ran (§1.5), and
+`core` now makes a user-visible "the sandbox broke" versus "the policy denied it" decision on an
+unmeasured table. That is the single most consequential open item in this document (§0.1), and it
+is cheap to close — one container, one `--bind /nonexistent/x /nonexistent/x`.
+
 The repair is to drive it from `Backend::runner_error_prefix()` and
 `Backend::runner_failure_exit_codes()` (§6.1), taking the `Backend` from the `Enforcement` `core`
 already records. dsh reached the same shape from the other direction and shipped it as per-backend
@@ -1023,6 +1127,13 @@ It is written down so the next implementer inherits a decision to disagree with 
 ## 11. Amendments to `sandbox-crate.md`
 
 Applied in the same change as this document's plan (Task 5 of the plan), not left to be noticed:
+
+*Amended 2026-09-19: **all nine were applied, in plan Task 6, not Task 5** — the sentence above
+mis-numbers the task (Task 5 is the container measurement, which did not run). Each is now a
+dated paragraph in [sandbox-crate.md](sandbox-crate.md), appended rather than substituted, except
+amendment 4, whose whole subject is a worked example that had become false and which is therefore
+replaced with the correction stating what it replaced. Two of the nine — 3(b) and the label in
+4 — assert Linux behaviour and carry **[predicted]** in the parent for the reason §0.1 gives.*
 
 1. **§5.2's sentence "No v1 backend ever returns `Full`" stands** — `LinuxBubblewrap` reports
    `Partial` too. No edit, recorded because it was checked.
