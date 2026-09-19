@@ -191,16 +191,42 @@ function useNowMs(): number {
   return useSyncExternalStore(subscribeToNothing, () => Date.now());
 }
 
-interface SidebarRowProps {
+/** Exported, like `ui/ToolCard.tsx`'s own `ToolCard`, purely so `Sidebar.test.ts` can call this
+ * hook-free function component directly and walk its returned element tree by hand -- no DOM,
+ * no renderer (Global Constraint 13; `ToolCard.test.ts`'s own header doc states the identical
+ * reasoning for the identical shape). */
+export interface SidebarRowProps {
   readonly summary: SessionSummary;
   readonly active: boolean;
   readonly status: SessionStatus | null;
   readonly nowMs: number;
   readonly onSwitch: () => void;
   readonly onClose: () => void;
+  /** gui.md §8 item 8's UI half (landed 2026-09-19): whether THIS row is mid the two-step
+   * inline delete confirm -- lifted to `Sidebar`'s own `useState` (one id, not per-row state)
+   * rather than held here, so `SidebarRow` stays a hook-free function component,
+   * direct-invocation testable the same way `ui/ToolCard.tsx` already is (`Sidebar.test.ts`'s
+   * own header doc). Never the browser's own `confirm()` -- a plain modal dialog is a much
+   * heavier interruption than hiding a session warrants, and it cannot carry `data-session-*`
+   * attributes for a layer-1 test to find. */
+  readonly confirmingDelete: boolean;
+  readonly onRequestDelete: () => void;
+  readonly onConfirmDelete: () => void;
+  readonly onCancelDelete: () => void;
 }
 
-function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: SidebarRowProps): ReactElement {
+export function SidebarRow({
+  summary,
+  active,
+  status,
+  nowMs,
+  onSwitch,
+  onClose,
+  confirmingDelete,
+  onRequestDelete,
+  onConfirmDelete,
+  onCancelDelete,
+}: SidebarRowProps): ReactElement {
   const fields = sidebarRowFields(summary, nowMs);
   const isChild = fields.parentShortId !== null;
   return (
@@ -237,7 +263,12 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
         (active
           ? "border-[color:light-dark(var(--rule),var(--heat))] border-l-heat bg-tint-heat "
           : "border-rule border-l-transparent hover:bg-surface-well ") +
-        (isChild ? "pl-3" : "")
+        (isChild ? "pl-3 " : "") +
+        // gui.md §8 item 8's UI half: a hidden row (only ever present at all when the footer's
+        // "show hidden" toggle is on -- `session/list`'s own default excludes them) is DIMMED,
+        // never removed from the DOM entirely -- the reduced opacity is the "hidden" signal at a
+        // glance, the tag on line 1 is the same fact in words.
+        (summary.hidden ? "opacity-60" : "")
       }
     >
       <button type="button" onClick={onSwitch} aria-pressed={active} className="min-w-0 flex-1 px-3.5 py-2.5 text-left">
@@ -249,11 +280,21 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
             second, unrelated improvement from the same change. */}
         <span
           className={
-            "block min-w-0 truncate font-body text-[13px] " + (fields.closed ? "text-muted" : active ? "font-semibold text-strong" : "text-body")
+            "block min-w-0 truncate font-body text-[13px] " +
+            (fields.closed || summary.hidden ? "text-muted" : active ? "font-semibold text-strong" : "text-body")
           }
         >
           {fields.cwd}
           {fields.closed ? <span className="font-label text-[11px] text-body"> (closed)</span> : null}
+          {/* gui.md §8 item 8's UI half: the "hidden" tag the footer toggle's own doc promises --
+              `session/delete`'s effect in words, next to the name it applies to, the same
+              inline-annotation shape `(closed)` just above already established. */}
+          {summary.hidden ? (
+            <span data-session-hidden-tag="true" className="font-label text-[11px] text-body">
+              {" "}
+              (hidden)
+            </span>
+          ) : null}
         </span>
         {/* Line 2: the LEDGER line. `seq a-b` leads, in mono steel (the plan: seq numbers are
             steel), because the span is what makes this a ledger rather than a list of names --
@@ -305,24 +346,64 @@ function SidebarRow({ summary, active, status, nowMs, onSwitch, onClose }: Sideb
           <span className="mt-0.5 block truncate font-label text-[10px] text-steel">child of {fields.parentShortId}</span>
         ) : null}
       </button>
-      {/* No delete (gui.md §8 item 8) -- close only, and only for an OPEN session; a closed
-          row has nothing left to close. ABSOLUTELY positioned, not a flex sibling: an invisible
-          (`opacity-0`) control still occupies its track in the layout, and at the plan's 232px
-          column that stole enough width from the ledger line to truncate "1 turn" down to "1 t"
-          -- seen on screen while driving this shell. Out of flow, it costs the row nothing until
-          a pointer or the keyboard actually reveals it, and it takes the well as a background so
-          it never sits transparently over the text underneath.
-          `focus-visible:opacity-100` is what keeps a hover-revealed control reachable by Tab. */}
-      {!fields.closed ? (
-        <button
-          type="button"
-          aria-label={`close session ${fields.shortId}`}
-          onClick={onClose}
-          className="absolute top-1.5 right-1.5 rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-body opacity-0 transition-opacity duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:text-strong focus-visible:opacity-100"
-        >
-          close
-        </button>
-      ) : null}
+      {/* The row's secondary-action group, top-right. ABSOLUTELY positioned, not a flex sibling:
+          an invisible (`opacity-0`) control still occupies its track in the layout, and at the
+          plan's 232px column that stole enough width from the ledger line to truncate "1 turn"
+          down to "1 t" -- seen on screen while driving this shell. Out of flow, it costs the row
+          nothing until a pointer or the keyboard actually reveals it, and it takes the well as a
+          background so it never sits transparently over the text underneath.
+          `focus-visible:opacity-100` is what keeps a hover-revealed control reachable by Tab.
+          Close stays open-session-only (a closed row has nothing left to close). Delete (gui.md
+          §8 item 8's UI half, landed 2026-09-19) is available for an OPEN OR a CLOSED row --
+          `Sidebar.tsx`'s own header doc, and gui.md §7.4's own ruling: hiding a closed session is
+          the common case -- via a two-step INLINE confirm, never the browser's own `confirm()`
+          (this row's own `confirmingDelete` doc has why): one click reveals "confirm"/"cancel"
+          in place of "delete", so hiding a session always takes two deliberate clicks and never
+          steals the browser's native confirm dialog's keyboard focus. */}
+      <div className="absolute top-1.5 right-1.5 flex items-center gap-1">
+        {!fields.closed && !confirmingDelete ? (
+          <button
+            type="button"
+            aria-label={`close session ${fields.shortId}`}
+            onClick={onClose}
+            className="rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-body opacity-0 transition-opacity duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:text-strong focus-visible:opacity-100"
+          >
+            close
+          </button>
+        ) : null}
+        {confirmingDelete ? (
+          <>
+            <button
+              type="button"
+              data-session-delete-confirm={summary.id}
+              aria-label={`confirm delete session ${fields.shortId}`}
+              onClick={onConfirmDelete}
+              className="rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-strong hover:underline"
+            >
+              confirm
+            </button>
+            <button
+              type="button"
+              data-session-delete-cancel={summary.id}
+              aria-label={`cancel delete session ${fields.shortId}`}
+              onClick={onCancelDelete}
+              className="rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-body hover:text-strong"
+            >
+              cancel
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            data-session-delete={summary.id}
+            aria-label={`delete session ${fields.shortId}`}
+            onClick={onRequestDelete}
+            className="rounded-chip bg-surface-well px-1.5 py-1 font-label text-[11px] text-body opacity-0 transition-opacity duration-[var(--dur-fast)] ease-[var(--ease)] group-hover:opacity-100 hover:text-strong focus-visible:opacity-100"
+          >
+            delete
+          </button>
+        )}
+      </div>
     </li>
   );
 }
@@ -337,9 +418,18 @@ export interface SidebarProps {
   readonly onSwitch: (id: SessionId) => void;
   readonly onNew: () => void;
   readonly onClose: (id: SessionId) => void;
+  /** gui.md §8 item 8's UI half (landed 2026-09-19): `session/delete`'s own affordance --
+   * `runtime/reducer.ts`'s `delete_session` case, a soft hide (gui.md §7.4). */
+  readonly onDelete: (id: SessionId) => void;
+  /** Whether `AppState.sessionListFilter` is currently `"include"` -- unlike `showChildren`
+   * below, this is NOT local component state: toggling it re-issues a real `session/list`
+   * request (a hidden row is absent from the wire entirely under the default `"exclude"`), so
+   * it has to live in the store, read here and flipped via {@link onToggleHidden}. */
+  readonly hiddenShown: boolean;
+  readonly onToggleHidden: () => void;
 }
 
-export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose }: SidebarProps): ReactElement {
+export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose, onDelete, hiddenShown, onToggleHidden }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   // subagents.md §10.1 item 4: local to this component -- not `AppState`, not a `runtime/`
   // intent. It is a per-viewer display preference over data the store already has, the same
@@ -347,6 +437,13 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
   // task's scope"): showing/hiding child rows changes no request, no subscription, and nothing
   // any other component reads.
   const [showChildren, setShowChildren] = useState(false);
+  // gui.md §8 item 8's UI half: which row (if any) is mid the two-step inline delete confirm --
+  // ONE id, not a per-row flag, since only one row can be confirming at a time (requesting
+  // delete on a second row while a first is still confirming simply moves the confirm, the same
+  // "only one modal state" shape a real confirm dialog would have). Local to this component for
+  // the identical reason `showChildren` is: a display-only interaction over data the store
+  // already has, cleared (never persisted) on a row switching away or disappearing.
+  const [confirmDeleteId, setConfirmDeleteId] = useState<SessionId | null>(null);
   const rows = sortSessionsForDisplay(visibleSessions(sessions, showChildren));
   return (
     // ui-product-pass.md U2: the LEDGER column. It sits directly on the page surface with a
@@ -404,21 +501,45 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
             nowMs={nowMs}
             onSwitch={() => onSwitch(summary.id)}
             onClose={() => onClose(summary.id)}
+            confirmingDelete={summary.id === confirmDeleteId}
+            onRequestDelete={() => setConfirmDeleteId(summary.id)}
+            onCancelDelete={() => setConfirmDeleteId(null)}
+            onConfirmDelete={() => {
+              setConfirmDeleteId(null);
+              onDelete(summary.id);
+            }}
           />
         ))}
       </ul>
+      {/* The footer's own "show hidden" toggle (gui.md §8 item 8's UI half): the mirror of the
+          header's "show children" toggle above, same quiet steel text control, but re-issuing a
+          real `session/list` (unlike `showChildren`'s pure client-side filter) since a hidden row
+          is simply absent from the wire under the default filter -- `hiddenShown`'s own doc. */}
+      <div className="border-t border-rule px-4 py-2">
+        <button
+          type="button"
+          aria-pressed={hiddenShown}
+          data-sidebar-show-hidden={hiddenShown ? "true" : "false"}
+          onClick={onToggleHidden}
+          className="rounded-chip font-label text-[10px] tracking-[0.05em] text-steel underline-offset-2 uppercase hover:underline"
+        >
+          {hiddenShown ? "hide hidden" : "show hidden"}
+        </button>
+      </div>
     </nav>
   );
 }
 
-/** `ui/App.tsx`'s one wiring helper: turns the store's dispatch API into the three callbacks
+/** `ui/App.tsx`'s one wiring helper: turns the store's dispatch API into the callbacks
  * {@link Sidebar} needs, so `App.tsx` itself stays a thin composition -- kept here rather than
  * inlined at the one call site purely so `Sidebar.test.ts` can assert the dispatched shapes
  * directly against a fake `Store`, with no component render at all. */
-export function sidebarHandlers(store: Store): Pick<SidebarProps, "onSwitch" | "onNew" | "onClose"> {
+export function sidebarHandlers(store: Store): Pick<SidebarProps, "onSwitch" | "onNew" | "onClose" | "onDelete" | "onToggleHidden"> {
   return {
     onSwitch: (target) => store.dispatch({ type: "switch_session", target }),
     onNew: () => store.dispatch({ type: "new_session" }),
     onClose: (target) => store.dispatch({ type: "close_session", target }),
+    onDelete: (target) => store.dispatch({ type: "delete_session", target }),
+    onToggleHidden: () => store.dispatch({ type: "toggle_hidden_sessions" }),
   };
 }

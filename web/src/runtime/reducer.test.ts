@@ -1660,6 +1660,161 @@ describe("close_session (spec §6.2: keeps the list open and refreshes it)", () 
   });
 });
 
+describe("delete_session (gui.md §8 item 8's UI half, landed 2026-09-19)", () => {
+  it("session/delete, and a non-active row disappears from the reply alone -- no list refresh needed", () => {
+    let state = readyState();
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), summary({ id: sessionId("s2") })] };
+    const [afterDelete, effects] = update(state, { type: "delete_session", target: sessionId("s2") });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/delete", params: { session: sessionId("s2") } } }]);
+    expect(afterDelete.pendingIntent).toEqual({ kind: "awaiting_delete", target: sessionId("s2") });
+
+    const [afterReply] = update(afterDelete, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_deleted", session: sessionId("s2"), seq: 3 as never } },
+    });
+    expect(afterReply.sessions.map((s) => s.id)).toEqual([sessionId("s1")]);
+    expect(afterReply.pendingIntent).toBeNull();
+    // Not the active session: no navigation, entry untouched (the same stance close_session takes).
+    expect(afterReply.entry).toEqual(state.entry);
+  });
+
+  it("refuses (never queues) while the ordinary slot is already busy", () => {
+    const state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_close" } };
+    const [afterDelete, effects] = update(state, { type: "delete_session", target: sessionId("s2") });
+    expect(effects).toEqual([]);
+    expect(afterDelete.pendingIntent).toEqual({ kind: "awaiting_close" });
+  });
+
+  it("deleting the ACTIVE session, with another visible session left, switches to it -- unsubscribe first, so nothing is left dangling", () => {
+    let state = readyState(); // active session is s1
+    const other = summary({ id: sessionId("s2"), updated_at: 5 as never });
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), other] };
+    const [afterDelete] = update(state, { type: "delete_session", target: sessionId("s1") });
+
+    const [afterReply, effects] = update(afterDelete, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_deleted", session: sessionId("s1"), seq: 1 as never } },
+    });
+    // The switch-away chain's own first step, exactly like a sidebar row click: unsubscribe from
+    // the deleted session before doing anything else (`startChain`) -- no dangling subscription.
+    expect(effects).toEqual([{ type: "send_request", body: { method: "stream/unsubscribe", params: { session: sessionId("s1") } } }]);
+    expect(afterReply.pendingIntent).toEqual({ kind: "awaiting_unsubscribe_for_resume", target: sessionId("s2") });
+    expect(afterReply.sessions.map((s) => s.id)).toEqual([sessionId("s2")]);
+
+    const [afterUnsub, resumeEffects] = update(afterReply, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s1") } },
+    });
+    expect(resumeEffects).toEqual([{ type: "send_request", body: { method: "session/resume", params: { session: sessionId("s2") } } }]);
+    expect(afterUnsub.pendingIntent).toEqual({ kind: "awaiting_resume", fromSeq: 0 });
+  });
+
+  it("deleting the ACTIVE session with nothing else visible falls back to the same fresh-session chain '+ New session' uses", () => {
+    let state = readyState(); // active session is s1, the only one
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary()] };
+    const [afterDelete] = update(state, { type: "delete_session", target: sessionId("s1") });
+
+    const [afterReply, effects] = update(afterDelete, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_deleted", session: sessionId("s1"), seq: 1 as never } },
+    });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "stream/unsubscribe", params: { session: sessionId("s1") } } }]);
+    // `readyState()`'s own roster is empty, so `defaultModel` falls back to its documented ""
+    // (`app.rs`'s "unreachable in practice" case, `defaultModel`'s own doc) -- what matters here
+    // is the CHAIN shape, not the model name a real roster would supply.
+    expect(afterReply.pendingIntent).toEqual({ kind: "awaiting_unsubscribe_for_create", model: "", isModelSwitch: false });
+    expect(afterReply.sessions).toEqual([]);
+  });
+
+  it("a session/delete for a closed row works exactly the same -- delete is not close-only (Sidebar.tsx's own row control)", () => {
+    let state = readyState();
+    const closedOther = summary({ id: sessionId("s2"), closed: true });
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), closedOther] };
+    const [, effects] = update(state, { type: "delete_session", target: sessionId("s2") });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/delete", params: { session: sessionId("s2") } } }]);
+  });
+});
+
+describe("toggle_hidden_sessions (gui.md §8 item 8's UI half: the sidebar footer's \"show hidden\" toggle)", () => {
+  it("flips exclude -> include and re-issues session/list with the new filter, reusing the awaiting_refresh_sessions reply step", () => {
+    const state = readyState();
+    expect(state.sessionListFilter).toBe("exclude");
+    const [afterToggle, effects] = update(state, { type: "toggle_hidden_sessions" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "include" } } }]);
+    expect(afterToggle.sessionListFilter).toBe("include");
+    expect(afterToggle.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
+
+    const rows = [summary({ id: sessionId("s1") }), summary({ id: sessionId("s2"), hidden: true })];
+    const [afterList] = update(afterToggle, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
+    expect(afterList.sessions.map((s) => s.id)).toEqual([sessionId("s1"), sessionId("s2")]);
+    expect(afterList.pendingIntent).toBeNull();
+  });
+
+  it("flips back include -> exclude on a second toggle", () => {
+    const state: AppState = { ...readyState(), sessionListFilter: "include" };
+    const [afterToggle, effects] = update(state, { type: "toggle_hidden_sessions" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } }]);
+    expect(afterToggle.sessionListFilter).toBe("exclude");
+  });
+
+  it("a later close/delete refresh carries the toggled filter forward, not a hardcoded exclude", () => {
+    let state: AppState = { ...readyState(), sessionListFilter: "include" };
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), summary({ id: sessionId("s2") })] };
+    const [, effects] = update(state, { type: "close_session", target: sessionId("s2") });
+    const [, listEffects] = update({ ...state, pendingIntent: { kind: "awaiting_close" } }, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_closed", session: sessionId("s2") } },
+    });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/close", params: { session: sessionId("s2"), reason: "closed" } } }]);
+    expect(listEffects).toEqual([{ type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "include" } } }]);
+  });
+});
+
+describe("stream_event session_hidden (gui.md §8 item 8's UI half: the fan-out arm for a delete this client did not itself issue)", () => {
+  function sessionHiddenEvent(session: SessionId, seq: number): Event {
+    return { seq: seq as never, session, at: 0 as never, body: { journal: { type: "session_hidden" } } };
+  }
+
+  it("removes a non-active row from state.sessions, and pushes no chat item (a sidebar fact, not a transcript one)", () => {
+    let state = readyState();
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), summary({ id: sessionId("s2") })] };
+    const chatBefore = state.chat.items().length;
+    const [after] = update(state, { type: "stream_event", event: sessionHiddenEvent(sessionId("s2"), 0) });
+    expect(after.sessions.map((s) => s.id)).toEqual([sessionId("s1")]);
+    expect(after.chat.items().length).toBe(chatBefore);
+    // Not the active session: no switch, no new pendingIntent.
+    expect(after.entry).toEqual(state.entry);
+    expect(after.pendingIntent).toBeNull();
+  });
+
+  it("hides (rather than removes) the row when the 'show hidden' toggle is on", () => {
+    let state: AppState = { ...readyState(), sessionListFilter: "include" };
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), summary({ id: sessionId("s2") })] };
+    const [after] = update(state, { type: "stream_event", event: sessionHiddenEvent(sessionId("s2"), 0) });
+    expect(after.sessions.map((s) => s.id)).toEqual([sessionId("s1"), sessionId("s2")]);
+    expect(after.sessions.find((s) => s.id === sessionId("s2"))?.hidden).toBe(true);
+  });
+
+  it("the ACTIVE session being hidden out from under this client switches away, unsubscribing first", () => {
+    let state = readyState(); // active session is s1
+    const other = summary({ id: sessionId("s2"), updated_at: 5 as never });
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary(), other] };
+    const [after, effects] = update(state, { type: "stream_event", event: sessionHiddenEvent(sessionId("s1"), 0) });
+    expect(effects.some((e) => e.type === "send_request" && e.body.method === "stream/unsubscribe")).toBe(true);
+    expect(after.pendingIntent).toEqual({ kind: "awaiting_unsubscribe_for_resume", target: sessionId("s2") });
+    expect(after.sessions.map((s) => s.id)).toEqual([sessionId("s2")]);
+  });
+
+  it("skips the switch-away (but still updates the list) when the ordinary slot is already busy -- honesty over freshness, self-heals on the next natural switch", () => {
+    let state: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_close" } };
+    state = { ...state, sessions: [state.entry.kind === "ready" ? state.entry.summary : summary()] };
+    const [after, effects] = update(state, { type: "stream_event", event: sessionHiddenEvent(sessionId("s1"), 0) });
+    expect(after.sessions).toEqual([]);
+    expect(after.pendingIntent).toEqual({ kind: "awaiting_close" });
+    expect(effects.filter((e) => e.type === "send_request")).toEqual([]);
+  });
+});
+
 describe("ctx-window-plan.md Tasks 1-3/4: context_window lands on state.entry.summary and state.sessions[i]", () => {
   it("session_created carries the configured context_window onto state.entry.summary", () => {
     // Routes through `advanceIntent`'s "awaiting_create" arm (the same arm the switch-model

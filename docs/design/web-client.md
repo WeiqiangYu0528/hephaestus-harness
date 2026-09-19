@@ -1579,6 +1579,23 @@ and zero `*Deferrals.ts` tables). Whether the TUI should gain a child affordance
 subagents.md §13 Q7, which rules the omission deliberate for diffs.md §10 Q10's reason: the TUI's
 value is a fast terminal transcript, and a session-switching card is a GUI affordance.
 
+**Amended 2026-09-19 (gui.md §8 item 8's UI half) — one row moves `NOT_PORTED → PORTED`, the row
+expiring exactly the way `/model` and `/export` already did.** `key:overlay-d-delete` — the TUI
+overlay's own `d` = hide key — moves out of `NOT_PORTED`: its former reason cited gui.md §133's
+ruling ("the web client does not call `session/delete`"), which this item supersedes. The sidebar
+row grows a two-step inline delete affordance (`ui/Sidebar.tsx`'s `data-session-delete`/`-confirm`/
+`-cancel`, never the browser's own `confirm()`), available for an open or a closed session (gui.md
+§7.4: hiding a closed session is the common case), and `session/delete` itself RE-BUCKETS `NEVER →
+SLOT_BOUND` in §10.4's own partition (see that section's own amendment). `web/src/notported/
+tables.ts` now stands at **34 `PORTED` / 14 `NOT_PORTED`** — `ALL_TUI_AFFORDANCES` unchanged at
+**48**, since the row already existed, just on the other side (the identical arithmetic `/model`'s
+and `/export`'s own moves state). *This paragraph's own before-count (32/16) is the skills
+amendment's own recorded figure two paragraphs above; the intervening `/export` move
+(observability-plan.md Task 5) is recorded in gui.md §8 item 12's own history and this section's
+own §10.4 companion note rather than a separate dated paragraph here — a pre-existing gap in this
+particular table's own paragraph trail, named rather than silently smoothed over by this item's
+arithmetic.*
+
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
 
@@ -1944,6 +1961,29 @@ capability is `Capability::EventStream`, already served and already required by 
 so no capability changed and none was added. `methods.test.ts`'s layer-1 walk carves `log/events`
 out by name alongside `blob/get`/`turn/diff`/`turn/compact`/`skill/list`, for the same reason: a
 session-lifecycle walk with no export-button click in it never drives it.*
+
+*Amended 2026-09-19, gui.md §8 item 8's UI half — **re-counted from `methods.ts` as it stands,
+not incremented, for the sixth time and for the reason the second time gave.** `SLOT_BOUND` is
+**sixteen**: `initialize`, `models/list`, `session/create`, `session/list`, `session/resume`,
+`session/close`, `session/delete`, `stream/subscribe`, `stream/unsubscribe`, `turn/submit`,
+`blob/put`, `blob/get`, `turn/diff`, `turn/compact`, `skill/list`, `log/events`. `CONTROL` is
+unchanged at **three**. `NEVER` drops to **three**: `log/append`, `log/eventsBySeq`,
+`log/context`. Like `log/events`'s own entry and unlike skills', this is a **re-bucketing** and
+not an addition — `Request::METHODS` is unchanged at **22** (`session/delete` has been on the
+wire since gui.md §8's protocol half landed, before this client's own delete affordance existed),
+so `REQUEST_METHODS` in `wire/generated/kinds.ts` did not move and the partition invariant held
+throughout. It is the **fourth** re-bucketing the mechanism has caught (`blob/put`/`blob/get` at
+batch G2, `turn/compact` at compaction-plan.md Task 12, `log/events` at observability-plan.md
+Task 10), and the reason it moved is the sidebar's own two-step delete affordance
+(`ui/Sidebar.tsx`'s `data-session-delete`): `session/delete` is an ordinary request with none of
+the deadlock shape the three `CONTROL` methods have — nothing on the server blocks waiting for a
+client to ask for a session to be hidden, so `SLOT_BOUND` is the right bucket for the identical
+reasoning `turn/diff`/`turn/compact`/`log/events` each already state. Its capability is
+`Capability::Sessions`, already served and already required by `session/close`/`session/list`, so
+no capability changed and none was added. Unlike `blob/get`/`turn/diff`/`turn/compact`/
+`skill/list`/`log/events`, `methods.test.ts`'s layer-1 walk drives `session/delete` DIRECTLY
+rather than carving it out by name: the session-lifecycle walk creates a second session and
+deletes it, the identical shape that walk already used for close, extended by one step.*
 
 *The reason string for `turn/compact`, recorded here as §10.4's own text and verbatim in
 `methods.ts`: a manual compaction is an ordinary request with none of the deadlock shape the

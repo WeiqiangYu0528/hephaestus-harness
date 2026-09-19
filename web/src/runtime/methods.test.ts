@@ -147,10 +147,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 15 + 3 + 4 = 22 = REQUEST_METHODS.length (observability-plan.md Task 5 re-buckets log/events NEVER -> SLOT_BOUND, was 14 + 3 + 5 = 22 -- REQUEST_METHODS itself is unchanged: a re-bucketing moves one method across the partition's own internal boundary, not into or out of the universe it partitions)", () => {
-    expect(SLOT_BOUND.length).toBe(15);
+  it("the arithmetic: 16 + 3 + 3 = 22 = REQUEST_METHODS.length (gui.md §8 item 8's UI half re-buckets session/delete NEVER -> SLOT_BOUND, was 15 + 3 + 4 = 22 -- REQUEST_METHODS itself is unchanged: a re-bucketing moves one method across the partition's own internal boundary, not into or out of the universe it partitions)", () => {
+    expect(SLOT_BOUND.length).toBe(16);
     expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(4);
+    expect(NEVER.length).toBe(3);
     expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(22);
     expect(REQUEST_METHODS.length).toBe(22);
   });
@@ -159,8 +159,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(new Set(REQUEST_METHODS).size).toBe(REQUEST_METHODS.length);
   });
 
-  it("NEVER names session/delete -- gui.md §8 item 8, a decision recorded here rather than a default", () => {
-    expect(NEVER).toContain("session/delete");
+  it("SLOT_BOUND names session/delete, and NEVER does not -- gui.md §8 item 8's UI half re-bucketing (the sidebar's own delete affordance: an ordinary request, not a CONTROL method -- nothing on the server blocks waiting for a client to ask for a session to be hidden), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("session/delete");
+    expect(CONTROL).not.toContain("session/delete");
+    expect(NEVER).not.toContain("session/delete");
   });
 
   it("SLOT_BOUND names blob/put and blob/get -- gui.md §8 item 7's re-bucketing (batch G2), each a decision recorded here rather than a default", () => {
@@ -202,9 +204,9 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).toContain("log/context");
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, eighteen methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, nineteen methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(18);
+    expect(wire.size).toBe(19);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -331,7 +333,28 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // close_session -- session/close, then the list refresh (session/list, already reached).
     state = step(state, { type: "close_session", target: sessionId("s2") });
     state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_closed", session: sessionId("s2") } } });
-    step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [] } } });
+
+    // delete_session (gui.md §8 item 8's UI half) -- `session/delete` on the ordinary slot.
+    // `close_session` above never navigated away, so s2 is STILL this walk's active session,
+    // now closed -- deleting it is the interesting case (`advanceIntent`'s `awaiting_delete`
+    // arm), not a bystander row. The list this reply's own `sessions: []` just emptied has
+    // nothing to switch to, so the reply falls through to the SAME unsubscribe -> create ->
+    // subscribe chain "+ New session" already drives -- all three already-reached SLOT_BOUND
+    // methods, so this step's own NEW contribution to `reached` is `session/delete` alone.
+    state = step(state, { type: "delete_session", target: sessionId("s2") });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_deleted", session: sessionId("s2"), seq: 0 as never } },
+    });
+    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s2") } } });
+    const recreated = summary({ id: sessionId("s3") });
+    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_created", summary: recreated } } });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "subscribed", session: sessionId("s3"), from_seq: 0 as never } },
+    });
+    expect(state.pendingIntent).toBeNull();
 
     const reached = new Set(sentRequestMethods);
     // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code
@@ -349,6 +372,7 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
     // intent, exercised by `reducer.test.ts`'s own export describe block instead. All five
     // carved out BY NAME, deliberately, rather than silently loosening the assertion.
+    // `session/delete` is NOT carved out: the delete step just above is exactly what drives it.
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");

@@ -139,7 +139,7 @@ This is the falsifiable half of §0. Anything not on this list that turns out to
 |---|---|---|---|
 | `models/list` | A client that is not in-process cannot see the `[models.<name>]` roster; today it is `RunOptions.models`, in-process data | tui-crate.md §12 Q6 | **Yes** — item 3, before the web client. Served in **both** capability splits (it needs no control inbox: a roster is asked before any session exists) |
 | Workspace root on `Initialized` | A wire-only client has no filesystem and therefore no `cwd` to pass to `session/create` | §7.6 | **Yes** — item 3, as a **field**, `Response::Initialized.workspace: Option<String>`, not the `workspace/describe` method protocol-amendments-gui.md Q10 argued for. The shape matters: no method was added, so the web client's slot-bound set is nine rather than ten (web-client.md §10.4) |
-| `session/delete` | The picker's list only grows | tui-crate.md §12 Q5 — **ruled** (§7.4) | **Yes, on the wire** — item 8's protocol half, as `JournalEvent::SessionHidden` via `hide_session`; nothing is removed. The web client does **not** call it: `session/delete` is bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name |
+| `session/delete` | The picker's list only grows | tui-crate.md §12 Q5 — **ruled** (§7.4) | **Yes, on the wire and in the web client** — item 8's protocol half, as `JournalEvent::SessionHidden` via `hide_session`; nothing is removed. The web client's own UI half landed 2026-09-19 (this item's own row in §8's order-of-work list): the sidebar row grows a two-step delete affordance, and `session/delete` RE-BUCKETS `NEVER → SLOT_BOUND` in web-client.md §10.4's partition — a decision, not a default, per that partition's own mechanism |
 | `turn/diff` (or a `turn/diff/updated` notification) | Diff review is the second-most-cited reason to open a GUI | §7.3 | *Amended 2026-09-01, diffs-plan.md Amendment 1.* **Yes — item 9, `PROTOCOL_VERSION` 10 → 12 across two commits.** The method landed as `turn/diff`. **The notification did not, and did not need to**: diffs.md §5.1 rules that the live half rides `stream/event` as `JournalEvent::WorkspaceSnapshotted`, which fans out through machinery that already exists and rehydrates through `log/events` for free. `Notification::METHODS` is still 3. What this row did **not** predict, and what is a recorded gap of the same kind as `Capability::Blobs` and `ErrorData::UnknownBlob`: the `JournalEvent` variant itself, `Capability::Diffs`, `ErrorData::NoSnapshot`, `ObjectId`, `FileChange` and `VcsStatus` — the supporting vocabulary the ruled method could not be built without. |
 
 **Measured against §0's hypothesis, for items 4 and 5 (2026-08-30).** The web client needed
@@ -295,7 +295,20 @@ Roughly, and each stage is separately mergeable:
 6. **TUI discover-or-start-then-attach.** Deliberately after the daemon has been exercised by a
    second client, not before.
 7. **`ContentBlock::Image`** + the BLOB table.
-8. **`session/delete`.**
+8. **`session/delete`.** *(The Rust half landed first — see this item's own row in
+   `docs/experiments/README.md`'s GUI block. The UI half landed 2026-09-19: the sidebar row grows
+   a two-step inline delete affordance (`ui/Sidebar.tsx`'s `data-session-delete`/`-confirm`/
+   `-cancel`, never the browser's own `confirm()`), reachable for an open or a closed session
+   (§7.4: hiding a closed session is the common case); a footer "show hidden" toggle re-lists with
+   `HiddenFilter::Include`, rendering hidden rows dimmed with a "(hidden)" tag. `session/delete`
+   RE-BUCKETS `NEVER → SLOT_BOUND` in `web/src/runtime/methods.ts`, and `key:overlay-d-delete`
+   moves `NOT_PORTED → PORTED` in `web/src/notported/tables.ts` (web-client.md §4.3's own parity
+   table) — both enforced by tests, the partition mechanism and the parity table each catching an
+   unbucketed/undecided affordance exactly as designed. Zero Rust changes; the protocol half
+   (`Request::DeleteSession`, `Response::SessionDeleted`, `JournalEvent::SessionHidden`) already
+   shipped. Twelve new vitest tests plus a Playwright spec, `web/tests/e2e/session-delete.spec.ts`,
+   written against the same real `scripted_daemon` harness every other e2e spec in this suite
+   uses.)*
 9. **Diffs** — its own spec first (§7.3).
 10. **Electron shell** around the same build — its own spec,
     [`electron-shell.md`](electron-shell.md). A `BrowserWindow` onto the daemon's own origin,

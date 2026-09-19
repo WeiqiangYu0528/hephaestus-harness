@@ -19,8 +19,10 @@ import { ALL_TUI_AFFORDANCES } from "./affordances";
 import type { TuiAffordance } from "./affordances";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list walked from tui-crate.md §5.3/§5.5/
- * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-three of
- * the forty-eight affordances (observability-plan.md Task 5 moves `/export` in from `NOT_PORTED`
+ * §5.1/§5.2/§5.8 and web-client.md §9's own two tables (this file's header doc). Thirty-four of
+ * the forty-eight affordances (gui.md §8 item 8's UI half, 2026-09-19, moves `key:overlay-d-delete`
+ * in from `NOT_PORTED` most recently -- see that row's own comment below; observability-plan.md
+ * Task 5 moves `/export` in from `NOT_PORTED`
  * too, per Amendment 3 -- see that row's own comment below; skills-plan.md Task 14/17 widened
  * both the numerator and the
  * denominator by two: `Command::Skills`/`Command::Skill` widened `TUI_SLASH_COMMANDS`, and
@@ -76,13 +78,22 @@ export const PORTED = {
   // `skill/list` plumbing without needing to revisit this table.
   "/skills": "the composer's `/` menu, populated from `skill/list` (`Capability::Skills`-gated, greyed entries carry their skip reason), skills.md §10.2",
   "/skill": "the same `/` menu resolving a chosen (or typed) name to one `SkillInvocation` on `turn/submit`, no other content, skills.md §7.1/§7.2/§10.2",
-  // --- key affordances (6) ---
+  // --- key affordances (7 -- key:overlay-d-delete joins the other six, gui.md §8 item 8's UI half) ---
   "key:enter-send": "same, §6.3",
   "key:esc-close-overlay": "same, §6.3",
   "key:esc-interrupt": "same, plus a visible Stop button",
   "key:overlay-enter-switch": "sidebar row click, same three-request chain",
   "key:overlay-n-new": "/new and the sidebar button",
   "key:overlay-c-close": "sidebar close action",
+  // gui.md §8 item 8's UI half (landed 2026-09-19), the row expiring exactly the way `/model`
+  // and `/export` already did (this table's own header doc): `session/delete` RE-BUCKETED into
+  // `SLOT_BOUND` (`runtime/methods.ts`), and the sidebar row grew a two-step inline delete
+  // affordance (`ui/Sidebar.tsx`'s `data-session-delete` control) -- reachable by mouse or
+  // keyboard, available for an open or a closed session (gui.md §7.4: hiding a closed session is
+  // the common case). `NOT_PORTED`'s own former row for this key named gui.md §133's ruling as
+  // the reason; that ruling is superseded here, not silently dropped (see `tables.test.ts`'s own
+  // "moved from NOT_PORTED to PORTED" describe block, the same shape `/model`'s row already set).
+  "key:overlay-d-delete": "the sidebar row's own delete affordance -- a two-step inline confirm (never the browser's `confirm()`), `data-session-delete`/`-confirm`/`-cancel`, available for an open or closed session, gui.md §8 item 8's UI half (landed 2026-09-19)",
   // --- behaviour affordances (17) ---
   "behavior:chat-first-entry": "same, §6.1 -- no gate screen",
   "behavior:continue-resume": "the default on load, §6.1",
@@ -116,16 +127,17 @@ export const PORTED = {
 } as const satisfies Partial<Record<TuiAffordance, string>>;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list; same source as `PORTED` above.
- * Fifteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
+ * Fourteen of the forty-eight affordances (the denominator widened to forty-six when `/compact`
  * joined `PORTED` above, compaction-plan.md Task 13, and again to forty-eight when `/skills`/
  * `/skill` joined `PORTED` too, skills-plan.md Task 14/17 -- this table's own count is
  * unchanged both times, since neither addition landed here; `/export` then MOVED OUT to
- * `PORTED`, observability-plan.md Task 5, per Amendment 3 -- see that row's own comment):
- * web-client.md §9's seventeen rows, minus `/model` (moved to `PORTED` above) and minus
- * `behavior:streaming-markdown` (moved to `PORTED` above, 2026-08-30 -- see that table's own
- * comment), minus `/export` (moved to `PORTED` above, observability-plan.md Task 5), plus
- * `key:overlay-d-delete` (batch E8, gui.md §8 item 8's UI half -- the TUI
- * overlay's new `d` = hide key, deliberately NOT ported per gui.md §133's ruling). Each value is
+ * `PORTED`, observability-plan.md Task 5, per Amendment 3 -- see that row's own comment; most
+ * recently `key:overlay-d-delete` MOVED OUT to `PORTED` too, gui.md §8 item 8's UI half,
+ * 2026-09-19, the fourth row now to expire this exact way): web-client.md §9's seventeen rows,
+ * minus `/model` (moved to `PORTED` above), minus `behavior:streaming-markdown` (moved to
+ * `PORTED` above, 2026-08-30 -- see that table's own comment), minus `/export` (moved to
+ * `PORTED` above, observability-plan.md Task 5), minus `key:overlay-d-delete` (moved to
+ * `PORTED` above, gui.md §8 item 8's UI half). Each value is
  * the REASON -- never empty (`tables.test.ts`'s own runtime assertion), because an empty string
  * would be a row without one (Task 17's own text, quoting gui.md §4.3: "turns drift into a
  * reviewed decision"). */
@@ -136,13 +148,7 @@ export const NOT_PORTED = {
   "/seq": "inspector; the provenance walk is the REPL's",
   "/wire": "inspector; not in the slice. `/log` and `/seq` are absent for the same reason",
   "/quit": "a tab has no terminal to restore",
-  // --- key affordances (6) ---
-  // gui.md §133's ruling, verbatim-ish: "The web client does not call it: `session/delete`
-  // is bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name" — the
-  // TUI overlay's own `d` = hide affordance (batch E8, gui.md §8 item 8's UI half) does not
-  // change that; see `web/src/runtime/methods.ts`'s `NEVER` bucket for the protocol-method
-  // half of the same ruling.
-  "key:overlay-d-delete": "gui.md §133's ruling: the web client never calls `session/delete` (bucketed `NEVER` in web-client.md §10.4's partition, deliberately and by name) — the append-only log's soft-delete affordance is the TUI picker's alone",
+  // --- key affordances (5 -- key:overlay-d-delete moved to PORTED, gui.md §8 item 8's UI half) ---
   "key:alt-left-right": "the browser textarea owns editing; re-implementing readline over it fights the platform",
   "key:kill-to-eol": "same as word-wise cursor motion -- the textarea owns editing",
   "key:history-up-down": "collides with cursor movement in a multiline composer; browser undo covers the recovery case",

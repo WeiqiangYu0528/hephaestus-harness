@@ -45,6 +45,7 @@ import type { CompactionUnavailable } from "../wire/generated/CompactionUnavaila
 import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
+import type { HiddenFilter } from "../wire/generated/HiddenFilter";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
@@ -111,6 +112,13 @@ export type PendingIntent =
   | { readonly kind: "awaiting_reattach_subscribe" }
   | { readonly kind: "awaiting_close" }
   | { readonly kind: "awaiting_refresh_sessions" }
+  /** gui.md §8 item 8's own in-flight step: a `session/delete` sent from the `delete_session`
+   * case occupies the SAME ordinary slot every other `PendingIntent` does (Global Constraint 7)
+   * -- refused, never queued, when the slot is already busy, exactly like `awaiting_close`'s own
+   * stance. `target` is carried here (not re-derived from the reply, which names only `session`/
+   * `seq`) so {@link advanceIntent}'s `awaiting_delete` arm can tell whether the hidden session
+   * was the one on screen without a second lookup. */
+  | { readonly kind: "awaiting_delete"; readonly target: SessionId }
   /** Paste-to-attach's own in-flight step (gui.md §8 item 7, batch G2): a `blob/put` sent from
    * the `paste_image` case occupies the SAME ordinary slot every other `PendingIntent` does --
    * no new bypass (Global Constraint 7) -- so a session switch/new/close attempted mid-upload is
@@ -292,11 +300,20 @@ export interface AppState {
    * (`sortSessions` below, `overlay.rs:53-59` ported: open sessions newest-first by
    * `updated_at`, closed sessions after them, also newest-first). Populated by the entry
    * sequence's own first fetch AND by every `awaiting_refresh_sessions` step thereafter (a
-   * close -- there is no delete: `session/delete` is bucketed NEVER by Task 18's partition
-   * (`runtime/methods.ts`), gui.md §8 item 8, after this client) -- never invented client-side
-   * (Constraint 10: rows render only what `SessionSummary` states). Empty before the first
-   * reply ever lands. */
+   * close, a "show hidden" toggle, or -- since gui.md §8 item 8's UI half -- a delete) --
+   * never invented client-side (Constraint 10: rows render only what `SessionSummary` states).
+   * A delete's own reply also updates this array directly, optimistically, ahead of the next
+   * refresh ({@link advanceIntent}'s `awaiting_delete` arm; `applySessionHidden`). Empty before
+   * the first reply ever lands. */
   readonly sessions: readonly SessionSummary[];
+  /** gui.md §8 item 8's own "show hidden" toggle: the `HiddenFilter` every `session/list` this
+   * reducer sends now carries, so a session hidden via `session/delete` stays reachable without
+   * a second, differently-shaped request type. `"exclude"` is the default (the ordinary sidebar
+   * never shows a hidden row unless asked) -- flipped to `"include"` by `toggle_hidden_sessions`
+   * and back by the same action, and read by every `session/list` this file sends (the entry
+   * sequence's own bootstrap fetch, `runtime/entry.ts`, stays hardcoded `"exclude"`: toggling is
+   * a mid-session preference, not a cold-start default worth threading through the handshake). */
+  readonly sessionListFilter: HiddenFilter;
   /** Task 15/16's own multi-step chain in progress, if any -- `null` whenever the ordinary slot
    * is free of a switch/new/model/close/reattach step (it may still be occupied by `turn/submit`,
    * tracked separately by {@link AppState.turn}; Global Constraint 7 guarantees the two are
@@ -493,9 +510,23 @@ export type AppEvent =
    * cwd, via the same unsubscribe-if-watching -> create -> subscribe chain as a model switch. */
   | { readonly type: "new_session" }
   /** The sidebar's close action (spec §6.2): `session/close`, which keeps the list open and
-   * refreshes it (`overlay.rs:117-134`, ported) -- never navigates away. No delete (gui.md §8
-   * item 8, after this client). */
+   * refreshes it (`overlay.rs:117-134`, ported) -- never navigates away. */
   | { readonly type: "close_session"; readonly target: SessionId }
+  /** The sidebar's own two-step delete affordance (gui.md §8 item 8's UI half, landed
+   * 2026-09-19): `session/delete`, a SOFT hide -- appends `JournalEvent::SessionHidden`; the row
+   * and every event survive, `session/resume` still works (gui.md §7.4). Available for an open
+   * OR a closed session (hiding a closed row is the common case, `Sidebar.tsx`'s own delete
+   * button doc). Deleting the ACTIVE session switches away first (see {@link advanceIntent}'s
+   * `awaiting_delete` arm) rather than leaving this client subscribed to a session its own list
+   * no longer shows. */
+  | { readonly type: "delete_session"; readonly target: SessionId }
+  /** The sidebar footer's "show hidden" toggle (gui.md §8 item 8's UI half): flips
+   * {@link AppState.sessionListFilter} between `"exclude"` (the default) and `"include"`, then
+   * re-issues `session/list` with the new filter -- the SAME `awaiting_refresh_sessions` reply
+   * step `close_session`'s own refresh already uses, no second response-handling arm. Refused
+   * (never queued) while the ordinary slot is busy, the same stance every other sidebar action in
+   * this file takes. */
+  | { readonly type: "toggle_hidden_sessions" }
   /** `/model <name>` (spec §6.4, Constraint 4): resolved against the roster HERE (not by the
    * caller) so `commands.test.ts`'s `resolveModel` and this reducer's own "no such model" notice
    * share one lookup. A session's model is fixed at creation, so this is a NEW session in the
@@ -801,6 +832,7 @@ export function initialState(): AppState {
     queuedBeforeReady: null,
     steersInFlight: [],
     sessions: [],
+    sessionListFilter: "exclude",
     pendingIntent: null,
     modelSwitch: null,
     lastTurnEndReason: null,
@@ -875,6 +907,22 @@ function sortedSessions(sessions: readonly SessionSummary[]): SessionSummary[] {
     }
     return b.updated_at - a.updated_at;
   });
+}
+
+/** gui.md §8 item 8's shared delete-projection: what `session/delete`'s effect on
+ * {@link AppState.sessions} is, independent of HOW this client learned about it -- its own
+ * `session_deleted` reply ({@link advanceIntent}'s `awaiting_delete` arm) and a fan-out
+ * `session_hidden` journal event for a session THIS client did not delete itself
+ * (`stream_event`'s own journal handling) both call this one function, so a delete this client
+ * issued and one some other client issued update the sidebar identically. Mirrors the server's
+ * own default filter (`mode === "exclude"`: the row simply disappears, matching what a fresh
+ * `session/list` would answer) when the "show hidden" toggle is off; leaves the row in place
+ * with `hidden: true` when it is on, so a dimmed row renders with no second round trip. */
+function applySessionHidden(sessions: readonly SessionSummary[], target: SessionId, mode: HiddenFilter): SessionSummary[] {
+  if (mode === "exclude") {
+    return sessions.filter((s) => s.id !== target);
+  }
+  return sessions.map((s) => (s.id === target ? { ...s, hidden: true } : s));
 }
 
 /** `app.rs:1054-1071`'s narrow no-provider predicate (Global Constraint's own inherited finding,
@@ -1256,7 +1304,7 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       if (response.type !== "session_closed") {
         return [state, []];
       }
-      const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]);
+      const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]);
       return [{ ...state, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
     }
     case "awaiting_refresh_sessions": {
@@ -1264,6 +1312,39 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
         return [state, []];
       }
       return [{ ...state, sessions: sortedSessions(response.sessions), pendingIntent: null }, []];
+    }
+    // gui.md §8 item 8's own reply (landed 2026-09-19): `applySessionHidden` is the SAME
+    // projection `stream_event`'s own `session_hidden` fan-out arm applies, so this client's own
+    // delete and one it merely observes update `state.sessions` identically. `target` (from the
+    // intent, not the reply -- `Response::SessionDeleted` names only `session`/`seq`) is what
+    // lets this arm tell whether the row it just hid was the one on screen.
+    case "awaiting_delete": {
+      if (response.type !== "session_deleted") {
+        return [state, []];
+      }
+      const target = intent.target;
+      const sessions = applySessionHidden(state.sessions, target, state.sessionListFilter);
+      const wasActive = state.entry.kind === "ready" && state.entry.summary.id === target;
+      if (!wasActive) {
+        return [{ ...state, sessions, pendingIntent: null }, []];
+      }
+      // The deleted row was the one on screen: no dangling subscription (spec, this task's own
+      // brief) -- hand off to the SAME switch/new chains the sidebar's own row click and "+ New
+      // session" button already drive. Both start with `stream/unsubscribe` (`startChain`), so
+      // clearing `pendingIntent` here and letting either run is what actually closes the
+      // subscription, not a separate unsubscribe call of this arm's own.
+      const cleared = { ...state, sessions, pendingIntent: null };
+      const next = sortedSessions(sessions.filter((s) => s.id !== target))[0] ?? null;
+      if (next !== null) {
+        return switchSession(cleared, next.id);
+      }
+      // Nothing left to look at: the empty-sidebar case falls back to the exact chain "+ New
+      // session" already runs, rather than inventing a fourth `entry.ts` terminal state for
+      // "every session gone" -- `entry.ts`'s own three honest-empty states (`no_workspace`/
+      // `no_provider`/`failed`) describe the COLD-START handshake (this task's brief scope
+      // fence: zero changes to `runtime/entry.ts`), not a mid-session event this reducer already
+      // has a working answer for.
+      return cleared.entry.kind === "ready" ? createSessionChain(cleared, defaultModel(cleared.entry.models), false) : [cleared, []];
     }
     case "awaiting_blob_put": {
       if (response.type !== "blob_stored") {
@@ -1710,7 +1791,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           if (state.entry.kind === "ready") {
             return [
               { ...afterTurn, pendingIntent: { kind: "awaiting_refresh_sessions" } },
-              requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]),
+              requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]),
             ];
           }
           return [afterTurn, []];
@@ -1785,6 +1866,24 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let todos = state.todos;
       let blobsRequested = state.blobsRequested;
       let pendingIntent = state.pendingIntent;
+      let sessions = state.sessions;
+      // gui.md §8 item 8's own fan-out arm: `SessionHidden` is a journal event
+      // (`runtime/methods.ts`'s `session_hidden` stays "ignored"/"hidden" in `trace.ts`/
+      // `chat.ts` -- no transcript row, this is a SIDEBAR fact, not a chat one), so a delete
+      // issued by ANY client watching this session's stream reaches every OTHER subscribed
+      // client the same way -- including this one's own delete, whose optimistic RPC-reply
+      // update ({@link advanceIntent}'s `awaiting_delete` arm) this echo then finds already
+      // applied (`applySessionHidden` is idempotent: filtering/marking an already-gone row is a
+      // no-op). `switchAwayFrom` is set only when the hidden session is the one on screen right
+      // now -- resolved after the rest of this case's own bookkeeping below, alongside the
+      // `withEvent` object every other branch already builds.
+      let switchAwayFrom: SessionId | null = null;
+      if ("journal" in body && body.journal.type === "session_hidden") {
+        sessions = applySessionHidden(sessions, event.event.session, state.sessionListFilter);
+        if (state.entry.kind === "ready" && state.entry.summary.id === event.event.session) {
+          switchAwayFrom = event.event.session;
+        }
+      }
       const drainEffects: Effect[] = [];
 
       // gui.md §8 item 7 (batch G2): a NEW image entering the chat projection gets ONE
@@ -1866,7 +1965,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           ) {
             pendingIntent = { kind: "awaiting_refresh_sessions" };
             drainEffects.push(
-              ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } }]),
+              ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]),
             );
           }
         }
@@ -1956,26 +2055,45 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // THIS event to the log first, so a flush firing here always lands the echo AFTER it --
       // never in the same tick as, let alone ahead of, the row that made it safe.
       const [flushed, flushEffects] = flushQueuedBeforeReady({ ...state, seqHigh, turn, queuedBeforeReady: state.queuedBeforeReady });
-      return [
-        {
-          ...state,
-          approvals,
-          seqHigh,
-          turn: flushed.turn,
-          turnRunning,
-          turnRunningSince,
-          queuedSubmit,
-          queuedBeforeReady: flushed.queuedBeforeReady,
-          lastTurnEndReason,
-          tokens,
-          latestTokens,
-          todos,
-          blobsRequested,
-          pendingIntent,
-          appliedCount: state.appliedCount + 1,
-        },
-        [...drainEffects, ...flushEffects],
-      ];
+      const withEvent: AppState = {
+        ...state,
+        approvals,
+        seqHigh,
+        turn: flushed.turn,
+        turnRunning,
+        turnRunningSince,
+        queuedSubmit,
+        queuedBeforeReady: flushed.queuedBeforeReady,
+        lastTurnEndReason,
+        tokens,
+        latestTokens,
+        todos,
+        blobsRequested,
+        pendingIntent,
+        sessions,
+        appliedCount: state.appliedCount + 1,
+      };
+      const baseEffects = [...drainEffects, ...flushEffects];
+      // gui.md §8 item 8: the active session was hidden out from under this client (its own
+      // delete's echo, or another client's) -- hand off to the SAME switch/new chains
+      // `advanceIntent`'s `awaiting_delete` arm uses, guarded by `isOrdinarySlotBusy` since,
+      // unlike that arm, arriving here says nothing about whether the slot is actually free
+      // (this event could interleave with an unrelated chain already in flight). Skipped, not
+      // retried, when busy: the same "honesty over freshness" stance this file already takes for
+      // a skipped bystander refresh above -- a stray dimmed-but-still-"active" row self-heals on
+      // the next natural switch, never a background retry.
+      if (switchAwayFrom !== null && !isOrdinarySlotBusy(withEvent)) {
+        const next = sortedSessions(sessions.filter((s) => s.id !== switchAwayFrom))[0] ?? null;
+        const cleared = { ...withEvent, pendingIntent: null };
+        const [afterSwitch, switchEffects] =
+          next !== null
+            ? switchSession(cleared, next.id)
+            : cleared.entry.kind === "ready"
+              ? createSessionChain(cleared, defaultModel(cleared.entry.models), false)
+              : ([cleared, []] as [AppState, Effect[]]);
+        return [afterSwitch, [...baseEffects, ...switchEffects]];
+      }
+      return [withEvent, baseEffects];
     }
 
     // `App::submit_line`'s three-way branch (`app.rs:822-868`), ported branch for branch, in
@@ -2412,6 +2530,43 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // row move to the dimmed tail without the transcript underneath it changing at all.
       const effects = requestEffects([{ method: "session/close", params: { session: event.target, reason: "closed" } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_close" } }, effects];
+    }
+
+    // The sidebar's own delete affordance (gui.md §8 item 8's UI half, landed 2026-09-19):
+    // `session/delete` on the ordinary slot, refused (never queued) when it is busy -- the same
+    // stance `close_session`/`fetch_turn_diff`/`compact` above already take. Unlike
+    // `close_session`, available for an OPEN session too (`Sidebar.tsx`'s own row doc): the
+    // active-session handoff lives entirely in the reply ({@link advanceIntent}'s
+    // `awaiting_delete` arm), not here.
+    case "delete_session": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const effects = requestEffects([{ method: "session/delete", params: { session: event.target } }]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_delete", target: event.target } }, effects];
+    }
+
+    // The sidebar footer's "show hidden" toggle (gui.md §8 item 8's UI half): flips
+    // `sessionListFilter` and re-issues `session/list` on the ordinary slot, reusing the SAME
+    // `awaiting_refresh_sessions` reply step `close_session`'s own refresh already uses -- no
+    // second response-handling arm for what is, on the wire, an ordinary re-list.
+    case "toggle_hidden_sessions": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      const nextFilter: HiddenFilter = state.sessionListFilter === "exclude" ? "include" : "exclude";
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: nextFilter } }]);
+      return [{ ...applied, sessionListFilter: nextFilter, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
     }
 
     case "switch_model": {

@@ -9,7 +9,10 @@
 // in (items 7/8's `blob/put`/`blob/get`/`session/delete` are exactly that: each one a decision,
 // not a default, per this module's own `partitionInvariants` catching an unbucketed addition --
 // `blob/put`/`blob/get` were decided into NEVER at Task 18, then RE-DECIDED into SLOT_BOUND at
-// item 7/batch G2 once paste-to-attach gave this client a real caller for one of the two).
+// item 7/batch G2 once paste-to-attach gave this client a real caller for one of the two;
+// `session/delete` was decided into NEVER at Task 18 the same way, then RE-DECIDED into
+// SLOT_BOUND at item 8's UI half, 2026-09-19, once the sidebar's own delete affordance gave this
+// client a real caller for it too).
 import { REQUEST_METHODS } from "../wire/generated/kinds";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
@@ -62,7 +65,21 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * `Capability::EventStream`, already served and already required by `stream/subscribe`, so no
  * capability changes and none is added. `methods.test.ts`'s layer-1 walk carves this one out by
  * name too (a session-lifecycle walk with no export button click in it never drives it),
- * alongside `blob/get`/`turn/diff`/`turn/compact`/`skill/list`. */
+ * alongside `blob/get`/`turn/diff`/`turn/compact`/`skill/list`.
+ *
+ * `session/delete` (gui.md §8 item 8's UI half, landed 2026-09-19): RE-BUCKETED here from
+ * `NEVER`, the sixth method to go through this exact shape. The sidebar's own delete affordance
+ * (`ui/Sidebar.tsx`'s `data-session-delete` row control) sends it on the ordinary slot from the
+ * `delete_session` case (`runtime/reducer.ts`); reused for the "show hidden" toggle's own
+ * `session/list` re-fetches too, but the method THIS row names is `session/delete` itself,
+ * bucketed for the identical reasoning `turn/diff`/`turn/compact`/`log/events` each already
+ * state: nothing on the server blocks waiting for a client to ask for a session to be hidden, so
+ * there is no deadlock for a bypass to solve and `CONTROL` is the wrong bucket. Its capability is
+ * `Capability::Sessions`, already served and already required by `session/close`/`session/list`,
+ * so no capability changes and none is added. `methods.test.ts`'s layer-1 walk drives it
+ * directly (unlike `blob/get`/`turn/diff`/`turn/compact`/`skill/list`/`log/events`, which it
+ * carves out by name): a session-lifecycle walk that creates a second session and deletes it is
+ * exactly the shape that test already exercises for close, extended by one more step. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -70,6 +87,7 @@ export const SLOT_BOUND = [
   "session/list",
   "session/resume",
   "session/close",
+  "session/delete",
   "stream/subscribe",
   "stream/unsubscribe",
   "turn/submit",
@@ -95,17 +113,18 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from
  * both this list and the wire itself is NOT the reason it is here -- it is absent because
  * Constraint 3 forbids a wire-only client from minting event drafts (the fallback `say` arm the
- * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`). `session/delete` is gui.md §8 item 8
- * -- deliberately after this client (`runtime/reducer.ts`'s own `close_session` doc: "No delete
- * (gui.md §8 item 8, after this client)"). `blob/put`/`blob/get` moved OUT of this bucket in
- * batch G2 (gui.md §8 item 7) -- see `SLOT_BOUND`'s own doc for where they landed and why
- * blob/get moved even though this client still never calls it directly. `turn/compact` moved OUT
- * of this bucket at compaction-plan.md Task 12 (compaction.md §6.4, §9.1 item 1) -- it used to
- * read "plus `turn/compact`, which has no path in ANY client yet"; that clause is deleted here
- * because the `/compact` command (`runtime/reducer.ts`'s `compact` case) is now that path. See
- * `SLOT_BOUND`'s own doc for the re-bucketing's full reasoning -- the partition mechanism being
- * used exactly as designed, on a RE-bucketing, the way the `blob/put`/`blob/get` row already set
- * the precedent for.
+ * TUI keeps is a `NOT_PORTED` row, `notported/tables.ts`). `blob/put`/`blob/get` moved OUT of
+ * this bucket in batch G2 (gui.md §8 item 7) -- see `SLOT_BOUND`'s own doc for where they landed
+ * and why blob/get moved even though this client still never calls it directly. `turn/compact`
+ * moved OUT of this bucket at compaction-plan.md Task 12 (compaction.md §6.4, §9.1 item 1) -- it
+ * used to read "plus `turn/compact`, which has no path in ANY client yet"; that clause is
+ * deleted here because the `/compact` command (`runtime/reducer.ts`'s `compact` case) is now
+ * that path. `session/delete` moved OUT of this bucket at gui.md §8 item 8's UI half
+ * (2026-09-19) -- it used to read "gui.md §8 item 8 -- deliberately after this client"; that
+ * clause is deleted here because this IS that later client work, and the sidebar's own delete
+ * row (`ui/Sidebar.tsx`) is now that path. See `SLOT_BOUND`'s own doc for each re-bucketing's
+ * full reasoning -- the partition mechanism being used exactly as designed, six times over now,
+ * the way the `blob/put`/`blob/get` row first set the precedent for.
  *
  * `log/eventsBySeq` and `log/context` STAY here, deliberately, with their reason UNCHANGED --
  * this is what keeps `log/events`'s own move (see `SLOT_BOUND`'s own doc, observability.md §4.7,
@@ -123,7 +142,7 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * `REQUEST_METHODS`. `log/eventsBySeq` and `log/context` have no affordance of their own making
  * either argument for them, so they stay exactly where they were, for exactly the reason they
  * always were. */
-export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "session/delete"] as const;
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */

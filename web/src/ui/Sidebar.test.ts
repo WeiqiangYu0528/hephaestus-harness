@@ -1,8 +1,66 @@
+import type { ReactNode } from "react";
+import { isValidElement } from "react";
 import { describe, expect, it } from "vitest";
 
-import { cwdBasename, isChildSession, relativeTime, seqSpanFor, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay, visibleSessions } from "./Sidebar";
+import { SidebarRow, cwdBasename, isChildSession, relativeTime, seqSpanFor, sidebarHandlers, sidebarRowFields, sortSessionsForDisplay, visibleSessions } from "./Sidebar";
+import type { SidebarRowProps } from "./Sidebar";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+
+/** The first element anywhere under `node` carrying `attr` as a prop key, depth-first -- the
+ * identical helper `ui/ToolCard.test.ts` already established for the identical "call the
+ * function component directly, walk the tree by hand" pattern (Global Constraint 13: no DOM, no
+ * renderer). `SidebarRow`'s own return uses a `<>...</>` fragment for the confirm/cancel pair,
+ * which `isValidElement` and a `props.children` recursion already handle with no special case --
+ * a `Fragment` is a plain element whose `props.children` is itself an array. */
+function findByAttr(node: ReactNode, attr: string): Record<string, unknown> | undefined {
+  if (node === null || node === undefined || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
+    return undefined;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node as readonly ReactNode[]) {
+      const found = findByAttr(child, attr);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    if (attr in props) {
+      return props;
+    }
+    return findByAttr(props.children as ReactNode, attr);
+  }
+  return undefined;
+}
+
+/** The first element anywhere under `node` whose `aria-label` is exactly `label` -- same walk as
+ * {@link findByAttr}, matching on a VALUE rather than a key's mere presence (the close button
+ * carries no `data-session-*` attribute of its own to search by, unlike delete's three). */
+function findByAriaLabel(node: ReactNode, label: string): Record<string, unknown> | undefined {
+  if (node === null || node === undefined || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
+    return undefined;
+  }
+  if (Array.isArray(node)) {
+    for (const child of node as readonly ReactNode[]) {
+      const found = findByAriaLabel(child, label);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (isValidElement(node)) {
+    const props = node.props as Record<string, unknown>;
+    if (props["aria-label"] === label) {
+      return props;
+    }
+    return findByAriaLabel(props.children as ReactNode, label);
+  }
+  return undefined;
+}
 
 function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -172,17 +230,101 @@ describe("isChildSession / visibleSessions (subagents.md §10.1 item 4)", () => 
 });
 
 describe("sidebarHandlers", () => {
-  it("wires switch/new/close to the store's dispatch API with the right AppEvent shapes", () => {
+  it("wires switch/new/close/delete/toggle-hidden to the store's dispatch API with the right AppEvent shapes", () => {
     const dispatched: unknown[] = [];
     const store = { getSnapshot: () => { throw new Error("unused"); }, subscribe: () => () => {}, dispatch: (e: unknown) => dispatched.push(e) };
     const handlers = sidebarHandlers(store);
     handlers.onSwitch("s2" as SessionId);
     handlers.onNew();
     handlers.onClose("s3" as SessionId);
+    // gui.md §8 item 8's UI half (landed 2026-09-19): the two new handlers this task adds.
+    handlers.onDelete("s4" as SessionId);
+    handlers.onToggleHidden();
     expect(dispatched).toEqual([
       { type: "switch_session", target: "s2" },
       { type: "new_session" },
       { type: "close_session", target: "s3" },
+      { type: "delete_session", target: "s4" },
+      { type: "toggle_hidden_sessions" },
     ]);
+  });
+});
+
+// gui.md §8 item 8's UI half (landed 2026-09-19): `SidebarRow`'s own markup, proven the same way
+// `ui/ToolCard.test.ts` already proves `ToolCard`'s -- calling the hook-free function component
+// directly and walking its returned element tree by hand (`findByAttr`, this file's own header
+// doc), no DOM, no renderer (Global Constraint 13). The stateful two-step confirm ITSELF
+// (clicking "delete" reveals "confirm"/"cancel") is `confirmDeleteId`'s own `useState` in
+// `Sidebar`, one level up -- out of reach for a hook-free direct-invocation test, and Playwright's
+// own job instead (`web/tests/e2e/session-delete.spec.ts`); what this level CAN prove, and does,
+// is that `SidebarRow` renders the RIGHT markup for each of the two states `Sidebar` can put it
+// in via `confirmingDelete`.
+describe("SidebarRow markup (gui.md §8 item 8's UI half)", () => {
+  function rowProps(overrides: Partial<SidebarRowProps> = {}): SidebarRowProps {
+    return {
+      summary: summary(),
+      active: false,
+      status: null,
+      nowMs: 0,
+      onSwitch: () => {},
+      onClose: () => {},
+      confirmingDelete: false,
+      onRequestDelete: () => {},
+      onConfirmDelete: () => {},
+      onCancelDelete: () => {},
+      ...overrides,
+    };
+  }
+
+  it("an open, not-yet-confirming row carries a keyboard-reachable data-session-delete button, and a close button", () => {
+    const shortId = summary().id.slice(0, 8);
+    const tree = SidebarRow(rowProps({ summary: summary({ closed: false }) }));
+    const deleteButton = findByAttr(tree, "data-session-delete");
+    expect(deleteButton?.type).toBe("button");
+    expect(deleteButton?.["aria-label"]).toBe(`delete session ${shortId}`);
+    expect(findByAttr(tree, "data-session-delete-confirm")).toBeUndefined();
+    expect(findByAriaLabel(tree, `close session ${shortId}`)?.type).toBe("button");
+  });
+
+  it("a CLOSED row still carries the delete button -- delete is not close-only (gui.md §7.4: hiding a closed session is the common case)", () => {
+    const tree = SidebarRow(rowProps({ summary: summary({ closed: true }) }));
+    expect(findByAttr(tree, "data-session-delete")).toBeDefined();
+  });
+
+  it("confirmingDelete swaps the single delete button for a confirm/cancel pair -- never the browser's own confirm()", () => {
+    const tree = SidebarRow(rowProps({ confirmingDelete: true }));
+    expect(findByAttr(tree, "data-session-delete")).toBeUndefined();
+    const confirmButton = findByAttr(tree, "data-session-delete-confirm");
+    const cancelButton = findByAttr(tree, "data-session-delete-cancel");
+    expect(confirmButton?.type).toBe("button");
+    expect(cancelButton?.type).toBe("button");
+  });
+
+  it("clicking confirm/cancel calls the matching callback, not onSwitch/onClose", () => {
+    let confirmed = false;
+    let cancelled = false;
+    const tree = SidebarRow(rowProps({ confirmingDelete: true, onConfirmDelete: () => { confirmed = true; }, onCancelDelete: () => { cancelled = true; } }));
+    const confirmButton = findByAttr(tree, "data-session-delete-confirm");
+    const cancelButton = findByAttr(tree, "data-session-delete-cancel");
+    (confirmButton?.onClick as () => void)();
+    expect(confirmed).toBe(true);
+    expect(cancelled).toBe(false);
+    (cancelButton?.onClick as () => void)();
+    expect(cancelled).toBe(true);
+  });
+
+  it("a hidden session carries the data-session-hidden-tag annotation; a non-hidden one does not", () => {
+    const hiddenTree = SidebarRow(rowProps({ summary: summary({ hidden: true }) }));
+    expect(findByAttr(hiddenTree, "data-session-hidden-tag")).toBeDefined();
+    const plainTree = SidebarRow(rowProps({ summary: summary({ hidden: false }) }));
+    expect(findByAttr(plainTree, "data-session-hidden-tag")).toBeUndefined();
+  });
+
+  it("clicking delete calls onRequestDelete, not onSwitch/onClose", () => {
+    let requested = false;
+    const tree = SidebarRow(rowProps({ onRequestDelete: () => { requested = true; } }));
+    const deleteButton = findByAttr(tree, "data-session-delete");
+    (deleteButton?.onClick as () => void)();
+    expect(requested).toBe(true);
   });
 });

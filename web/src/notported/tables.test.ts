@@ -1,7 +1,7 @@
 // web-client-plan.md Task 17: the tests spec §9 asks for, in the order its "Tests first" list
 // names them -- (1)/(2) the two `@ts-expect-error` compile-time fixtures, (3) the runtime
 // re-assertion of both properties, (4) every reason non-empty, plus the arithmetic this task's
-// own report has to state precisely (33 PORTED + 15 NOT_PORTED = 48, the whole
+// own report has to state precisely (34 PORTED + 14 NOT_PORTED = 48, the whole
 // `ALL_TUI_AFFORDANCES` set -- batch E8 added `key:overlay-d-delete` to `NOT_PORTED`, widening
 // 44 to 45; `behavior:streaming-markdown` then moved `NOT_PORTED` -> `PORTED` 2026-08-30,
 // `tables.ts`'s own second inversion, alongside `behavior:mouse-support`; `/compact` then
@@ -9,8 +9,10 @@
 // Task 13, compaction.md §9.1 ships it in both clients; `/skills` and `/skill` then widened
 // `TUI_SLASH_COMMANDS` again, 46 to 48, straight into `PORTED` too -- skills-plan.md Task
 // 14/17, skills.md §10.1's own ruling that both clients get the affordance in the same change;
-// `/export` then moved `NOT_PORTED` -> `PORTED`, observability-plan.md Task 5, Amendment 3 --
-// the denominator (48) is unchanged, since the row already existed, just on the other side).
+// `/export` then moved `NOT_PORTED` -> `PORTED`, observability-plan.md Task 5, Amendment 3;
+// `key:overlay-d-delete` then moved `NOT_PORTED` -> `PORTED` too, gui.md §8 item 8's UI half,
+// 2026-09-19, the sidebar's own delete affordance landing --
+// the denominator (48) is unchanged each time, since the row already existed, just on the other side).
 import { describe, expect, it } from "vitest";
 
 import { ALL_TUI_AFFORDANCES, TUI_BEHAVIOR_AFFORDANCES, TUI_KEY_AFFORDANCES } from "./affordances";
@@ -21,8 +23,8 @@ describe("the partition arithmetic (Task 17's own report obligation)", () => {
   it("PORTED + NOT_PORTED covers exactly ALL_TUI_AFFORDANCES, with no overlap", () => {
     const portedCount = Object.keys(PORTED).length;
     const notPortedCount = Object.keys(NOT_PORTED).length;
-    expect(portedCount).toBe(33);
-    expect(notPortedCount).toBe(15);
+    expect(portedCount).toBe(34);
+    expect(notPortedCount).toBe(14);
     expect(portedCount + notPortedCount).toBe(ALL_TUI_AFFORDANCES.length);
     expect(ALL_TUI_AFFORDANCES.length).toBe(48);
   });
@@ -138,6 +140,22 @@ describe("/export moved from NOT_PORTED to PORTED (observability-plan.md Task 5,
 
   it("/export is NOT a NOT_PORTED key", () => {
     expect(Object.keys(NOT_PORTED)).not.toContain("/export");
+  });
+});
+
+// key:overlay-d-delete moved from NOT_PORTED to PORTED (gui.md §8 item 8's UI half, landed
+// 2026-09-19): the row's former reason named gui.md §133's ruling ("the web client does not
+// call session/delete"), which this item supersedes -- `session/delete` re-buckets NEVER ->
+// SLOT_BOUND in `runtime/methods.ts`, and the sidebar row grows a two-step delete affordance
+// (`ui/Sidebar.tsx`). Pinned here the same way `/model`/`/export`/`/skills`/`/skill` already
+// are, so a regression (someone reverting this row back to NOT_PORTED) is caught by name.
+describe("key:overlay-d-delete moved from NOT_PORTED to PORTED (gui.md §8 item 8's UI half, 2026-09-19)", () => {
+  it("key:overlay-d-delete is a PORTED key", () => {
+    expect(Object.keys(PORTED)).toContain("key:overlay-d-delete");
+  });
+
+  it("key:overlay-d-delete is NOT a NOT_PORTED key", () => {
+    expect(Object.keys(NOT_PORTED)).not.toContain("key:overlay-d-delete");
   });
 });
 

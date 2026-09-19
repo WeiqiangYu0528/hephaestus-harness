@@ -624,7 +624,18 @@ export function App({ store }: AppProps): ReactElement {
   const gridTemplateColumns = [sidebarIsColumn ? SIDEBAR_COLUMN : null, "minmax(0, 1fr)", benchIsColumn ? BENCH_COLUMN : null]
     .filter((track) => track !== null)
     .join(" ");
-  const sidebar_ = <Sidebar sessions={state.sessions} activeId={activeId} activeStatus={activeStatus} {...sidebar} />;
+  // gui.md §8 item 8's UI half: `hiddenShown` is a derived read of `AppState.sessionListFilter`
+  // (not a `sidebarHandlers` callback -- it names no dispatch), so it is passed here directly
+  // rather than folded into that helper's own `Pick<SidebarProps, ...>` return.
+  const sidebar_ = (
+    <Sidebar
+      sessions={state.sessions}
+      activeId={activeId}
+      activeStatus={activeStatus}
+      hiddenShown={state.sessionListFilter !== "exclude"}
+      {...sidebar}
+    />
+  );
   const bench_ = <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} />;
 
   return (

@@ -35,11 +35,14 @@ export const TUI_KEY_AFFORDANCES = [
   "key:overlay-enter-switch",
   "key:overlay-n-new",
   "key:overlay-c-close",
-  // Not ported (§9's not-ported table). `key:overlay-d-delete` joins this half, not the
-  // ported half above: batch E8 (gui.md §8 item 8's UI half) gave the TUI overlay a `d` =
-  // hide row, but gui.md §133's ruling is that the web client never calls `session/delete` —
-  // `NOT_PORTED` below cites it.
+  // `key:overlay-d-delete` joins the ported half here, not the not-ported half below: batch E8
+  // (gui.md §8 item 8's UI half) gave the TUI overlay a `d` = hide row, and gui.md §8 item 8's
+  // UI half (landed 2026-09-19) now gives the web client a delete affordance of its own too --
+  // `ui/Sidebar.tsx`'s `data-session-delete` row control -- so the row this comment used to cite
+  // as "deliberately NOT ported per gui.md §133's ruling" moves to `PORTED` below. See
+  // `tables.ts`'s own `PORTED` entry for the web form.
   "key:overlay-d-delete",
+  // Not ported (§9's not-ported table).
   "key:alt-left-right",
   "key:kill-to-eol",
   "key:history-up-down",
