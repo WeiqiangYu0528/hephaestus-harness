@@ -763,20 +763,52 @@ completion note maps each measurement to its test name.
 
 ## Task 12: the Playwright spec and the scripted-daemon fixture
 
-**Files:** `web/tests/mode.spec.ts` (new), `crates/gateway/examples/scripted_daemon.rs`.
+**Files:** `web/tests/e2e/permission-modes.spec.ts` (new).
 
-The scripted daemon gains a `session/setMode` handler and a scripted `PermissionModeChanged` so the
-chip has something real to fold. The spec drives: chip reads `ask`; click → popover → pick `plan`;
-chip reads `plan`; the journal row appears; a `write` in the scripted turn shows the denial; toggle
-back; chip reads `ask`. All addressed by `data-mode-chip`, never by scraped copy.
+**Amended at implementation (2026-09-19), two corrections and one deferral, none of them a
+reopening of the ruling:**
 
-**Gate:** `npm --prefix web run check`;
-`cargo test -p hephaestus-gateway --example scripted_daemon` — **the `--example` form, because
-`cargo test -p` alone does not run an example's own `#[cfg(test)]` module** (CLAUDE.md, recorded
-2026-09-04 after exactly that mistake). **This task does not run Playwright** (Global Constraint
-23); the coordinator runs `npm --prefix web run e2e` once per pipeline.
+1. **Filename.** This task's own text named `web/tests/mode.spec.ts`; every existing spec in
+   this suite (`hooks.spec.ts`, `session-delete.spec.ts`, `subagent.spec.ts`, …) lives under
+   `web/tests/e2e/`, and there is no `web/tests/*.spec.ts` outside that directory — the plan's
+   own filename was never going to be picked up by `playwright.config.ts`'s test-match glob.
+   Corrected to `web/tests/e2e/permission-modes.spec.ts`, no `scripted_daemon.rs` change: Task
+   4's `dispatch_set_mode` (`crates/server/src/dispatch.rs`) reads and appends through
+   `self.store()` alone, no `AgentIngredients` call and no IO beyond the append every method
+   already performs (its own doc, Global Constraint 4), and `Request::SetMode` maps to
+   `Capability::Sessions` (`crates/protocol/src/request.rs:315`), served in BOTH
+   `Capabilities::v1_without_loop` and `v1_with_controls` (`crates/protocol/src/rpc.rs`) — so
+   `session/setMode` already answers against a `--plan`-mode `QueueIngredients` daemon (or
+   `--echo`) with zero fixture work. "The scripted daemon gains a `session/setMode` handler" is
+   corrected here: it already had one, for free, the day Task 4 landed.
+2. **Interaction shape.** "click → popover → pick `plan`" is corrected to what Task 9 actually
+   shipped (`web/src/ui/ModeChip.tsx`'s own header doc): a two-arm enum needs no roster to pick
+   from, so the chip is a plain `<button data-mode-chip data-mode={mode}>` whose click (or
+   Enter/Space) asks the reducer's `set_mode` case for the OTHER arm directly — no popover, no
+   intermediate list.
+3. **The denial assertion is deferred, not dropped.** "a `write` in the scripted turn shows the
+   denial" needs the server-side `ModePolicy` (Task 6) composed into `dispatch_submit_turn`
+   (Task 6/11) — not landed as of this task. Asserting it now would either pass for the wrong
+   reason (nothing yet narrows the decision) or fail permanently until Task 6 lands. The spec
+   carries this case as `test.fixme(...)`, body written against `web/tests/plans/write-file.json`
+   (reused, not a new fixture) and a comment naming "enabled by Task 6/11" — flip to `test(...)`
+   once that task composes `ModePolicy` into the real gate.
 
-**Done:** the spec file exists and is registered; the fixture answers the new method.
+The spec drives: chip reads `ask` on a cold-loaded session; click → `session/setMode` →
+`Response::ModeSet` → chip reads `plan`; the `permission_mode_changed` transcript row appears
+with the right copy (`ui/Transcript.tsx`'s `permissionModeChangedText`); `page.reload()` →
+`SessionSummary.mode` refolds the SAME session (the `--continue` default, `pickResumeTarget`) →
+chip still reads `plan`; toggle back → `ask`. All addressed by `data-mode-chip`/`data-mode`/
+`data-chat-kind="permission_mode_changed"`, never by scraped copy.
+
+**Gate:** `npm --prefix web run check`. No `scripted_daemon.rs` change landed, so no
+`cargo test -p hephaestus-gateway --example scripted_daemon` run is owed by this task's own
+diff — the coordinator's standing note about that gate (CLAUDE.md, 2026-09-04) applies to a
+change this task did not make. **This task does not run Playwright** (Global Constraint 23); the
+coordinator runs `npm --prefix web run e2e` once per pipeline.
+
+**Done:** the spec file exists at `web/tests/e2e/permission-modes.spec.ts` and is registered; the
+denial case is `test.fixme`d with its enabling task named in the comment.
 
 ## Task 13: documentation closure, the amendments, and the experiment record
 
