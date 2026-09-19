@@ -7,17 +7,20 @@
 //!
 //! Internal dependencies: NONE.
 
+mod bwrap;
 mod honesty;
 mod policy;
 mod seatbelt;
 #[cfg(test)]
 mod test_support;
 
+pub use bwrap::BWRAP;
 pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
 pub use policy::{Network, PolicyError, Reads, SandboxPolicy, WritableRoot};
 // `seatbelt_argv` is deliberately not re-exported: see its doc comment in `seatbelt.rs` and
 // Task 5 Step 0 item 2 (Global Constraint 7a, spec §5.3). `seatbelt_profile`, `SANDBOX_EXEC`,
-// and `RUNNER_ERROR_PREFIX` carry no `Enforcement` and stay public.
+// and `RUNNER_ERROR_PREFIX` carry no `Enforcement` and stay public. `bwrap_argv` is not
+// re-exported for the same reason (sandbox-linux.md Task 1) — `BWRAP` alone is.
 pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_profile};
 
 /// Transform a command into a confined invocation of the same command.
@@ -27,21 +30,22 @@ pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_profile};
 /// `Enforcement::Unenforced`, not thrown — so a caller cannot route around the label by
 /// matching a `None` or an `Err` (spec §2).
 ///
-/// Branches on `cfg!(target_os = "macos")` (a runtime-constant `bool`), not on
-/// `#[cfg(target_os = "macos")]` (a compile-time-erased attribute), **deliberately**: both arms
-/// call only platform-independent code (Global Constraint 14 — `seatbelt.rs` has no
-/// `cfg(target_os = …)` of its own, precisely so it type-checks and stays reachable on every
-/// target), so both compile unconditionally either way, and `cfg!()` is what keeps
-/// `seatbelt::seatbelt_argv` — `pub(crate)` since Task 5 Step 0 item 2, no longer `pub` and
-/// therefore no longer presumed live by the dead-code lint on its own — reachable from a
-/// non-macOS `cargo clippy --all-targets -- -D warnings`. With `#[cfg(target_os = "macos")]`
-/// instead, the macOS arm (`seatbelt_argv`'s only call site) is erased outright on every other
-/// platform, so the plain `lib` target there has no consumer for it at all — the exact plan
-/// defect Step 0 item 1 fixed for `MACOS_SEATBELT_CAVEATS`, recurring here because item 2's fix
-/// removed the `pub` re-export that had been the constant's stand-in immunity. At runtime this
-/// still takes exactly one arm, identically to the attribute form: `cfg!()` is a compile-time
-/// constant, so the branch not matching the actual target is dead-code-eliminated by the
-/// optimizer, not skipped by hand-written logic.
+/// Branches on `cfg!(target_os = "macos")` / `cfg!(target_os = "linux")` (runtime-constant
+/// `bool`s), not on `#[cfg(target_os = …)]` (a compile-time-erased attribute), **deliberately**:
+/// every arm calls only platform-independent code (Global Constraint 14 / this item's Global
+/// Constraint 17 — neither `seatbelt.rs` nor `bwrap.rs` carries a `cfg(target_os = …)` of its
+/// own, precisely so each type-checks and stays reachable on every target), so all three arms
+/// compile unconditionally either way, and `cfg!()` is what keeps `seatbelt::seatbelt_argv` and
+/// `bwrap::bwrap_argv` — both `pub(crate)`, neither re-exported, so neither is presumed live by
+/// the dead-code lint on its own — reachable from a non-macOS/non-Linux
+/// `cargo clippy --all-targets -- -D warnings`. With `#[cfg(target_os = "macos")]` instead, the
+/// macOS arm (`seatbelt_argv`'s only call site) is erased outright on every other platform, so
+/// the plain `lib` target there has no consumer for it at all — the exact plan defect Step 0
+/// item 1 fixed for `MACOS_SEATBELT_CAVEATS`, recurring here because item 2's fix removed the
+/// `pub` re-export that had been the constant's stand-in immunity. At runtime this still takes
+/// exactly one arm, identically to the attribute form: `cfg!()` is a compile-time constant, so
+/// the branch not matching the actual target is dead-code-eliminated by the optimizer, not
+/// skipped by hand-written logic.
 pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
     if cfg!(target_os = "macos") {
         // Seatbelt enforces the file-write policy as written, with one measured gap:
@@ -56,10 +60,27 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             profile: Some(seatbelt::seatbelt_profile(policy)),
             writable_root_count: policy.writable_roots().len(),
         }
+    } else if cfg!(target_os = "linux") {
+        // bwrap enforces the file-write policy as written, with two predicted gaps: hard links
+        // out of a writable root (reused from the macOS caveat, sandbox-linux.md §5.1) and
+        // writes to device nodes outside a writable root, which a read-only bind mount does not
+        // gate (§5.2). Hence Partial, never Full, exactly as on macOS.
+        ConfinedCommand {
+            argv: bwrap::bwrap_argv(command, policy),
+            enforcement: Enforcement::Partial {
+                backend: Backend::LinuxBubblewrap,
+                caveats: Backend::LinuxBubblewrap.caveats(),
+            },
+            // `None`, not "`None` off macOS": the bwrap policy has no out-of-band text at all —
+            // it *is* the argv, which `core` can already log (spec §3.4).
+            profile: None,
+            writable_root_count: policy.writable_roots().len(),
+        }
     } else {
         // No stub backend, by design (spec §6): a `landlock_confine` that returns its input is
         // a silent no-op wearing the name of a sandbox. The honest artifact is the absence of a
-        // backend plus a label that says so, on the same channel a real backend uses.
+        // backend plus a label that says so, on the same channel a real backend uses. Reached
+        // only by non-macOS, non-Linux Unix hosts (sandbox-linux.md §7).
         ConfinedCommand {
             argv: command.to_vec(),
             enforcement: Enforcement::Unenforced {
@@ -100,8 +121,10 @@ impl ConfinedCommand {
         self.enforcement
     }
 
-    /// The generated Seatbelt profile, when there is one. `None` off macOS. Present so
-    /// `core` can log the exact text that was enforced.
+    /// The generated Seatbelt profile, when there is one. `None` on every backend but macOS
+    /// Seatbelt — not because the fact is unavailable off macOS, but because the bwrap policy
+    /// has no out-of-band text at all: it *is* the argv, which `core` can already log
+    /// (sandbox-linux.md §3.4). Present so `core` can log the exact text that was enforced.
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
@@ -138,7 +161,7 @@ impl ConfinedCommand {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::path::Path;
 
     // Acceptance criterion (not a runtime test): `there_is_no_argv_accessor`.
@@ -166,7 +189,8 @@ mod tests {
         ));
     }
 
-    /// Test 2. One test, cfg-selected expectation, so neither platform silently skips it.
+    /// Test 2. One test, cfg-selected expectation, so no platform silently skips it. Three
+    /// arms now, not two: macOS, Linux, and everything else (parent Global Constraint 14).
     #[test]
     fn label_states_the_vocabulary_on_every_platform() {
         let tmp = TempDir::new("vocab");
@@ -179,16 +203,22 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert!(label.contains("hard links"), "label was: {label}");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            assert!(label.contains("hard links"), "label was: {label}");
+            assert!(label.contains("device nodes"), "label was: {label}");
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert!(
             label.contains("no sandbox backend is implemented"),
             "label was: {label}"
         );
     }
 
-    /// Test 3, macOS only. Off macOS there is no policy clause at all — that is test 3b's
-    /// job, asserted separately because the two tests assert opposite things.
-    #[cfg(target_os = "macos")]
+    /// Test 3, macOS and Linux. Off both there is no policy clause at all — that is test 3b's
+    /// job, asserted separately because the two tests assert opposite things. The root-count
+    /// clause is a policy fact and does not vary by backend (sandbox-linux.md plan Task 3).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn label_names_the_root_count() {
         let tmp = TempDir::new("root-count");
@@ -220,9 +250,10 @@ mod tests {
         );
     }
 
-    /// Test 3b, non-macOS only. The label must not claim a confinement that did not happen
-    /// (spec §5.4).
-    #[cfg(not(target_os = "macos"))]
+    /// Test 3b, neither macOS nor Linux. The label must not claim a confinement that did not
+    /// happen (spec §5.4). Narrowed from "non-macOS" to "non-macOS, non-Linux" now that Linux
+    /// also confines and also carries a policy clause (sandbox-linux.md plan Task 3).
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     #[test]
     fn unenforced_label_has_no_policy_clause() {
         let tmp = TempDir::new("unenforced-no-clause");
@@ -267,8 +298,26 @@ mod tests {
         assert_eq!(&argv[separator + 1..], &command[..]);
     }
 
-    /// Test 6, non-macOS only.
-    #[cfg(not(target_os = "macos"))]
+    /// Linux twin of `macos_argv_is_the_seatbelt_invocation`: `confine`'s argv is the bwrap
+    /// invocation, not the command unchanged — added alongside the macOS/Linux `profile()`
+    /// pair (Task 3 test 4) so the argv claim is symmetric too, not only the profile claim.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_argv_is_the_bwrap_invocation() {
+        let tmp = TempDir::new("linux-argv");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let command = vec!["/bin/echo".to_string(), "hi".to_string()];
+
+        let (argv, _) = confine(&command, &policy).into_parts();
+        assert_eq!(argv[0], BWRAP);
+        let separator = argv.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(&argv[separator + 1..], &command[..]);
+    }
+
+    /// Test 6, neither macOS nor Linux. Narrowed from "non-macOS" now that Linux confines too
+    /// (sandbox-linux.md plan Task 3) — its own argv claim is `linux_argv_is_the_bwrap_invocation`
+    /// above, the opposite of "unchanged".
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     #[test]
     fn non_macos_argv_is_the_command_unchanged() {
         let tmp = TempDir::new("non-macos-argv");
@@ -281,6 +330,27 @@ mod tests {
         assert_eq!(argv, command);
     }
 
+    /// Task 3 test 4. macOS confine yields a profile; Linux confine does not — the bwrap
+    /// policy has no out-of-band text at all (spec §3.4). Both arms, neither skipped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_confine_returns_a_profile() {
+        let tmp = TempDir::new("macos-profile");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+        assert!(confine(&command, &policy).profile().is_some());
+    }
+
+    /// Task 3 test 4, Linux half.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_confine_returns_no_profile() {
+        let tmp = TempDir::new("linux-profile");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+        assert!(confine(&command, &policy).profile().is_none());
+    }
+
     /// Test 7. Pins Global Constraints 3 and 4: `confine` spawns nothing and touches no
     /// filesystem.
     ///
@@ -289,8 +359,9 @@ mod tests {
     /// to two positive assertions over the crate's own output, which observe no shared state
     /// and are therefore parallel-safe by construction (Task 5 Step 0 item 3). Both guard
     /// against the realistic violation: an implementation that writes the profile to a temp
-    /// file and passes `-f <path>` instead of `-p <profile text>`. They are macOS-only because
-    /// off macOS `confine` emits no profile and no seatbelt argv to make either claim about.
+    /// file and passes `-f <path>` instead of `-p <profile text>`. They are macOS/Linux-only
+    /// because off both `confine` emits no profile and no platform-specific argv to make
+    /// either claim about.
     #[test]
     fn confine_is_pure() {
         let tmp = TempDir::new("purity");
@@ -322,6 +393,38 @@ mod tests {
                     !Path::new(arg).exists(),
                     "argv element names an existing filesystem path outside SANDBOX_EXEC and \
                      the WRITABLE_ROOT_n values: {arg}"
+                );
+            }
+        }
+
+        // The Linux twin of the macOS block above: the absence of a profile element and the
+        // presence of BWRAP as argv[0] (sandbox-linux.md plan Task 3 test 5). The "no argv
+        // element names an existing filesystem path" assertion is **deliberately widened**
+        // here relative to the macOS block: bwrap's roots are their own raw argv elements
+        // (spec §3.4 — no `-D` indirection), and `--ro-bind / /` puts two literal `/`
+        // elements in the argv, so both must be allowed alongside BWRAP itself. This is a
+        // widening, not a weakening — every element that is *not* BWRAP, `/`, or a known
+        // writable root must still name nothing that exists.
+        #[cfg(target_os = "linux")]
+        {
+            assert!(first.profile().is_none());
+            let (argv, _) = first.into_parts();
+            assert_eq!(argv[0], BWRAP);
+
+            let root_paths: Vec<String> = policy
+                .writable_roots()
+                .iter()
+                .map(|r| r.as_path().display().to_string())
+                .collect();
+
+            for arg in &argv {
+                if arg == BWRAP || arg == "/" || root_paths.contains(arg) {
+                    continue;
+                }
+                assert!(
+                    !Path::new(arg).exists(),
+                    "argv element names an existing filesystem path outside BWRAP, the \
+                     --ro-bind '/' elements, and the writable roots: {arg}"
                 );
             }
         }

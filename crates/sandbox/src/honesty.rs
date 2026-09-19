@@ -105,10 +105,17 @@ impl std::fmt::Display for Enforcement {
                 Ok(())
             }
             Enforcement::Unenforced { reason } => {
-                let os = match reason {
+                // The `(…)` slot is `<backend id or os>` (this type's own doc): the carried
+                // `os` for `UnsupportedPlatform`, `backend.id()` for `BackendUnavailable` —
+                // spec §6's ruling. `std::env::consts::OS` would read the carried `Backend`
+                // nowhere and would render `unenforced (macos)` for a `BackendUnavailable`
+                // built on a mac dev machine, which parent §5.5 licenses and this would lie
+                // about.
+                let slot = match reason {
                     Unenforced::UnsupportedPlatform { os } => *os,
+                    Unenforced::BackendUnavailable { backend } => backend.id(),
                 };
-                write!(f, "unenforced ({os}): {VOCABULARY}; {}", reason.reason())
+                write!(f, "unenforced ({slot}): {VOCABULARY}; {}", reason.reason())
             }
         }
     }
@@ -120,13 +127,16 @@ impl std::fmt::Display for Enforcement {
 pub enum Backend {
     /// `/usr/bin/sandbox-exec` with a generated profile (spec §4).
     MacosSeatbelt,
+    /// `/usr/bin/bwrap` with a generated argv (sandbox-linux.md §3). Id: `"linux-bubblewrap"`.
+    LinuxBubblewrap,
 }
 
 impl Backend {
-    /// Stable identifier for logs and labels: `"macos-seatbelt"`.
+    /// Stable identifier for logs and labels: `"macos-seatbelt"` / `"linux-bubblewrap"`.
     pub fn id(self) -> &'static str {
         match self {
             Backend::MacosSeatbelt => "macos-seatbelt",
+            Backend::LinuxBubblewrap => "linux-bubblewrap",
         }
     }
 
@@ -136,6 +146,52 @@ impl Backend {
     pub fn caveats(self) -> &'static [Caveat] {
         match self {
             Backend::MacosSeatbelt => MACOS_SEATBELT_CAVEATS,
+            Backend::LinuxBubblewrap => LINUX_BUBBLEWRAP_CAVEATS,
+        }
+    }
+
+    /// The interpreter this backend prefixes onto an argv, pinned absolutely and never resolved
+    /// through `PATH`. This is what an embedder's startup availability probe stats
+    /// (sandbox-linux.md §4) — this crate never stats it itself (Global Constraint 4).
+    pub fn interpreter(self) -> &'static str {
+        match self {
+            Backend::MacosSeatbelt => crate::seatbelt::SANDBOX_EXEC,
+            Backend::LinuxBubblewrap => crate::bwrap::BWRAP,
+        }
+    }
+
+    /// The prefix this backend's **own** diagnostics carry. Distinguishing "the policy denied
+    /// it" from "the sandbox itself broke" is `core`'s job and this is the fact it needs
+    /// (parent §4.5). `"sandbox-exec: "` / `"bwrap: "`.
+    ///
+    /// A method on `Backend`, not a `match` in `core`, for §5.6's exact reason: `Backend` is
+    /// `#[non_exhaustive]`, so a downstream match needs a `_` arm, and a **third** backend would
+    /// silently inherit whatever that arm returns with no compile error anywhere. Here the same
+    /// match is exhaustive and a new arm is a build failure.
+    pub fn runner_error_prefix(self) -> &'static str {
+        match self {
+            Backend::MacosSeatbelt => crate::seatbelt::RUNNER_ERROR_PREFIX,
+            // [predicted] — bwrap was never run from this host (spec §1.5). Task 5 observes a
+            // real bwrap setup failure and corrects this if it differs (plan Global Constraint
+            // 19a).
+            Backend::LinuxBubblewrap => "bwrap: ",
+        }
+    }
+
+    /// The exit codes that, **together with** that prefix, mean the runner failed and the
+    /// command never ran. `&[64, 65]` for Seatbelt (64 is the no-command usage case, measured by
+    /// the sandbox lane and recorded in parent §4.5); `&[1]` for bwrap, whose setup failures all
+    /// exit 1.
+    ///
+    /// **[predicted]** for the bwrap arm — bwrap was never run from this host (spec §1.5) — and
+    /// Task 5 corrects it on measurement (plan Global Constraint 19a). bwrap's exit code carries
+    /// less weight than Seatbelt's: `1` is the single most common exit code there is, so for
+    /// that backend `runner_error_prefix()` is doing all the discriminating on its own
+    /// (spec §6.1).
+    pub fn runner_failure_exit_codes(self) -> &'static [i32] {
+        match self {
+            Backend::MacosSeatbelt => &[64, 65],
+            Backend::LinuxBubblewrap => &[1],
         }
     }
 }
@@ -149,7 +205,20 @@ pub enum Caveat {
     /// link is a second legitimate name for the same inode. Measured on macOS 26.5.2;
     /// `hard_link_out_of_root_is_not_blocked` (Task 5) is the reproduction. Symlinks are
     /// **not** affected — Seatbelt resolves those before matching (spec §5.2).
+    ///
+    /// **Reused, not duplicated, for the Linux backend too** (sandbox-linux.md §5.1): the
+    /// phrasing is already backend-neutral and the *outcome* is predicted identical under a
+    /// writable bind mount, though the mechanism differs — bwrap denies by the per-mount
+    /// `MNT_RDONLY` flag, not by matching the path presented.
     HardLinkTraversal,
+    /// A read-only mount refuses writes to regular files, directories and symlinks — it does
+    /// **not** refuse writes to character or block device nodes. So every device node the
+    /// invoking user can open stays writable, outside every writable root. The macOS backend
+    /// carves out nine device paths explicitly (parent §4.2); this one needs no carve-out and
+    /// pays for it with a larger hole. **[predicted]** — `device_node_write_is_not_blocked`
+    /// (Task 5) is the reproduction, and Global Constraint 19 says this variant is deleted if
+    /// that test cannot be written.
+    DeviceNodeWrites,
 }
 
 impl Caveat {
@@ -158,6 +227,9 @@ impl Caveat {
     pub fn reason(self) -> &'static str {
         match self {
             Caveat::HardLinkTraversal => "hard links out of a writable root are not blocked",
+            Caveat::DeviceNodeWrites => {
+                "writes to device nodes outside a writable root are not blocked"
+            }
         }
     }
 }
@@ -171,6 +243,23 @@ pub enum Unenforced {
         /// The unsupported platform, e.g. `"linux"`.
         os: &'static str,
     },
+    /// A backend exists for this platform, but its interpreter is not installed on this host.
+    ///
+    /// **Minted by the embedder's startup probe, never by `confine`**, which does no IO
+    /// (sandbox-linux.md §4). This is the parent §5.5 asymmetry working one caller later: a
+    /// variant that *disclaims* enforcement is anyone's to build, and `core` needs this one
+    /// because its only alternative — `UnsupportedPlatform { os: "linux" }` — is **false**. The
+    /// platform is supported; the package is missing.
+    ///
+    /// **Nothing constructs this today.** No startup probe exists for either backend, and this
+    /// item does not add one (sandbox-linux.md §4.3) — the same deliberate shape as
+    /// `Enforcement::Full`, and pinned the same way, by
+    /// `confine_never_mints_backend_unavailable`. Its trigger is the probe's own task, whose
+    /// policy §10 Q5 rules: `core` starts, emits one loud notice, and lets each call fail closed.
+    BackendUnavailable {
+        /// The backend whose interpreter was not found.
+        backend: Backend,
+    },
 }
 
 impl Unenforced {
@@ -181,6 +270,11 @@ impl Unenforced {
             Unenforced::UnsupportedPlatform { .. } => {
                 "no sandbox backend is implemented for this platform; the command ran with the \
                  full authority of the invoking user"
+            }
+            Unenforced::BackendUnavailable { .. } => {
+                "a sandbox backend exists for this platform but its interpreter is not \
+                 installed on this host; the command ran with the full authority of the \
+                 invoking user"
             }
         }
     }
@@ -199,6 +293,15 @@ impl Unenforced {
 /// no `cfg` and no `allow` anywhere near it.
 pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
+/// The caveat set of the Linux bubblewrap backend. `HardLinkTraversal` is reused, not
+/// duplicated (sandbox-linux.md §5.1) — the outcome is predicted identical to the macOS
+/// backend's even though the mechanism differs. `DeviceNodeWrites` is new (§5.2). Both are
+/// `[predicted]`; Task 5 either reproduces each as a passing test or this list is edited
+/// (plan Global Constraint 19). Its only non-test consumer is `Backend::caveats()`, for the
+/// same "unconditional consumer" reason `MACOS_SEATBELT_CAVEATS` documents above.
+pub(crate) const LINUX_BUBBLEWRAP_CAVEATS: &[Caveat] =
+    &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +309,11 @@ mod tests {
     /// Every `Caveat` variant that exists today, hand-maintained. `caveat_list_is_complete`
     /// checks this stays exhaustive via a compile-time match; `every_caveat_has_a_nonempty_reason`
     /// consumes it.
-    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
+    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites];
+
+    /// Every `Backend` variant that exists today, hand-maintained, walked by the tests below
+    /// so a third backend is covered without hunting down every single-arm assertion.
+    const ALL_BACKENDS: &[Backend] = &[Backend::MacosSeatbelt, Backend::LinuxBubblewrap];
 
     #[test]
     fn partial_label_names_every_caveat() {
@@ -277,20 +384,28 @@ mod tests {
         // Exhaustive within this crate: `#[non_exhaustive]` only blocks exhaustive matching
         // from *outside* the defining crate, so this match still catches a new `Caveat`
         // variant at compile time — it will not compile until an arm (and `ALL_CAVEATS`) is
-        // updated for it.
-        let sample = Caveat::HardLinkTraversal;
-        match sample {
-            Caveat::HardLinkTraversal => {
-                assert!(ALL_CAVEATS.contains(&sample));
+        // updated for it. Two arms now, not one.
+        for sample in [Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites] {
+            match sample {
+                Caveat::HardLinkTraversal | Caveat::DeviceNodeWrites => {
+                    assert!(ALL_CAVEATS.contains(&sample));
+                }
             }
         }
 
         // Same shape for `Unenforced`: an exhaustive match, one arm per variant, so a new
-        // variant fails to compile here until this test accounts for it.
-        let sample = Unenforced::UnsupportedPlatform { os: "linux" };
-        match sample {
-            Unenforced::UnsupportedPlatform { os: _ } => {
-                assert!(!sample.reason().is_empty());
+        // variant fails to compile here until this test accounts for it. Two arms now, not one.
+        for sample in [
+            Unenforced::UnsupportedPlatform { os: "linux" },
+            Unenforced::BackendUnavailable {
+                backend: Backend::LinuxBubblewrap,
+            },
+        ] {
+            match sample {
+                Unenforced::UnsupportedPlatform { os: _ }
+                | Unenforced::BackendUnavailable { backend: _ } => {
+                    assert!(!sample.reason().is_empty());
+                }
             }
         }
     }
@@ -318,24 +433,6 @@ mod tests {
         );
     }
 
-    /// `Backend::caveats()`'s own doc states the invariant: "a backend may report `Full` only
-    /// when this is empty" (spec §5.2, §5.6). Tested directly against the accessor, for every
-    /// `Backend` variant that exists today. `no_backend_reports_full` (lib.rs) pins the
-    /// consequence — nothing constructs `Full` — but that test never reads `Backend::caveats()`;
-    /// this one checks the premise the consequence rests on: `MacosSeatbelt`'s caveat list is
-    /// non-empty, so `Full { backend: MacosSeatbelt }` would violate the invariant if anything
-    /// ever constructed it, which is exactly why nothing does.
-    #[test]
-    fn full_is_only_legitimate_when_backend_caveats_is_empty() {
-        let backend = Backend::MacosSeatbelt;
-        assert!(
-            !backend.caveats().is_empty(),
-            "{backend:?} has an empty caveat list, so nothing blocks it from legitimately \
-             reporting Full — if this starts failing, `no_backend_reports_full` (lib.rs) \
-             needs a matching update, not just this test"
-        );
-    }
-
     #[test]
     fn enforcement_is_copy_and_eq() {
         let a = Enforcement::Partial {
@@ -344,5 +441,168 @@ mod tests {
         };
         let b = a; // `a` remains usable below only if `Enforcement: Copy`.
         assert_eq!(a, b);
+    }
+
+    /// Task 2 test 1. No two backends share an id.
+    #[test]
+    fn every_backend_has_a_distinct_id() {
+        assert_eq!(Backend::MacosSeatbelt.id(), "macos-seatbelt");
+        assert_eq!(Backend::LinuxBubblewrap.id(), "linux-bubblewrap");
+        let ids: std::collections::BTreeSet<&str> = ALL_BACKENDS.iter().map(|b| b.id()).collect();
+        assert_eq!(ids.len(), ALL_BACKENDS.len(), "two backends share an id");
+    }
+
+    /// Task 2 test 2. Walk both arms; both lists are non-empty. This is the executable form of
+    /// *"a backend may report `Full` only when this is empty"*: nothing can report `Full` while
+    /// this passes. Folds in what `full_is_only_legitimate_when_backend_caveats_is_empty` used
+    /// to check for `MacosSeatbelt` alone — a single-backend assertion left beside a
+    /// two-backend enum is a defect, not a convenience.
+    #[test]
+    fn every_backend_reports_caveats_and_none_is_empty() {
+        for backend in ALL_BACKENDS {
+            assert!(
+                !backend.caveats().is_empty(),
+                "{backend:?} has an empty caveat list, so nothing blocks it from legitimately \
+                 reporting Full — if this starts failing, `no_backend_reports_full` (lib.rs) \
+                 needs a matching update, not just this test"
+            );
+        }
+    }
+
+    /// Task 2 test 3. Exact `assert_eq!` on `LINUX_BUBBLEWRAP_CAVEATS`. **Task 5 may change
+    /// this assertion; nobody else may** (plan Global Constraint 19).
+    #[test]
+    fn linux_caveats_are_the_predicted_pair() {
+        assert_eq!(
+            LINUX_BUBBLEWRAP_CAVEATS,
+            &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites]
+        );
+    }
+
+    /// Task 2 test 4. `Backend::MacosSeatbelt.caveats()` does not contain `DeviceNodeWrites` —
+    /// the ungated counterpart to Global Constraint 14's per-platform reproduction: the
+    /// caveat's *absence* from the other backend is assertable on every platform even when its
+    /// presence is not.
+    #[test]
+    fn macos_does_not_claim_the_linux_caveat() {
+        assert!(
+            !Backend::MacosSeatbelt
+                .caveats()
+                .contains(&Caveat::DeviceNodeWrites)
+        );
+    }
+
+    /// Task 2 test 5. Every backend's interpreter is pinned absolute.
+    #[test]
+    fn every_backend_pins_an_absolute_interpreter() {
+        for backend in ALL_BACKENDS {
+            assert!(
+                backend.interpreter().starts_with('/'),
+                "{backend:?} interpreter is not absolute: {}",
+                backend.interpreter()
+            );
+        }
+    }
+
+    /// Task 2 test 6. Runner prefixes and exit-code sets differ per backend — the test that
+    /// would have caught spec §8.2's bug if it had existed.
+    #[test]
+    fn runner_signatures_differ_per_backend() {
+        assert_ne!(
+            Backend::MacosSeatbelt.runner_error_prefix(),
+            Backend::LinuxBubblewrap.runner_error_prefix()
+        );
+        assert_ne!(
+            Backend::MacosSeatbelt.runner_failure_exit_codes(),
+            Backend::LinuxBubblewrap.runner_failure_exit_codes()
+        );
+    }
+
+    /// Task 2 test 7. `Enforcement::Unenforced { reason: BackendUnavailable { LinuxBubblewrap
+    /// } }` renders starting `unenforced (`, contains the vocabulary clause, and names the
+    /// missing interpreter.
+    #[test]
+    fn backend_unavailable_renders_without_a_policy_clause() {
+        let enforcement = Enforcement::Unenforced {
+            reason: Unenforced::BackendUnavailable {
+                backend: Backend::LinuxBubblewrap,
+            },
+        };
+        let label = enforcement.to_string();
+
+        assert!(label.starts_with("unenforced ("), "label was: {label}");
+        assert!(
+            label.contains("reads unrestricted; network uncontrolled"),
+            "label was: {label}"
+        );
+        assert!(
+            label.contains("interpreter is not installed"),
+            "label was: {label}"
+        );
+    }
+
+    /// Task 2 test 8. Both `Unenforced` arms produce a line matching
+    /// `unenforced (<slot>): reads unrestricted; network uncontrolled; <reason>`, with `<slot>`
+    /// the carried `os` for `UnsupportedPlatform` and `backend.id()` for `BackendUnavailable`.
+    /// Pins the slot rule, including that the two arms differ there.
+    #[test]
+    fn unenforced_variants_render_the_same_shape() {
+        let unsupported = Enforcement::Unenforced {
+            reason: Unenforced::UnsupportedPlatform { os: "linux" },
+        }
+        .to_string();
+        let unavailable = Enforcement::Unenforced {
+            reason: Unenforced::BackendUnavailable {
+                backend: Backend::LinuxBubblewrap,
+            },
+        }
+        .to_string();
+
+        assert_eq!(
+            unsupported,
+            "unenforced (linux): reads unrestricted; network uncontrolled; no sandbox backend \
+             is implemented for this platform; the command ran with the full authority of the \
+             invoking user"
+        );
+        assert_eq!(
+            unavailable,
+            "unenforced (linux-bubblewrap): reads unrestricted; network uncontrolled; a sandbox \
+             backend exists for this platform but its interpreter is not installed on this \
+             host; the command ran with the full authority of the invoking user"
+        );
+        assert!(unsupported.starts_with("unenforced (linux):"));
+        assert!(unavailable.starts_with("unenforced (linux-bubblewrap):"));
+        assert_ne!(unsupported, unavailable);
+    }
+
+    /// Task 2 test 9. The sibling of `no_backend_reports_full` (lib.rs) and the thing that
+    /// keeps spec §4.3's honesty claim checkable: `confine` does no IO and cannot know whether
+    /// an interpreter exists, so the only honest producer of `BackendUnavailable` is a probe
+    /// that does not exist yet. Walk `confine`'s output on whatever platform this runs on and
+    /// assert it is never `Unenforced { reason: BackendUnavailable { .. } }`. May be deleted
+    /// the day the probe lands **inside** this crate — which it never will, per Global
+    /// Constraint 3.
+    #[test]
+    fn confine_never_mints_backend_unavailable() {
+        let tmp = crate::test_support::TempDir::new("no-backend-unavailable");
+        let policy = crate::policy::SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let enforcement = crate::confine(&command, &policy).enforcement();
+        assert!(!matches!(
+            enforcement,
+            Enforcement::Unenforced {
+                reason: Unenforced::BackendUnavailable { .. }
+            }
+        ));
+
+        let read_only = crate::policy::SandboxPolicy::read_only();
+        let enforcement = crate::confine(&command, &read_only).enforcement();
+        assert!(!matches!(
+            enforcement,
+            Enforcement::Unenforced {
+                reason: Unenforced::BackendUnavailable { .. }
+            }
+        ));
     }
 }
