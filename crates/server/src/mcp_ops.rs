@@ -26,6 +26,44 @@ use hephaestus_mcp::pool::Pool;
 /// dispatches `mcp_search`/`mcp_call` through (`Agent::set_mcp`). `&self`-only, mirroring
 /// `Pool::roster`/`Pool::call`'s own signature: any interior mutability lives in `Pool` itself,
 /// never added here.
+///
+/// **concurrent-turns-plan.md Task 1's audit #1 — is a concurrent `mcp_call` against one stdio
+/// child serialized correctly, or is there a race? Answer: mostly yes, with one confirmed,
+/// filed TOCTOU gap.** Read against `hephaestus_mcp::pool::Pool` (`crates/mcp/src/pool.rs`) as
+/// it stands today:
+///
+/// - **The protocol-corruption question is answered yes.** `Pool`'s only interior mutability is
+///   one `connections: Mutex<BTreeMap<String, Connection>>` guarding *every* server, not one
+///   mutex per server. `Pool::touch` (used by both `roster` and `call`'s ensure-a-connection
+///   path) holds that single guard for its ENTIRE body, including the blocking
+///   `list_tools_on`/`connect` round trip, and `Pool::call`'s own use-phase holds the guard
+///   across `call_on`'s blocking write-then-read on the child's stdin/stdout too. So two
+///   concurrent `mcp_call`s — even against *different* configured servers — cannot interleave
+///   writes onto one child's stdio stream: the whole pool serializes behind one lock for the
+///   duration of each in-flight call. That is coarser than it needs to be (a call to server A
+///   blocks a call to server B for up to `call`'s own `timeout`, priced but not fixed here —
+///   see `docs/design/concurrent-turns.md` §2.4's "N turns means N provider connections… and N
+///   sandboxed `bash` children", the same shape of cost), but it is not a race.
+/// - **There IS a real, narrow TOCTOU race, filed as a gap rather than fixed.**
+///   `Pool::call` (`crates/mcp/src/pool.rs`, `fn call`) checks `connections.contains_key(server)`
+///   under one lock acquisition, `drop`s the guard, calls `self.touch(..)` (a SECOND, separate
+///   acquisition) to ensure a live connection when absent, and THEN re-acquires the lock a
+///   THIRD time to fetch the connection and run `call_on`. Between the second and third
+///   acquisitions the lock is not held at all, so a concurrent caller against the SAME server
+///   can observe the connection die (`call_on` failing further down its own body) and
+///   `connections.remove(server)` it before this thread's third acquisition runs — at which
+///   point `connections.get_mut(server).expect("just ensured a live connection is present")`
+///   **panics** instead of returning a typed `McpStatus`/`CallOutcome`. This is unreachable
+///   today (`server` runs exactly one turn at a time, so at most one `mcp_call` is ever in
+///   flight), which is exactly why it was never observed. **Trigger to close it:**
+///   concurrent-turns-plan.md Task 3 onward, the first time two turn-runner threads can each
+///   call `mcp_call` against the same configured MCP server close enough in time that one's
+///   ensure-phase (`touch`) and use-phase (`get_mut().expect(..)`) straddle the other's
+///   `connections.remove` — the fix belongs to whichever task first makes that interleaving
+///   reachable, and is a `mcp` crate change (hold one lock across `Pool::call`'s whole
+///   ensure-then-use sequence, mirroring `touch`'s own discipline, or replace the `.expect()`
+///   with a one-shot retry), not a `server`-crate one — `McpAdapter` itself adds no mutable
+///   state of its own and has nothing to fix on this side of the seam.
 pub struct McpAdapter {
     pool: Arc<Pool>,
 }

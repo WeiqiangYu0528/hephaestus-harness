@@ -504,4 +504,115 @@ mod tests {
         texts.dedup();
         assert_eq!(texts.len(), before, "every ChildOutcome must map to a distinct string");
     }
+
+    // ---- concurrent-turns-plan.md Task 1, audit #3: the `hook_reaper` guard-scope discipline
+    // ----
+
+    /// A detached handler's argv, targeting a `sleep`-shaped delay with no shell metacharacter
+    /// (the argv splitter, hooks-plan.md Global Constraint 3, rejects those — this is a plain
+    /// two-token `command`, not shell syntax).
+    fn sleeping_handler(seconds: &str) -> serde_json::Value {
+        serde_json::json!({ "type": "command", "command": format!("sleep {seconds}") })
+    }
+
+    fn write_notification_hooks_json(dir: &std::path::Path, seconds: &str) -> std::path::PathBuf {
+        let path = dir.join("hooks.json");
+        let value = serde_json::json!({
+            "hooks": {
+                "Notification": [
+                    { "matcher": "*", "hooks": [sleeping_handler(seconds)] }
+                ]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap())
+            .expect("write hooks.json fixture");
+        path
+    }
+
+    /// Proves the claim the doc comment on `Server.hook_reaper` makes about the RE ACHABLE path
+    /// (`push` via `spawn_detached`+`track`, `try_wait` via `reap()`): `dispatch_detached` never
+    /// blocks on a detached child's own runtime, however long that child takes to exit. A
+    /// `Notification` handler that `sleep`s for 600ms is dispatched twice in a row — the second
+    /// call's own `reap()` sweep runs while the first child is still alive, exercising
+    /// `Child::try_wait`'s non-blocking `Ok(None)` arm under the SAME lock `track` used — and
+    /// the whole test (two dispatches, well under the child's own 600ms) finishes in well under
+    /// that budget, which it could not if either `push` or `try_wait` blocked on the child.
+    #[test]
+    fn hook_reaper_guard_is_never_held_across_a_blocking_wait_for_the_reachable_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "heph-hookreaper-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        let hooks_path = write_notification_hooks_json(&dir, "0.6");
+        let (config, notices) =
+            hephaestus_hooks::config::load(&hooks_path).expect("hooks.json fixture must load");
+        assert!(notices.is_empty(), "a clean one-handler config loads with no notices: {notices:?}");
+
+        let reaper: Arc<Mutex<DetachedReaper>> = Arc::new(Mutex::new(DetachedReaper::new()));
+        let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));
+        let clock = hephaestus_core::FixedClock::new(0);
+        let payload = serde_json::json!({});
+
+        let started = Instant::now();
+        dispatch_detached(
+            &mut sink,
+            &clock,
+            &config,
+            HookPoint::Notification,
+            None,
+            &payload,
+            &reaper,
+        )
+        .expect("first dispatch appends cleanly");
+        // `track` (the `push` half) must have returned without waiting for the 600ms child.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "dispatch_detached (push) took {:?}, longer than the 400ms budget — it appears to \
+             have blocked on the detached child's own 600ms sleep instead of merely tracking it",
+            started.elapsed()
+        );
+
+        let second_started = Instant::now();
+        dispatch_detached(
+            &mut sink,
+            &clock,
+            &config,
+            HookPoint::Notification,
+            None,
+            &payload,
+            &reaper,
+        )
+        .expect("second dispatch appends cleanly");
+        // `reap()`'s `try_wait` sweep over the FIRST (still-running) child, plus `track`ing the
+        // second, must also return without waiting for either child to exit.
+        assert!(
+            second_started.elapsed() < std::time::Duration::from_millis(400),
+            "dispatch_detached (reap+push) took {:?}, longer than the 400ms budget — it appears \
+             to have blocked on a still-running detached child instead of only `try_wait`ing it",
+            second_started.elapsed()
+        );
+
+        assert_eq!(
+            reaper.lock().unwrap().len(),
+            2,
+            "both children must still be tracked — neither exited yet at this point in the test"
+        );
+
+        // Cleanup / sanity: both children (600ms sleeps) really do finish and get reaped once
+        // they actually exit, proving this test's timing budget was real slack, not a fixture
+        // that never ran the handler at all.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        reaper.lock().unwrap().reap();
+        assert!(
+            reaper.lock().unwrap().is_empty(),
+            "both children should be reaped once they have actually exited"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

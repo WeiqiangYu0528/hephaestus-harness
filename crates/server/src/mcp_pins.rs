@@ -359,6 +359,24 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// The on-disk pin store (mcp.md §6.4-§6.5): `core::McpApprovals`'s only real implementor, and
 /// the write half `core::policy::AllowlistPolicy::remember` cannot itself be (this module's top
 /// doc comment).
+/// **concurrent-turns-plan.md Task 1's audit #2 — is this second file's writer safe under
+/// concurrent access? Answer: confirmed safe, and cheaply so.** [`PinStore::pin`]
+/// (`crates/server/src/mcp_pins.rs`, below) is the one and only place this struct writes
+/// `self.path`: it locks `self.records`, inserts the new `(McpFingerprint, PinRecord)` pair,
+/// serializes the WHOLE post-insert map, and calls `fs::write(&self.path, bytes)` — all before
+/// the `MutexGuard` returned by `.lock()` goes out of scope at the end of the function. So the
+/// entire read-modify-serialize-write sequence is one atomic critical section: two concurrent
+/// `pin()` calls can never interleave (the second blocks on the `Mutex` until the first's guard
+/// drops, which is after its `fs::write` returns), and because each write serializes the FULL
+/// map rather than a delta, the second call's write is a strict superset of the first's — no
+/// lost update, no partial/torn on-disk state, no read-then-write race between two turn threads
+/// each pinning a different fingerprint. `self.path` has exactly this one write site in the
+/// module (`open`'s own `open_or_create_records`/`verify_or_create_dir` only ever run once, at
+/// construction, before any second thread could hold a share of this `PinStore`), so there is
+/// no second writer anywhere in the process to race against. This holds AS OF Task 1 with one
+/// turn at a time and continues to hold once concurrent-turns-plan.md Task 3 makes two turn
+/// threads able to call [`PinStore::pin`] at once — the `Mutex` already serializes them
+/// correctly; nothing here changes with this task's `Arc`-ing of `Server.ingredients`/`clock`.
 pub struct PinStore {
     path: PathBuf,
     servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,

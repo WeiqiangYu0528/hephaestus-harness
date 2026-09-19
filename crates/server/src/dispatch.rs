@@ -1266,11 +1266,25 @@ pub struct Server {
     /// use, a deliberately degraded peer).
     capabilities: Capabilities,
     /// What builds a `core::Agent` for `turn/submit` (Task 10). See [`AgentIngredients`].
-    ingredients: Box<dyn AgentIngredients>,
+    ///
+    /// **`Arc`, not `Box`, since concurrent-turns-plan.md Task 1** (spec
+    /// concurrent-turns.md §2.3's table): a future turn-runner thread needs a `'static` share
+    /// of this value to build its own `Agent` off the dispatch thread, and a `Box` can be
+    /// owned by only one place at a time — a borrow would not be `'static` and a move would
+    /// leave the dispatch thread without one. `AgentIngredients: Send + Sync` already
+    /// (`dispatch.rs:137`, unchanged by this task), so wrapping it in `Arc` adds no bound that
+    /// was not already there; this commit is a pure storage-representation change with zero
+    /// behaviour change — every read site below (`.roster()`, `.build(..)`, `.skills()`, …)
+    /// calls through `Deref` exactly as it did through `Box`.
+    ingredients: Arc<dyn AgentIngredients>,
     /// The clock `core::Agent` reads `now()`/`sleep()` through — separate from
     /// [`SessionStore`]'s own internal `Clock` (which only stamps session bookkeeping columns,
     /// never `EventDraft::at`; every event timestamp is caller-supplied, `core`'s own included).
-    clock: Box<dyn CoreClock>,
+    ///
+    /// **`Arc`, not `Box`, for the identical reason `ingredients` just above is** — `CoreClock:
+    /// Send + Sync` already (`core/src/sink.rs:207`), so this is the same zero-new-bound,
+    /// zero-behaviour-change storage swap.
+    clock: Arc<dyn CoreClock>,
     /// The control inbox (spec §6.4.4) — present on every `Server`, since
     /// server-collapse-plan.md Task 2 folded [`Server::with_controls`] into `new`/
     /// `with_ingredients`. Before Task 2 this was `Option`-shaped and `None` on a bare
@@ -1330,9 +1344,52 @@ pub struct Server {
     /// (hooks.md §6.2): tracked by `ServerToolHooks`'s and the direct dispatch sites' own
     /// observer/`SessionEnd` calls, and `try_wait`n at every subsequent hook dispatch and at
     /// session close — never awaited indefinitely, never merely `kill()`ed without a `wait()`
-    /// (hooks-plan.md Global Constraint 21). `Rc<RefCell<_>>`, not `Option`-taken like
+    /// (hooks-plan.md Global Constraint 21). `Arc<Mutex<_>>`, not `Option`-taken like
     /// `store`/`subs`/`connections`: nothing else in this crate ever needs exclusive access to
     /// it, so the take/share/restore dance those three fields carry buys nothing here.
+    ///
+    /// **concurrent-turns-plan.md Task 1's audit #3 — is this guard ever held across a
+    /// blocking `wait()`, only across `push`/`try_wait`?** Read against every driver of this
+    /// lock (`crate::hooks::dispatch_detached`, the only function that ever calls
+    /// `.lock()` on it, plus `Server::dispatch_session_start_hook`/`dispatch_session_end_hook`
+    /// which merely pass the `Arc` through):
+    ///
+    /// - **Confirmed for the reachable path**: `dispatch_detached` locks this exactly twice —
+    ///   once for `reaper.lock()....reap()` at the top (opportunistic, before any handler
+    ///   runs), once for `reaper.lock()....track(child)` right after a `spawn_detached` returns
+    ///   `Started` — and `reap()`'s own `try_wait` call on every tracked child is non-blocking
+    ///   by construction (`Child::try_wait` never waits). The AWAITED hook path
+    ///   (`hephaestus_hooks::runner::run`, driving `PreToolUse`/`PostToolUse`/
+    ///   `UserPromptSubmit`/`Stop`/`PostCompact`/`SessionStart` — the points with a real,
+    ///   possibly multi-second bounded timeout) is a wholly separate function,
+    ///   `crate::hooks::dispatch_awaited`, that never takes a `reaper` argument at all and never
+    ///   touches this lock — confirmed by reading its signature (`crates/server/src/hooks.rs`),
+    ///   not merely assumed. So the hazard the rule exists to prevent — a turn thread stalling
+    ///   behind another turn's still-running, real-workload hook subprocess — cannot happen
+    ///   through this lock; `crate::hooks::hook_reaper_guard_is_never_held_across_a_blocking_wait_for_the_reachable_path`
+    ///   pins the push/try_wait half of this with a real child process.
+    /// - **One narrow, currently-unreachable exception, found by reading rather than assumed
+    ///   away, and NOT fixed here (Task 1's own instruction: a defect found in this audit is
+    ///   reported, not silently patched inside a "pure type change" task).**
+    ///   `hephaestus_hooks::runner::DetachedReaper::reap_with_deadline`
+    ///   (`crates/hooks/src/runner.rs`) — the private body `reap()` (called under this lock)
+    ///   forwards to with the crate's real `HOOK_DETACHED_DEADLINE` (five minutes) — calls
+    ///   `child.kill()` **then `child.wait()`** for any tracked child still running past that
+    ///   deadline, and that whole `retain_mut` closure runs to completion before `reap()`
+    ///   returns, i.e. still inside this field's locked critical section. `Child::wait()` is,
+    ///   by signature, a blocking call, so the literal claim "held only across `push`/
+    ///   `try_wait`, never across a blocking `wait()`" (concurrent-turns.md §3.2 row 3) is not
+    ///   quite true of this one branch. In practice the block is bounded and small — the child
+    ///   was just sent `SIGKILL`, and a killed process is reaped by the kernel in microseconds
+    ///   barring an uninterruptible I/O wait, not proportional to any live workload — which is
+    ///   why nothing has observed it: no test anywhere (this crate's or `hephaestus-hooks`'s
+    ///   own) drives a child past the real five-minute deadline, and `reap_with_deadline`'s
+    ///   short-deadline test seam is a private `hooks`-crate fn, unreachable from here. **Filed
+    ///   as a Task-1 finding for the coordinator to route**, not fixed: the repair (drop the
+    ///   guard before the kill+wait, or move the deadline sweep off the locked path) belongs to
+    ///   whoever owns `hephaestus_hooks::runner`, and only matters once concurrent-turns-plan.md
+    ///   Task 3+ makes two turn threads able to contend on this same lock — today, with one
+    ///   turn running at a time, no second caller is ever waiting on it regardless.
     hook_reaper: Arc<Mutex<hephaestus_hooks::runner::DetachedReaper>>,
 }
 
@@ -1359,8 +1416,8 @@ impl Server {
             subs: Some(Subscriptions::new()),
             connections: Some(Connections::new()),
             capabilities: Capabilities::v1_with_controls(),
-            ingredients: Box::new(NoProvidersConfigured),
-            clock: Box::new(CoreSystemClock),
+            ingredients: Arc::new(NoProvidersConfigured),
+            clock: Arc::new(CoreSystemClock),
             controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
             local_writer: None,
@@ -1386,6 +1443,21 @@ impl Server {
     /// fixture) uses the existing [`Server::set_capabilities`] seam afterward;
     /// `crates/gateway/examples/scripted_daemon.rs`'s `--echo` mode is the one production
     /// example.
+    ///
+    /// **Parameter types stay `Box<dyn ..>`, deliberately, even though the fields they fill are
+    /// `Arc<dyn ..>` since concurrent-turns-plan.md Task 1.** Every caller of this constructor
+    /// today — `crates/cli/src/main.rs::server_for`, `crates/gateway/src/lib.rs`'s test
+    /// fixtures, and every `crates/server` test fixture alike — already owns a freshly built
+    /// `Box<dyn AgentIngredients>`/`Box<dyn CoreClock>` with nothing else holding a share of
+    /// it, so `Arc::from(Box<T>)` (below) is the whole conversion: O(1), infallible, and it
+    /// costs not one call site outside this function a code change. Task 1's own "Done" line
+    /// scopes its diff to `crates/server`, `crates/gateway/examples` and `crates/tui/tests`
+    /// only — widening this signature to `Arc<dyn ..>` would force an edit in
+    /// `crates/cli/src/main.rs` and in `crates/gateway/src/lib.rs`'s non-example test fixtures
+    /// (both outside that scope) for a caller that has no other consumer to share the value
+    /// with anyway. Task 3, when it actually spawns a turn thread, clones the `Arc` off
+    /// `self.ingredients`/`self.clock` — it never needs this constructor's parameters to be
+    /// `Arc` themselves.
     pub fn with_ingredients(
         store: SessionStore,
         ingredients: Box<dyn AgentIngredients>,
@@ -1396,8 +1468,8 @@ impl Server {
             subs: Some(Subscriptions::new()),
             connections: Some(Connections::new()),
             capabilities: Capabilities::v1_with_controls(),
-            ingredients,
-            clock,
+            ingredients: Arc::from(ingredients),
+            clock: Arc::from(clock),
             controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
             local_writer: None,
@@ -2105,7 +2177,11 @@ impl Server {
                 if self.ingredients.roster().is_empty()
                     && let Some(fresh) = self.ingredients.rediscover()
                 {
-                    self.ingredients = fresh;
+                    // `AgentIngredients::rediscover`'s own return type stays `Box<dyn ..>` (it
+                    // is a trait method every impl already returns a fresh owned value from,
+                    // e.g. `Box::new(live) as Box<dyn AgentIngredients>` below) — `Arc::from`
+                    // is the same O(1) boundary conversion `with_ingredients` does above.
+                    self.ingredients = Arc::from(fresh);
                 }
                 emit(ok(
                     Some(id),
@@ -5366,6 +5442,20 @@ mod tests {
     fn live_ingredients_is_agent_ingredients() {
         let _: Box<dyn AgentIngredients> =
             Box::new(LiveIngredients::new(openai_agent_config(), None));
+    }
+
+    /// concurrent-turns-plan.md Task 1's own required test: a compile-level assertion that
+    /// `Server.ingredients`/`Server.clock`'s new `Arc<dyn ..>` types are `Send + Sync` — a
+    /// future turn-runner thread (Task 3) needs both to cross a `std::thread::Builder::spawn`
+    /// closure boundary, whose `F: Send + 'static` bound is on the closure, not on the values
+    /// it captures (concurrent-turns.md §2.3). This function never runs; it merely has to
+    /// typecheck, so "compiles" is the whole assertion — the same "compiles = passes" shape
+    /// `live_ingredients_is_agent_ingredients` just above already uses.
+    #[test]
+    fn arc_ingredients_and_clock_are_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Arc<dyn AgentIngredients>>();
+        assert_send_sync::<Arc<dyn CoreClock>>();
     }
 
     // ---- mcp-plan.md Task 11: `AgentIngredients::catalog()`, and the subagents.md §8.4(a)
