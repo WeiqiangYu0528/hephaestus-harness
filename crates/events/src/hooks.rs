@@ -393,21 +393,26 @@ mod tests {
     /// the DELTA over Task 1's baseline (`SCHEMA_VERSION` +1, `JournalEvent::VARIANTS` +2 for
     /// the two variants landing in the same commit), not as a bare literal — the same
     /// discipline `protocol::PROTOCOL_VERSION`'s own tests use (Global Constraint 18).
+    ///
+    /// *Amended by permission-modes-plan.md Task 4 (2026-09-19):* +1 SCHEMA, +1 variant for
+    /// `JournalEvent::PermissionModeChanged`, landing on top of Task 7's delta above — history
+    /// stays readable as a chain of deltas rather than a rewritten baseline.
     #[test]
     fn schema_version_and_journal_variants_bumped_by_task_7_for_hook_events() {
         let baseline_schema_version = 6;
         let baseline_journal_event_variants = 34;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            baseline_schema_version + 1,
-            "hooks-plan.md Task 7 bumps SCHEMA_VERSION by exactly one, for HookInvoked/\
-             HookSettled"
+            baseline_schema_version + 1 + 1,
+            "hooks-plan.md Task 7 bumps SCHEMA_VERSION by one for HookInvoked/HookSettled, \
+             and permission-modes-plan.md Task 4 bumps it by one more for \
+             PermissionModeChanged"
         );
         assert_eq!(
             crate::journal::JournalEvent::VARIANTS,
-            baseline_journal_event_variants + 2,
-            "hooks-plan.md Task 7 adds exactly two JournalEvent variants: HookInvoked, \
-             HookSettled"
+            baseline_journal_event_variants + 2 + 1,
+            "hooks-plan.md Task 7 adds two JournalEvent variants (HookInvoked, HookSettled), \
+             and permission-modes-plan.md Task 4 adds one more (PermissionModeChanged)"
         );
     }
 }

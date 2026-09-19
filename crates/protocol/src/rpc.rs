@@ -248,7 +248,9 @@ pub struct Capabilities {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// `session/create`, `session/resume`, `session/list`, `session/close`.
+    /// `session/create`, `session/resume`, `session/list`, `session/close`, `session/delete`,
+    /// `session/setMode` (docs/design/permission-modes.md §6.1's doc repair, Amendment 5 —
+    /// `session/delete` had been silently omitted here since that method landed).
     Sessions,
     /// `log/append`.
     Append,

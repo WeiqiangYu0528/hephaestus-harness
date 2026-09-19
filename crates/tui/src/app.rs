@@ -1798,6 +1798,12 @@ impl<W: Write> App<W> {
                         Some(SkillsOverlayState::new(entries, skipped_entries));
                 }
             }
+            // `session/setMode`'s answer (permission-modes-plan.md Task 4, docs/design/
+            // permission-modes.md §6.2): no TUI affordance issues the request yet — the mode
+            // chip and its `Shift+Tab` binding are a later task's (permission-modes.md §12.2).
+            // Matched by name, like `BlobStored`/`Blob`/`TurnDiff` above, so a real caller
+            // arriving later is a compile error here, not a silent gap — not a `_` arm.
+            Response::ModeSet { .. } => {}
         }
     }
 }
@@ -1974,6 +1980,7 @@ mod tests {
             last_step: None,
             hidden: false,
             context_window: None,
+            mode: None,
         }
     }
 

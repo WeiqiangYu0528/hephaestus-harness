@@ -458,6 +458,15 @@ fn finish_summary(raw: RawSummaryRow) -> Result<SessionSummary, StoreError> {
         // before any of the three summary-carrying responses is emitted, not a second source
         // of truth.
         context_window: None,
+        // permission-modes-plan.md Task 4: `mode` is never read from SQL either (§5.2's
+        // ruling: no `sessions` column). This struct-literal field is a compiler-forced
+        // placeholder — the identical shape `context_window` is immediately above —
+        // overwritten by `dispatch.rs`'s own `permission_mode_in_force` fold for the two
+        // response paths Ruling P7 requires it (`SessionCreated`, `SessionResumed`); a
+        // `session/list` row leaves it `None` by design (§5.2: "not built from a loaded log"
+        // describes every `list_sessions` row, resident or not — that query never touches
+        // `self.open`'s in-memory log at all).
+        mode: None,
     })
 }
 

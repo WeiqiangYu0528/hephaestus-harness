@@ -99,4 +99,13 @@ pub use validate::*;
 /// v7 types, but a pre-existing session's own header names schema 6 and is rejected outright on
 /// `session/resume` regardless — every local session becomes unresumable, the known,
 /// documented cost of this bump (hooks.md §8).
-pub const SCHEMA_VERSION: u32 = 7;
+///
+/// 7 -> 8: `JournalEvent::PermissionModeChanged`, plus its supporting vocabulary
+/// `events::mode::PermissionMode` (declared ahead of this bump by permission-modes-plan.md
+/// Task 1 but not reachable from any `JournalEvent` variant until now) (docs/design/
+/// permission-modes.md §6.3, §6.4; permission-modes-plan.md Task 4, Global Constraint 12 —
+/// alone at its position, not batched with anything). Purely additive (one new variant), so a
+/// v7 body still decodes fine under v8 types, but a pre-existing session's own header names
+/// schema 7 and is rejected outright on `session/resume` regardless — every local session
+/// becomes unresumable, the known, documented cost of this bump (permission-modes.md §6.4).
+pub const SCHEMA_VERSION: u32 = 8;

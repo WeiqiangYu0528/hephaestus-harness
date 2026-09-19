@@ -252,7 +252,7 @@ impl TraceStatsFold {
     }
 
     // -----------------------------------------------------------------------------------
-    // JournalEvent (thirty-six variants, no wildcard — matching `trace.ts`'s own exhaustive
+    // JournalEvent (thirty-seven variants, no wildcard — matching `trace.ts`'s own exhaustive
     // switch so a new variant is a compile error here too, even though `JournalEvent` is not
     // the closed surface CLAUDE.md's rule names).
     // -----------------------------------------------------------------------------------
@@ -366,6 +366,13 @@ impl TraceStatsFold {
             // exists yet, so both stay no-ops here rather than guessed at.
             JournalEvent::HookInvoked { .. } => {}
             JournalEvent::HookSettled { .. } => {}
+            // permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.3): a mode
+            // change contributes to no `TraceStats` field — it is a log-only bookkeeping event
+            // with no timing/latency/tool-count content of its own, the same standing
+            // `SessionStarted`/`SessionEnded`/`SessionHidden` above already have. A future pass
+            // may want a trace-row affordance for it; no such ruling exists yet, so this stays
+            // a no-op rather than a guess.
+            JournalEvent::PermissionModeChanged { .. } => {}
         }
     }
 

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use hephaestus_events::{
-    BlobHash, CompactionStrategy, Event, ObjectId, ParentLink, Seq, SessionId, SteerChannel,
-    SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnEndReason, TurnId,
+    BlobHash, CompactionStrategy, Event, ObjectId, ParentLink, PermissionMode, Seq, SessionId,
+    SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnEndReason, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities};
@@ -269,6 +269,17 @@ pub enum Response {
         /// §4.5, Global Constraint 19's live-vs-frozen split).
         catalog_digest_now: String,
     },
+    /// Answers `session/setMode` (docs/design/permission-modes.md §6.2, Ruling P9).
+    ModeSet {
+        /// The session whose mode was set.
+        session: SessionId,
+        /// The mode now recorded.
+        mode: PermissionMode,
+        /// `true` when a turn was open, so `mode` is logged now and applies at the next turn
+        /// (§7.1) rather than to the running one. The client renders that state rather than
+        /// lying about it, which is the whole reason this field exists and is not `()`.
+        pending: bool,
+    },
 }
 
 /// One skill the session's project would offer, as `skill/list` reports it (docs/design/
@@ -346,11 +357,15 @@ impl Response {
     /// (skills-plan.md Task 11, docs/design/skills.md §7.2, Global Constraint 17 — a delta,
     /// captured here rather than remembered from an earlier spec): `Skills` is the only
     /// addition.
-    pub const VARIANTS: usize = 21;
+    ///
+    /// 21 -> 22 (permission-modes-plan.md Task 4, docs/design/permission-modes.md §6.2,
+    /// Ruling P9 — a delta, never a literal, per Global Constraint 11): `ModeSet` is the only
+    /// addition, answering `session/setMode`.
+    pub const VARIANTS: usize = 22;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
-    /// 18-entry list below plus `"models"` reinserted at its declared position.
+    /// 21-entry list below plus `"models"` reinserted at its declared position.
     pub const NAMES: [&'static str; Self::VARIANTS] = [
         "initialized",
         "session_created",
@@ -373,6 +388,7 @@ impl Response {
         "turn_diff",
         "compacted",
         "skills",
+        "mode_set",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -399,6 +415,7 @@ impl Response {
             Response::TurnDiff { .. } => "turn_diff",
             Response::Compacted { .. } => "compacted",
             Response::Skills { .. } => "skills",
+            Response::ModeSet { .. } => "mode_set",
         }
     }
 }
@@ -539,6 +556,15 @@ pub struct SessionSummary {
     /// deserializing to `None` unchanged, with no fixture edit required.
     #[serde(default)]
     pub context_window: Option<u32>,
+    /// The session's permission mode (docs/design/permission-modes.md §5.2, Ruling P7).
+    /// `#[serde(default)]`, exactly `context_window`'s shape, with the one difference stated
+    /// here rather than left for a reader to infer: `None` is not "unknown" the way
+    /// `context_window`'s `None` is a model with no known window — here `None` means "this
+    /// summary was not built from a loaded log". `Response::SessionCreated` and
+    /// `Response::SessionResumed` always carry `Some`; `Response::Sessions` rows for sessions
+    /// this process has not loaded carry `None`.
+    #[serde(default)]
+    pub mode: Option<PermissionMode>,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (spec §4).
@@ -616,6 +642,7 @@ mod tests {
             last_step: Some(StepId::new(1, 0)),
             hidden: false,
             context_window: None,
+            mode: None,
         }
     }
 
@@ -744,6 +771,11 @@ mod tests {
                 catalog_digest_at_session_start: Some("aaaa".to_string()),
                 catalog_digest_now: "bbbb".to_string(),
             },
+            Response::ModeSet {
+                session: SessionId::new("s1"),
+                mode: PermissionMode::Plan,
+                pending: false,
+            },
         ]
     }
 
@@ -780,8 +812,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            20,
-            "Response has 20 variants (Models is exercised separately)"
+            21,
+            "Response has 21 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -845,6 +877,7 @@ mod tests {
             "turn_diff",
             "compacted",
             "skills",
+            "mode_set",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -974,6 +1007,46 @@ mod tests {
 
         let summary: SessionSummary = serde_json::from_value(json).unwrap();
         assert_eq!(summary.context_window, None);
+    }
+
+    /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2, Ruling P7): the
+    /// other direction of the `#[serde(default)]` choice on `SessionSummary.mode` — a JSON
+    /// object with no `"mode"` key at all (the exact shape `context_window_defaults_to_none_
+    /// when_key_is_absent_from_json` exercises for that field, and the shape the two
+    /// hand-typed `crates/cli` fixtures build) still deserializes, defaulting to `None` rather
+    /// than failing to parse.
+    #[test]
+    fn mode_defaults_to_none_when_key_is_absent_from_json() {
+        let mut json = serde_json::to_value(sample_session_summary()).unwrap();
+        json.as_object_mut().unwrap().remove("mode");
+        assert!(json.get("mode").is_none(), "key must be absent: {json}");
+
+        let summary: SessionSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(summary.mode, None);
+    }
+
+    /// docs/design/permission-modes.md §6.2 (Ruling P9): `Response::ModeSet`'s wire shape,
+    /// pinned field-by-field — tag, session, mode's own pinned snake_case spelling, and
+    /// `pending` as a plain bool.
+    #[test]
+    fn mode_set_wire_shape_is_pinned() {
+        let response = Response::ModeSet {
+            session: SessionId::new("s1"),
+            mode: PermissionMode::Plan,
+            pending: true,
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "mode_set",
+                "session": "s1",
+                "mode": "plan",
+                "pending": true,
+            })
+        );
+        let round_tripped: Response = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped, response);
     }
 
     /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`

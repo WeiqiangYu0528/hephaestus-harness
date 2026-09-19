@@ -41,10 +41,10 @@ use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
-    HookDecision, HookPoint, JournalEvent, MetricSample, ScannedRootRecord, Seq, SessionEndReason,
-    SessionId, ShadowReplacement, SkillRecord, SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange,
-    SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId, TurnTrigger, UserMessage,
-    UserOrigin, todo_reinjection,
+    HookDecision, HookPoint, JournalEvent, MetricSample, PermissionMode, ScannedRootRecord, Seq,
+    SessionEndReason, SessionId, ShadowReplacement, SkillRecord, SkillSkipRecord, StepId,
+    SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId,
+    TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
 };
 // `HookOutcome` is named only by this module's own `#[cfg(test)]` code
 // (`a_detached_observer_leaves_no_zombie`'s `HookSettled { outcome: HookOutcome::Detached, .. }`
@@ -1947,6 +1947,19 @@ impl Server {
                             summary.context_window = self
                                 .ingredients
                                 .context_window(Path::new(&summary.cwd), &summary.model);
+                            // permission-modes-plan.md Task 4 (docs/design/permission-modes.md
+                            // §5.2, Ruling P7): `Response::SessionResumed` always carries
+                            // `Some`, the same standing `finish_create_session` gives
+                            // `SessionCreated` — the resumed log (just replayed in full by
+                            // `resume`, above) is exactly "a loaded log" in the field's own
+                            // sense, so the fold sees every `PermissionModeChanged` this
+                            // session has ever logged.
+                            summary.mode = Some(permission_mode_in_force(
+                                self.store()
+                                    .log(&session)
+                                    .expect("resident: resume just succeeded against it")
+                                    .events(),
+                            ));
                             // hooks-plan.md Task 10 (hooks.md §3.1): SessionStart on
                             // `session/resume` too — after `resume` (and its repair) has
                             // succeeded, before the response, mirroring `session/create`'s own
@@ -2163,6 +2176,17 @@ impl Server {
             // served in BOTH capability splits UNCONDITIONALLY, the identical `Diffs`/
             // `Compaction` story two arms above — every real `Server` reaches this arm.
             Request::ListSkills { session } => self.dispatch_list_skills(id, session, emit),
+
+            // permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.1): joins
+            // `Capability::Sessions`, already served unconditionally, the same standing
+            // `CreateSession`/`ResumeSession`/`ListSessions`/`CloseSession`/`DeleteSession`
+            // have. `controls.rs`'s mid-turn classifier has no arm for this method — it falls
+            // into that match's `request => { .. deferred .. }` catch-all, so this arm only
+            // ever runs while idle, and `Response::ModeSet.pending` is honestly `false` on
+            // every path reachable today. The immediate mid-turn accept `pending: true`
+            // path (spec Ruling P10) needs `controls.rs` to gain its own arm — a later task's
+            // wiring, not a forced compile line of this one.
+            Request::SetMode { session, mode } => self.dispatch_set_mode(id, session, mode, emit),
         }
     }
 
@@ -2443,6 +2467,18 @@ impl Server {
                 // is filled in here, on `Server`, which does — `context_window` is derived
                 // from the session's own `model` at response-build time, never persisted.
                 summary.context_window = self.ingredients.context_window(Path::new(cwd), &summary.model);
+                // permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2,
+                // Ruling P7): `Response::SessionCreated` always carries `Some` — this summary
+                // IS built from a loaded log (the session `session_summary` just read back is
+                // resident, having just been created), the exact condition `mode`'s doc names.
+                // A brand-new session's log carries no `PermissionModeChanged` yet, so the fold
+                // lands its own default, `PermissionMode::Ask`.
+                summary.mode = Some(permission_mode_in_force(
+                    self.store()
+                        .log(&session)
+                        .expect("resident: session_summary just succeeded against it")
+                        .events(),
+                ));
                 emit(ok(Some(id), Response::SessionCreated { summary }));
             }
             Err(e) => emit(store_error(Some(id), e, Some(&session))),
@@ -3404,6 +3440,72 @@ impl Server {
         ));
     }
 
+    /// `session/setMode` (permission-modes-plan.md Task 4; docs/design/permission-modes.md
+    /// §6.1, §6.2, Ruling P9). This method runs entirely OFF any turn — the same standing
+    /// `dispatch_compact`'s own doc claims just below: `controls.rs`'s mid-turn classifier
+    /// names no control-frame case for `Request::SetMode`, so a mid-turn `session/setMode`
+    /// falls into that match's default arm and is deferred, re-entering `route` only after the
+    /// turn ends. `Response::ModeSet.pending` is therefore honestly `false` on every path this
+    /// build can reach today: Ruling P10's immediate mid-turn accept (`pending: true`, applied
+    /// at the next turn's capture) needs `controls.rs` to gain its own arm and
+    /// `dispatch_submit_turn` to gain the turn-start capture — both later work, not a forced
+    /// compile line of this task. Ruling P9a's "effective target" idempotence refinement
+    /// (mode-vs-outstanding-pending overlay) is likewise not implemented here: with `pending`
+    /// always `false` on this path, the in-force mode fold IS the effective target, so the
+    /// simple case (§6.2's basic rule: same mode, no append, `pending: false`) is complete and
+    /// correct as it stands.
+    ///
+    /// Errors reuse what exists (§6.2): an unknown, closed, hidden, poisoned, or not-yet-loaded
+    /// session answers through the same `store_error` -> `ErrorData::Session` path every other
+    /// session-scoped method already uses — `ErrorData::VARIANTS` is unchanged by this task.
+    fn dispatch_set_mode(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        mode: PermissionMode,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let current = match self.store().log(&session) {
+            Ok(log) => permission_mode_in_force(log.events()),
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+
+        if current == mode {
+            // Ruling P9 (§6.2): idempotent — a client re-sending `session/setMode` on
+            // reconnect litters no transcript.
+            return emit(ok(
+                Some(id),
+                Response::ModeSet {
+                    session,
+                    mode,
+                    pending: false,
+                },
+            ));
+        }
+
+        let draft = EventDraft {
+            at: self.clock.now(),
+            body: EventBody::Journal(JournalEvent::PermissionModeChanged {
+                from: current,
+                to: mode,
+                pending: false,
+            }),
+        };
+        let seqs = match self.store_mut().append(&session, &[draft]) {
+            Ok(seqs) => seqs,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        self.notify_subscribers(&session, &seqs, emit);
+        emit(ok(
+            Some(id),
+            Response::ModeSet {
+                session,
+                mode,
+                pending: false,
+            },
+        ));
+    }
+
     /// `turn/compact` (compaction-plan.md Task 10; docs/design/compaction.md §6): the first
     /// `Request::Compact` handler this file has ever had — `Capability::Compaction` was
     /// `not_yet_served` in both splits until compaction-plan.md Task 9 (spec §6.3), so
@@ -4174,6 +4276,26 @@ fn token_history(log: &EventLog) -> hephaestus_core::TokenHistory {
     }
 }
 
+/// The permission mode currently in force for a session, folded from its own log
+/// (docs/design/permission-modes.md §5.3): `PermissionMode::Ask` by default, then for each
+/// `JournalEvent::PermissionModeChanged { to, pending, .. }` in `Seq` order, `to` if
+/// `!pending`, unchanged if `pending`. `dispatch_set_mode` is the only caller today — no
+/// `PermissionModeChanged` this build ever appends carries `pending: true` (its own doc), so
+/// the `pending` branch below is unexercised until `controls.rs` gains a mid-turn arm, but the
+/// fold is written to the full rule rather than the narrower one this build happens to need.
+fn permission_mode_in_force(events: &[Event]) -> PermissionMode {
+    let mut mode = PermissionMode::Ask;
+    for event in events {
+        if let EventBody::Journal(JournalEvent::PermissionModeChanged { to, pending, .. }) =
+            &event.body
+            && !pending
+        {
+            mode = *to;
+        }
+    }
+    mode
+}
+
 /// The store-touching half of the fan-out (plan Task 5): reads `seqs` back out of `session`'s
 /// log. Split out of `fan_out_appended` (which still does this, then [`fan_out_events`], back
 /// to back) so a caller holding `store` behind a dynamically-checked `RefCell`
@@ -4725,7 +4847,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::TurnDiff { .. }
         // `ListSkills` carries only `session` (skills-plan.md Task 11) — no `ContentBlock`
         // anywhere in its shape either.
-        | Request::ListSkills { .. } => false,
+        | Request::ListSkills { .. }
+        // `SetMode` carries only `session` and a `PermissionMode` (permission-modes-plan.md
+        // Task 4) — no `ContentBlock` anywhere in its shape either.
+        | Request::SetMode { .. } => false,
     }
 }
 
@@ -15262,5 +15387,218 @@ mod tests {
             )),
             "a HookSettled{{PostCompact, Context}} must be in the log"
         );
+    }
+
+    /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.1, §6.2):
+    /// `session/setMode` to a new mode appends exactly one `PermissionModeChanged` (`from` the
+    /// default `Ask`, `to` the requested mode, `pending: false` — this idle path never sees a
+    /// turn in progress) and answers `Response::ModeSet` naming the same triple.
+    #[test]
+    fn set_mode_appends_and_answers_pending_false() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SetMode {
+                session: session.clone(),
+                mode: PermissionMode::Plan,
+            },
+        ));
+        match expect_result(&out) {
+            Response::ModeSet {
+                session: s,
+                mode,
+                pending,
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(mode, PermissionMode::Plan);
+                assert!(!pending);
+            }
+            other => panic!("expected ModeSet, got {other:?}"),
+        }
+
+        let mode_changes: Vec<JournalEvent> = server
+            .store
+            .as_ref()
+            .expect("no turn in progress")
+            .log(&session)
+            .expect("session is loaded")
+            .events()
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(je @ JournalEvent::PermissionModeChanged { .. }) => {
+                    Some(je.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mode_changes.len(), 1, "expected exactly one append");
+        match &mode_changes[0] {
+            JournalEvent::PermissionModeChanged { from, to, pending } => {
+                assert_eq!(*from, PermissionMode::Ask);
+                assert_eq!(*to, PermissionMode::Plan);
+                assert!(!pending);
+            }
+            other => panic!("expected PermissionModeChanged, got {other:?}"),
+        }
+    }
+
+    /// Ruling P9 (§6.2): setting the mode a session is already in is a success with
+    /// `pending: false` and NO append — idempotent, so a client re-sending on reconnect does
+    /// not litter the transcript. `Ask` is the fold's own default (§5.3), so a fresh session
+    /// is already "in" it.
+    #[test]
+    fn set_mode_to_the_current_mode_is_idempotent_and_appends_nothing() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SetMode {
+                session: session.clone(),
+                mode: PermissionMode::Ask,
+            },
+        ));
+        match expect_result(&out) {
+            Response::ModeSet { pending, .. } => assert!(!pending),
+            other => panic!("expected ModeSet, got {other:?}"),
+        }
+
+        let appended_anything = server
+            .store
+            .as_ref()
+            .expect("no turn in progress")
+            .log(&session)
+            .expect("session is loaded")
+            .events()
+            .iter()
+            .any(|e| {
+                matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::PermissionModeChanged { .. })
+                )
+            });
+        assert!(
+            !appended_anything,
+            "an idempotent setMode must append nothing"
+        );
+    }
+
+    /// §6.2: errors reuse what exists — an unknown session answers through the same
+    /// `ErrorData::Session` path every other session-scoped method already uses.
+    /// `ErrorData::VARIANTS` is unchanged by this task.
+    #[test]
+    fn set_mode_on_unknown_session_is_a_session_error() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(
+            2,
+            Request::SetMode {
+                session: SessionId::new("does-not-exist"),
+                mode: PermissionMode::Plan,
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Session { .. } => {}
+            other => panic!("expected ErrorData::Session, got {other:?}"),
+        }
+    }
+
+    /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2, Ruling P7):
+    /// `Response::SessionCreated` always carries `Some` — a brand-new session's log has no
+    /// `PermissionModeChanged` yet, so the fold lands its own default, `PermissionMode::Ask`.
+    #[test]
+    fn session_created_carries_the_default_ask_mode() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(2, create_session_request()));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => {
+                assert_eq!(summary.mode, Some(PermissionMode::Ask));
+            }
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// Ruling P7's other half: `Response::SessionResumed` also always carries `Some` — whatever
+    /// mode was folded off the log, never `None`.
+    ///
+    /// *Corrected by permission-modes-plan.md Task 4's own closure pass (2026-09-19):* the
+    /// first draft of this test called `Request::CloseSession` before `Request::ResumeSession`,
+    /// modeling "resumed after the session closed." That scenario cannot occur on this store:
+    /// `SessionStore::resume` refuses any session whose durable `closed_at` is set with
+    /// `StoreError::SessionClosed`, checked before any other work
+    /// (`crates/server/src/store.rs`'s own doc on `resume`, proven by the standing
+    /// `resume_refuses_a_closed_session` test in the same file) — a genuinely closed session is
+    /// never resumable, by design, and `session/close` is exactly that closing. `resume` is for
+    /// reattaching to a session that is merely non-resident (e.g. after a server restart), which
+    /// is exactly what `session_resumed_carries_the_configured_context_window` already exercises
+    /// a few tests above with no close in between. So this test drops the `CloseSession` call
+    /// and asserts the same fold directly: `SetMode` then `ResumeSession`, with no close between
+    /// them — the code under test (`permission_mode_in_force` over the resumed log) is
+    /// unchanged; only the test's own wrong premise is fixed.
+    #[test]
+    fn session_resumed_carries_the_mode_set_before_close() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        server.handle(msg(
+            3,
+            Request::SetMode {
+                session: session.clone(),
+                mode: PermissionMode::Plan,
+            },
+        ));
+
+        let out = server.handle(msg(4, Request::ResumeSession { session }));
+        match expect_result(&out) {
+            Response::SessionResumed { summary, .. } => {
+                assert_eq!(summary.mode, Some(PermissionMode::Plan));
+            }
+            other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    /// §5.2's other named consequence: a `session/list` row is never "built from a loaded
+    /// log" — `list_sessions` is a SQL query over `sessions`, never a read of `self.open`'s
+    /// in-memory log — so `mode` stays `None` there even for a session this same process just
+    /// set a real mode on and still holds resident.
+    #[test]
+    fn session_list_leaves_mode_none_even_for_a_resident_session_with_a_real_mode() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::SetMode {
+                session: session.clone(),
+                mode: PermissionMode::Plan,
+            },
+        ));
+
+        let out = server.handle(msg(
+            4,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Exclude,
+            },
+        ));
+        match expect_result(&out) {
+            Response::Sessions { sessions } => {
+                let row = sessions
+                    .iter()
+                    .find(|s| s.id == session)
+                    .expect("the session just created is in the list");
+                assert_eq!(row.mode, None);
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
     }
 }

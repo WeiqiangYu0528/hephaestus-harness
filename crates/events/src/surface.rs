@@ -1037,15 +1037,20 @@ mod tests {
     /// Constraint 13 (amend in the same commit) covers a plan text that omitted a file a real
     /// bump touches, exactly as mcp-plan.md Task 13 touched this same file for skills' own
     /// equivalent test one bump earlier.
+    ///
+    /// *Amended by permission-modes-plan.md Task 4 (2026-09-19):* `SCHEMA_VERSION` has moved
+    /// again, by one more, for `JournalEvent::PermissionModeChanged` — this live check is
+    /// extended to `before + 1 + 1` rather than rewritten, the same delta-chaining discipline
+    /// used in `crates/events/src/hooks.rs`'s equivalent test.
     #[test]
     fn schema_version_bumped_by_exactly_one_for_hook_events() {
         let before = 6;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            before + 1,
-            "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps SCHEMA_VERSION by \
-             exactly one for JournalEvent::HookInvoked/HookSettled landing together in one \
-             commit"
+            before + 1 + 1,
+            "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps SCHEMA_VERSION by one \
+             for JournalEvent::HookInvoked/HookSettled, and permission-modes-plan.md Task 4 \
+             bumps it by one more for PermissionModeChanged"
         );
     }
 }

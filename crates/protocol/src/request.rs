@@ -11,7 +11,8 @@ use ts_rs::TS;
 
 use hephaestus_events::{
     ApprovalDecision, BlobHash, CompactionStrategy, ContentBlock, DrainMode, EventBody, ParentLink,
-    Seq, SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp, TurnId,
+    PermissionMode, Seq, SessionEndReason, SessionId, SteerChannel, SurfaceRange, Timestamp,
+    TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capability};
@@ -240,6 +241,19 @@ pub enum Request {
         /// The session whose project directory is scanned.
         session: SessionId,
     },
+
+    /// Sets a session's permission mode (docs/design/permission-modes.md §6.1, Ruling P9).
+    /// `Request::Compact`'s shape is the one copied: a session id plus one meaningful enum,
+    /// with the serde rename on the variant. The camelCase second segment follows the only
+    /// precedent there is — `log/eventsBySeq` — recorded here so a later reviewer does not
+    /// re-raise it and rename the method after it is on the wire.
+    #[serde(rename = "session/setMode")]
+    SetMode {
+        /// The session whose mode is being set.
+        session: SessionId,
+        /// The mode requested.
+        mode: PermissionMode,
+    },
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -297,7 +311,8 @@ impl Request {
             | Request::ResumeSession { .. }
             | Request::ListSessions { .. }
             | Request::CloseSession { .. }
-            | Request::DeleteSession { .. } => Some(Capability::Sessions),
+            | Request::DeleteSession { .. }
+            | Request::SetMode { .. } => Some(Capability::Sessions),
             Request::Append { .. } => Some(Capability::Append),
             Request::GetEvents { .. } | Request::GetEventsBySeq { .. } => {
                 Some(Capability::EventStream)
@@ -353,6 +368,7 @@ impl Request {
             Request::PutBlob { .. } => None,
             Request::GetBlob { .. } => None,
             Request::ListSkills { session } => Some(session),
+            Request::SetMode { session, .. } => Some(session),
         }
     }
 
@@ -381,6 +397,7 @@ impl Request {
             Request::PutBlob { .. } => "blob/put",
             Request::GetBlob { .. } => "blob/get",
             Request::ListSkills { .. } => "skill/list",
+            Request::SetMode { .. } => "session/setMode",
         }
     }
 
@@ -411,6 +428,7 @@ impl Request {
         "blob/put",
         "blob/get",
         "skill/list",
+        "session/setMode",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -595,13 +613,20 @@ mod tests {
                 },
                 "skill/list",
             ),
+            (
+                Request::SetMode {
+                    session: SessionId::new("s1"),
+                    mode: PermissionMode::Plan,
+                },
+                "session/setMode",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 22, "Request has 22 variants");
+        assert_eq!(variants.len(), 23, "Request has 23 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -791,6 +816,29 @@ mod tests {
             let round_tripped: HiddenFilter = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, variant);
         }
+    }
+
+    /// docs/design/permission-modes.md §6.1: the camelCase second segment is precedented,
+    /// checked here rather than assumed — `Request::METHODS` already contains
+    /// `log/eventsBySeq`, the one existing method whose second segment is two words, spelled
+    /// camelCase. Pinned by value, not just by inclusion in `all_variants()`, so a later
+    /// reviewer who wonders whether `setMode` was a typo finds this instead of re-raising it.
+    #[test]
+    fn set_mode_method_name_is_camelcase_per_log_events_by_seq_precedent() {
+        let request = Request::SetMode {
+            session: SessionId::new("s1"),
+            mode: PermissionMode::Plan,
+        };
+        assert_eq!(request.method(), "session/setMode");
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value.get("method").and_then(|v| v.as_str()),
+            Some("session/setMode")
+        );
+        assert!(
+            Request::METHODS.contains(&"log/eventsBySeq"),
+            "the precedent this method follows must itself still be in METHODS"
+        );
     }
 
     /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —

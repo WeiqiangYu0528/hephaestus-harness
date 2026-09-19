@@ -187,7 +187,19 @@ pub use view::*;
 /// `McpServerObserved` does). This spec's delta to the protocol census is zero on every other
 /// axis: `Request::METHODS` +0, `Notification::METHODS` +0, `Capability`'s arm count +0,
 /// `ErrorData::VARIANTS` +0, `Response::VARIANTS` +0.
-pub const PROTOCOL_VERSION: u32 = 19;
+///
+/// 19 -> 20 (permission-modes-plan.md Task 4, docs/design/permission-modes.md §6.4, Global
+/// Constraint 11): one bump covering three deltas together — `Request::SetMode`
+/// (`session/setMode`, mapped to the EXISTING `Capability::Sessions`, not a new arm),
+/// `Response::ModeSet`, and `SessionSummary` gains `mode: Option<PermissionMode>`. The method,
+/// the response variant and the summary field are one protocol change, not three (§6.4). A
+/// client built before this change has no arm for the method, cannot decode `ModeSet`, and has
+/// no field to read a session's mode off any of the three summary-carrying responses. This
+/// spec's delta to the protocol census: `Request::METHODS` +1, `Response::VARIANTS` +1,
+/// `Notification::METHODS` +0, `Capability`'s arm count +0 (`session/setMode` joins the
+/// existing `Sessions` arm), `ErrorData::VARIANTS` +0 (every failure reuses the existing
+/// `ErrorData::Session` reason set, §6.2).
+pub const PROTOCOL_VERSION: u32 = 20;
 
 #[cfg(test)]
 mod tests {
@@ -289,16 +301,21 @@ mod tests {
     /// immediately before this task landed (ctx-window-plan.md's own result), so this asserts
     /// the DELTA, not an absolute post-bump number — the same discipline as the four tests
     /// above.
+    ///
+    /// *Amended by permission-modes-plan.md Task 4 (2026-09-19):* PROTOCOL_VERSION +1
+    /// (19 -> 20) for `session/setMode`/`Response::ModeSet`/`SessionSummary.mode`, so this can
+    /// no longer assert against the LIVE `crate::PROTOCOL_VERSION` — the same fate the tests
+    /// above recorded for themselves one bump earlier. Kept as a static historical record of
+    /// hooks-plan.md Task 7's own delta, exactly as that task's own comment predicted it would
+    /// be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_hook_events() {
         let before = 18;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps PROTOCOL_VERSION by \
-             exactly one for JournalEvent::HookInvoked/HookSettled riding the wire inside \
-             EventBody -- one bump, not two, since no method/notification/capability/error/\
-             response variant is added"
+            19,
+            "historical record of hooks-plan.md Task 7's own bump, kept as a delta rather than \
+             rewritten now that permission-modes-plan.md Task 4 has moved the constant again"
         );
     }
 
@@ -313,6 +330,13 @@ mod tests {
     /// made `not_yet_served` empty in that split and `v1_with_controls_partitions_the_same_
     /// universe` (`rpc.rs`) pins `served` as the FULL set ever since, so its length already is
     /// the total arm count.
+    ///
+    /// *Amended by permission-modes-plan.md Task 4 (2026-09-19):* `Request::METHODS` +1
+    /// (`session/setMode`) has since moved the live count this task's zero-delta claim compares
+    /// against, so `baseline_request_methods` now carries an explicit `+ 1` for that LATER
+    /// task's own delta, layered on top of this task's own (zero) delta — the same "historical
+    /// delta, not a fresh literal" discipline as every `PROTOCOL_VERSION` amendment above,
+    /// applied to a census axis instead of the version constant itself.
     #[test]
     fn protocol_census_unchanged_by_mcp_server_observed() {
         let baseline_request_methods = 22;
@@ -322,8 +346,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods,
-            "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2)"
+            baseline_request_methods + 1,
+            "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2); the \
+             +1 is permission-modes-plan.md Task 4's LATER session/setMode addition, not this \
+             task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -351,6 +377,13 @@ mod tests {
     /// task's own investigation found on HEAD before landing (ctx-window-plan.md's result), a
     /// DELTA of zero, not a fresh literal, exactly as Global Constraint 17 requires for every
     /// one of these five.
+    ///
+    /// *Amended by permission-modes-plan.md Task 4 (2026-09-19):* `Request::METHODS` +1
+    /// (`session/setMode`) and `Response::VARIANTS` +1 (`ModeSet`) have since moved the live
+    /// counts this task's zero-delta claim compares against, so `baseline_request_methods` and
+    /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's own
+    /// delta, layered on top of this task's own (zero) delta — the same discipline as
+    /// `protocol_census_unchanged_by_mcp_server_observed`'s own amendment above.
     #[test]
     fn protocol_census_unchanged_by_hook_events() {
         let baseline_request_methods = 22;
@@ -361,8 +394,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods,
-            "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2)"
+            baseline_request_methods + 1,
+            "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2); \
+             the +1 is permission-modes-plan.md Task 4's LATER session/setMode addition, not \
+             this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -381,8 +416,77 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants,
-            "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8)"
+            baseline_response_variants + 1,
+            "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8); \
+             the +1 is permission-modes-plan.md Task 4's LATER ModeSet addition, not this \
+             task's own delta"
+        );
+    }
+
+    /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.4, Global
+    /// Constraint 11): `PROTOCOL_VERSION` moves by exactly one, once, covering three deltas
+    /// together — the method, the `Response` variant and the `SessionSummary` field are one
+    /// protocol change, not three. `before` is the value this constant carried immediately
+    /// before this task landed (hooks-plan.md Task 7's own result), so this asserts the DELTA,
+    /// not an absolute post-bump number — the same discipline as every test above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_permission_modes() {
+        let before = 19;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.4) bumps \
+             PROTOCOL_VERSION by exactly one for session/setMode, Response::ModeSet and \
+             SessionSummary.mode together -- one bump, not three"
+        );
+    }
+
+    /// permission-modes-plan.md Task 4's own claim (docs/design/permission-modes.md §6.4), as
+    /// a test: `Notification::METHODS`, `Capability`'s arm count and `ErrorData::VARIANTS` are
+    /// unchanged by this task (asserted against the values hooks-plan.md Task 7's own
+    /// investigation found on HEAD before landing — a DELTA of zero, not a fresh literal),
+    /// while `Request::METHODS` and `Response::VARIANTS` each move by exactly `+1` — asserted
+    /// as deltas over the same baseline, never as absolutes, per Global Constraint 11 of this
+    /// plan.
+    #[test]
+    fn protocol_census_deltas_for_permission_modes() {
+        let baseline_request_methods = 22;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 17;
+        let baseline_response_variants = 21;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods + 1,
+            "permission-modes-plan.md Task 4 adds exactly one method, session/setMode \
+             (permission-modes.md §6.1)"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "permission-modes-plan.md Task 4's delta to Notification::METHODS must be zero \
+             (permission-modes.md §6.4 -- the event reaches clients as stream/event and \
+             rehydrates through log/events for free)"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "permission-modes-plan.md Task 4's delta to Capability's arm count must be zero \
+             (permission-modes.md §6.1 -- session/setMode joins the existing Sessions arm)"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "permission-modes-plan.md Task 4's delta to ErrorData::VARIANTS must be zero \
+             (permission-modes.md §6.2 -- every failure reuses the existing \
+             ErrorData::Session reason set)"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants + 1,
+            "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
+             (permission-modes.md §6.2)"
         );
     }
 }

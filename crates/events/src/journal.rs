@@ -13,6 +13,7 @@ use crate::hooks::{HookDecision, HookHandlerId, HookOutcome, HookPoint};
 use crate::ids::{ObjectId, Seq, SessionId, SteerItemId, StepId, ToolCallId, TurnId};
 use crate::mcp::{McpFingerprint, McpStatus, McpToolDigest};
 use crate::metrics::MetricSample;
+use crate::mode::PermissionMode;
 use crate::surface::{StopReason, SyntheticReason};
 use crate::surface_key::SurfaceRange;
 use crate::todo::TodoItem;
@@ -433,6 +434,21 @@ pub enum JournalEvent {
         #[ts(type = "number")]
         duration_ms: u64,
     },
+
+    /// A session's permission mode changed (docs/design/permission-modes.md §5).
+    /// Log-only; `project()` ignores it, as it ignores every `JournalEvent`.
+    PermissionModeChanged {
+        /// The mode in force before this change. A second copy of a fact the log already
+        /// carries via the fold (permission-modes.md §5.3) — the alternative is a stateful
+        /// fold inside a per-row renderer, in two clients, to print `ask -> plan`; carried
+        /// anyway as a deliberate duplication rather than left for review to find.
+        from: PermissionMode,
+        /// The mode requested.
+        to: PermissionMode,
+        /// A turn was open when this was requested, so `to` does NOT take effect here — the
+        /// turn-start append that follows carries the same `to` with `pending: false` (§5.3).
+        pending: bool,
+    },
 }
 
 impl JournalEvent {
@@ -459,7 +475,11 @@ impl JournalEvent {
     /// literal, per hooks-plan.md Global Constraints 14/15): `HookInvoked` and `HookSettled`,
     /// two variants in one commit, one `SCHEMA_VERSION` bump. Neither is a sixth surface
     /// variant (hooks.md §8.1); `project()` continues to ignore both.
-    pub const VARIANTS: usize = 36;
+    ///
+    /// 36 -> 37 (permission-modes-plan.md Task 4, docs/design/permission-modes.md §6.3, §6.4 —
+    /// a delta, never a literal, per Global Constraint 12): `PermissionModeChanged`. Not a
+    /// sixth surface variant (permission-modes.md §8.1); `project()` continues to ignore it.
+    pub const VARIANTS: usize = 37;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -503,6 +523,7 @@ impl JournalEvent {
         "mcp_server_observed",
         "hook_invoked",
         "hook_settled",
+        "permission_mode_changed",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -544,6 +565,7 @@ impl JournalEvent {
             JournalEvent::McpServerObserved { .. } => "mcp_server_observed",
             JournalEvent::HookInvoked { .. } => "hook_invoked",
             JournalEvent::HookSettled { .. } => "hook_settled",
+            JournalEvent::PermissionModeChanged { .. } => "permission_mode_changed",
         }
     }
 
@@ -1182,13 +1204,18 @@ mod tests {
                 updated_input_ignored: false,
                 duration_ms: 12,
             },
+            JournalEvent::PermissionModeChanged {
+                from: PermissionMode::Ask,
+                to: PermissionMode::Plan,
+                pending: false,
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 36, "JournalEvent has 36 variants");
+        assert_eq!(events.len(), 37, "JournalEvent has 37 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -2070,6 +2097,27 @@ mod tests {
         assert_eq!(json, r#"{"type":"session_hidden"}"#);
         let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, JournalEvent::SessionHidden);
+    }
+
+    /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.3): the wire shape
+    /// is pinned field-by-field, not just proven self-consistent by the round-trip census —
+    /// `from`/`to` carry `PermissionMode`'s own pinned snake_case spelling, and `pending`
+    /// travels as a plain bool.
+    #[test]
+    fn permission_mode_changed_wire_shape_is_pinned() {
+        let event = JournalEvent::PermissionModeChanged {
+            from: PermissionMode::Ask,
+            to: PermissionMode::Plan,
+            pending: true,
+        };
+        assert_eq!(event.kind(), "permission_mode_changed");
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"permission_mode_changed","from":"ask","to":"plan","pending":true}"#
+        );
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, event);
     }
 
     // Task 10: `SyntheticReason::TruncatedBatch` also appears here — the other place
