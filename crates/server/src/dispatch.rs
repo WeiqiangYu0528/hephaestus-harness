@@ -3837,6 +3837,13 @@ impl Server {
                 // `None` on a bare `Server` (`shared` itself is `None` there), exactly mirroring
                 // `live`'s own `shared.as_ref().map(...)` just above.
                 shared.as_ref().map(Rc::clone),
+                // permission-modes-plan.md Task 7 (spec §4.3 Ruling P5, §9's subagents row,
+                // review 1 finding M4): the SAME `mode` this function's own top captured —
+                // `dispatch_submit_turn`'s Task 6 read, handed down through this function's own
+                // parameter, never a fresh read of the session's folded mode here. A child's
+                // policy stack wraps it via `TurnDelegate::run`'s own `wrap_child_mode_policy`
+                // call (`delegate.rs`).
+                mode,
             );
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
@@ -4229,6 +4236,16 @@ impl Server {
                                 Arc::clone(&clock),
                                 Arc::clone(&ingredients),
                                 session.clone(),
+                                // permission-modes-plan.md Task 7 (spec §4.3 Ruling P5, §9's
+                                // subagents row): the SAME `mode` this closure's own
+                                // `wrap_mode_policy(mode, policy)` call just above used — the
+                                // parent turn's captured mode, carried across the thread
+                                // boundary by `spawn_turn_thread`'s own `mode` parameter, never
+                                // re-read here. `ChannelTurnDelegate::run`'s own
+                                // `wrap_child_mode_policy` call (`delegate.rs`) is the SAME
+                                // shared helper `TurnDelegate::run` calls, so the inline and
+                                // threaded paths cannot drift apart.
+                                mode,
                             );
                             agent.set_delegate(&mut delegate);
                             match agent.run_turn(turn, TurnTrigger::UserInput, injections, content)

@@ -25,14 +25,45 @@ use std::sync::mpsc::Sender;
 
 use hephaestus_core::{Agent, Delegate, DelegateRefusal, DelegateRequest, DelegateResult, EventSink};
 use hephaestus_events::{
-    ChildOutcome, ContentBlock, ModelContext, NodeBody, ParentLink, SessionId, TurnEndReason,
-    TurnId, TurnTrigger,
+    ChildOutcome, ContentBlock, ModelContext, NodeBody, ParentLink, PermissionMode, SessionId,
+    TurnEndReason, TurnId, TurnTrigger,
 };
 use hephaestus_protocol::ServerMessage;
 
 use crate::dispatch::{AgentIngredients, Connections, ServerCompactionHooks, StoreSink};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::Subscriptions;
+
+/// permission-modes-plan.md Task 7 (spec §4.3 Ruling P5, §9's subagents row,
+/// subagents.md §5.3): a child's policy stack, built once here so [`TurnDelegate::run`] and
+/// [`ChannelTurnDelegate::run`] cannot drift apart the way two independent copies of the same
+/// four-line wrap could. `NoAsk` is outermost, always (subagents.md §5.3 — nothing behind it may
+/// reach an `Approver`); `ModePolicy` sits directly inside it, ahead of whatever `inner`
+/// (`AgentIngredients::build`'s own bare policy — `AllowlistPolicy::v1()` in production, with NO
+/// `PinningPolicy` layer: that wrap is applied only in `dispatch_submit_turn_inline`'s own
+/// top-level-turn code, off dispatch-thread-only MCP state a child's `build()` call never sees,
+/// so a child's pin store is simply absent today, unchanged by this task) would otherwise have
+/// allowed — so a `Plan`-mode parent's child denies `write` exactly as `wrap_mode_policy`
+/// (`dispatch.rs`) does for a top-level turn, one level further out because a child ALSO needs
+/// `NoAsk`. `mode` is the PARENT turn's CAPTURED mode (`dispatch_submit_turn`'s own read, Task 6
+/// item 3), never a live re-read of the session's folded mode — see
+/// [`TurnDelegate::parent_mode`]'s own doc for why a live read would break turn-scoped
+/// immutability through the one door §7.1 does not watch.
+///
+/// The plan's own Task 7 text names only `TurnDelegate` — written before concurrent-turns-plan.md
+/// Task 3 added `ChannelTurnDelegate` as a second, independent delegate for a threaded turn's
+/// blocking child. Both types build a child's policy stack today, so both call this one function
+/// rather than the plan's literal file list, which would leave the threaded path's child
+/// uninherited — the naming gap is a byproduct of task ordering, not a scope decision to
+/// reinterpret.
+fn wrap_child_mode_policy(
+    mode: PermissionMode,
+    inner: Box<dyn hephaestus_core::Policy>,
+) -> Box<dyn hephaestus_core::Policy> {
+    let mode_wrapped: Box<dyn hephaestus_core::Policy> =
+        Box::new(hephaestus_core::ModePolicy::new(mode, inner));
+    Box::new(hephaestus_core::policy::NoAsk::new(mode_wrapped))
+}
 
 /// The `Delegate` impl over one turn's shares (subagents.md §8.4(c)). See the module doc for
 /// the Task 9 stub this type currently carries.
@@ -93,6 +124,18 @@ pub(crate) struct TurnDelegate<'a, 'b> {
     /// turn; `run` clones it again into a [`crate::controls::DelegatedControls`] for the
     /// child's `Agent` (subagents-plan.md Task 9, subagents.md §9).
     controls: Option<Rc<RefCell<crate::controls::ControlInbox>>>,
+    /// permission-modes-plan.md Task 7 (spec §7.1, §9's subagents row; review 1 finding M4): the
+    /// PARENT turn's own CAPTURED mode — the exact value `dispatch_submit_turn` read once at its
+    /// own top (Task 6 item 3) and handed down through `dispatch_submit_turn_inline` to this
+    /// type's constructor, never a fresh read of the parent session's folded mode taken here or
+    /// in `run`. A live re-read would let a mid-turn `session/setMode` reach a child spawned
+    /// later in the SAME turn — turn-scoped immutability (Global Constraint 17) broken through
+    /// the one door §7.1 does not watch, since a child's `Agent` is built fresh inside this
+    /// turn's own tool call, after any such `setMode` could have appended. Consumed by
+    /// [`wrap_child_mode_policy`] in `run`; a child never appends its own
+    /// `PermissionModeChanged` and has no `session/setMode` path of its own (spec §13.1 Q5), so
+    /// this field is the ONLY route the mode reaches a child at all.
+    parent_mode: PermissionMode,
 }
 
 impl<'a, 'b> TurnDelegate<'a, 'b> {
@@ -110,6 +153,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
         home_dir: Option<PathBuf>,
         parent: SessionId,
         controls: Option<Rc<RefCell<crate::controls::ControlInbox>>>,
+        parent_mode: PermissionMode,
     ) -> Self {
         let cfg = ingredients.subagents();
         TurnDelegate {
@@ -126,6 +170,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
             spawned: 0,
             child_depths: Vec::new(),
             controls,
+            parent_mode,
         }
     }
 
@@ -311,8 +356,15 @@ impl Delegate for TurnDelegate<'_, '_> {
         // child session. `NoAsk` wraps whatever `build` returned; `remember` is an explicit
         // no-op on `NoAsk` itself, so no pin a child earns can widen what the parent (or a
         // sibling) gets unattended next time (`hephaestus_core::policy::NoAsk`'s own doc).
+        //
+        // permission-modes-plan.md Task 7 (spec §4.3 Ruling P5, §9's subagents row): the PARENT
+        // turn's captured mode (`self.parent_mode`) is folded in here too, via the shared
+        // `wrap_child_mode_policy` helper above — `ModePolicy` sits between `NoAsk` and `build`'s
+        // own policy, so a `Plan`-mode parent's child denies a `write` with no approval ever
+        // asked, and a mid-turn `setMode` cannot reach a child spawned later in this same turn
+        // (the field's own doc has the full argument).
         let policy: Box<dyn hephaestus_core::Policy> =
-            Box::new(hephaestus_core::policy::NoAsk::new(policy));
+            wrap_child_mode_policy(self.parent_mode, policy);
 
         // subagents.md §12.1: the child's MCP access is the parent's — the SAME
         // `&dyn McpOperations` `dispatch_submit_turn` hands the parent's own `Agent`, read fresh
@@ -514,6 +566,11 @@ pub(crate) struct ChannelTurnDelegate {
     /// Every child `begin` has created so far this turn, paired with its depth — mirrors
     /// `TurnDelegate::child_depths`.
     child_depths: Vec<(SessionId, u32)>,
+    /// permission-modes-plan.md Task 7 — mirrors `TurnDelegate::parent_mode`'s own doc exactly:
+    /// the PARENT turn's own CAPTURED mode (`spawn_turn_thread`'s own `mode` parameter, itself
+    /// `dispatch_submit_turn`'s Task 6 capture, carried across the thread boundary unchanged),
+    /// never a live re-read. Consumed by [`wrap_child_mode_policy`] in `run`.
+    parent_mode: PermissionMode,
 }
 
 impl ChannelTurnDelegate {
@@ -525,6 +582,7 @@ impl ChannelTurnDelegate {
         clock: Arc<dyn hephaestus_core::Clock>,
         ingredients: Arc<dyn AgentIngredients>,
         parent: SessionId,
+        parent_mode: PermissionMode,
     ) -> Self {
         let cfg = ingredients.subagents();
         ChannelTurnDelegate {
@@ -535,6 +593,7 @@ impl ChannelTurnDelegate {
             cfg,
             spawned: 0,
             child_depths: Vec::new(),
+            parent_mode,
         }
     }
 
@@ -734,9 +793,12 @@ impl Delegate for ChannelTurnDelegate {
         }
 
         // subagents.md §5.2/§12.1: unchanged from `TurnDelegate::run` — a child can never ask a
-        // human, threaded or not.
+        // human, threaded or not. permission-modes-plan.md Task 7: the SAME shared
+        // `wrap_child_mode_policy` helper `TurnDelegate::run` calls, over this type's own
+        // `self.parent_mode` (the captured mode carried across the thread boundary — see that
+        // field's own doc) — one function so the inline and threaded paths cannot drift apart.
         let policy: Box<dyn hephaestus_core::Policy> =
-            Box::new(hephaestus_core::policy::NoAsk::new(policy));
+            wrap_child_mode_policy(self.parent_mode, policy);
 
         let mut sink = crate::turnsink::TurnSink::new(self.ops.clone(), child.clone());
         let clock_ref: &dyn hephaestus_core::Clock = self.clock.as_ref();
@@ -1007,6 +1069,7 @@ mod tests {
             None,
             parent,
             None,
+            PermissionMode::Ask,
         )
     }
 
@@ -1325,6 +1388,387 @@ mod tests {
                  (and Task 8's own Done line, concurrent-turns-plan.md Constraint 16) rather \
                  than deleting it"
             );
+        }
+    }
+
+    // ---- permission-modes-plan.md Task 7: mode inheritance ----
+
+    /// Direct proof, over [`wrap_child_mode_policy`] itself rather than through a full turn,
+    /// that a `Plan`-mode child never lets an `Ask` escape the stack — Ruling P5's contract for
+    /// `NoAsk` ("nothing behind it may reach an `Approver`") holds even for a tool `ModePolicy`
+    /// does not deny outright (`read` — outside `MUTATING_TOOLS`).
+    ///
+    /// This is **not** proof that `NoAsk` sits outside `ModePolicy` specifically — permission-
+    /// modes.md §4.3 states the opposite for this pair: *"`ModePolicy` never produces `Ask`, so
+    /// `NoAsk`'s `Ask -> Deny` fold is never reached through the mode"*, and calls the ordering
+    /// "a no-op in one direction" for exactly this reason. Ruling P3(b) is why: in `Plan`,
+    /// `ModePolicy` turns ANY non-`Allow` inner decision — `Ask` and `Deny` alike — into its own
+    /// `Deny{plan_denial}`, before `NoAsk` ever gets a distinct `Ask` to translate. Reversing the
+    /// two decorators would not change this call's outcome (`NoAsk` leaves `Allow`/`Deny`
+    /// untouched either way, so `ModePolicy`'s Plan-mode collapse of `Ask`/`Deny` into one
+    /// outcome makes the pair commute) — the original version of this test asserted the reverse
+    /// claim and was wrong; `ModePolicy` outside `PinningPolicy` (policy.rs's
+    /// `mode_policy_outside_a_pin_source_retightens_a_pinned_allow_to_deny`) is where order is
+    /// actually load-bearing. What this test *does* prove: the denial text a child observer
+    /// sees names the mode (`ModePolicy`'s own `plan_denial`), not `NoAsk`'s generic
+    /// "nobody can be asked" text — because `ModePolicy` resolves the call first.
+    #[test]
+    fn plan_mode_resolves_a_would_be_ask_to_mode_policys_own_denial() {
+        struct AlwaysAskPolicy;
+        impl Policy for AlwaysAskPolicy {
+            fn decide(
+                &self,
+                _call: &hephaestus_events::ToolCallRef,
+                _cwd: &Path,
+            ) -> hephaestus_core::PolicyDecision {
+                hephaestus_core::PolicyDecision::Ask {
+                    summary: "needs a human".to_string(),
+                }
+            }
+        }
+        let call = hephaestus_events::ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("read1"),
+            slot: 0,
+            name: "read".to_string(),
+            args: serde_json::json!({}),
+        };
+        let wrapped = wrap_child_mode_policy(PermissionMode::Plan, Box::new(AlwaysAskPolicy));
+        match wrapped.decide(&call, &std::env::temp_dir()) {
+            hephaestus_core::PolicyDecision::Deny { reason } => {
+                assert_eq!(
+                    reason,
+                    hephaestus_core::plan_denial("read"),
+                    "must be ModePolicy's own plan_denial text (Ruling P3(b) resolves the Ask \
+                     before NoAsk ever sees it), not NoAsk's generic fold: {reason}"
+                );
+            }
+            other => panic!("expected Deny (the stack must never let this Ask escape), got {other:?}"),
+        }
+    }
+
+    /// permission-modes-plan.md Task 7's "an Ask-mode parent's child behaves exactly as it does
+    /// today" requirement, proven directly: `ModePolicy` is the identity function in `Ask`
+    /// (`ModePolicy::decide`'s own `Ask => inner` arm), so `wrap_child_mode_policy(Ask, inner)`
+    /// must decide IDENTICALLY, call for call, to the pre-Task-7 stack — bare
+    /// `NoAsk::new(inner)`. Checked over one call of each shape `AllowlistPolicy::v1()` treats
+    /// differently: `Allow` (`write`, unconditional) and `Ask` (`bash` with a program outside
+    /// v1's allowlist).
+    #[test]
+    fn ask_mode_child_policy_decides_identically_to_the_pre_task_7_stack() {
+        let cwd = std::env::temp_dir();
+        let calls = [
+            hephaestus_events::ToolCallRef {
+                id: hephaestus_events::ToolCallId::new("c1"),
+                slot: 0,
+                name: "write".to_string(),
+                args: serde_json::json!({"path": "x", "content": "y"}),
+            },
+            hephaestus_events::ToolCallRef {
+                id: hephaestus_events::ToolCallId::new("c2"),
+                slot: 1,
+                name: "bash".to_string(),
+                args: serde_json::json!({"command": "curl example.com"}),
+            },
+        ];
+        for call in &calls {
+            let before =
+                hephaestus_core::policy::NoAsk::new(Box::new(AllowlistPolicy::v1()))
+                    .decide(call, &cwd);
+            let after = wrap_child_mode_policy(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()))
+                .decide(call, &cwd);
+            assert_eq!(
+                before, after,
+                "call {:?}: Ask-mode wrapping must decide identically to the bare NoAsk stack",
+                call.name
+            );
+        }
+    }
+
+    /// A `Provider` that scripts exactly one `write` tool call, then finishes with plain text —
+    /// this module's own copy of `dispatch.rs`'s `SequencedProvider`/`PlanDeniesWriteIngredients`
+    /// pattern (private to that module; this module needs an independent copy, same reasoning as
+    /// `DoneProvider`'s own doc above), fixed to the two-step script the Plan-mode inheritance
+    /// test below needs.
+    struct WriteThenDoneProvider {
+        witness: PrefixWitness,
+        scripts: std::sync::Mutex<
+            std::collections::VecDeque<Vec<Result<ProviderEvent, ProviderError>>>,
+        >,
+    }
+
+    impl WriteThenDoneProvider {
+        fn new() -> Self {
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let call = hephaestus_events::ToolCallRef {
+                id: write_call_id(),
+                slot: 0,
+                name: "write".to_string(),
+                args: serde_json::json!({ "path": "notes.txt", "content": "hello" }),
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            WriteThenDoneProvider {
+                witness: PrefixWitness {
+                    provider: "write-then-done".to_string(),
+                    model: "write-then-done".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                scripts: std::sync::Mutex::new(scripts.into_iter().collect()),
+            }
+        }
+    }
+
+    impl Provider for WriteThenDoneProvider {
+        fn name(&self) -> &str {
+            "write-then-done"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            _params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: self.witness.clone(),
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script = self.scripts.lock().unwrap().pop_front().expect(
+                "WriteThenDoneProvider exhausted: the turn needed more steps than scripted",
+            );
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// The `ToolCallId` [`WriteThenDoneProvider`]'s scripted call declares — shared with the
+    /// test's own assertions so they cannot drift apart (mirrors `dispatch.rs`'s
+    /// `plan_denies_write_call_id`).
+    fn write_call_id() -> hephaestus_events::ToolCallId {
+        hephaestus_events::ToolCallId::new("write1")
+    }
+
+    /// `AgentIngredients` for the Plan-mode child-inheritance test below: a `catalog()`
+    /// including `task` (mirrors `SubagentTestIngredients`) and a `build()` that always returns
+    /// [`WriteThenDoneProvider`] over the REAL `AllowlistPolicy::v1()` — the served path's real
+    /// production policy, which `decide`s `Allow` for `write` unconditionally, so this test
+    /// proves the eventual denial comes from `ModePolicy`, never from the inner policy already
+    /// saying no.
+    struct PlanInheritanceIngredients {
+        subagents: SubagentConfig,
+    }
+
+    impl AgentIngredients for PlanInheritanceIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            Ok((
+                vec![Box::new(WriteThenDoneProvider::new())],
+                self.catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: model.to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: None,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+
+        fn catalog(&self) -> Vec<Box<dyn Tool>> {
+            let mut tools = hephaestus_core::catalog();
+            tools.push(Box::new(hephaestus_core::TaskTool));
+            tools
+        }
+
+        fn subagents(&self) -> SubagentConfig {
+            self.subagents
+        }
+    }
+
+    /// The `rig()` analogue for the Plan-mode inheritance test: identical shape, over
+    /// [`PlanInheritanceIngredients`] instead of `SubagentTestIngredients`.
+    fn plan_rig() -> (
+        Rc<RefCell<SessionStore>>,
+        PlanInheritanceIngredients,
+        hephaestus_core::FixedClock,
+        SessionId,
+    ) {
+        let path = temp_dir("plan-rig");
+        let mut store =
+            SessionStore::open(&path, Box::new(FixedClock::new(1_000))).expect("open store");
+        let (parent, _seq) = store
+            .create_session(&path.to_string_lossy(), "known", None, None)
+            .expect("create parent session");
+        (
+            Rc::new(RefCell::new(store)),
+            PlanInheritanceIngredients {
+                subagents: SubagentConfig {
+                    enabled: true,
+                    max_depth: 5,
+                    max_children_per_turn: 5,
+                },
+            },
+            hephaestus_core::FixedClock::new(0),
+            parent,
+        )
+    }
+
+    /// The `delegate_for()` analogue that lets a test choose the parent's captured mode —
+    /// `delegate_for` itself stays hardcoded to `PermissionMode::Ask` (every existing test in
+    /// this module uses it, and their behaviour staying byte-identical after Task 7 IS this
+    /// module's own proof that an Ask-mode parent's child is unaffected).
+    fn delegate_for_mode<'a>(
+        store: &Rc<RefCell<SessionStore>>,
+        ingredients: &'a dyn AgentIngredients,
+        clock: &'a hephaestus_core::FixedClock,
+        emit: &'a mut dyn FnMut(ServerMessage),
+        parent: SessionId,
+        mode: PermissionMode,
+    ) -> TurnDelegate<'a, 'a> {
+        TurnDelegate::new(
+            Rc::clone(store),
+            Rc::new(RefCell::new(Subscriptions::default())),
+            Rc::new(RefCell::new(Connections::new())),
+            Rc::new(RefCell::new(emit)),
+            None,
+            ingredients,
+            clock,
+            None,
+            parent,
+            None,
+            mode,
+        )
+    }
+
+    /// permission-modes-plan.md Task 7 (spec §4.3 Ruling P5, §9's subagents row, subagents.md
+    /// §5.3): a `Plan`-mode parent's child denies `write` — the SAME `plan_denial` text a
+    /// top-level turn gets (`dispatch.rs`'s own
+    /// `plan_mode_denies_write_in_the_served_path_with_no_approval_asked`, mirrored here one
+    /// level down) — with no `ApprovalRequested` anywhere in the child's log, and the child's
+    /// log carries zero `PermissionModeChanged` events (spec §13.1 Q5): a child never appends
+    /// one of its own, and inherits the mode purely as a constructor argument.
+    #[test]
+    fn plan_mode_parent_denies_child_write_with_no_approval_asked_and_no_mode_event() {
+        let (store, ingredients, clock, parent) = plan_rig();
+        let mut noop = |_msg: ServerMessage| {};
+        let mut delegate = delegate_for_mode(
+            &store,
+            &ingredients,
+            &clock,
+            &mut noop,
+            parent,
+            PermissionMode::Plan,
+        );
+
+        let child = delegate.begin(&request(None)).expect("begin succeeds");
+        let result = delegate.run(&child, vec![ContentBlock::text("write something")]);
+        assert_eq!(result.outcome, ChildOutcome::Completed);
+
+        let events = store
+            .borrow()
+            .get_events(&child, hephaestus_events::Seq(0), 100, None)
+            .unwrap();
+
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                hephaestus_events::EventBody::Journal(
+                    hephaestus_events::JournalEvent::ApprovalRequested { .. }
+                )
+            )),
+            "Plan must deny `write` inside the policy stack before any Ask is reached"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                &e.body,
+                hephaestus_events::EventBody::Journal(
+                    hephaestus_events::JournalEvent::PermissionModeChanged { .. }
+                )
+            )),
+            "a child must never append its own PermissionModeChanged (spec §13.1 Q5)"
+        );
+
+        let tool_result = events
+            .iter()
+            .find_map(|e| match &e.body {
+                hephaestus_events::EventBody::Surface(
+                    hephaestus_events::SurfaceEvent::ToolResult(r),
+                ) if r.call == write_call_id() => Some(r.clone()),
+                _ => None,
+            })
+            .expect("write's ToolResult must have landed");
+        match &tool_result.outcome {
+            hephaestus_events::ToolOutcome::Synthetic { reason, message } => {
+                assert_eq!(*reason, hephaestus_events::SyntheticReason::Denied);
+                assert_eq!(
+                    *message,
+                    hephaestus_core::plan_denial("write"),
+                    "the denial text must be plan_denial's own, verbatim, unchanged one level \
+                     down"
+                );
+            }
+            other => panic!("expected Synthetic{{Denied}}, got {other:?}"),
         }
     }
 }

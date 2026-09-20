@@ -973,6 +973,39 @@ is appended to the dispatch-thread IO list** — this item adds neither, and bot
 the paragraph rather than left to be noticed, since a reader arriving from the hooks paragraph
 would reasonably expect one of each.
 
+### Amendment 11 — Task 7's own file list, and Amendment 6/permission-modes.md's "two call sites"
+
+**Correction found at Task 7's own implementation, not by review.** Task 7's text (and
+permission-modes.md's own row on subagents inheritance) says `TurnDelegate::new` "gains an
+eleventh [parameter], and its **two** call sites change with it" — written when `TurnDelegate` was
+the only `Delegate` a turn could get. concurrent-turns-plan.md Task 3, landed the same day, added a
+SECOND, independent delegate for a threaded turn's blocking child, `ChannelTurnDelegate`
+(`crates/server/src/delegate.rs`), with its own `new` and its own policy-wrapping site in
+`ChannelTurnDelegate::run` — a type `docs/design/subagents.md` and `docs/design/permission-modes.md`
+do not name anywhere (grepped: zero hits for `ChannelTurnDelegate` in either). Left unwired, a
+`Plan`-mode parent's child spawned from a THREADED turn would not inherit the mode at all — the
+exact one-tool escape §9's inheritance ruling exists to close, reopened through a door the plan
+text did not know existed yet.
+
+**What Task 7 does instead:** both delegates' `run` methods call one shared helper,
+`wrap_child_mode_policy` (`crates/server/src/delegate.rs`), that builds
+`NoAsk::new(Box::new(ModePolicy::new(parent_mode, inner)))` — so the two cannot independently
+drift the way two hand-written copies of the same four-line wrap could. `ChannelTurnDelegate::new`
+gains a `parent_mode: PermissionMode` parameter alongside `TurnDelegate::new`'s eleventh, and its
+one production call site (`crates/server/src/dispatch.rs`'s `spawn_turn_thread` closure) is
+threaded with the SAME captured `mode` `wrap_mode_policy` already uses one line above it — so
+`git diff --stat` on this task shows the two files Task 7 named, not a third, even though the
+parameter count inside `dispatch.rs` is now three call sites deep (`TurnDelegate::new` production
++ `ChannelTurnDelegate::new` production + `TurnDelegate::new`'s own test constructor in
+`delegate.rs`), not the two the plan's text predicted.
+
+`docs/design/subagents.md` §5.3/§9 and `docs/design/permission-modes.md`'s own subagents row
+should gain `ChannelTurnDelegate` beside `TurnDelegate` wherever they say "the child's policy" or
+name `TurnDelegate::new`'s two call sites — recorded here as owed prose, not applied in this pass
+(this task's own scope is `crates/server/src/delegate.rs` and dispatch.rs's call sites, not a
+second open-file pass over two spec documents already carrying five coordinator defaults awaiting
+ratification).
+
 ---
 
 ## Open questions this plan does not answer
