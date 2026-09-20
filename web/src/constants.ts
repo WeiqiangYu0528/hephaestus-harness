@@ -42,8 +42,13 @@ export const DATA_ATTRIBUTES = {
   /** The highest `Seq` this client has applied. Static `"0"` until a chat log/projection
    * exists (a later task). */
   seqHigh: "data-seq-high",
-  /** Task 15's own five-state session status (`sessionStatus`) for the ACTIVE session --
-   * `"none"` before any session is active, matching every other honest-empty default above. */
+  /** Task 15's own six-state session status (`sessionStatus`, widened by concurrent-turns-
+   * plan.md Task 10) for the ACTIVE session -- `"none"` before any session is active, matching
+   * every other honest-empty default above. `ui/Sidebar.tsx` writes the SAME attribute NAME on
+   * every roster row (Task 11) -- the active row carries this full value, every other row
+   * carries the reduced `"working" | "monitoring"` form `sessionStatusFor` can honestly derive
+   * for a session that is not the one on screen (that file's own header doc has the full
+   * ruling), or is simply absent when neither holds. */
   sessionStatus: "data-session-status",
   /** observability.md §4.1: the shell's own middle-column view, `"transcript" | "trace"` --
    * written on the shell root by `ui/App.tsx` (the one attribute of this batch's six that stays

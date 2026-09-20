@@ -15,6 +15,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ParsedCommand, Store } from "../runtime/store";
 import {
+  activeTurnRunningSince,
   attemptsOf,
   BUILTIN_SLASH_VERBS,
   blobsServed,
@@ -26,6 +27,7 @@ import {
   noComposerNoticeFor,
   resolveSlashLine,
   sessionStatus,
+  sessionStatusFor,
   turnIsRunning,
 } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
@@ -374,6 +376,10 @@ export function App({ store }: AppProps): ReactElement {
 
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
+  // concurrent-turns-plan.md Task 11's roster: the reduced any-session status every OTHER
+  // sidebar row can honestly show, closed over `state` here rather than passed as `state` itself
+  // (`ui/Sidebar.tsx` never touches `AppState`, per Global Constraint 14's `ui/` row).
+  const rowStatusFor = (id: SessionId): "working" | "monitoring" | null => sessionStatusFor(state, id);
   // T5 (ui-redesign-plan.md T2 handoff): the mockups' header title -- the active session's cwd
   // basename, handed to `StatusBar` as presentation-only text (no application-state meaning).
   const activeSessionName = state.sessions.find((session) => session.id === activeId)?.cwd.split("/").filter(Boolean).at(-1) ?? null;
@@ -599,7 +605,7 @@ export function App({ store }: AppProps): ReactElement {
       <Composer
         running={turnIsRunning(state)}
         canStop={canStopButton(state)}
-        turnRunningSince={state.turnRunningSince}
+        turnRunningSince={activeTurnRunningSince(state)}
         onSubmit={handleSubmit}
         onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
         onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
@@ -637,6 +643,7 @@ export function App({ store }: AppProps): ReactElement {
       sessions={state.sessions}
       activeId={activeId}
       activeStatus={activeStatus}
+      rowStatusFor={rowStatusFor}
       hiddenShown={state.sessionListFilter !== "exclude"}
       {...sidebar}
     />

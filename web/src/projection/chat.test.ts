@@ -1314,23 +1314,44 @@ describe("child_spawned / child_settled -- the task tool card's child row (subag
   });
 });
 
-describe("child_detached -- one standalone notice row (concurrent-turns-plan.md Task 7)", () => {
-  it("pushes a notice naming the detached child, regardless of whether a task card exists", () => {
-    const log = new ChatLog();
-    expect(() => log.pushEvent(childDetached("c1", "s-child-1"))).not.toThrow();
-    expect(bare(log)).toEqual([{ kind: "notice", text: "child s-child-1 detached" }]);
-  });
-
-  it("does not touch an existing task card's child row -- that is Task 11's, not this event's", () => {
+// concurrent-turns-plan.md Task 11 (concurrent-turns.md §9.1 item 3) REPLACES Task 7's own
+// stand-in (a standalone `notice` row) with the real mechanism: `child_detached` joins the
+// EXISTING `task` tool card by the child's own `SessionId` -- the same join `child_settled`
+// above already uses -- and moves `card.child.status` from `"running"` to `"background"`,
+// pushing NO new `ChatItem` (mirroring `child_spawned`/`child_settled`'s own "attach, don't
+// push" shape one describe block up).
+describe("child_detached -- moves the task card's own child row to background (concurrent-turns-plan.md Task 11)", () => {
+  it("moves the matching card's child status from running to background, pushing NO new item", () => {
     const log = new ChatLog();
     log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
     log.pushEvent(childSpawned("c1", "s-child-1", 1));
-    const before = log.items()[0];
+    const before = log.length();
 
     log.pushEvent(childDetached("c1", "s-child-1", 2));
 
-    expect(log.items()[0]).toEqual(before);
-    expect(log.items()[1]).toMatchObject({ kind: "notice", text: "child s-child-1 detached" });
+    expect(log.length()).toBe(before); // no orphan ChatItem -- same item count as before.
+    expect(log.items()[0]).toMatchObject({
+      kind: "tool",
+      card: { call: "c1", child: { session: "s-child-1", description: "d", status: "background" } },
+    });
+  });
+
+  it("ChildSettled after ChildDetached still resolves the row to the real outcome -- background is not terminal", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
+    log.pushEvent(childSpawned("c1", "s-child-1", 1));
+    log.pushEvent(childDetached("c1", "s-child-1", 2));
+    expect(log.items()[0]).toMatchObject({ kind: "tool", card: { child: { status: "background" } } });
+
+    log.pushEvent(childSettled("s-child-1", "completed", 3));
+
+    expect(log.items()[0]).toMatchObject({ kind: "tool", card: { child: { status: "completed" } } });
+  });
+
+  it("a child detached with no matching card (the spawn this log never attached) is a defensive no-op, not a throw (subagents.md §13 Q10)", () => {
+    const log = new ChatLog();
+    expect(() => log.pushEvent(childDetached("ghost", "s-child-1"))).not.toThrow();
+    expect(bare(log)).toEqual([]); // no notice, no orphan -- the same shape child_settled's own miss has.
   });
 });
 

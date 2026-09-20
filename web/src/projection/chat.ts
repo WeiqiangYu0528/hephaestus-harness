@@ -94,11 +94,15 @@ export type ToolCardState =
   | { readonly kind: "skipped"; readonly reason: SyntheticReason; readonly message: string };
 
 /** A child session's own status dot (subagents.md §10.1 item 2), as rendered on the `task` tool
- * card that spawned it: `"running"` from `ChildSpawned` until a `ChildSettled` arrives, then
- * exactly `ChildOutcome`'s own three values -- "no in-flight vocabulary beyond 'working'"
- * (subagents.md §10.1 item 2's own wording), so this is `ChildOutcome`'s set plus the one honest
- * addition the wire doesn't carry: the state before either has happened at all. */
-export type ChildStatus = "running" | ChildOutcome;
+ * card that spawned it: `"running"` from `ChildSpawned` until either `ChildDetached` or
+ * `ChildSettled` arrives, then exactly `ChildOutcome`'s own three values -- "no in-flight
+ * vocabulary beyond 'working'" (subagents.md §10.1 item 2's own wording, true again the instant
+ * a child settles) plus TWO honest additions the wire itself does not carry as a status:
+ * `"running"`, the state before anything has happened at all, and `"background"`
+ * (concurrent-turns-plan.md Task 11, concurrent-turns.md §9.1 item 3), the state between
+ * `ChildDetached` and `ChildSettled` -- a child that is still genuinely running, just no longer
+ * one the parent's own turn is waiting on. */
+export type ChildStatus = "running" | "background" | ChildOutcome;
 
 /** The `task` tool card's child row (subagents.md §10.1 items 1-2): attached to the EXISTING
  * `ToolCard` by `ChildSpawned.call`, never a second `ChatItem` -- see `ToolCard.child`'s own doc.
@@ -508,10 +512,20 @@ function descriptionOf(args: unknown): string {
 //
 // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): `child_detached` is a
 // SIXTEENTH non-hidden arm (`JournalEvent::VARIANTS` 37 -> 38) -- 22 hidden (unchanged),
-// 16 shown. Task 7's own scope is the census and one row only ("child <id> detached", the same
+// 16 shown. Task 7's own scope was the census and one row only ("child <id> detached", the same
 // standalone-`notice` shape `child_spawned`'s degraded/unrecorded-call path already renders
-// below): the `task` tool card's own background state ("working" -> "running in background --
-// watch") is Task 11's, not landed here, so this event does not yet touch `ToolCard.child`.
+// below), landed as an explicit STAND-IN: the `task` tool card's own background state ("working"
+// -> "running in background -- watch") was named there as Task 11's, not landed with it.
+//
+// concurrent-turns-plan.md Task 11 lands that background state: `child_detached` REPLACES its
+// stand-in with the same mutate-in-place join `child_spawned`/`child_settled` already use
+// (`findChildCard`, by the child's own `SessionId`), moving `ToolCard.child.status` from
+// `"running"` to the new `"background"` value (`ChildStatus`'s own doc) instead of pushing a
+// second, competing notice row. `JournalEvent::VARIANTS` is unchanged by this task (still 38, a
+// web-only rendering change) and `child_detached` stays "shown" for the identical reason
+// `child_spawned`/`child_settled` already are -- the mutation IS the visible change -- so the
+// bucket, the count, and the census all stay exactly as Task 7 left them; only the MECHANISM
+// changes, from a standalone notice to a card-row mutation.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -582,9 +596,10 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // pending pair into one (see this table's own header comment, the paragraph starting
   // "permission-modes-plan.md Task 5/8", for the accounting).
   permission_mode_changed: "shown",
-  // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): one standalone
-  // `notice` row per detach -- see this table's own header comment (the paragraph starting
-  // "concurrent-turns-plan.md Task 7") for the accounting and the scope line.
+  // concurrent-turns-plan.md Task 7 landed this "shown" (a standalone `notice` row, a stand-in);
+  // Task 11 replaces the mechanism with a `task` card mutation -- see this table's own header
+  // comment (the paragraphs starting "concurrent-turns-plan.md Task 7"/"Task 11") for the
+  // accounting and the scope line. Bucket and count both unchanged by Task 11.
   child_detached: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
@@ -1390,14 +1405,32 @@ export class ChatLog {
         this.itemsArr[pendingIndex] = { ...item, from: journal.from, to: journal.to, pending: false };
         return;
       }
-      // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): a standalone
-      // `notice` row, the same degraded shape `child_spawned`'s own unrecorded-call branch above
-      // uses -- Task 7's scope is the census and this row only; the `task` tool card's own
-      // background state ("working" -> "running in background -- watch") is Task 11's, so this
-      // case does not touch `ToolCard.child` yet, unlike `child_spawned`/`child_settled` above.
-      case "child_detached":
-        this.push({ kind: "notice", text: `child ${journal.child} detached` });
+      // concurrent-turns-plan.md Task 11 (concurrent-turns.md §9.1 item 3): moves the `task`
+      // card's own child row from `"running"` to `"background"` -- the SAME join
+      // `child_settled` below uses (`findChildCard`, by the child's own `SessionId`; this event
+      // carries no `call` either), because `ChildDetached` streams strictly after
+      // `ChildSpawned` (§8.2's own ordering: "between `ChildSpawned` and the `task` call's
+      // `ToolResult`") and can therefore always find the row `child_spawned` already attached.
+      // Task 7 (the census landing) gave this a standalone `notice` row as a stand-in, named
+      // there as explicitly not this task's scope -- this replaces it: a `ChildDetached` this
+      // client sees is no longer ALSO announced as a separate transcript line, since the card's
+      // own row now says the identical fact structurally (`ToolCard.tsx`'s own
+      // `data-child-status="background"`). No matching card degrades to a no-op, the same
+      // defensive shape `child_settled` below already has for the identical "spawn this log
+      // never attached" gap (subagents.md §13 Q10) -- never a notice for a card this client
+      // cannot find, which would be a second guess piled on the first.
+      case "child_detached": {
+        const cardIndex = this.findChildCard(journal.child);
+        if (cardIndex === undefined) {
+          return;
+        }
+        const item = this.itemsArr[cardIndex];
+        if (item === undefined || item.kind !== "tool" || item.card.child === null) {
+          return; // unreachable: `findChildCard` only ever matches a card with a non-null `child`.
+        }
+        this.itemsArr[cardIndex] = { ...item, card: { ...item.card, child: { ...item.card.child, status: "background" } } };
         return;
+      }
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
       // `todo_updated`, `skill_indexed`, `skill_expanded` and `hook_invoked` above, is exactly

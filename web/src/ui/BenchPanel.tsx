@@ -81,9 +81,12 @@ const MCP_INK: Record<McpHealth, string> = {
  * deliberate change: `running` is `bg-heat` here, named directly rather than through the
  * `--accent` alias, because THIS is the plan's one sanctioned use of heat on this column -- a
  * child session that is genuinely working right now. `aborted` stays neutral (honestly neither a
- * success nor a failure), matching the tool card's own reasoning verbatim. */
+ * success nor a failure), matching the tool card's own reasoning verbatim. `background`
+ * (concurrent-turns-plan.md Task 11) pulses the SAME heat as `running` -- a detached child is
+ * still genuinely working, just no longer one the parent's own turn is waiting on. */
 const CHILD_DOT: Record<BenchChildRow["status"], string> = {
   running: "animate-pulse bg-heat",
+  background: "animate-pulse bg-heat",
   completed: "bg-good",
   failed: "bg-bad",
   aborted: "bg-muted",

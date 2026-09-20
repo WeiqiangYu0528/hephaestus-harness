@@ -1,0 +1,35 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Let me check the date."],
+          "tool_calls": [
+            {
+              "id": "c1",
+              "name": "bash",
+              "args": {
+                "command": "date"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Done -- ran the date command."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Second session's own quick turn, done -- never touched by session A's approval."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

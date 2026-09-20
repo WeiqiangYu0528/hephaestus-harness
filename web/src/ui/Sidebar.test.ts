@@ -332,3 +332,46 @@ describe("SidebarRow markup (gui.md §8 item 8's UI half)", () => {
     expect(requested).toBe(true);
   });
 });
+
+// concurrent-turns-plan.md Task 11 (concurrent-turns.md §9.1 item 4): THE ROSTER widened
+// `data-session-status` from active-row-only to every row `Sidebar`'s own call site hands a
+// non-null `status` -- `SidebarRow` itself no longer gates on `active` at all (`Sidebar.tsx`'s
+// own comment on the attribute has the full argument); this is the direct-invocation proof of
+// that, mirroring the "SidebarRow markup" describe block's own shape one level up.
+describe("SidebarRow's data-session-status (Task 11's roster: no longer active-row-only)", () => {
+  function rowProps(overrides: Partial<SidebarRowProps> = {}): SidebarRowProps {
+    return {
+      summary: summary(),
+      active: false,
+      status: null,
+      nowMs: 0,
+      onSwitch: () => {},
+      onClose: () => {},
+      confirmingDelete: false,
+      onRequestDelete: () => {},
+      onConfirmDelete: () => {},
+      onCancelDelete: () => {},
+      ...overrides,
+    };
+  }
+
+  it("a NON-active row with a live status (the roster's own reduced vocabulary) carries data-session-status", () => {
+    const tree = SidebarRow(rowProps({ active: false, status: "working" }));
+    expect(findByAttr(tree, "data-session-status")?.["data-session-status"]).toBe("working");
+  });
+
+  it("a NON-active row's monitoring status renders too -- the sixth state is not active-row-only either", () => {
+    const tree = SidebarRow(rowProps({ active: false, status: "monitoring" }));
+    expect(findByAttr(tree, "data-session-status")?.["data-session-status"]).toBe("monitoring");
+  });
+
+  it("a row with no derivable status (never subscribed, or idle with nothing live) carries no data-session-status at all", () => {
+    const tree = SidebarRow(rowProps({ active: false, status: null }));
+    expect(findByAttr(tree, "data-session-status")?.["data-session-status"]).toBeUndefined();
+  });
+
+  it("the ACTIVE row still carries its own (full-vocabulary) status exactly as before", () => {
+    const tree = SidebarRow(rowProps({ active: true, status: "approval" }));
+    expect(findByAttr(tree, "data-session-status")?.["data-session-status"]).toBe("approval");
+  });
+});

@@ -1,15 +1,22 @@
 // The always-visible sidebar (web-client-plan.md Task 15; spec §6.2, gui.md §4.4): one row per
-// session, the active one carrying the five-state status as `data-session-status` (the visible
-// badge is `ui/StatusBar.tsx`'s header pill since the T2 restyle), every other row carrying only
-// what `SessionSummary` states -- ported from `crates/tui/src/screens/overlay.rs`'s row
-// formatting and sort, member for member, since the humane labels (`relative_time`,
-// `row_text`'s own layout) are exactly as true in a browser as in a terminal.
+// session, the active one carrying the six-state status as `data-session-status` (the visible
+// badge is `ui/StatusBar.tsx`'s header pill since the T2 restyle) -- ported from
+// `crates/tui/src/screens/overlay.rs`'s row formatting and sort, member for member, since the
+// humane labels (`relative_time`, `row_text`'s own layout) are exactly as true in a browser as
+// in a terminal.
 //
-// Global Constraint 10 (honesty over convenience), applied to this file specifically: a row for
-// any session OTHER than the one on screen renders NO live status text at all -- this client
-// subscribes to exactly one session, so `stream/event` never flows for the others, and a badge
-// on an unsubscribed row would be either stale or invented (spec §6.2's own ruling, restated in
-// this task's packet).
+// THE ROSTER (concurrent-turns-plan.md Task 11, concurrent-turns.md §9.1 item 4): this file, not
+// a second panel -- subagents.md §10.1 declined a roster for a reason this pipeline unlocks
+// ("at most one running child, ever"), and building it here rather than beside it is what makes
+// that unlock free. Every OTHER row now carries the REDUCED `"working" | "monitoring"` status
+// `runtime/reducer.ts`'s `sessionStatusFor` can honestly derive for ANY session this client has
+// data for (its own `turnBySession` map, kept across a switch by Task 10) -- Global Constraint 10
+// still governs exactly which two states that is: `approval`/`input`/`failed` stay active-
+// session-only (`sessionStatusFor`'s own header doc has the full argument: those three read data
+// that is not session-keyed, so applying them to another row would be the invented badge this
+// constraint refuses). A row for a session this client has NEVER subscribed to still renders no
+// live status at all -- `sessionStatusFor` returns `null` for it, honestly, the same as before
+// this task (spec §6.2's own ruling, narrowed rather than reversed).
 import type { ReactElement } from "react";
 import { useState, useSyncExternalStore } from "react";
 
@@ -198,6 +205,11 @@ function useNowMs(): number {
 export interface SidebarRowProps {
   readonly summary: SessionSummary;
   readonly active: boolean;
+  /** The FULL six-state vocabulary for the active row (`Sidebar`'s own `activeStatus`), or the
+   * REDUCED `"working" | "monitoring"` form for any other row this client has data for
+   * (`rowStatusFor`) -- `null` for a row with neither (concurrent-turns-plan.md Task 11 widened
+   * this from active-only; `Sidebar`'s own call site is what actually picks which of the two this
+   * row gets). Rendered as `data-session-status` regardless of which row it is. */
   readonly status: SessionStatus | null;
   readonly nowMs: number;
   readonly onSwitch: () => void;
@@ -255,7 +267,12 @@ export function SidebarRow({
       role="listitem"
       data-session-row={summary.id}
       data-session-active={active ? "true" : "false"}
-      data-session-status={active && status !== null ? status : undefined}
+      // concurrent-turns-plan.md Task 11: no longer gated on `active` -- `status` itself already
+      // carries the right vocabulary for this row (`Sidebar`'s own call site below passes the
+      // FULL status for the active row and the REDUCED `sessionStatusFor` result for every
+      // other), so a row this client genuinely has no live data for is `null` here regardless of
+      // which row it is, and one it does have data for shows it regardless of which row it is.
+      data-session-status={status !== null ? status : undefined}
       data-session-parent={fields.parentShortId ?? undefined}
       aria-current={active ? "true" : undefined}
       className={
@@ -412,9 +429,17 @@ export interface SidebarProps {
   readonly sessions: readonly SessionSummary[];
   readonly activeId: SessionId | null;
   /** Precomputed by `ui/App.tsx` (`sessionStatus(state)`) -- `null` before any session is
-   * active (the honest-empty entry states). Applies ONLY to `activeId`'s own row, never to any
-   * other (Constraint 10, this file's header doc). */
+   * active (the honest-empty entry states). Applies ONLY to `activeId`'s own row -- every other
+   * row reads {@link rowStatusFor} instead (concurrent-turns-plan.md Task 11's roster, this
+   * file's own header doc). */
   readonly activeStatus: SessionStatus | null;
+  /** THE ROSTER's own per-row status (Task 11): `runtime/reducer.ts`'s `sessionStatusFor`,
+   * closed over `state` by `ui/App.tsx` -- the REDUCED `"working" | "monitoring" | null` any
+   * session this client has data for can honestly show. Never called for `activeId`'s own row
+   * (that row reads {@link activeStatus}, the full vocabulary, instead); calling it there too
+   * would be harmless (the two functions agree wherever both apply) but pointless, so `Sidebar`
+   * below only calls it for the OTHER rows. */
+  readonly rowStatusFor: (id: SessionId) => "working" | "monitoring" | null;
   readonly onSwitch: (id: SessionId) => void;
   readonly onNew: () => void;
   readonly onClose: (id: SessionId) => void;
@@ -429,7 +454,18 @@ export interface SidebarProps {
   readonly onToggleHidden: () => void;
 }
 
-export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onClose, onDelete, hiddenShown, onToggleHidden }: SidebarProps): ReactElement {
+export function Sidebar({
+  sessions,
+  activeId,
+  activeStatus,
+  rowStatusFor,
+  onSwitch,
+  onNew,
+  onClose,
+  onDelete,
+  hiddenShown,
+  onToggleHidden,
+}: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   // subagents.md §10.1 item 4: local to this component -- not `AppState`, not a `runtime/`
   // intent. It is a per-viewer display preference over data the store already has, the same
@@ -497,7 +533,7 @@ export function Sidebar({ sessions, activeId, activeStatus, onSwitch, onNew, onC
             key={summary.id}
             summary={summary}
             active={summary.id === activeId}
-            status={summary.id === activeId ? activeStatus : null}
+            status={summary.id === activeId ? activeStatus : rowStatusFor(summary.id)}
             nowMs={nowMs}
             onSwitch={() => onSwitch(summary.id)}
             onClose={() => onClose(summary.id)}

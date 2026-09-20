@@ -80,7 +80,7 @@ describe("ToolCard's child row (subagents.md §10.1 items 1-3)", () => {
     expect(text).not.toContain("s-child-0123456789abcdef");
   });
 
-  it.each(["running", "completed", "failed", "aborted"] as const)(
+  it.each(["running", "background", "completed", "failed", "aborted"] as const)(
     "the watch button carries data-child-status=%s, one distinct value per status",
     (status) => {
       const card = baseCard({ child: { session: "s-child" as SessionId, description: "d", status } });
@@ -90,6 +90,21 @@ describe("ToolCard's child row (subagents.md §10.1 items 1-3)", () => {
       expect(button?.["data-child-status"]).toBe(status);
     },
   );
+
+  // concurrent-turns-plan.md Task 11 (concurrent-turns.md §9.1 item 3's own wording, verbatim):
+  // the ONE state whose control text says more than "watch" -- a detached child is running
+  // WITHOUT the parent's own turn waiting on it, which is the fact this row exists to add.
+  it("background's watch button spells out 'running in background', every other status stays plain 'watch'", () => {
+    const backgroundCard = baseCard({ child: { session: "s-child" as SessionId, description: "d", status: "background" } });
+    const backgroundButton = findByAttr(ToolCard({ card: backgroundCard, onWatch: () => {} }), "data-child-status");
+    expect(JSON.stringify(backgroundButton)).toContain("running in background");
+
+    for (const status of ["running", "completed", "failed", "aborted"] as const) {
+      const card = baseCard({ child: { session: "s-child" as SessionId, description: "d", status } });
+      const button = findByAttr(ToolCard({ card, onWatch: () => {} }), "data-child-status");
+      expect(JSON.stringify(button)).not.toContain("running in background");
+    }
+  });
 
   it("clicking watch calls onWatch with exactly the child's own session id", () => {
     const calls: SessionId[] = [];

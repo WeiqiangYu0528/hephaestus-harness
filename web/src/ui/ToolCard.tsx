@@ -45,12 +45,31 @@ import { eyebrowFor, formatDuration } from "./toolStats";
  * gradient; the 2 s glow belongs to the seq rail's live tick alone), `completed` is `--good`, `failed` is `--bad`, and `aborted` -- "no in-flight
  * vocabulary beyond 'working'" is the ONE thing `ChildStatus` adds over `ChildOutcome`, but
  * `aborted` itself is honestly neither a success nor a failure -- gets the neutral `--muted`,
- * the same middle ground `skipped` already occupies in {@link STATE_SURFACE} above. */
+ * the same middle ground `skipped` already occupies in {@link STATE_SURFACE} above.
+ *
+ * `background` (concurrent-turns-plan.md Task 11, concurrent-turns.md §9.1 item 3) pulses the
+ * SAME `--heat` as `running` -- a detached child is still genuinely working, the fact this dot
+ * exists to show; only {@link CHILD_LABEL} below says the two apart in words. */
 const CHILD_DOT: Record<ChildInfo["status"], string> = {
   running: "animate-pulse bg-heat",
+  background: "animate-pulse bg-heat",
   completed: "bg-good",
   failed: "bg-bad",
   aborted: "bg-muted",
+};
+
+/** The child row's own quiet text control (concurrent-turns-plan.md Task 11, concurrent-turns.md
+ * §9.1 item 3's own wording, verbatim): plain `"watch"` for every state except `background`,
+ * which spells out the one fact this row exists to add over the blocking case -- the child is
+ * running WITHOUT the parent's own turn waiting on it. `data-child-status` (below) still carries
+ * the raw `ChildStatus` for the e2e contract; this is presentation text only, over the SAME
+ * vocabulary. */
+const CHILD_LABEL: Record<ChildInfo["status"], string> = {
+  running: "watch",
+  background: "running in background — watch",
+  completed: "watch",
+  failed: "watch",
+  aborted: "watch",
 };
 
 /** subagents.md §10.1 items 1-2. `SHORT_ID_CHARS` -- `ui/Sidebar.tsx`'s own convention (a
@@ -230,7 +249,7 @@ export function ToolCard({ card, onWatch }: ToolCardProps): ReactElement {
                     // makes it keyboard-visible; nothing here suppresses an outline.
                     className="shrink-0 rounded-chip font-label text-[11px] text-steel underline-offset-2 hover:underline"
                   >
-                    watch
+                    {CHILD_LABEL[child.status]}
                   </button>
                 ) : null}
               </div>

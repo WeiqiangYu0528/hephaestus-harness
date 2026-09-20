@@ -1,0 +1,21 @@
+{
+  "turns": [
+    {
+      "steps": [],
+      "when_exhausted": {
+        "keep_polling": {
+          "end_when_context_mentions": "STEER-NEEDLE-CONCURRENT-1"
+        }
+      }
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Second session's own quick turn, done."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}
