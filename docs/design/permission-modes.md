@@ -1156,6 +1156,27 @@ are denied by rule (c), not by the allowlist) — each denied in `Plan`, each wi
 proven not to contain `bash`. The positive half is in the same table: **`git status` and `git log`
 still run in `Plan`**, so the mode is measurably not a blanket shell ban.
 
+**Amended at implementation (permission-modes-plan.md Task 11), Layer 3's completion note —
+mapping each named measurement to the test that proves it, in
+`crates/server/tests/permission_modes_e2e.rs`:**
+
+| §0.1 measurement | Test |
+|---|---|
+| (2), the regression table + `MUTATING_TOOLS` proof | `claude_code_plan_mode_bash_regression_table_denies_every_row_by_the_labeled_mechanism` |
+| (2)'s positive half (not a blanket shell ban) | `plan_mode_allows_git_status_and_git_log_not_a_blanket_shell_ban` |
+| the mode surviving a process restart, over the wire | `permission_mode_survives_session_close_then_resume_in_a_fresh_session_store` |
+| §9's hooks-row asymmetry (M6: a hook `ToAsk` over a `Plan`-allowed call still asks) | `hook_to_ask_over_a_plan_allowed_read_still_reaches_the_approver` |
+| §9's hooks-row commutation claim (the 2×3×3 lattice) | `mode_and_hook_narrowing_commute_across_the_lattice` |
+| (5), a mid-turn `setMode` (`pending: true`, unchanged running turn, two events by the next turn's first step) | `mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture` |
+| (5), a pending approval outliving a mode change (Ruling P11, byte-identical gate sequence) | `a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_identical` |
+| (5), a cancelled pending change (Ruling P9a) | `a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask` |
+| §9's subagents row (a child inherits the parent turn's CAPTURED mode) | `a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode` |
+
+Nine tests, all new; every one drives a real `Server` (five over a bare `.handle()` topology,
+four over a real `serve()` pipe pair — a mid-turn `session/setMode` is only reachable through
+`ControlInbox::classify_mid_turn`, which runs on the turn thread `dispatch_submit_turn` spawns,
+so those four need a second, concurrently-writing connection to exercise at all).
+
 **And the two client layers**, per CLAUDE.md's partition discipline: `web/`'s total-record census
 (a missing or extra `JOURNAL_TABLE` key is a `tsc` error), `methods.ts`'s three-way partition, the
 `PORTED`/`NOT_PORTED` `Exclude` pair, and `crates/tui/tests/web_parity.rs` — which needs **no
