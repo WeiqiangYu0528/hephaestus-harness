@@ -260,6 +260,7 @@ impl Ingredients {
                 enabled: false,
                 max_depth: hephaestus_core::config::SUBAGENT_MAX_DEPTH,
                 max_children_per_turn: hephaestus_core::config::SUBAGENT_MAX_CHILDREN_PER_TURN,
+                max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
             },
         }
     }

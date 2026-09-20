@@ -657,7 +657,13 @@ fn setup_mcp(cwd: &Path, state_dir: &Path) -> Result<McpBundle, String> {
             enabled: false,
             max_depth: 0,
             max_children_per_turn: 0,
+            // concurrent-turns-plan.md Task 9 — mechanical consequence of widening
+            // `SubagentConfig` by one field, recorded rather than smoothed over: this file is
+            // outside this task's own scope (`crates/core/` and `crates/server/` only), but a
+            // struct literal that names every field breaks the workspace build otherwise.
+            max_concurrent_children: 0,
         },
+        concurrency: Default::default(),
     };
     // A SUBDIRECTORY of `state_dir`, not `state_dir.join("mcp-approvals.json")` directly (the
     // literal path mcp.md §6.4 names, and what `crates/cli/src/main.rs` actually uses in
@@ -1614,6 +1620,10 @@ impl AgentIngredients for QueueIngredients {
                 enabled: false,
                 max_depth: 0,
                 max_children_per_turn: 0,
+                // concurrent-turns-plan.md Task 9 — see the `placeholder` `AgentConfig` above
+                // for why this file (outside this task's own `crates/core`/`crates/server`
+                // scope) needed a mechanical touch at all.
+                max_concurrent_children: 0,
             }
         }
     }

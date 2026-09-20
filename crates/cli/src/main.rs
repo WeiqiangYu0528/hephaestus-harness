@@ -750,6 +750,11 @@ fn server_for(
         ));
     }
     let home = home_env().map(PathBuf::from);
+    // concurrent-turns-plan.md Task 9 (concurrent-turns.md §4.3's `[concurrency] max_turns`):
+    // read BEFORE `cfg` is moved into the match below — `None` (no config file) leaves
+    // `Server::with_ingredients`'s own built-in default (the SAME `CONCURRENCY_MAX_TURNS`
+    // constant, unchanged by this task) rather than fabricating a value nothing configured.
+    let max_turns = cfg.as_ref().map(|c| c.concurrency.max_turns);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => {
             let live = LiveIngredients::new(cfg, home.clone());
@@ -779,6 +784,9 @@ fn server_for(
         }
     };
     let mut server = Server::with_ingredients(store, ingredients, Box::new(CoreSystemClock));
+    if let Some(turns) = max_turns {
+        server.set_max_turns(turns);
+    }
     if let Some(dir) = home {
         server = server.with_home_dir(dir);
     }

@@ -56,7 +56,22 @@ use crate::subscriptions::Subscriptions;
 /// rather than the plan's literal file list, which would leave the threaded path's child
 /// uninherited — the naming gap is a byproduct of task ordering, not a scope decision to
 /// reinterpret.
-fn wrap_child_mode_policy(
+///
+/// **`pub(crate)` as of concurrent-turns-plan.md Task 9 (bug fix), for a THIRD caller neither
+/// delegate covers: a DETACHED background child.** A blocking child's `Agent` is built by one of
+/// the two delegates above, which is why this wrap used to be private to this module. A detached
+/// child's is not built here at all — `TurnDelegate::detach`/`ChannelTurnDelegate::detach` send
+/// `StoreOp::StartChildTurn`, and dispatch starts that child's first turn through the ORDINARY
+/// `Server::dispatch_submit_turn` path (that arm's own doc), whose policy stack was
+/// `wrap_mode_policy`'s — `ModePolicy` only, **no `NoAsk`**. A detached child's approval-needing
+/// call therefore reached `orchestrator::gate`'s `Ask` arm, which appends `ApprovalRequested` and
+/// blocks on the turn thread's `ThreadedApprover` for the full 30-minute `APPROVAL_TIMEOUT`,
+/// broadcasting an `ApprovalRequest` no operator ever asked to see — exactly the unattended
+/// escalation subagents.md §5.3 rules out, and it made no distinction between a blocking and a
+/// detached child. `crate::dispatch::wrap_session_policy` now routes a child session (one whose
+/// `SessionSummary::parent` is `Some`) to THIS function on both the inline and the threaded
+/// submit paths, so all three of a child's policy stacks are minted by one call site.
+pub(crate) fn wrap_child_mode_policy(
     mode: PermissionMode,
     inner: Box<dyn hephaestus_core::Policy>,
 ) -> Box<dyn hephaestus_core::Policy> {
@@ -136,6 +151,21 @@ pub(crate) struct TurnDelegate<'a, 'b> {
     cfg: hephaestus_core::ingredients::SubagentConfig,
     /// How many children THIS turn has already spawned (subagents.md §6.2's cumulative budget).
     spawned: u32,
+    /// How many `background: true` children THIS turn has already had [`Delegate::begin`]
+    /// accept (concurrent-turns-plan.md Task 9, concurrent-turns.md §6.5). Incremented in
+    /// `begin`, never decremented — a `TurnDelegate` lives only for the one parent turn that
+    /// built it (this module's own doc), which is strictly shorter than a detached child's own
+    /// lifetime (concurrent-turns.md §6.4: the parent's turn can end while a child keeps
+    /// running), so nothing on this side of the seam is ever notified when a background child
+    /// SETTLES — only dispatch's own registry (`crate::dispatch::Server::turns`, reached solely
+    /// through the `ops` channel, never borrowed directly here) knows that. Monotonic-per-turn
+    /// is therefore not an approximation of "how many are live right now"; it is the honest
+    /// question this field can actually answer: "how many has THIS turn's own model already
+    /// started without waiting for one to come back", which is exactly what `max_concurrent_
+    /// children` bounds (§6.5's own rationale: a burst within one turn, not a live census). A
+    /// model that wants more must let its turn end and be woken by a settlement (§6.3), which
+    /// hands the NEXT turn a fresh `TurnDelegate` and this counter reset to zero.
+    running_background: u32,
     /// Every child `begin` has created so far this turn, paired with the depth it was authored
     /// at — `run`'s own lookup for whether to strip `task` from that child's `Agent` tools too
     /// (mirroring the removal `begin` already applied to its `Preamble`). A `Vec`, not a
@@ -206,6 +236,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
             parent,
             cfg,
             spawned: 0,
+            running_background: 0,
             child_depths: Vec::new(),
             controls,
             parent_mode,
@@ -264,6 +295,19 @@ impl Delegate for TurnDelegate<'_, '_> {
             return Err(DelegateRefusal::BudgetExceeded {
                 spawned: self.spawned,
                 max: self.cfg.max_children_per_turn,
+            });
+        }
+
+        // 2b. Concurrency (concurrent-turns-plan.md Task 9, concurrent-turns.md §6.5): only
+        // meaningful for `background: true` — a blocking child never overlaps with anything
+        // else this turn does (subagents.md §2.2), so the bound is vacuous for it. Checked
+        // HERE, in `begin`, so a refused background call appends no `ChildSpawned` and never
+        // reaches `detach` — `DelegateRefusal::ConcurrencyExceeded`'s own doc, `StoreOp::
+        // StartChildTurn`'s own doc ("detach never has to re-derive a bound").
+        if req.background && self.running_background >= self.cfg.max_concurrent_children {
+            return Err(DelegateRefusal::ConcurrencyExceeded {
+                running: self.running_background,
+                max: self.cfg.max_concurrent_children,
             });
         }
 
@@ -340,6 +384,9 @@ impl Delegate for TurnDelegate<'_, '_> {
 
         // 6.
         self.spawned += 1;
+        if req.background {
+            self.running_background += 1;
+        }
         self.child_depths.push((child.clone(), child_depth));
         Ok(child)
     }
@@ -619,6 +666,10 @@ pub(crate) struct ChannelTurnDelegate {
     cfg: hephaestus_core::ingredients::SubagentConfig,
     /// How many children THIS turn has already spawned — mirrors `TurnDelegate::spawned`.
     spawned: u32,
+    /// How many `background: true` children THIS turn has already had `begin` accept — mirrors
+    /// `TurnDelegate::running_background`'s own doc verbatim (monotonic per turn, never
+    /// decremented; the same reason applies identically to the threaded path).
+    running_background: u32,
     /// Every child `begin` has created so far this turn, paired with its depth — mirrors
     /// `TurnDelegate::child_depths`.
     child_depths: Vec<(SessionId, u32)>,
@@ -658,6 +709,7 @@ impl ChannelTurnDelegate {
             parent,
             cfg,
             spawned: 0,
+            running_background: 0,
             child_depths: Vec::new(),
             parent_mode,
             inbox,
@@ -758,6 +810,15 @@ impl Delegate for ChannelTurnDelegate {
             });
         }
 
+        // 2b. Concurrency — mirrors `TurnDelegate::begin`'s own step 2b verbatim (concurrent-
+        // turns-plan.md Task 9, concurrent-turns.md §6.5).
+        if req.background && self.running_background >= self.cfg.max_concurrent_children {
+            return Err(DelegateRefusal::ConcurrencyExceeded {
+                running: self.running_background,
+                max: self.cfg.max_concurrent_children,
+            });
+        }
+
         // 3. Resolve the model — `TurnDelegate::begin`'s own doc on why validating THROUGH
         // `build()` is the shape this seam takes (the trait exposes no direct
         // `resolve_profile` accessor).
@@ -821,6 +882,9 @@ impl Delegate for ChannelTurnDelegate {
 
         // 6.
         self.spawned += 1;
+        if req.background {
+            self.running_background += 1;
+        }
         self.child_depths.push((child.clone(), child_depth));
         Ok(child)
     }
@@ -1183,6 +1247,7 @@ mod tests {
             enabled: true,
             max_depth: 0,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1215,6 +1280,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 2,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1236,6 +1302,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1254,6 +1321,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent.clone());
@@ -1272,6 +1340,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let expected_at = store.borrow().session_summary(&parent).unwrap().next_seq;
         let mut noop = |_msg: ServerMessage| {};
@@ -1298,6 +1367,7 @@ mod tests {
             enabled: true,
             max_depth: 1,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1326,6 +1396,7 @@ mod tests {
             enabled: true,
             max_depth: 2,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1347,6 +1418,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
@@ -1387,6 +1459,7 @@ mod tests {
                 enabled: true,
                 max_depth: 5,
                 max_children_per_turn: 5,
+                max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
             },
             build_calls: std::sync::atomic::AtomicU32::new(0),
             fail_from_call: Some(2),
@@ -1413,6 +1486,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let (ops, ops_rx) = std::sync::mpsc::channel();
@@ -1457,6 +1531,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let (ops, ops_rx) = std::sync::mpsc::channel();
@@ -1485,6 +1560,211 @@ mod tests {
         }
     }
 
+    // ---- concurrent-turns-plan.md Task 9: `max_concurrent_children` ----
+
+    /// A background-flavored `request()` — every existing test in this module uses
+    /// `request(None)`'s own `background: false`, which never consults `max_concurrent_children`
+    /// at all (subagents.md §2.2: a blocking child never overlaps with anything else this turn
+    /// does).
+    fn background_request(model: Option<&str>) -> DelegateRequest {
+        let mut req = request(model);
+        req.background = true;
+        req
+    }
+
+    #[test]
+    fn concurrency_exceeded_refuses_the_background_child_past_the_bound_and_appends_no_child_spawned()
+     {
+        let (store, ingredients, clock, parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 5,
+            max_children_per_turn: 5,
+            max_concurrent_children: 2,
+        });
+        let mut noop = |_msg: ServerMessage| {};
+        let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
+
+        assert!(delegate.begin(&background_request(None)).is_ok());
+        assert!(delegate.begin(&background_request(None)).is_ok());
+        match delegate.begin(&background_request(None)) {
+            Err(DelegateRefusal::ConcurrencyExceeded { running, max }) => {
+                assert_eq!(running, 2);
+                assert_eq!(max, 2);
+            }
+            other => panic!("expected ConcurrencyExceeded, got {other:?}"),
+        }
+        // Exactly the parent plus the TWO accepted children — the refused third call created no
+        // session (concurrent-turns.md §6.5: "a `background: true` call refused for concurrency
+        // appends no `ChildSpawned`, exactly as a depth refusal does").
+        assert_eq!(
+            store
+                .borrow()
+                .list_sessions(10, None, hephaestus_protocol::HiddenFilter::Include)
+                .unwrap()
+                .len(),
+            3,
+            "a concurrency-refused begin() must create no child session"
+        );
+    }
+
+    /// subagents.md §2.2: at most one BLOCKING child ever runs, so `max_concurrent_children`
+    /// bounding them would be meaningless — proven directly by setting the bound to ZERO and
+    /// showing ordinary (`background: false`) children are unaffected.
+    #[test]
+    fn concurrency_bound_never_applies_to_blocking_children() {
+        let (store, ingredients, clock, parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 5,
+            max_children_per_turn: 5,
+            max_concurrent_children: 0,
+        });
+        let mut noop = |_msg: ServerMessage| {};
+        let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
+
+        assert!(
+            delegate.begin(&request(None)).is_ok(),
+            "background: false must never consult max_concurrent_children, even at 0"
+        );
+        assert!(delegate.begin(&request(None)).is_ok());
+    }
+
+    /// **Named adversarial scenario: budget accounting extends to detached children.**
+    /// `max_children_per_turn` is a CUMULATIVE bound over every child a turn spawns
+    /// (subagents.md §6.2) — background and blocking alike, unlike the concurrency bound just
+    /// above. Also proves the refused call never reaches `detach`: exactly one `StoreOp::
+    /// StartChildTurn` appears on `ops`, from the FIRST (accepted) child, never a second one.
+    #[test]
+    fn budget_exceeded_also_refuses_a_background_child_and_never_reaches_detach() {
+        let (store, ingredients, clock, parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 5,
+            max_children_per_turn: 1,
+            max_concurrent_children: 5,
+        });
+        let mut noop = |_msg: ServerMessage| {};
+        let (ops, ops_rx) = std::sync::mpsc::channel();
+        let mut delegate = TurnDelegate::new(
+            Rc::clone(&store),
+            Rc::new(RefCell::new(Subscriptions::default())),
+            Rc::new(RefCell::new(Connections::new())),
+            Rc::new(RefCell::new(&mut noop as &mut dyn FnMut(ServerMessage))),
+            None,
+            &ingredients,
+            &clock,
+            None,
+            parent,
+            None,
+            PermissionMode::Ask,
+            ops,
+        );
+
+        let child = delegate
+            .begin(&background_request(None))
+            .expect("the first background child is within budget");
+        assert!(delegate.detach(&child, vec![ContentBlock::text("go")]).is_ok());
+
+        match delegate.begin(&background_request(None)) {
+            Err(DelegateRefusal::BudgetExceeded { spawned, max }) => {
+                assert_eq!(spawned, 1);
+                assert_eq!(max, 1);
+            }
+            other => panic!("expected BudgetExceeded, got {other:?}"),
+        }
+
+        match ops_rx.try_recv() {
+            Ok(crate::controls::Inbound::Store(
+                crate::turnsink::StoreOp::StartChildTurn { child: sent_child, .. },
+                _reply,
+            )) => {
+                assert_eq!(sent_child, child, "the ONE message on `ops` is the first child's own detach");
+            }
+            _other => panic!("expected exactly one StartChildTurn"),
+        }
+        assert!(
+            ops_rx.try_recv().is_err(),
+            "the budget-refused SECOND call must never reach detach — no second message on ops"
+        );
+    }
+
+    /// **Named adversarial scenario: a detached child spawning a detached grandchild past the
+    /// depth cap is refused with the named error, no orphan turn.** Simulated directly against
+    /// `TurnDelegate::begin` (rather than through a real two-hop `task` call, which `max_depth:
+    /// 1`'s own catalog-removal would make un-callable in practice — subagents.md §6.1's
+    /// "enforcement by absence"): `child_as_parent` stands in for a detached child ALREADY at
+    /// depth 1, and this `TurnDelegate` is built over IT as the parent, so its own would-be
+    /// child sits at depth 2 — past `max_depth: 1`.
+    #[test]
+    fn depth_exceeded_refuses_a_detached_childs_own_detached_grandchild_and_no_orphan_turn() {
+        let path = temp_dir("grandchild-depth");
+        let mut store =
+            SessionStore::open(&path, Box::new(FixedClock::new(1_000))).expect("open store");
+        let (grandparent, _seq) = store
+            .create_session(&path.to_string_lossy(), "known", None, None)
+            .expect("create grandparent session");
+        let (child_as_parent, _seq) = store
+            .create_session(
+                &path.to_string_lossy(),
+                "known",
+                Some(ParentLink {
+                    session: grandparent.clone(),
+                    at: hephaestus_events::Seq(0),
+                }),
+                None,
+            )
+            .expect("create the already-depth-1 session standing in for a detached child");
+        let store = Rc::new(RefCell::new(store));
+        let ingredients = SubagentTestIngredients {
+            subagents: SubagentConfig {
+                enabled: true,
+                max_depth: 1,
+                max_children_per_turn: 5,
+                max_concurrent_children: 5,
+            },
+            build_calls: std::sync::atomic::AtomicU32::new(0),
+            fail_from_call: None,
+        };
+        let clock = hephaestus_core::FixedClock::new(0);
+        let mut noop = |_msg: ServerMessage| {};
+        let (ops, ops_rx) = std::sync::mpsc::channel();
+        let mut delegate = TurnDelegate::new(
+            Rc::clone(&store),
+            Rc::new(RefCell::new(Subscriptions::default())),
+            Rc::new(RefCell::new(Connections::new())),
+            Rc::new(RefCell::new(&mut noop as &mut dyn FnMut(ServerMessage))),
+            None,
+            &ingredients,
+            &clock,
+            None,
+            child_as_parent,
+            None,
+            PermissionMode::Ask,
+            ops,
+        );
+
+        match delegate.begin(&background_request(None)) {
+            Err(DelegateRefusal::DepthExceeded { depth, max }) => {
+                assert_eq!(depth, 2, "a depth-1 detached child's own child sits at depth 2");
+                assert_eq!(max, 1);
+            }
+            other => panic!("expected DepthExceeded, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .borrow()
+                .list_sessions(10, None, hephaestus_protocol::HiddenFilter::Include)
+                .unwrap()
+                .len(),
+            2,
+            "no grandchild session was created: only the grandparent and the depth-1 stand-in \
+             exist"
+        );
+        assert!(
+            ops_rx.try_recv().is_err(),
+            "detach must never be reached when begin() itself refused depth — no orphan turn \
+             was ever started"
+        );
+    }
+
     // ---- `DelegateRequest::parent` is never read ----
 
     #[test]
@@ -1493,6 +1773,7 @@ mod tests {
             enabled: true,
             max_depth: 5,
             max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
         });
         let mut noop = |_msg: ServerMessage| {};
         let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent.clone());
@@ -1848,6 +2129,7 @@ mod tests {
                     enabled: true,
                     max_depth: 5,
                     max_children_per_turn: 5,
+                    max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
                 },
             },
             hephaestus_core::FixedClock::new(0),

@@ -634,7 +634,14 @@ impl TurnGate {
     /// forever, if a test never calls it, exactly like every other blocking fixture in this
     /// crate's own test suites (e.g. `subagents_controls_e2e.rs`'s scripted approval waits):
     /// a test's own responsibility, not this type's to bound.
-    fn wait(&self) {
+    ///
+    /// `pub` since concurrent-turns-plan.md Task 9 (widened, not otherwise changed — every
+    /// existing caller, `GatedProvider::stream`, is unaffected): `crates/server/tests/
+    /// subagents_e2e.rs` builds its own provider that blocks a DETACHED CHILD's turn on a gate,
+    /// composed alongside its own scripted parent-turn ingredients — `GatedIngredients` (below)
+    /// cannot serve that shape, since its `build()` always answers `GatedProvider`, with no seam
+    /// for a caller-supplied parent turn.
+    pub fn wait(&self) {
         let mut ready = self.ready.lock().expect("TurnGate mutex must not be poisoned");
         while !*ready {
             ready = self
@@ -1891,6 +1898,37 @@ pub struct Server {
     /// `BTreeMap` (Determinism, Global Constraint 7). Empty unless `turn_threads` is `true`,
     /// mirroring `turns` itself — an inline-path `Server` never steers a settlement anywhere.
     pending_child_follow_ups: std::collections::BTreeMap<SessionId, Vec<(RequestId, String)>>,
+    /// concurrent-turns-plan.md Task 9 (**bug fix — corrects the Task 9 regression itself**):
+    /// the reliable "is this session a DETACHED background child" signal, populated exactly
+    /// once, in [`Server::handle_begin_child`], for every session `StoreOp::BeginChild` creates
+    /// — and nowhere else. `wrap_session_policy`'s `is_child` and [`Server::handle_turn_finished`]'s
+    /// own detached-child-settlement tail used to derive this from `SessionSummary::parent.
+    /// is_some()` instead, on the theory (both call sites' own prior doc comments asserted it)
+    /// that a `parent` link exists ONLY for a `StoreOp::BeginChild`-created session. That theory
+    /// is false: `Request::CreateSession { parent }` lets an ordinary CLIENT set the identical
+    /// field directly — `Server::live_descendants_innermost_first`'s own doc names this exact
+    /// shape as "the only way a live descendant exists before Task 8's background detach
+    /// landed," and `crates/server/tests/concurrency_e2e.rs`'s own
+    /// `Client::create_child_session` doc calls it "an ordinary session a client `session/
+    /// create { parent }`-linked directly, not a `task` tool child" — i.e. the interrupt-cascade
+    /// lineage mechanism (Task 5) deliberately reuses `parent` for sessions that must NOT be
+    /// treated as detached children for POLICY (`NoAsk`) or SETTLEMENT (`ChildSettled` + a
+    /// spurious wake-up turn) purposes. Before this field existed, `turn_interrupt_cascades_to_
+    /// a_two_deep_lineage`'s own "child"/"grandchild" (plain lineage sessions, not task-tool
+    /// children) got wrongly `NoAsk`-wrapped — silently auto-`Deny`ing their scripted `bash` Ask
+    /// instead of asking a human — which raced them to finish well before the test's own
+    /// `turn/interrupt`, and `handle_turn_finished`'s identical `parent.is_some()` gate then
+    /// misread each one settling as "a detached child settling," appending a spurious
+    /// `ChildSettled` and starting or steering an UNSCRIPTED extra turn into its parent —
+    /// exhausting the test's `TimedProvider`/`TimedQueueIngredients` fixtures, observed as two
+    /// turn-thread panics inside `AgentIngredients::build`/`Provider::stream`, not as a clean
+    /// `Aborted` cascade. `BTreeSet` (Determinism, Global Constraint 7). Never cleared: a
+    /// `SessionId` is never reused (`SessionStore::next_session_id`'s own doc), so a stale entry
+    /// after that session closes can never be misread for a different one — a deliberate,
+    /// named gap (unbounded growth over a daemon's whole lifetime) rather than added cleanup
+    /// machinery, the same trade `turns`'s own sibling maps do not need to make since they hold
+    /// per-turn rather than per-session-lifetime state.
+    detached_children: std::collections::BTreeSet<SessionId>,
     /// The server-wide ceiling on simultaneously running turns (concurrent-turns.md §4.3,
     /// `[concurrency] max_turns`). **Not yet wired to `AgentConfig`/`hephaestus.toml`** — that
     /// TOML surface is `crates/core/src/config.rs`'s own file, assigned to the Phase C task
@@ -1942,9 +1980,13 @@ impl Server {
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
             pending_child_follow_ups: std::collections::BTreeMap::new(),
+            detached_children: std::collections::BTreeSet::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
-            // an analogy rather than a measurement.
-            max_turns: 8,
+            // an analogy rather than a measurement. concurrent-turns-plan.md Task 9: reads the
+            // SAME `hephaestus_core::config::CONCURRENCY_MAX_TURNS` constant `ConcurrencyConfig`'s
+            // own `serde` default and `crates/cli/src/main.rs::server_for` do, rather than a
+            // second hardcoded `8` that could drift from it.
+            max_turns: hephaestus_core::config::CONCURRENCY_MAX_TURNS,
         }
     }
 
@@ -2001,9 +2043,13 @@ impl Server {
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
             pending_child_follow_ups: std::collections::BTreeMap::new(),
+            detached_children: std::collections::BTreeSet::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
-            // an analogy rather than a measurement.
-            max_turns: 8,
+            // an analogy rather than a measurement. concurrent-turns-plan.md Task 9: reads the
+            // SAME `hephaestus_core::config::CONCURRENCY_MAX_TURNS` constant `ConcurrencyConfig`'s
+            // own `serde` default and `crates/cli/src/main.rs::server_for` do, rather than a
+            // second hardcoded `8` that could drift from it.
+            max_turns: hephaestus_core::config::CONCURRENCY_MAX_TURNS,
         }
     }
 
@@ -2270,11 +2316,14 @@ impl Server {
         self.turn_threads = true;
     }
 
-    /// Overrides [`Server.max_turns`]'s built-in default of 8 — a TEST seam only, the same
-    /// shape [`Server::set_approval_timeout`] already is (a plan/spec constant a test needs to
-    /// shrink rather than wait out). No production call site exists yet: see `max_turns`'s own
-    /// doc for the later task that wires this to `[concurrency] max_turns` in
-    /// `hephaestus.toml`.
+    /// Overrides [`Server.max_turns`]'s built-in default of 8 — the same shape
+    /// [`Server::set_approval_timeout`] already is (a plan/spec constant a test needs to shrink
+    /// rather than wait out), AND, since concurrent-turns-plan.md Task 9, this crate's one
+    /// production call site: `crates/cli/src/main.rs::server_for` calls this once, right after
+    /// `Server::with_ingredients`, with the merged `AgentConfig.concurrency.max_turns` a real
+    /// `hephaestus.toml`'s `[concurrency]` table carries — a no-op when that value already
+    /// equals the built-in default (`hephaestus_core::config::CONCURRENCY_MAX_TURNS`, which
+    /// `AgentConfig`'s own `serde` default and this field's own construction now both read).
     pub fn set_max_turns(&mut self, max_turns: u32) {
         self.max_turns = max_turns;
     }
@@ -2548,14 +2597,59 @@ impl Server {
             // send returns, closing the window a two-`sink.append` version left open).
             // `StoreOp::StartChildTurn`'s own doc explains why this arm's `StoreReply::Ack` is
             // never read back either.
+            //
+            // concurrent-turns-plan.md Task 9 (concurrent-turns.md §6.5's "never a silently
+            // dropped child" discipline, extended here from the wake-up turn — §6.3's own
+            // ruling — to the child's own FIRST turn): pre-checked HERE, mirroring `dispatch_
+            // submit_turn`'s own `if self.turn_threads { .. self.turns.len() >= self.max_turns
+            // .. }` guard exactly, rather than letting that guard's refusal reach the no-op
+            // `emit` below and vanish — before this fix, a child detached once `[concurrency]
+            // max_turns` was already saturated got a normal "started in the background" receipt
+            // and then NOTHING: no `ChildSettled`, ever, because `dispatch_submit_turn` never
+            // inserted a `LiveTurn` for it and therefore no `Inbound::TurnFinished` could ever
+            // name it. `Delegate::detach` itself stays fire-and-forget (`StoreOp::
+            // StartChildTurn`'s own doc: "detach never has to re-derive a bound... never has
+            // anything else to refuse here") — the refusal is instead delivered the SAME way
+            // every other reason a detached child never produces a real answer already is:
+            // `ChildSettled { Failed }` plus a follow-up, through `settle_detached_child_with_
+            // message` below, so the parent is never left waiting on a child that silently
+            // never started. No `LiveTurn` is ever inserted on this branch, so `self.turns`
+            // never grows past `self.max_turns` because of it either — no orphan registry entry.
             StoreOp::StartChildTurn { child, brief } => {
-                self.dispatch_submit_turn(
-                    RequestId::Text("internal-subagent-detach".to_string()),
-                    child,
-                    brief,
-                    Vec::new(),
-                    &mut |_| {},
-                );
+                if self.turn_threads && self.turns.len() >= self.max_turns as usize {
+                    // `self.turns.contains_key(&child)` — the OTHER half of `dispatch_submit_
+                    // turn`'s own guard — is not checked here: `child` was created by `begin`
+                    // moments earlier in this same call chain and has never had a turn started,
+                    // so it cannot already be in `self.turns` (unlike an ordinary `turn/submit`
+                    // against a session a client might resubmit).
+                    if let Ok(summary) = self.store().session_summary(&child)
+                        && let Some(parent_link) = summary.parent
+                    {
+                        let message = format!(
+                            "this child's turn could not start: the server-wide limit of {} \
+                             concurrently running turns was already reached",
+                            self.max_turns
+                        );
+                        self.settle_detached_child_with_message(
+                            child,
+                            parent_link.session,
+                            ChildOutcome::Failed,
+                            message,
+                        );
+                    }
+                    // No summary, or no `.parent` (an already-vanished child): nothing to settle
+                    // against — the same best-effort discipline `settle_detached_child_with_
+                    // message`'s own `Err(_) => return` uses one call down for an unappendable
+                    // parent log.
+                } else {
+                    self.dispatch_submit_turn(
+                        RequestId::Text("internal-subagent-detach".to_string()),
+                        child,
+                        brief,
+                        Vec::new(),
+                        &mut |_| {},
+                    );
+                }
                 StoreReply::Ack
             }
         };
@@ -2682,6 +2776,12 @@ impl Server {
                 None,
             )
             .map_err(store_error_to_sink_error)?;
+        // concurrent-turns-plan.md Task 9 (bug fix, `Server::detached_children`'s own doc): the
+        // ONE place a session is ever marked a genuine detached background child — this branch
+        // is reached only through `StoreOp::BeginChild`, never through the client-facing
+        // `Request::CreateSession { parent }` arm in `route`, which sets the identical
+        // `ParentLink` for a plain lineage session without ever calling this function.
+        self.detached_children.insert(child.clone());
         let mut tools = self.ingredients.catalog();
         if req.strip_task_tool {
             tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
@@ -2711,6 +2811,20 @@ impl Server {
         );
         hephaestus_core::author_preamble(&mut sink, clock, prompt, &tools)?;
         Ok(child)
+    }
+
+    /// Test-only twin of [`Server::handle_begin_child`]'s single `self.detached_children.
+    /// insert(child.clone())` line (concurrent-turns-plan.md Task 9's own fix), for a fixture
+    /// that hand-builds a detached child's `SessionId`/`LiveTurn` — via `Request::CreateSession
+    /// { parent }` or a direct `self.turns.insert` — instead of going through `StoreOp::
+    /// BeginChild`/`handle_begin_child` the way a real `task` tool call does. Without this call
+    /// such a fixture's child is never registered as detached, so `handle_turn_finished`'s
+    /// `self.detached_children.contains(&session)` gate (this file, `settle_detached_child`'s
+    /// own call site) never fires and the settlement the test asserts never happens — exactly
+    /// the gap `#[cfg(test)]` code is not production and does not get to skip.
+    #[cfg(test)]
+    fn mark_detached_for_test(&mut self, child: SessionId) {
+        self.detached_children.insert(child);
     }
 
     /// Overrides the approval wait's `APPROVAL_TIMEOUT` (30 min, see
@@ -4412,7 +4526,21 @@ impl Server {
         // — `wrap_mode_policy`'s own doc has the full ordering argument and names the SAME call
         // this function's threaded sibling makes, off `AgentIngredients::build`'s own bare
         // policy, so the two stacks cannot drift apart.
-        let policy: Box<dyn Policy> = wrap_mode_policy(mode, policy);
+        //
+        // concurrent-turns-plan.md Task 9 (bug fix): through `wrap_session_policy` rather than
+        // `wrap_mode_policy` directly — this function serves a DETACHED background child's own
+        // first turn too (`StoreOp::StartChildTurn` -> `dispatch_submit_turn` -> here, whenever
+        // `self.turn_threads` is off), and a child's stack needs `NoAsk` outside `ModePolicy`.
+        // See that helper's own doc for the full argument.
+        //
+        // concurrent-turns-plan.md Task 9 (bug fix, corrected): `self.detached_children.
+        // contains(&session)`, NOT `summary.parent.is_some()` — `Server::detached_children`'s
+        // own doc has the full argument for why a bare `parent` link is the wrong signal (an
+        // ordinary client `session/create { parent }` sets the identical field for lineage
+        // purposes alone, e.g. `crates/server/tests/concurrency_e2e.rs`'s own interrupt-cascade
+        // fixture).
+        let policy: Box<dyn Policy> =
+            wrap_session_policy(mode, self.detached_children.contains(&session), policy);
         let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
         let baseline_capture = hephaestus_vcs::capture(
             Path::new(&repo_root),
@@ -4974,6 +5102,23 @@ impl Server {
         let ops = self.inbound_sender();
         let ingredients = Arc::clone(&self.ingredients);
         let clock = Arc::clone(&self.clock);
+        // concurrent-turns-plan.md Task 9 (bug fix): read HERE, on the dispatch thread, because
+        // `SessionStore` is dispatch-thread-only state (`!Send`) that the spawned closure below
+        // has no handle to — a plain `bool` is what crosses the thread boundary, the same shape
+        // `mode` already uses.
+        //
+        // concurrent-turns-plan.md Task 9 (bug fix, corrected): `self.detached_children.
+        // contains(&session)`, no store round trip at all — the ORIGINAL fix read
+        // `SessionSummary::parent.is_some()` on the theory that a `parent` link is `Some` for
+        // exactly one kind of session reaching this function, a DETACHED background child
+        // started by `StoreOp::StartChildTurn`. That theory is false (`Server::
+        // detached_children`'s own doc): an ordinary client `session/create { parent }` sets the
+        // identical field for a ordinary lineage session with its OWN `LiveTurn` — exactly the
+        // shape `crates/server/tests/concurrency_e2e.rs`'s interrupt-cascade fixture submits —
+        // which the old read could not tell apart from a real detached child, silently
+        // `NoAsk`-denying its scripted `Ask` instead of asking a human and racing it to finish
+        // well before the test's own `turn/interrupt`.
+        let is_child = self.detached_children.contains(&session);
         // `self.home_dir` is deliberately NOT cloned into this closure: `ChannelTurnDelegate`
         // carries no `home_dir` field of its own (concurrent-turns-plan.md Task 3c — see its
         // struct doc, `delegate.rs`) because a blocking child's `Preamble` is authored on
@@ -5001,12 +5146,19 @@ impl Server {
                             Ok(parts) => parts,
                             Err(detail) => return TurnOutcome::ConstructFailed(detail),
                         };
-                    // permission-modes-plan.md Task 6 item 4: the SAME `wrap_mode_policy` call
-                    // `dispatch_submit_turn_inline` makes after its own mcp-pin match — here
-                    // there is no such match (a threaded turn never wires MCP,
+                    // permission-modes-plan.md Task 6 item 4: the SAME `wrap_session_policy`
+                    // call `dispatch_submit_turn_inline` makes after its own mcp-pin match —
+                    // here there is no such match (a threaded turn never wires MCP,
                     // `Server::spawn_turn_thread`'s own doc), so `policy` is `build()`'s bare
-                    // result and `ModePolicy` is its only wrapper.
-                    let policy = wrap_mode_policy(mode, policy);
+                    // result and this wrap is its only one.
+                    //
+                    // concurrent-turns-plan.md Task 9 (bug fix): `is_child`, captured on the
+                    // DISPATCH thread before this closure was spawned (see `spawn_turn_thread`'s
+                    // own body — the store is dispatch-thread-only state and cannot be read from
+                    // here), routes a DETACHED background child's own turn to `NoAsk(ModePolicy
+                    // (..))` instead of the bare `ModePolicy(..)` a top-level turn gets. This is
+                    // the path `StoreOp::StartChildTurn` takes for every background child.
+                    let policy = wrap_session_policy(mode, is_child, policy);
                     let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
                     let clock_ref: &dyn CoreClock = clock.as_ref();
                     // concurrent-turns-plan.md Task 4: the turn-thread-local, `RefCell`-shared
@@ -5240,13 +5392,28 @@ impl Server {
 
         // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3): the return path. A session
         // with its OWN `LiveTurn` registry entry (this function's whole reason to run) AND a
-        // `.parent` link is, by construction, a DETACHED background child — a BLOCKING child
-        // (`TurnDelegate::run`/`ChannelTurnDelegate::run`) never registers a `LiveTurn` of its
-        // own: its whole turn runs nested inside the PARENT's own turn thread and reports no
-        // `Inbound::TurnFinished` of its own (subagents.md §8.4(c)/(e), unchanged by this task).
-        // So this branch is unreachable for anything but a Task 8 background child, and every
-        // background child reaches it — there is no other exit from `self.turns` for one.
-        if let Ok(summary) = self.store().session_summary(&session)
+        // `.parent` link was ASSUMED, by construction, to be a DETACHED background child — a
+        // BLOCKING child (`TurnDelegate::run`/`ChannelTurnDelegate::run`) never registers a
+        // `LiveTurn` of its own: its whole turn runs nested inside the PARENT's own turn thread
+        // and reports no `Inbound::TurnFinished` of its own (subagents.md §8.4(c)/(e), unchanged
+        // by this task).
+        //
+        // concurrent-turns-plan.md Task 9 (bug fix, corrected — `Server::detached_children`'s
+        // own doc has the full argument): that assumption was false. `Request::CreateSession {
+        // parent }` gives an ORDINARY client session the identical `.parent` link, and such a
+        // session gets its OWN `LiveTurn` too whenever a client submits its own `turn/submit` —
+        // exactly `crates/server/tests/concurrency_e2e.rs`'s interrupt-cascade "child"/
+        // "grandchild" fixtures. Without the `detached_children` gate, EITHER one finishing
+        // (whether by an ordinary `TurnEndReason` or by the cascade's own `Aborted`) was
+        // misread as "a detached child settling," appending a spurious `ChildSettled` to its
+        // parent's log and starting or steering an UNSCRIPTED extra turn into it — the
+        // `AgentIngredients::build`/`Provider::stream` panics this fix closes. Gated on
+        // `self.detached_children` — populated only by `Server::handle_begin_child`, never by
+        // the client-facing `Request::CreateSession` arm — so this branch is unreachable for
+        // anything but a real Task 8 background child, and every real background child still
+        // reaches it.
+        if self.detached_children.contains(&session)
+            && let Ok(summary) = self.store().session_summary(&session)
             && let Some(parent_link) = summary.parent
         {
             self.settle_detached_child(session, parent_link.session, child_outcome);
@@ -5265,6 +5432,23 @@ impl Server {
             .context(&child)
             .map(|context| crate::delegate::final_assistant_text(&context))
             .unwrap_or_default();
+        self.settle_detached_child_with_message(child, parent, outcome, final_message);
+    }
+
+    /// [`Server::settle_detached_child`]'s own tail, factored out (concurrent-turns-plan.md
+    /// Task 9) so `StoreOp::StartChildTurn`'s own `[concurrency] max_turns` refusal branch can
+    /// share it: that branch has no child turn to read a final assistant message FROM (the
+    /// child's own turn never started), so it supplies an honest, specific `final_message`
+    /// directly instead of `settle_detached_child`'s own `context()`-derived one, which would
+    /// silently be the empty string for a Preamble-only log. Every other caller keeps going
+    /// through `settle_detached_child` unchanged.
+    fn settle_detached_child_with_message(
+        &mut self,
+        child: SessionId,
+        parent: SessionId,
+        outcome: ChildOutcome,
+        final_message: String,
+    ) {
         let body = hephaestus_core::dispatch::render_child_result(&child, outcome, &final_message);
 
         let draft = EventDraft {
@@ -6706,11 +6890,53 @@ pub(crate) fn decide_set_mode(
 /// drift apart (Global Constraint 16;
 /// `inline_and_threaded_paths_call_the_same_wrap_mode_policy_helper_with_identical_results`
 /// pins the shape). `NoAsk` is deliberately NOT applied here: it wraps a CHILD
-/// session's policy (`delegate.rs`, permission-modes-plan.md Task 7 — out of this task's
-/// scope), never the parent turn's own, so `ModePolicy` is the outermost decorator a top-level
-/// turn's stack gets.
+/// session's policy (`delegate.rs`, permission-modes-plan.md Task 7), never a TOP-LEVEL turn's
+/// own, so `ModePolicy` is the outermost decorator a top-level turn's stack gets. Callers that
+/// cannot themselves prove their session is top-level must go through
+/// [`wrap_session_policy`] below rather than calling this directly.
 pub(crate) fn wrap_mode_policy(mode: PermissionMode, policy: Box<dyn Policy>) -> Box<dyn Policy> {
     Box::new(hephaestus_core::ModePolicy::new(mode, policy))
+}
+
+/// concurrent-turns-plan.md Task 9 (**bug fix**; subagents.md §5.3, concurrent-turns.md §6.3):
+/// the ONE policy-stack seam every `turn/submit` now passes through, top-level or child.
+///
+/// Before this existed, `dispatch_submit_turn_inline` and `Server::spawn_turn_thread` both
+/// called [`wrap_mode_policy`] unconditionally, which is correct only for a TOP-LEVEL turn. A
+/// DETACHED background child's first turn is started by `StoreOp::StartChildTurn` through those
+/// very same two functions (that arm's own doc: "the first turn through the SAME
+/// `Server::dispatch_submit_turn` path an ordinary `turn/submit` takes"), so a background child
+/// silently ran without `NoAsk` while a BLOCKING child — built by `delegate.rs`'s own
+/// `TurnDelegate::run`/`ChannelTurnDelegate::run` — always had it. Detachment is a scheduling
+/// decision (§6.1), never a permission one: the observable symptom was an off-allowlist `bash`
+/// call inside a detached child reaching `orchestrator::gate`'s `Ask` arm, appending
+/// `ApprovalRequested`, broadcasting an `ApprovalRequest` notification, and parking the child's
+/// turn thread on `ThreadedApprover` for the full `crate::controls::APPROVAL_TIMEOUT` (30
+/// minutes) — the child never settled, so its parent never got `ChildSettled` either.
+///
+/// `is_child` is read from the submitting session's OWN `SessionSummary::parent` (the same link
+/// `Server::handle_turn_finished` already uses to decide a finished turn belongs to a detached
+/// child, and the same one `StoreOp::StartChildTurn`'s own `max_turns` refusal branch reads) —
+/// not from the trigger, and not from a flag a caller could forget to set: a session either has
+/// a parent or it does not, and that answer never changes after `StoreOp::BeginChild` created it.
+///
+/// **Named gap this does NOT close**: a detached child's `mode` is its own session's folded
+/// `PermissionMode` (default `Ask` — a child never appends `PermissionModeChanged`, spec §13.1
+/// Q5), not the parent turn's captured mode the way a blocking child's is
+/// (`TurnDelegate::parent_mode`). Carrying it would mean widening `StoreOp::StartChildTurn`'s
+/// own payload, which is Task 8's seam, not this fix's. `NoAsk` is mode-independent, so the
+/// claim this function exists to restore ("nothing behind `NoAsk` may reach an `Approver`") holds
+/// regardless.
+pub(crate) fn wrap_session_policy(
+    mode: PermissionMode,
+    is_child: bool,
+    policy: Box<dyn Policy>,
+) -> Box<dyn Policy> {
+    if is_child {
+        crate::delegate::wrap_child_mode_policy(mode, policy)
+    } else {
+        wrap_mode_policy(mode, policy)
+    }
 }
 
 /// The store-touching half of the fan-out (plan Task 5): reads `seqs` back out of `session`'s
@@ -8341,6 +8567,12 @@ mod tests {
                 other => panic!("expected SessionCreated, got {other:?}"),
             }
         };
+        // `Request::CreateSession { parent }` (above) is the client-facing arm — it never marks
+        // a session detached (`handle_begin_child`'s own doc: that is the ONE place a real
+        // `task` tool call does it). Mark it by hand so `handle_turn_finished`'s `self.
+        // detached_children.contains(&session)` gate actually reaches `settle_detached_child`
+        // for this hand-built fixture, matching what a real background child gets for free.
+        server.mark_detached_for_test(child.clone());
 
         // Both turns are "live" as far as the registry can tell. `parent_rx` is held and NEVER
         // polled — that is the whole defect: a turn past its last boundary poll is
@@ -8406,6 +8638,137 @@ mod tests {
             text.contains(child.as_str()) && text.contains("completed"),
             "the re-delivered body is the SAME render_child_result text path (a) carried: \
              {text:?}"
+        );
+    }
+
+    /// **Named adversarial scenario (concurrent-turns-plan.md Task 9): two detached children
+    /// settling back-to-back into a parent past its last poll — two bookings joined into ONE
+    /// wake-up turn, per Task 8's own fix.** Direct sibling of `a_settlement_steered_into_a_
+    /// parent_past_its_last_poll_is_redelivered_as_a_wake_up_turn` just above, widened from one
+    /// child to two: both settle (`Inbound::TurnFinished`) while the parent's own `LiveTurn` is
+    /// still registered but its `Receiver` is never polled (the identical "past its last
+    /// boundary poll" model that test's own doc explains), so BOTH steers land in
+    /// `Server::pending_child_follow_ups` under the SAME parent key before the parent's own
+    /// `TurnFinished` drains and joins them — proving the join is over the WHOLE `Vec`, not just
+    /// its first or last entry, and that `dispatch_start_wake_up_turn` is called exactly ONCE
+    /// (concurrent-turns.md §6.3's own words: "a second call would silently displace the
+    /// first turn's registry entry and violate §2.2's ONE TURN PER SESSION outright").
+    #[test]
+    fn two_detached_children_settling_back_to_back_into_a_never_polled_parent_join_into_one_wake_up_turn()
+     {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(CoreSystemClock),
+        );
+        server.handle(initialize(1));
+        let parent = expect_session_created_with_real_cwd(&mut server, 2);
+        let create_child = |server: &mut Server, id: u64| -> SessionId {
+            let out = server.handle(msg(
+                id,
+                Request::CreateSession {
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    model: "claude".to_string(),
+                    parent: Some(ParentLink {
+                        session: parent.clone(),
+                        at: Seq(0),
+                    }),
+                    forked_from: None,
+                },
+            ));
+            match expect_result(&out) {
+                Response::SessionCreated { summary } => summary.id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            }
+        };
+        let child_a = create_child(&mut server, 3);
+        let child_b = create_child(&mut server, 4);
+        // Same reason as the sibling test above: `Request::CreateSession { parent }` never
+        // marks a session detached on its own, so both hand-built children need the test-only
+        // twin of `handle_begin_child`'s `self.detached_children.insert` before either one's
+        // settlement can reach `settle_detached_child`.
+        server.mark_detached_for_test(child_a.clone());
+        server.mark_detached_for_test(child_b.clone());
+
+        // All three turns are "live" as far as the registry can tell; `parent_rx` is held and
+        // NEVER polled, exactly as the sibling test above.
+        let (parent_live, parent_rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(parent.clone(), parent_live);
+        server
+            .turns
+            .insert(child_a.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(child_b.clone(), live_turn_for_test(TurnId(0)).0);
+
+        server.handle_turn_finished(
+            child_a.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Completed),
+        );
+        server.handle_turn_finished(
+            child_b.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Aborted),
+        );
+
+        // Both steers are booked under the SAME parent key — neither was ever taken, since
+        // `parent_rx` is never drained.
+        assert!(matches!(
+            parent_rx.try_recv(),
+            Ok(RoutedControl::Steer { channel: SteerChannel::FollowUp, .. })
+        ));
+        assert!(matches!(
+            parent_rx.try_recv(),
+            Ok(RoutedControl::Steer { channel: SteerChannel::FollowUp, .. })
+        ));
+        assert_eq!(
+            server
+                .pending_child_follow_ups
+                .get(&parent)
+                .map(Vec::len),
+            Some(2),
+            "both children's settlements are booked as undelivered before the parent's own turn \
+             ends"
+        );
+        assert_eq!(
+            follow_up_messages_for_test(&server, &parent).len(),
+            0,
+            "nothing has drained either steer yet — no follow-up UserMessage can exist"
+        );
+
+        // The parent's own turn now ends, having polled neither steer.
+        server.handle_turn_finished(
+            parent.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Completed),
+        );
+
+        assert!(
+            !server.pending_child_follow_ups.contains_key(&parent),
+            "both bookings are consumed by the ONE re-delivery, never left to leak"
+        );
+        let follow_ups = follow_up_messages_for_test(&server, &parent);
+        assert_eq!(
+            follow_ups.len(),
+            1,
+            "exactly ONE wake-up turn, never one per settled child: {follow_ups:?}"
+        );
+        let text = follow_ups[0]
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            text.contains(child_a.as_str()) && text.contains("completed"),
+            "the joined body must carry child_a's own render_child_result text: {text:?}"
+        );
+        assert!(
+            text.contains(child_b.as_str()) && text.contains("aborted"),
+            "the joined body must carry child_b's own render_child_result text: {text:?}"
         );
     }
 
@@ -9358,6 +9721,10 @@ mod tests {
             // struct's own `Default` is the honest "off" value (`SubagentConfig::enabled ==
             // false`), which is all this fixture needs to keep compiling.
             subagents: Default::default(),
+            // concurrent-turns-plan.md Task 9: `ConcurrencyConfig::default()` is `max_turns: 8`
+            // — this fixture never touches `Server::max_turns` directly, so the exact number is
+            // irrelevant to every test that uses it.
+            concurrency: Default::default(),
         }
     }
 

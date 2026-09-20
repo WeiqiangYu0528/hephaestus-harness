@@ -255,6 +255,9 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
         // hand-written TOML with no `[subagents]` table would parse to (this function's own
         // doc: "discovery must never synthesize what the loader would reject/add").
         subagents: crate::ingredients::SubagentConfig::default(),
+        // concurrent-turns-plan.md Task 9: same discipline, one table over — synthesized
+        // zero-config discovery never invents a `[concurrency]` table either.
+        concurrency: crate::ingredients::ConcurrencyConfig::default(),
     })
 }
 

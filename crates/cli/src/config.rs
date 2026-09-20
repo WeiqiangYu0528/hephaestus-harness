@@ -379,6 +379,13 @@ fn env_only_config(
         // is `enabled: false` (core `ingredients.rs`), identical to a file with no
         // `[subagents]` table at all (`#[serde(default)]`).
         subagents: Default::default(),
+        // concurrent-turns-plan.md Task 9: env alone names no `[concurrency]` table either —
+        // the identical "never invent config that wasn't written" discipline as `subagents`
+        // just above. `Default::default()` for the same boundary reason (`ConcurrencyConfig`
+        // is not re-exported by `hephaestus_server` either); its value is `max_turns: 8`
+        // (`hephaestus_core::config::CONCURRENCY_MAX_TURNS`), identical to a file with no
+        // `[concurrency]` table at all.
+        concurrency: Default::default(),
     }
 }
 

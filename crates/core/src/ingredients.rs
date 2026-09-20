@@ -16,7 +16,10 @@ use hephaestus_providers::{
 };
 
 use crate::approver::{Approver, DenyingApprover};
-use crate::config::{SUBAGENT_MAX_CHILDREN_PER_TURN, SUBAGENT_MAX_DEPTH, SessionConfig};
+use crate::config::{
+    CONCURRENCY_MAX_TURNS, SUBAGENT_MAX_CHILDREN_PER_TURN, SUBAGENT_MAX_CONCURRENT_CHILDREN,
+    SUBAGENT_MAX_DEPTH, SessionConfig,
+};
 use crate::policy::{AllowlistPolicy, Policy};
 use crate::task_tool::TaskTool;
 use crate::{Provider, RequestParams, Tool, catalog};
@@ -51,6 +54,14 @@ pub struct AgentConfig {
     /// [`build_agent_parts`] appends nothing to the catalog unless a TOML explicitly opts in.
     #[serde(default)]
     pub subagents: SubagentConfig,
+    /// The server-wide ceiling on simultaneously running turns (concurrent-turns-plan.md Task 9,
+    /// concurrent-turns.md §4.3's `[concurrency] max_turns`). `#[serde(default)]`: a TOML with
+    /// no `[concurrency]` table at all parses to `ConcurrencyConfig::default()` —
+    /// `CONCURRENCY_MAX_TURNS` (8) — the SAME number `Server::new`/`Server::with_ingredients`
+    /// already default to, so an unconfigured daemon's behaviour is unchanged by this field's
+    /// existence.
+    #[serde(default)]
+    pub concurrency: ConcurrencyConfig,
 }
 
 /// Depth and per-turn spawn budget for the `task` tool (subagents.md §6). A TOML author writes
@@ -75,6 +86,13 @@ pub struct SubagentConfig {
     /// impossible. Default [`crate::config::SUBAGENT_MAX_CHILDREN_PER_TURN`].
     #[serde(default = "default_subagent_max_children_per_turn")]
     pub max_children_per_turn: u32,
+    /// The per-parent-turn CONCURRENCY bound on `background: true` children (concurrent-turns-
+    /// plan.md Task 9, concurrent-turns.md §6.5's ruling) — a genuine concurrency cap, unlike
+    /// `max_children_per_turn`'s cumulative one. Meaningless for a blocking child (subagents.md
+    /// §2.2: at most one of those ever runs). Default [`crate::config::
+    /// SUBAGENT_MAX_CONCURRENT_CHILDREN`].
+    #[serde(default = "default_subagent_max_concurrent_children")]
+    pub max_concurrent_children: u32,
 }
 
 impl Default for SubagentConfig {
@@ -83,6 +101,7 @@ impl Default for SubagentConfig {
             enabled: default_subagents_enabled(),
             max_depth: default_subagent_max_depth(),
             max_children_per_turn: default_subagent_max_children_per_turn(),
+            max_concurrent_children: default_subagent_max_concurrent_children(),
         }
     }
 }
@@ -113,6 +132,37 @@ fn default_subagent_max_depth() -> u32 {
 /// Mirrors [`crate::config::SUBAGENT_MAX_CHILDREN_PER_TURN`] as a `serde` default fn.
 fn default_subagent_max_children_per_turn() -> u32 {
     SUBAGENT_MAX_CHILDREN_PER_TURN
+}
+
+/// Mirrors [`crate::config::SUBAGENT_MAX_CONCURRENT_CHILDREN`] as a `serde` default fn.
+fn default_subagent_max_concurrent_children() -> u32 {
+    SUBAGENT_MAX_CONCURRENT_CHILDREN
+}
+
+/// The server-wide `[concurrency]` table (concurrent-turns-plan.md Task 9, concurrent-turns.md
+/// §4.3). A single field today — `max_turns` — kept as its own struct rather than a bare `u32`
+/// on [`AgentConfig`] so a later concurrency knob (§11 Q6/Q8's deferred backpressure/fair
+/// scheduling) has a table to join rather than forcing a second top-level TOML key.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct ConcurrencyConfig {
+    /// The ceiling on simultaneously running turns, server-wide (concurrent-turns.md §4.3's
+    /// ruling: "ONE TURN PER SESSION AT A TIME, up to `[concurrency] max_turns` sessions
+    /// concurrently"). Default [`crate::config::CONCURRENCY_MAX_TURNS`].
+    #[serde(default = "default_concurrency_max_turns")]
+    pub max_turns: u32,
+}
+
+impl Default for ConcurrencyConfig {
+    fn default() -> Self {
+        ConcurrencyConfig {
+            max_turns: default_concurrency_max_turns(),
+        }
+    }
+}
+
+/// Mirrors [`crate::config::CONCURRENCY_MAX_TURNS`] as a `serde` default fn.
+fn default_concurrency_max_turns() -> u32 {
+    CONCURRENCY_MAX_TURNS
 }
 
 /// One provider endpoint: which dialect it speaks, where it lives, and the request

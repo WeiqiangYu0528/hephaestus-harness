@@ -274,6 +274,38 @@ pub const SUBAGENT_MAX_DEPTH: u32 = 1;
 /// not cumulative ones, so neither transfers here either.
 pub const SUBAGENT_MAX_CHILDREN_PER_TURN: u32 = 5;
 
+/// `SubagentConfig::max_concurrent_children`'s default (`crates/core/src/ingredients.rs`,
+/// concurrent-turns-plan.md Task 9, concurrent-turns.md §6.5's ruling). A genuine CONCURRENCY
+/// bound — unlike [`SUBAGENT_MAX_CHILDREN_PER_TURN`]'s cumulative one — enforced in
+/// `Delegate::begin` alongside depth/budget, only against `background: true` requests: a
+/// blocking child never overlaps with anything else this turn does (subagents.md §2.2), so the
+/// bound is meaningless for it. Exceeding it is a `ToolFailure` naming the bound, like the other
+/// two, never a silent no-op.
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such, and deliberately set BELOW
+/// `SUBAGENT_MAX_CHILDREN_PER_TURN` so the cumulative cap still bites on a fan-out. The corpus's
+/// concurrency caps (claude-code 20, openclaw 8, hermes 10) are all far larger and all sit on
+/// harnesses with no server-wide turn ceiling; here every child also consumes one of
+/// `CONCURRENCY_MAX_TURNS`'s slots, so a large per-parent number would only ever be the smaller
+/// of two bounds pretending to be the binding one.
+pub const SUBAGENT_MAX_CONCURRENT_CHILDREN: u32 = 3;
+
+/// `ConcurrencyConfig::max_turns`'s default (`crates/core/src/ingredients.rs`,
+/// concurrent-turns-plan.md Task 9, concurrent-turns.md §4.3's `[concurrency] max_turns`) — the
+/// server-wide ceiling on simultaneously running turns (Global Constraint 8). Read once by
+/// `crates/cli/src/main.rs::server_for` and handed to `Server::set_max_turns`; `Server::new`/
+/// `Server::with_ingredients` also default to this SAME constant rather than a second hardcoded
+/// `8`, so the TOML-less bare-`Server` shape a test builds and a real `hephaestus.toml` with no
+/// `[concurrency]` table both land on the identical number by construction.
+///
+/// PROVENANCE: openclaw's `DEFAULT_MAX_CONCURRENT_SUBAGENTS = 8` — the nearest corpus figure,
+/// and named as an ANALOGY rather than a match (concurrent-turns.md §4.3/§11 Q7): openclaw
+/// bounds one agent's children, this bounds one daemon's turns. claude-code's 20 and hermes's 10
+/// are the same species of number. What the bound exists for is stated rather than implied: at N
+/// turns this daemon holds N provider sockets and may hold N concurrent `bash` children in ONE
+/// project directory.
+pub const CONCURRENCY_MAX_TURNS: u32 = 8;
+
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
 pub struct SessionConfig {

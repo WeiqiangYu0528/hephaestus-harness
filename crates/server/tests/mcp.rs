@@ -395,6 +395,8 @@ fn openai_agent_config() -> AgentConfig {
         models: Default::default(),
         timeouts: Timeouts::default(),
         subagents: Default::default(),
+        // concurrent-turns-plan.md Task 9: this fixture never touches `Server::max_turns`.
+        concurrency: Default::default(),
     }
 }
 

@@ -28,7 +28,8 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hephaestus_core::ingredients::SubagentConfig;
@@ -38,15 +39,15 @@ use hephaestus_core::{
     ShapingDiagnostics, Tool, Usage,
 };
 use hephaestus_events::{
-    ChildOutcome, ContentBlock, DrainMode, Event, EventBody, JournalEvent, Seq, SessionId,
-    StopReason, SurfaceEvent, ToolCallId, ToolCallRef,
+    ChildOutcome, ContentBlock, DrainMode, Event, EventBody, JournalEvent, Seq, SessionEndReason,
+    SessionId, StopReason, SurfaceEvent, ToolCallId, ToolCallRef,
 };
 use hephaestus_protocol::{
     ClientMessage, HiddenFilter, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
     Response, ServerMessage,
 };
 use hephaestus_server::{
-    AgentIngredients, ConnectionId, Server, SessionStore, dispatch_loop, spawn_connection,
+    AgentIngredients, ConnectionId, Server, SessionStore, TurnGate, dispatch_loop, spawn_connection,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -157,6 +158,77 @@ impl Provider for ScriptedProvider {
 struct SubagentQueueIngredients {
     turns: Mutex<VecDeque<TurnScript>>,
     subagents: SubagentConfig,
+    /// concurrent-turns-plan.md Task 9: when `Some((n, gate))`, the Nth `build()` call
+    /// (1-indexed, counted by `build_calls` below) returns a provider that blocks in
+    /// `stream()` on `gate` — via `TurnGate::wait`, widened to `pub` for exactly this — instead
+    /// of popping `turns`, simulating "a detached child whose provider hangs" for the
+    /// adversarial interrupt-cascade test. `None` for every other test in this file, which never
+    /// reads `build_calls` either.
+    hang: Option<(u32, Arc<TurnGate>)>,
+    build_calls: AtomicU32,
+}
+
+/// The provider [`SubagentQueueIngredients::build`] returns on its configured `hang` call —
+/// blocks forever in `stream()` until the test releases the gate, then answers exactly like
+/// [`ScriptedProvider`]'s own single `end_turn_step("released")` would.
+struct HangingProvider(Arc<TurnGate>);
+
+impl Provider for HangingProvider {
+    fn name(&self) -> &str {
+        "hanging-subagents-e2e"
+    }
+
+    fn shape(
+        &self,
+        _ctx: &hephaestus_events::ModelContext,
+        _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
+    ) -> Result<ShapedRequest, ProviderError> {
+        Ok(ShapedRequest {
+            body: serde_json::json!({}),
+            witness: PrefixWitness {
+                provider: "hanging-subagents-e2e".to_string(),
+                model: "hanging-subagents-e2e".to_string(),
+                system_digest: 0,
+                tools_digest: 0,
+                params_digest: 0,
+                message_digests: vec![],
+            },
+            diagnostics: ShapingDiagnostics::default(),
+        })
+    }
+
+    /// Blocks in `TurnGate::wait` before answering — and, once released, answers with a TOOL
+    /// CALL rather than `EndTurn`, deliberately: `core::turn`'s loop polls `TurnControls` only
+    /// at the TOP of each step iteration (concurrent-turns.md §6.3's own correction, quoted
+    /// elsewhere in this file), which already PASSED for this step by the time a test sends
+    /// `turn/interrupt` against a thread parked here — an `Interrupt` sent while this call is
+    /// still blocked is durably queued (an ordinary `mpsc::Sender::send`, no receiver readiness
+    /// required) but genuinely unobserved until the loop reaches its NEXT poll point. Ending
+    /// this step with `EndTurn` instead of a tool call would let the turn complete WITHOUT ever
+    /// reaching that next poll — the interrupt would be sent into a turn that already finished.
+    /// A tool call forces a step 2, whose own top-of-loop poll is where the queued interrupt is
+    /// actually honored, aborting before `stream()` is ever called a second time.
+    fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        self.0.wait();
+        let script: Vec<Result<ProviderEvent, ProviderError>> = vec![
+            Ok(ProviderEvent::ToolCallParsed {
+                block: 0,
+                call: ToolCallRef {
+                    id: ToolCallId::new("hung-bash-1"),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": "echo released" }),
+                },
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: StopReason::ToolUse,
+                usage: usage(),
+                cache: cache(),
+            }),
+        ];
+        Ok(Box::new(script.into_iter()))
+    }
 }
 
 impl AgentIngredients for SubagentQueueIngredients {
@@ -175,16 +247,23 @@ impl AgentIngredients for SubagentQueueIngredients {
         ),
         String,
     > {
-        let steps = self
-            .turns
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("SubagentQueueIngredients exhausted: more build() calls than scripted");
+        let call = self.build_calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let provider: Box<dyn Provider> = match &self.hang {
+            Some((n, gate)) if *n == call => Box::new(HangingProvider(Arc::clone(gate))),
+            _ => {
+                let steps = self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("SubagentQueueIngredients exhausted: more build() calls than scripted");
+                Box::new(ScriptedProvider {
+                    steps: Mutex::new(steps.into_iter().collect()),
+                })
+            }
+        };
         Ok((
-            vec![Box::new(ScriptedProvider {
-                steps: Mutex::new(steps.into_iter().collect()),
-            })],
+            vec![provider],
             self.catalog(),
             Box::new(AllowlistPolicy::v1()),
             Box::new(DenyingApprover),
@@ -231,6 +310,17 @@ impl AgentIngredients for SubagentQueueIngredients {
 }
 
 fn server_with_turns(turns: Vec<TurnScript>, subagents: SubagentConfig) -> Server {
+    server_with_turns_and_hang(turns, subagents, None)
+}
+
+/// concurrent-turns-plan.md Task 9: [`server_with_turns`]'s own body, widened with an optional
+/// `hang` (see [`SubagentQueueIngredients::hang`]'s own doc) — `None` reproduces `server_with_
+/// turns` exactly, which now delegates to this one rather than duplicating its body.
+fn server_with_turns_and_hang(
+    turns: Vec<TurnScript>,
+    subagents: SubagentConfig,
+    hang: Option<(u32, Arc<TurnGate>)>,
+) -> Server {
     Server::with_ingredients(
         SessionStore::open(
             Path::new(":memory:"),
@@ -240,6 +330,8 @@ fn server_with_turns(turns: Vec<TurnScript>, subagents: SubagentConfig) -> Serve
         Box::new(SubagentQueueIngredients {
             turns: Mutex::new(turns.into_iter().collect()),
             subagents,
+            hang,
+            build_calls: AtomicU32::new(0),
         }),
         Box::new(hephaestus_core::FixedClock::new(1_700_000_000_000)),
     )
@@ -380,6 +472,7 @@ fn default_subagents() -> SubagentConfig {
         enabled: true,
         max_depth: hephaestus_core::config::SUBAGENT_MAX_DEPTH,
         max_children_per_turn: hephaestus_core::config::SUBAGENT_MAX_CHILDREN_PER_TURN,
+        max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
     }
 }
 
@@ -683,6 +776,24 @@ impl Client {
         }
     }
 
+    /// concurrent-turns-plan.md Task 9: [`Client::read_response`]'s own sibling for a request a
+    /// test EXPECTS to be refused — `read_response` panics on `Outcome::Error`, which is correct
+    /// for every request section (3) submits successfully, but the adversarial `session/close`-
+    /// against-a-live-descendant test below needs the error itself, not a panic.
+    fn read_error(&mut self, id: u64) -> hephaestus_protocol::ErrorData {
+        match self.read_frame() {
+            Some(ServerMessage::Response(r)) if r.id == Some(RequestId::Number(id)) => {
+                match r.outcome {
+                    Outcome::Error(e) => e.data.expect("error response carries typed data"),
+                    Outcome::Result(response) => {
+                        panic!("expected an error for id {id}, got a result: {response:?}")
+                    }
+                }
+            }
+            other => panic!("expected a response for id {id}, got {other:?}"),
+        }
+    }
+
     fn initialize(&mut self, id: u64) {
         self.send(
             id,
@@ -801,10 +912,42 @@ fn with_subagents_harness<F: FnOnce(&mut Client, &Path)>(
     subagents: SubagentConfig,
     test: F,
 ) {
+    with_subagents_harness_full(turns, subagents, None, None, test)
+}
+
+/// [`with_subagents_harness`]'s own body, widened with an optional `[concurrency] max_turns`
+/// override (concurrent-turns-plan.md Task 9) — `None` reproduces `with_subagents_harness`
+/// exactly, which now delegates to [`with_subagents_harness_full`] for the same reason this
+/// function does.
+fn with_subagents_harness_and_max_turns<F: FnOnce(&mut Client, &Path)>(
+    turns: Vec<TurnScript>,
+    subagents: SubagentConfig,
+    max_turns: Option<u32>,
+    test: F,
+) {
+    with_subagents_harness_full(turns, subagents, max_turns, None, test)
+}
+
+/// The full harness both functions above delegate to (concurrent-turns-plan.md Task 9): an
+/// optional `[concurrency] max_turns` override (`Server::set_max_turns`, called right after
+/// `enable_turn_threads` and before `dispatch_loop` starts — the ordering constraint every
+/// caller here already respects) and an optional `hang` passed straight through to
+/// [`server_with_turns_and_hang`] (see [`SubagentQueueIngredients::hang`]'s own doc) — `(None,
+/// None)` reproduces the original, single-purpose harness body exactly.
+fn with_subagents_harness_full<F: FnOnce(&mut Client, &Path)>(
+    turns: Vec<TurnScript>,
+    subagents: SubagentConfig,
+    max_turns: Option<u32>,
+    hang: Option<(u32, Arc<TurnGate>)>,
+    test: F,
+) {
     let dir = unique_temp_dir("background");
     init_repo(&dir);
-    let mut server = server_with_turns(turns, subagents);
+    let mut server = server_with_turns_and_hang(turns, subagents, hang);
     server.enable_turn_threads();
+    if let Some(n) = max_turns {
+        server.set_max_turns(n);
+    }
 
     let pending = AtomicUsize::new(0);
     let (server_read, client_write) = std::io::pipe().expect("pipe (client -> server)");
@@ -1164,6 +1307,672 @@ fn a_detached_child_interrupted_directly_aborts_alone_and_the_parent_gets_child_
             assert!(
                 follow_up_text.contains("aborted"),
                 "got: {follow_up_text:?}"
+            );
+        },
+    );
+}
+
+// =========================================================================================
+// (4) concurrent-turns-plan.md Task 9: limits, `NoAsk` under detachment, and the adversarial
+//     end-to-end scenarios the plan names. Every test here reuses section (3)'s own real
+//     `spawn_connection`/`dispatch_loop` harness (`with_subagents_harness`/`_and_max_turns`/
+//     `_full`) — `background: true` is only genuinely observable end to end with
+//     `enable_turn_threads` on (this file's own module doc, and `StoreOp::StartChildTurn`'s).
+// =========================================================================================
+
+/// **Named adversarial scenario: three children detached from one parent concurrently, all
+/// three settling; the fourth refused by `max_concurrent_children` as a `ToolFailure` naming
+/// the bound.** `max_concurrent_children: 3` — the default — so the parent's FOURTH `task`
+/// call in the same turn is the one that trips it (`TurnDelegate::begin`'s own step 2b,
+/// concurrent-turns.md §6.5). The refusal does not stop the parent's turn — Global Constraint 6
+/// still holds: every call gets exactly one `ToolResult`, error or not, and the turn continues.
+#[test]
+fn three_background_children_settle_and_the_fourth_is_refused_by_max_concurrent_children() {
+    let ids = ["task-bg-a", "task-bg-b", "task-bg-c", "task-bg-d"];
+    let parent_turn: TurnScript = ids
+        .iter()
+        .map(|id| {
+            tool_use_step(call(
+                id,
+                "task",
+                serde_json::json!({
+                    "description": "fan out",
+                    "prompt": "go",
+                    "background": true,
+                }),
+            ))
+        })
+        .chain(std::iter::once(end_turn_step("fanned out")))
+        .collect();
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let child_turn: TurnScript = vec![end_turn_step("child done")];
+
+    with_subagents_harness(
+        vec![
+            parent_turn,
+            begin_validation_turn.clone(),
+            child_turn.clone(),
+            begin_validation_turn.clone(),
+            child_turn.clone(),
+            begin_validation_turn,
+            child_turn,
+        ],
+        default_subagents(),
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "fan out four background children");
+            client.read_response(3);
+
+            // Polling for the FOURTH call's own `ToolResult` proves all four steps ran (the
+            // refusal does not end the turn) and lets the rest of this test read one consistent
+            // snapshot.
+            let parent_events = client.wait_for_event(10, &parent, |e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                    r.call == ToolCallId::new(ids[3])
+                }
+                _ => false,
+            });
+            let results = tool_results(&parent_events);
+            for id in &ids[..3] {
+                let receipt = results
+                    .iter()
+                    .find(|r| r.call == ToolCallId::new(*id))
+                    .unwrap_or_else(|| panic!("no ToolResult for {id}"));
+                assert!(!receipt.is_error(), "the first three background calls must succeed: {id}");
+            }
+            let refusal = results
+                .iter()
+                .find(|r| r.call == ToolCallId::new(ids[3]))
+                .expect("the fourth call has a ToolResult");
+            assert!(refusal.is_error(), "the fourth call must be refused");
+            match &refusal.outcome {
+                hephaestus_events::ToolOutcome::Failed { message, .. } => {
+                    assert!(message.contains('3'), "must name the bound: {message:?}");
+                    assert!(
+                        message.to_lowercase().contains("background"),
+                        "must say what the model is bumping into: {message:?}"
+                    );
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+
+            let spawned: Vec<SessionId> = journal_events(&parent_events)
+                .into_iter()
+                .filter_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                spawned.len(),
+                3,
+                "exactly three children were spawned — the fourth appended no ChildSpawned \
+                 (concurrent-turns.md §6.5): {spawned:?}"
+            );
+
+            // All three accepted children eventually settle — waited for independently, per
+            // this file's own `Client::wait_for_event` doc on why a bare read races the
+            // settlement.
+            for child in &spawned {
+                client.wait_for_journal_event(200, &parent, |j| {
+                    matches!(j, JournalEvent::ChildSettled { child: c, .. } if c == child)
+                });
+            }
+        },
+    );
+}
+
+/// **Named adversarial scenario: a detached child that would exceed `max_turns` is refused —
+/// never a silently dropped child.** `[concurrency] max_turns: 1` — the parent's own turn
+/// already occupies the server's one slot, so the child's OWN first turn can never start.
+/// `Delegate::detach` itself is unaffected (`StoreOp::StartChildTurn`'s own doc: it "never has
+/// anything else to refuse" — the receipt still reads `ToolOutcome::Ok`, "started in the
+/// background"), because dispatch does not learn the ceiling is saturated until it processes
+/// `StoreOp::StartChildTurn` itself. The fix (`Server::handle_store_op`'s own `StartChildTurn`
+/// arm, concurrent-turns-plan.md Task 9) is what turns that into an honest `ChildSettled {
+/// Failed }` plus a follow-up naming the bound, rather than the pre-fix silence: no `LiveTurn`
+/// is ever inserted for the child, so `self.turns` never grows past `max_turns` because of it —
+/// no orphan turn.
+#[test]
+fn a_detached_child_that_would_exceed_max_turns_settles_failed_and_names_the_bound() {
+    let task_call_id = "task-bg-maxturns-1";
+    let parent_turn: TurnScript = vec![
+        tool_use_step(call(
+            task_call_id,
+            "task",
+            serde_json::json!({
+                "description": "background work",
+                "prompt": "go",
+                "background": true,
+            }),
+        )),
+        end_turn_step("parent done"),
+    ];
+    // No child_turn script: the child's own first turn is refused before `dispatch_submit_turn`
+    // ever spawns a thread for it (this arm's own doc), so `ingredients.build()` is never
+    // called a second time for it — only the parent's own turn plus `begin`'s validation call
+    // draw from the queue.
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+
+    with_subagents_harness_and_max_turns(
+        vec![parent_turn, begin_validation_turn],
+        default_subagents(),
+        Some(1),
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "background this at the ceiling");
+            client.read_response(3);
+
+            let parent_events = client.wait_for_event(10, &parent, |e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                    r.call == ToolCallId::new(task_call_id)
+                }
+                _ => false,
+            });
+            let receipt = tool_results(&parent_events)
+                .into_iter()
+                .find(|r| r.call == ToolCallId::new(task_call_id))
+                .expect("the parent's task call has a ToolResult");
+            assert!(
+                !receipt.is_error(),
+                "detach() itself is unaffected — the receipt still reads Ok (StoreOp:: \
+                 StartChildTurn's own doc: detach never has anything else to refuse)"
+            );
+            let child = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .expect("ChildSpawned");
+
+            let parent_events = client.wait_for_journal_event(100, &parent, |j| {
+                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
+            });
+            let outcome = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSettled { child: c, outcome } if *c == child => {
+                        Some(*outcome)
+                    }
+                    _ => None,
+                })
+                .expect("ChildSettled");
+            assert_eq!(
+                outcome,
+                ChildOutcome::Failed,
+                "a child refused at the max_turns ceiling settles Failed, never silently — \
+                 never a permanently orphaned session nobody is ever told about"
+            );
+
+            let follow_up_events = client.wait_for_event(500, &parent, |e| match &e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) => {
+                    m.origin == hephaestus_events::UserOrigin::FollowUp
+                }
+                _ => false,
+            });
+            let follow_up = follow_up_events
+                .iter()
+                .find_map(|e| match &e.body {
+                    EventBody::Surface(SurfaceEvent::UserMessage(m))
+                        if m.origin == hephaestus_events::UserOrigin::FollowUp =>
+                    {
+                        Some(m.clone())
+                    }
+                    _ => None,
+                })
+                .expect("a FollowUp-origin UserMessage explaining the refusal");
+            let text = text_body(&follow_up.content);
+            assert!(
+                text.contains('1') && text.to_lowercase().contains("concurrently running turns"),
+                "the follow-up must name the configured max_turns bound: {text:?}"
+            );
+        },
+    );
+}
+
+/// **Named adversarial scenario: `NoAsk` under detachment.** A detached child's `Ask`-worthy
+/// tool call still folds to `Deny` carrying the summary verbatim, through the SAME `NoAsk`
+/// decorator a blocking child gets (subagents.md §5.3, concurrent-turns.md §6.6 — "the case
+/// against asking is STRONGER... not weaker"), and NOT ONE `JournalEvent::ApprovalRequested`
+/// ever appears in the child's own log — proof, not merely absence of a symptom, that no
+/// `Notification::ApprovalRequest` was ever minted or broadcast either: `orchestrator::gate`
+/// appends `ApprovalRequested` at the exact, only moment it is about to call `Approver::
+/// request` (`crates/core/src/orchestrator.rs`), so an `Ask` that never reaches the approver —
+/// which `NoAsk` guarantees by folding it to `Deny` first — never gets that append, and a
+/// child's `Approver` is `DenyingApprover` regardless (the belt to `NoAsk`'s own suspenders).
+#[test]
+fn a_detached_childs_ask_needing_tool_call_is_denied_synthetically_with_no_approval_requested() {
+    let task_call_id = "task-bg-noask-1";
+    let parent_turn: TurnScript = vec![
+        tool_use_step(call(
+            task_call_id,
+            "task",
+            serde_json::json!({
+                "description": "background work",
+                "prompt": "go run an off-allowlist command",
+                "background": true,
+            }),
+        )),
+        end_turn_step("parent done"),
+    ];
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let child_turn: TurnScript = vec![
+        tool_use_step(call(
+            "child-npm-1",
+            "bash",
+            serde_json::json!({ "command": "npm install left-pad" }),
+        )),
+        end_turn_step("child done"),
+    ];
+    // concurrent-turns.md §6.3 path (b), the SAME 4th script `background_task_call_gets_an_
+    // immediate_receipt_and_later_rewakes_the_parent_with_the_childs_result`'s own doc explains
+    // and `a_detached_child_interrupted_directly_aborts_alone_and_the_parent_gets_child_settled_
+    // aborted_plus_a_followup` already queues (bug fix, this task): the parent's own turn here is
+    // just `task` + `EndTurn` — two scripted steps with no real IO between them — so it reaches
+    // `TurnEnded` and goes idle well before the child's own turn (a real `bash` dispatch, a
+    // synthetic `NoAsk` denial, then a second step) settles. `ChildSettled` therefore finds the
+    // parent idle and rewakes it with a NEW `turn/submit` for the follow-up (path (b), not the
+    // live-turn steer channel of path (a)), which calls `ingredients.build(..)` exactly like any
+    // other `turn/submit` — a 4th call this fixture must have a script queued for, or `build()`
+    // panics on an exhausted queue (`SubagentQueueIngredients::build`'s own `.expect(..)`, the
+    // panic this test used to hit before this fix, observed on the CHILD's wake-up turn thread).
+    let wake_up_turn: TurnScript = vec![end_turn_step("wake-up turn ack")];
+
+    with_subagents_harness(
+        vec![parent_turn, begin_validation_turn, child_turn, wake_up_turn],
+        default_subagents(),
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "background this");
+            client.read_response(3);
+
+            let parent_events = client.wait_for_journal_event(10, &parent, |j| {
+                matches!(j, JournalEvent::ChildSpawned { .. })
+            });
+            let child = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .expect("ChildSpawned");
+
+            let child_events = client.wait_for_journal_event(100, &child, |j| {
+                matches!(
+                    j,
+                    JournalEvent::TurnEnded {
+                        reason: hephaestus_events::TurnEndReason::Completed,
+                        ..
+                    }
+                )
+            });
+            let child_journal = journal_events(&child_events);
+            assert!(
+                !child_journal
+                    .iter()
+                    .any(|j| matches!(j, JournalEvent::ApprovalRequested { .. })),
+                "NoAsk must convert the child's Ask into a Deny before orchestrator::gate ever \
+                 asks — under detachment exactly as for a blocking child: {:?}",
+                child_journal
+                    .iter()
+                    .filter(|j| matches!(j, JournalEvent::ApprovalRequested { .. }))
+                    .collect::<Vec<_>>()
+            );
+            let npm_result = tool_results(&child_events)
+                .into_iter()
+                .find(|r| r.call == ToolCallId::new("child-npm-1"))
+                .expect("the npm install call has a ToolResult");
+            assert!(
+                npm_result.is_error(),
+                "npm install is not on the v1 allowlist — NoAsk folds the would-be Ask to Deny"
+            );
+
+            // The parent's own settlement carries the fact that the child ran to completion
+            // regardless (a Deny is not a crash) — the SAME `ChildSettled`/follow-up mechanism
+            // every other detached child's outcome reaches the parent through.
+            let parent_events = client.wait_for_journal_event(200, &parent, |j| {
+                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
+            });
+            let outcome = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSettled { child: c, outcome } if *c == child => {
+                        Some(*outcome)
+                    }
+                    _ => None,
+                })
+                .expect("ChildSettled");
+            assert_eq!(outcome, ChildOutcome::Completed);
+        },
+    );
+}
+
+/// A parent's `task` call script, followed by several slow `bash` steps so the parent's OWN
+/// turn stays live long enough for a test to interrupt/close/delete against it while a detached
+/// child is running — the identical "realistic delay" trick section (3)'s own `a_detached_
+/// child_interrupted_directly_aborts_alone...` uses for the CHILD's script, applied here to the
+/// PARENT's instead (needed only by this section: sections (1)-(3) never interrupt a parent
+/// mid-flight while a background child is running).
+fn background_then_stall_turn(task_call_id: &str) -> TurnScript {
+    std::iter::once(tool_use_step(call(
+        task_call_id,
+        "task",
+        serde_json::json!({
+            "description": "background work",
+            "prompt": "go",
+            "background": true,
+        }),
+    )))
+    .chain((0..8).map(|i| {
+        tool_use_step(call(
+            &format!("parent-bash-{i}"),
+            "bash",
+            serde_json::json!({ "command": "echo waiting" }),
+        ))
+    }))
+    .chain(std::iter::once(end_turn_step("never reached")))
+    .collect()
+}
+
+/// The same slow-step shape as [`background_then_stall_turn`], for the CHILD's own real turn —
+/// gives its own turn a realistic window to still be live when the parent gets interrupted.
+fn slow_child_turn() -> TurnScript {
+    (0..8)
+        .map(|i| {
+            tool_use_step(call(
+                &format!("child-bash-{i}"),
+                "bash",
+                serde_json::json!({ "command": "echo waiting" }),
+            ))
+        })
+        .chain(std::iter::once(end_turn_step("never reached")))
+        .collect()
+}
+
+/// **Named adversarial scenario: the parent is interrupted while a detached child runs — the
+/// interrupt cascade (Task 5, concurrent-turns.md §6.4) reaches the child too, innermost
+/// first.** Timing-based, like section (3)'s own sibling test for the same reason (its own doc:
+/// no synchronization gate exists yet for a SCRIPTED background child) — several real slow steps
+/// on BOTH the parent's and the child's own scripts give `turn/interrupt`, sent right after
+/// `ChildSpawned` is observed, a realistic chance to land while both are still genuinely live.
+#[test]
+fn parent_interrupted_while_a_detached_child_runs_cascades_to_the_child() {
+    let task_call_id = "task-bg-cascade-1";
+    let parent_turn = background_then_stall_turn(task_call_id);
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let child_turn = slow_child_turn();
+
+    with_subagents_harness(
+        vec![parent_turn, begin_validation_turn, child_turn],
+        default_subagents(),
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "background this, then stall");
+            client.read_response(3);
+
+            let parent_events = client.wait_for_journal_event(10, &parent, |j| {
+                matches!(j, JournalEvent::ChildSpawned { .. })
+            });
+            let child = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .expect("ChildSpawned");
+
+            // Interrupting the PARENT, not the child directly — this is the cascade case
+            // (concurrent-turns.md §6.4's table), the sibling of section (3)'s own "detached
+            // child interrupted DIRECTLY" test.
+            client.send(5, Request::Interrupt { session: parent.clone() });
+            match client.read_response(5) {
+                Response::Interrupted { .. } => {}
+                other => panic!("expected Interrupted, got {other:?}"),
+            }
+
+            // Innermost first (concurrent-turns.md §6.4): the CHILD's own turn ends Aborted.
+            client.wait_for_journal_event(100, &child, |j| {
+                matches!(
+                    j,
+                    JournalEvent::TurnEnded {
+                        reason: hephaestus_events::TurnEndReason::Aborted,
+                        ..
+                    }
+                )
+            });
+            // Then the PARENT's own turn ends Aborted too.
+            client.wait_for_journal_event(200, &parent, |j| {
+                matches!(
+                    j,
+                    JournalEvent::TurnEnded {
+                        reason: hephaestus_events::TurnEndReason::Aborted,
+                        ..
+                    }
+                )
+            });
+            // And the parent's log gains a `ChildSettled { Aborted }` for the cascaded child —
+            // the SAME settlement path a directly-interrupted child produces (§6.4's table).
+            let parent_events = client.wait_for_journal_event(300, &parent, |j| {
+                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
+            });
+            let outcome = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSettled { child: c, outcome } if *c == child => {
+                        Some(*outcome)
+                    }
+                    _ => None,
+                })
+                .expect("ChildSettled");
+            assert_eq!(
+                outcome,
+                ChildOutcome::Aborted,
+                "the cascade reaches the child: it settles Aborted, not Completed/Failed"
+            );
+        },
+    );
+}
+
+/// **Named adversarial scenario: the parent's session is closed while a detached child runs —
+/// refused per Task 5's lineage rule.** `session_close_against_a_session_with_a_live_descendant_
+/// turn_is_refused_turn_in_flight` (`crates/server/src/dispatch.rs`) already proves the GENERAL
+/// mechanism (`Server::turn_in_flight_for_lineage`, any live descendant, hand-inserted); this is
+/// the real, end-to-end proof that a REAL `background: true` child — registered in `self.turns`
+/// through the SAME `dispatch_submit_turn_threaded` path an ordinary `turn/submit` takes,
+/// Global Constraint 16 — is discovered by that same lineage walk, with no special case.
+#[test]
+fn session_close_against_a_parent_with_a_live_detached_child_is_refused_turn_in_flight() {
+    let task_call_id = "task-bg-close-1";
+    let parent_turn = background_then_stall_turn(task_call_id);
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let child_turn = slow_child_turn();
+
+    with_subagents_harness(
+        vec![parent_turn, begin_validation_turn, child_turn],
+        default_subagents(),
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "background this, then stall");
+            client.read_response(3);
+
+            let parent_events = client.wait_for_journal_event(10, &parent, |j| {
+                matches!(j, JournalEvent::ChildSpawned { .. })
+            });
+            let child = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .expect("ChildSpawned");
+
+            client.send(
+                5,
+                Request::CloseSession {
+                    session: parent.clone(),
+                    reason: SessionEndReason::Closed,
+                },
+            );
+            let error = client.read_error(5);
+            match error {
+                hephaestus_protocol::ErrorData::TurnInFlight { session } => {
+                    assert_eq!(session, parent, "must name the session that is busy");
+                }
+                other => panic!("expected ErrorData::TurnInFlight, got {other:?}"),
+            }
+
+            // Interrupt first, as the refusal itself instructs — then the SAME close succeeds,
+            // proving this was a refusal, not a permanent lock-out. Waits for BOTH the parent's
+            // own turn AND the child's (the interrupt cascades to it too, concurrent-turns.md
+            // §6.4) to end before retrying — `turn_in_flight_for_lineage` checks descendants
+            // too, so retrying against a child that has not yet finished aborting would just be
+            // refused a second time, a race rather than a defect.
+            client.send(6, Request::Interrupt { session: parent.clone() });
+            match client.read_response(6) {
+                Response::Interrupted { .. } => {}
+                other => panic!("expected Interrupted, got {other:?}"),
+            }
+            for session in [&parent, &child] {
+                client.wait_for_journal_event(100, session, |j| {
+                    matches!(
+                        j,
+                        JournalEvent::TurnEnded {
+                            reason: hephaestus_events::TurnEndReason::Aborted,
+                            ..
+                        }
+                    )
+                });
+            }
+            client.send(
+                7,
+                Request::CloseSession {
+                    session: parent.clone(),
+                    reason: SessionEndReason::Closed,
+                },
+            );
+            match client.read_response(7) {
+                Response::SessionClosed { .. } => {}
+                other => panic!("expected the idle path to succeed once the turn is gone, got {other:?}"),
+            }
+        },
+    );
+}
+
+/// **Named adversarial scenario: a child that never settles because its provider hangs — the
+/// interrupt cascade still ends it.** [`HangingProvider`] blocks the child's OWN turn thread
+/// forever in `stream()`, with nothing to poll `TurnControls` against while it is blocked
+/// (`Agent::run_turn`'s own loop only polls at a STEP boundary — [`HangingProvider::stream`]'s
+/// own doc has the full argument for why its post-release script is a tool call, not `EndTurn`,
+/// so a step 2 exists for that poll to land in). Two separate claims, proven in order: (1)
+/// `turn/interrupt` against the hung child returns `Response::Interrupted` PROMPTLY — dispatch's
+/// own control plane is never itself blocked waiting on the stuck thread (concurrent-turns.md
+/// §6.4's cascade is a dispatch-thread act) — and the child genuinely has NOT settled yet, still
+/// parked; (2) once the gate is released (simulating the provider eventually returning), the
+/// ALREADY-QUEUED interrupt is what the turn honors — it ends `Aborted`, never completing the
+/// scripted "released" tool call's own turn normally. Both halves matter: proving only (1)
+/// would not show the interrupt was ever actually remembered; proving only (2) would not show
+/// dispatch avoided blocking on the hang.
+#[test]
+fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() {
+    let task_call_id = "task-bg-hang-1";
+    let parent_turn: TurnScript = vec![
+        tool_use_step(call(
+            task_call_id,
+            "task",
+            serde_json::json!({
+                "description": "background work",
+                "prompt": "go",
+                "background": true,
+            }),
+        )),
+        end_turn_step("parent done"),
+    ];
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let gate = TurnGate::new();
+    // Call 1 is the parent's own turn, call 2 is `begin`'s validation, call 3 is the child's
+    // OWN real turn — the one this test hangs (`SubagentQueueIngredients::hang`'s own doc).
+    let hang = Some((3u32, std::sync::Arc::clone(&gate)));
+
+    with_subagents_harness_full(
+        vec![parent_turn, begin_validation_turn],
+        default_subagents(),
+        None,
+        hang,
+        |client, cwd| {
+            client.initialize(1);
+            let parent = client.create_session(2, cwd);
+            client.submit_turn(3, &parent, "background this — the child will hang");
+            client.read_response(3);
+
+            let parent_events = client.wait_for_journal_event(10, &parent, |j| {
+                matches!(j, JournalEvent::ChildSpawned { .. })
+            });
+            let child = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+                    _ => None,
+                })
+                .expect("ChildSpawned");
+
+            // Interrupting the CHILD directly (concurrent-turns.md §6.4: "a detached child is
+            // an ordinary session with an ordinary running turn and an ordinary id") — this
+            // request must return promptly even though the child's own thread is parked deep
+            // inside `HangingProvider::stream`, never having reached a step boundary yet.
+            client.send(5, Request::Interrupt { session: child.clone() });
+            match client.read_response(5) {
+                Response::Interrupted { .. } => {}
+                other => panic!("expected Interrupted, got {other:?}"),
+            }
+
+            // Claim (1): genuinely still parked — a single, non-waiting read (never
+            // `wait_for_*`, which would only prove "eventually", not "not yet"). Nothing else
+            // in this test's own program order could have released the gate by this point.
+            let child_events_before_release = client.get_events(6, &child);
+            assert!(
+                !journal_events(&child_events_before_release)
+                    .iter()
+                    .any(|j| matches!(j, JournalEvent::TurnEnded { .. })),
+                "the child must still be genuinely blocked in HangingProvider::stream — the \
+                 Interrupted response above did not itself end the turn: \
+                 {child_events_before_release:?}"
+            );
+            assert!(
+                !journal_events(&client.get_events(7, &parent))
+                    .iter()
+                    .any(|j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)),
+                "the parent must not have a ChildSettled yet either — nothing has released the \
+                 gate"
+            );
+
+            // Claim (2): release the gate — the provider "returns" — and the ALREADY-QUEUED
+            // interrupt (sent above, while still hung) is what the turn honors once it reaches
+            // its next poll point (`HangingProvider::stream`'s own doc).
+            gate.release();
+
+            let parent_events = client.wait_for_journal_event(100, &parent, |j| {
+                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
+            });
+            let outcome = journal_events(&parent_events)
+                .into_iter()
+                .find_map(|j| match j {
+                    JournalEvent::ChildSettled { child: c, outcome } if *c == child => {
+                        Some(*outcome)
+                    }
+                    _ => None,
+                })
+                .expect("ChildSettled");
+            assert_eq!(
+                outcome,
+                ChildOutcome::Aborted,
+                "the interrupt sent while the provider was still hung must still be honored \
+                 once it returns — never completed normally"
             );
         },
     );
