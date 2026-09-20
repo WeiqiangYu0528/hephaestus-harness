@@ -222,22 +222,47 @@ degraded case: broken transcripts poison the log and the cache.
 no threads, so the whole protocol is testable without a socket (syscalls through an injected
 seam are not the thing forbidden, diffs-plan.md Global Constraint 7). It carries a numbered
 list of narrow dispatch-thread IO exceptions, each entry naming the method, the condition, the
-production type and its date:
+production type and its date. **Shrunk for the first time in this repo's history by
+concurrent-turns-plan.md Task 4 (2026-09-20, Global Constraint 5): entry 3 (MCP pool IO on
+`turn/submit`) is struck** — `transport::serve`/`serve_stdio` thread every turn now
+(`Server::enable_turn_threads`, called unconditionally at `serve`'s own entry), and a threaded
+turn's `Agent` never gets `agent.set_mcp` wired (`Server::spawn_turn_thread`'s own doc: the
+`ObservingMcp` recorder's borrow does not cross a thread) — so for every REAL daemon,
+`Tool::execute`'s MCP calls fail cleanly (an unwired `McpOperations`) rather than blocking
+dispatch on a child process or a `ureq` POST. The struck entry's own mechanism is not deleted:
+a bare `Server` driven only through `handle`/`handle_emit` (Global Constraint 4's inline path,
+now test-only — no `serve`/`serve_stdio` build reaches it) still runs `dispatch_submit_turn_
+inline`, unchanged, MCP pool IO included; this list describes what a real daemon does, and no
+real daemon takes that path any more.
 
 1. `models/list` on a provider-less production build (`RediscoveringNoProviders`, 2026-08-30) —
    one bounded local re-discovery probe before answering (`AgentIngredients::rediscover`'s own
    doc, `crates/server/src/dispatch.rs`).
 2. Skill resolution on `session/create` and `turn/submit` (`SkillSource` / `LiveSkillSource`,
-   2026-09-02) — one `FsOperations` read of the skill roots (skills.md §5.2).
-3. MCP pool IO on `turn/submit` (`McpAdapter` / `mcp::Pool`, 2026-09-03) — a configured MCP
-   server's child-process spawn and NDJSON round trip, or a `ureq` POST, both **inside a
-   `Tool::execute` the dispatch thread is already blocked on** (mcp.md §2.5, §3).
-4. Hook subprocess IO on `session/create`, `session/resume`, `turn/submit` and `session/close`
+   2026-09-02) — one `FsOperations` read of the skill roots (skills.md §5.2). Runs on dispatch
+   for BOTH the inline and threaded `turn/submit` paths (`Server::dispatch_submit_turn`, before
+   the branch point) — concurrent-turns-plan.md Task 4 did not move it.
+3. Hook subprocess IO on `session/create`, `session/resume`, `turn/submit` and `session/close`
    (`hephaestus_hooks::runner::{run, spawn_detached}` + `DetachedReaper`, driven by `server`'s
    `ServerToolHooks`, 2026-09-04 — corrected at closure from `HookRunner`, a type that was
    specced and never built: the crate ships free functions, not a runner struct) — a configured
    hook's child-process spawn, stdin write and bounded wait, on the same standing
-   `SessionStore`'s SQLite calls, `vcs`'s `git` child and `mcp`'s pool already have.
+   `SessionStore`'s SQLite calls, `vcs`'s `git` child and `mcp`'s pool already have. **Not
+   narrowed by Task 4, a deliberate divergence from the plan's own predicted text (recorded
+   here rather than smoothed over, docs/plans/concurrent-turns-plan.md's own Constraint 18):**
+   `turn/submit`'s `UserPromptSubmit` dispatch (`Server::dispatch_user_prompt_submit_hook`)
+   runs on dispatch BEFORE the inline/threaded branch point, for both paths, unmoved by this
+   task — session lifecycle hooks moving off the dispatch thread is its own separate, deferred
+   trigger (`concurrent-turns.md` §3.4, §11 Q2; this file's own "Deferred capabilities" block,
+   "Moving session-lifecycle hook/skill IO off the dispatch thread").
+
+**What this list still does not enumerate, named rather than left implicit (concurrent-turns-
+plan.md Task 4, Global Constraint 5): `vcs` capture — twice per turn, `Baseline` at `turn/submit`
+acceptance and `Head` once `Inbound::TurnFinished` arrives — and `turn/compact`'s own provider
+round trip.** Neither blocks a client's *own* turn the way the numbered entries above do — both
+run on dispatch between OTHER turns' `StoreOp` round trips, so an unrelated session's append can
+queue up behind either one (concurrent-turns.md §3.4's own priced cost) — which is why this
+shrinkage is not read as a claim that nothing else on dispatch can stall a peer turn.
 
 Every ingredients type in this crate's own tests keeps each trait's default no-op, so every
 existing `handle` test stays exactly as pure as the first sentence claims. The list is open for
@@ -601,8 +626,10 @@ rules in short form.)
   `run_delegated` **1** — landed at **44 against a predicted ≈44**, every sub-count exact; that
   ≈44 was itself the correction of an earlier prediction of *one*, made before implementation
   rather than discovered during it, and ≈41 of the 44 are test fixtures. (3) `HookRunner`, the
-  type hooks.md §1.3/§6.2/§9 and this file's own dispatch-thread IO entry 4 all cited, **was
-  never built**: the crate ships free functions (`runner::run`, `runner::spawn_detached`) plus a
+  type hooks.md §1.3/§6.2/§9 and this file's own dispatch-thread IO entry (renumbered to entry 3
+  by concurrent-turns-plan.md Task 4's shrinkage, entry 4 at the time this paragraph was
+  written) all cited, **was never built**: the crate ships free functions (`runner::run`,
+  `runner::spawn_detached`) plus a
   `DetachedReaper`, composed by `server`'s `ServerToolHooks`, and every citation is corrected at
   closure rather than left resolving to nothing. (4) `HookSettled.duration_ms` shipped from Task
   7 as a bare TypeScript `bigint` and had to be branded `#[ts(type = "number")]` later — a Task 7

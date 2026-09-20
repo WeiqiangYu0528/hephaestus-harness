@@ -685,19 +685,21 @@ impl Drop for TeardownOnDrop<'_> {
 /// client-observable; a reconnecting client cannot tell THIS call apart from a genuinely new
 /// one, so it must not behave differently from one.
 ///
-/// **concurrent-turns-plan.md Task 3c landed `server.enable_turn_threads()` here, then Task 3c's
-/// own coordinator gate reverted it the same day** (measured 2026-09-19 23:29, tree hung 9h):
-/// `cargo nextest run -p hephaestus-server -p hephaestus-gateway -p hephaestus-tui` on the
-/// flipped tree put ≥12 tests FAILED and 4 never finished — every one of them a test that
-/// steers, interrupts, disconnects, or answers an approval mid-turn, because B1 flipped the
-/// selector before Task 4 wires `ControlInbox` into a router + per-turn `TurnControls` for a
-/// threaded turn (concurrent-turns.md §4.1). So **this function still runs every turn inline**,
-/// exactly as every version of this crate before Task 3 did — concurrent-turns.md §10's "`serve`-
-/// driven servers always use turn threads" line is deferred to Task 4, which is the first task
-/// that also wires the control surface a threaded turn needs. `Server::enable_turn_threads`
-/// itself, the turn registry, and `turns_idle()` all stay (see that method's own doc) — they are
-/// dead weight on this path only until Task 4 calls this seam from here, not a mistake to
-/// unwind. `serve_stdio` inherits whatever this function does, being `serve` over stdio.
+/// **concurrent-turns-plan.md Task 4: this function threads every turn it dispatches.**
+/// `server.enable_turn_threads()` (first line of the body below, right after the handshake
+/// reset) makes every `turn/submit` run on its own turn-runner thread
+/// (`Server::dispatch_submit_turn`'s threaded branch) — concurrent-turns.md §10's "`serve`-
+/// driven servers always use turn threads" line, implemented. Task 3c tried the identical call
+/// here first and the coordinator's own gate reverted it the same day (measured 2026-09-19
+/// 23:29, tree hung 9h: `cargo nextest run -p hephaestus-server -p hephaestus-gateway
+/// -p hephaestus-tui` put ≥12 tests FAILED and 4 never finished, every one of them a test that
+/// steers, interrupts, disconnects, or answers an approval mid-turn) — because `ControlInbox`
+/// had not yet split into a router and a per-turn `TurnControls` (concurrent-turns.md §4.1) for
+/// a threaded turn to be reached through. This task is that split: `route`'s
+/// `Request::Steer`/`Request::Interrupt`/`Request::ApprovalResponse` arms route to a real
+/// per-turn channel, `Server::spawn_turn_thread` wires `agent.set_controls` and a real
+/// interactive approver, and `StoreOp::MintApproval` mints and broadcasts for real. `serve_stdio`
+/// inherits this function's own behavior, being `serve` over stdio.
 pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
     input: R,
@@ -712,20 +714,23 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
     // this call's own `initialize` is refused instead of completing).
     server.reset_local_handshake();
 
-    // concurrent-turns-plan.md Task 3c (review finding 1, HIGH: "the selector is a fork as it
-    // stands, and one line of the spec says so outright") landed `server.enable_turn_threads()`
-    // HERE — making every `turn/submit` this call dispatches run on its own turn-runner thread,
-    // `Server::dispatch_submit_turn`'s threaded branch (`Server.turn_threads`'s doc). **That call
-    // is DEFERRED to Task 4, not deleted** (this comment survives at the site it would go back
-    // at): the coordinator's own gate run on the flipped tree (2026-09-19 23:29) measured ≥12
-    // FAILED + 4 HUNG across `crates/server/tests/subagents_controls_e2e.rs` and
-    // `crates/tui/tests/end_to_end.rs` — every one a test that steers, interrupts, disconnects,
-    // or answers an approval mid-turn, none of which `route`'s stand-ins (`Server::
-    // synthesize_turn_ended_on_failure`, the `SteeringUnwiredForThreadedTurn` refusal) turn into
-    // a passing outcome; they turn a silent gap into a LOUD one, which is not the same as a
-    // wired one. Task 4 (`ControlInbox` splitting into a router + a per-turn `TurnControls`,
-    // concurrent-turns.md §4.1) is what actually closes those gaps, and re-adding
-    // `server.enable_turn_threads()` at this exact point is that task's own first line.
+    // concurrent-turns-plan.md Task 4's own first line (re-added at the exact site Task 3c's
+    // own doc — now this comment — left for it): `server.enable_turn_threads()` HERE makes
+    // every `turn/submit` this call dispatches run on its own turn-runner thread
+    // (`Server::dispatch_submit_turn`'s threaded branch, `Server.turn_threads`'s doc) —
+    // concurrent-turns.md §10's "`serve`-driven servers always use turn threads" ruling, now
+    // implemented rather than merely stated. Task 3c tried this same call and the coordinator's
+    // gate reverted it the same day (measured 2026-09-19 23:29: ≥12 FAILED + 4 HUNG across
+    // `crates/server/tests/subagents_controls_e2e.rs` and `crates/tui/tests/end_to_end.rs`,
+    // every one a test that steers, interrupts, disconnects, or answers an approval mid-turn
+    // against a control surface nothing had wired yet). This task is what wires it: `route`'s
+    // `Request::Steer`/`Request::Interrupt`/`Request::ApprovalResponse` arms route to a real
+    // per-turn `crate::controls::RoutedControl` channel now, `crate::controls::ThreadedControls`/
+    // `ThreadedApprover` back `agent.set_controls`/the substituted approver
+    // (`Server::spawn_turn_thread`), and `StoreOp::MintApproval` mints and broadcasts for real
+    // (`Server::handle_store_op`) — the gaps the coordinator's measurement named are closed, not
+    // merely made loud.
+    server.enable_turn_threads();
 
     // One connection, so `pending` only ever holds 0 or 1 — see `spawn_connection`'s and
     // `dispatch_loop`'s own docs for why it still has to exist even in the N=1 case: it is what
@@ -1929,7 +1934,7 @@ mod tests {
 
     // ---- Server-split-plan Tasks 3 + 4: the streaming inversion ----
 
-    /// A scripted delta provider for [`turn_events_stream_mid_turn_before_the_response`]:
+    /// A scripted delta provider for [`turn_events_stream_mid_turn_after_the_acceptance_response`]:
     /// its `stream()` — called INSIDE `Agent::run_turn`, inside `handle_emit` — first BLOCKS
     /// until the shared sink already holds the step-0 prelude `UserMessage` frame, then
     /// yields two `Delta`s before finishing. The wait is the Task 3 proof (a frame emitted
@@ -2069,17 +2074,28 @@ mod tests {
     }
 
     /// THE streaming inversion, server-side (server-split-plan Task 4's test-first demand;
-    /// Task 3's mid-`handle_emit` delivery proof rides on the provider's wait): with a
-    /// subscribed session, `turn/submit`'s events — the step-0 prelude `UserMessage`
-    /// included — are WRITTEN to `W` before the `TurnSubmitted` response, and the scripted
-    /// deltas land between `TurnStarted` and `TurnEnded`, not after the turn (spec §6.4.2,
-    /// §6.4.3). The provider blocks until the prelude is visible in the sink, so under the
-    /// old post-turn drain this test would fail by loud timeout, never by luck. Ordering of
+    /// Task 3's mid-`handle_emit` delivery proof rides on the provider's wait), **re-inverted
+    /// again by concurrent-turns-plan.md Task 4** (its own doc, inline below, has the account):
+    /// with a subscribed session, `turn/submit`'s events — the step-0 prelude `UserMessage`
+    /// included — are WRITTEN to `W` AFTER the `TurnSubmitted` response now (concurrent-
+    /// turns.md §4.3's acceptance-time response, reachable here for the first time now that
+    /// `serve` threads), and the scripted deltas still land between `TurnStarted` and
+    /// `TurnEnded`, never after the turn (spec §6.4.2, §6.4.3, unaffected by the response's own
+    /// new timing). The provider blocks until the prelude is visible in the sink, so under a
+    /// post-turn drain (this test's own original target, or a regression back to the inline
+    /// path) this test would fail by loud timeout, never by luck. Ordering of
     /// `handle`'s collected `Vec` for the same input is pinned separately
     /// (`dispatch::tests::handle_and_handle_emit_produce_identical_frames` and
     /// `dispatch::tests::turn_events_reach_subscribers` — Global Constraint 4).
+    // Review fix M4 (review-t4.md, cosmetic but load-bearing): this test's own assertion
+    // (`at > turn_submitted_at` for every turn event, below) now asserts the OPPOSITE of what
+    // its old name claimed — Task 4's acceptance-time response means every turn event follows
+    // `TurnSubmitted`, never precedes it. The substance this test pins is unchanged (`saw_prelude`
+    // still proves genuine mid-turn delivery; deltas still sit strictly between `TurnStarted`/
+    // `TurnEnded`) — only the name was left stale. Was `turn_events_stream_mid_turn_before_the_
+    // response`.
     #[test]
-    fn turn_events_stream_mid_turn_before_the_response() {
+    fn turn_events_stream_mid_turn_after_the_acceptance_response() {
         let sink = SharedSink::new();
         let saw_prelude = Arc::new(AtomicBool::new(false));
         let store =
@@ -2153,6 +2169,7 @@ mod tests {
         // already past its own wait, safely inside the one step this turn takes.
         let (reader, mut writer_end) = std::io::pipe().expect("open a pipe");
         let saw_prelude_for_writer = Arc::clone(&saw_prelude);
+        let sink_for_writer = Arc::clone(&sink);
         let writer_thread = std::thread::spawn(move || {
             writer_end
                 .write_all(input.as_bytes())
@@ -2165,8 +2182,29 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            // `writer_end` drops here, at the end of the closure — the real EOF signal,
-            // sent only once the turn is already known to be past its one blocking wait.
+            // Routing debug 2 fix (2026-09-20): closing `writer_end` here (right after the
+            // provider's own mid-turn wait, before the turn's remaining events — the second
+            // delta, `BlockFinished`, `Finished`, `TurnEnded` — are even appended) used to race
+            // `Server::handle_inbound`'s `Inbound::Disconnected{LOCAL}` arm against those very
+            // appends: EOF on this pipe's read half sends `Disconnected` to the SAME dispatch
+            // queue the turn thread's own `Inbound::Store(Append, _)` messages travel, and
+            // review fix H1 (review-t4.md) made that arm clear `Server.local_writer` (hence
+            // `notify_subscribers`'s own LOCAL fan-out — `fan_out_events`'s documented no-op
+            // once torn down) the instant it is processed — "correct production behavior, not a
+            // bug" per that arm's own doc and per `disconnect_mid_turn_does_not_abort_the_turn`/
+            // `disconnect_while_an_approval_is_pending_ends_the_turn_promptly_not_after_30_
+            // minutes` (this same file, both already adapted by the first routing-debug pass to
+            // read the durable log off a fresh `Server` instead of this connection's own dead
+            // stream, for the identical reason). Unlike those two, THIS test's whole point is
+            // proving live mid-turn interleaving over the ONE connection's own stream, so it
+            // cannot switch to a fresh-server read without losing what it tests — the fix
+            // instead removes the race outright: wait for the turn's own `turn_ended` event to
+            // land in `sink` (strictly after every other event this test asserts on) before
+            // dropping `writer_end`, so the eager teardown this arm performs on EOF only ever
+            // runs after nothing more is left to stream. `writer_end` drops at the end of the
+            // closure — the real EOF signal, now sent only once the whole turn is already known
+            // to be durably finished, not merely past its one blocking wait.
+            sink_for_writer.wait_for_substring("\"type\":\"turn_ended\"");
         });
         serve(
             &mut server,
@@ -2182,8 +2220,17 @@ mod tests {
         );
 
         let frames = &parse_output(&sink.contents())[setup_count..];
-        // Frame order: Subscribed response, historical replay, then the turn's live events,
-        // then TurnSubmitted LAST (§6.2 held by construction — one ordered channel).
+        // concurrent-turns-plan.md Task 4 (the selector flip): frame order inverts from what
+        // this test originally pinned. `turn/submit`'s response moves from completion to
+        // acceptance (concurrent-turns.md §4.3, shipped by Task 3, reachable here for the first
+        // time now that `serve` actually threads) — TurnSubmitted now answers FIRST, right
+        // after Subscribed's own reply (and any historical replay, empty for a session with no
+        // prior turn), with the turn's own live events streaming AFTER it while the turn thread
+        // runs, not before. The provider's own mid-turn wait (`saw_prelude`, asserted above)
+        // still proves genuine interleaving — `serve` blocks (via `dispatch_loop`'s own
+        // `turns_idle()` conjunct) until the spawned turn thread's `Inbound::TurnFinished`
+        // arrives, so this ONE `serve` call still captures the turn's full event stream in the
+        // SAME byte buffer, just ordered the other way around the response.
         let turn_submitted_at = frames
             .iter()
             .position(|m| {
@@ -2194,11 +2241,6 @@ mod tests {
                 )
             })
             .expect("the TurnSubmitted response arrived");
-        assert_eq!(
-            turn_submitted_at,
-            frames.len() - 1,
-            "TurnSubmitted must be the LAST frame: {frames:?}"
-        );
 
         let kind_positions = |kind: &str| -> Vec<usize> {
             frames
@@ -2224,15 +2266,18 @@ mod tests {
             !user_messages.is_empty(),
             "the step-0 prelude echo streamed: {frames:?}"
         );
-        // Every turn event precedes the response; the deltas sit strictly between
-        // TurnStarted and TurnEnded — mid-turn, not an after-the-fact burst.
+        // Task 4: every turn event now FOLLOWS the response (acceptance-time TurnSubmitted,
+        // this test's own doc above) — never a post-hoc burst BEFORE it, which would mean the
+        // client learned the turn was accepted only after already having seen it run. The
+        // deltas still sit strictly between TurnStarted and TurnEnded — mid-turn, not an
+        // after-the-fact burst — checked separately just below.
         for &at in turn_started
             .iter()
             .chain(&user_messages)
             .chain(&deltas)
             .chain(&turn_ended)
         {
-            assert!(at < turn_submitted_at, "{frames:?}");
+            assert!(at > turn_submitted_at, "{frames:?}");
         }
         for &at in &deltas {
             assert!(
@@ -2623,12 +2668,32 @@ mod tests {
 
     /// Task 7, end to end over pipes: a subscribed client sends `turn/interrupt` while the
     /// turn runs (the provider holds the turn open until the WHOLE pipe — interrupt
-    /// included — is provably in the inbox), and the wire shows, in order: the
-    /// `Response::Interrupted` ack, the durable `TurnEnded { Aborted }` stream event, the
-    /// `TurnSubmitted { reason: Aborted }` response, and only then the answer to the
-    /// deferred non-control frame that followed the interrupt on the pipe. The declared
-    /// `bash` call has its (denied, synthetic) `ToolResult` — batch integrity survives the
-    /// interrupt.
+    /// included — is provably in the inbox). The declared `bash` call has its (denied,
+    /// synthetic) `ToolResult` — batch integrity survives the interrupt.
+    ///
+    /// **concurrent-turns-plan.md Task 4 (the selector flip) reorders and reshapes what this
+    /// test originally pinned, in two independent ways, both amended here rather than left
+    /// stale:**
+    ///
+    /// 1. `TurnSubmitted` answers at ACCEPTANCE now (concurrent-turns.md §4.3, shipped by
+    ///    Task 3, reachable here for the first time now that `serve` threads) — it is the
+    ///    FIRST frame in this round, not the last, and it carries Phase A's own
+    ///    `TurnEndReason::Completed` stand-in (Constraint 20) regardless of how the turn
+    ///    actually ends: the REAL reason (`Aborted`) is only ever knowable from the durable
+    ///    `TurnEnded` stream event, which this test still checks directly.
+    /// 2. The deferred `VecDeque` this test's own `list_sessions` line USED to wait behind is
+    ///    gone for a threaded turn (nothing blocks dispatch, so there is nothing left TO defer
+    ///    — concurrent-turns.md §4.4, and the ordinary "every other method — served
+    ///    immediately, in arrival order" row of §4.2's table): `session/list` now answers in
+    ///    PIPE order, immediately after the interrupt's own ack, both well before the turn
+    ///    thread's own boundary poll has even processed the interrupt.
+    ///
+    /// So the wire now shows, in order: `TurnSubmitted { Completed }` (acceptance), the
+    /// `Response::Interrupted` ack (consumed at dispatch, `route`'s own `Request::Interrupt`
+    /// arm — licensed by the SAME "an `Interrupt` `poll` returns WILL end the turn" contract
+    /// the old seam relied on), the `Sessions` answer (ordinary, arrival-order), and only then
+    /// — once the turn thread's OWN boundary poll actually drains the routed interrupt — the
+    /// durable `TurnEnded { Aborted }` stream event.
     #[test]
     fn mid_turn_interrupt_end_to_end_over_pipes() {
         let path = crate::store::temp_db_path();
@@ -2726,7 +2791,17 @@ mod tests {
             // poll consumes them.
             state.wait_quiescent(5);
             resume.open();
-            sink.wait_for_substring("\"type\":\"turn_submitted\"");
+            // Routing debug fix (2026-09-20): waiting for `turn_submitted` here — which now
+            // answers at ACCEPTANCE (concurrent-turns.md §4.3), essentially immediately, well
+            // before the turn thread has drained the routed interrupt — used to race
+            // `drop(line_tx)` ahead of the turn's own progress. Once `LOCAL` disconnects,
+            // `Server::handle_inbound`'s `Inbound::Disconnected` arm tears down
+            // `local_writer` eagerly (H1's own fix), so every event after that point —
+            // including the durable `TurnEnded` this test asserts on below — is silently
+            // never sent to `sink` (`fan_out_events`'s own documented no-op). Waiting for the
+            // durable close itself, instead, guarantees the disconnect this test causes for
+            // teardown purposes only happens after everything under test has already streamed.
+            sink.wait_for_substring("\"type\":\"turn_ended\"");
             drop(line_tx);
             handle.join().expect("serve must not panic").unwrap();
         });
@@ -2751,27 +2826,50 @@ mod tests {
         let submitted_at = response_position(frames, 4);
         match &response_of(&frames[submitted_at]).outcome {
             Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                assert_eq!(*reason, TurnEndReason::Aborted);
+                // Phase A's own acceptance-time stand-in (Constraint 20), not the real reason
+                // — this test's own `turn_ended_at`, just below, is what proves the turn
+                // actually ended Aborted.
+                assert_eq!(*reason, TurnEndReason::Completed);
             }
-            other => panic!("expected TurnSubmitted{{Aborted}}, got {other:?}"),
+            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
         }
-        let deferred_at = response_position(frames, 6);
-        match &response_of(&frames[deferred_at]).outcome {
+        let sessions_at = response_position(frames, 6);
+        match &response_of(&frames[sessions_at]).outcome {
             Outcome::Result(Response::Sessions { .. }) => {}
-            other => panic!("expected the deferred Sessions answer, got {other:?}"),
+            other => panic!("expected the Sessions answer, got {other:?}"),
         }
 
+        // concurrent-turns-plan.md Task 4: `submitted_at` is now FIRST (acceptance), and
+        // `interrupted_at`/`sessions_at` both answer in ordinary pipe order right after it —
+        // neither waits on the other, and neither waits on the turn thread's own boundary poll
+        // (nothing defers for a threaded turn any more, this test's own doc above). Only
+        // `turn_ended_at` — the durable stream event — depends on the turn thread actually
+        // having drained the routed interrupt, so it is the one position still guaranteed to
+        // come LAST.
+        //
+        // Review fix M2 (review-t4.md, MED): this used to also assert `sessions_at <
+        // turn_ended_at` — i.e. dispatch answers BOTH quick pipe requests before the turn
+        // thread's own boundary poll drains the routed interrupt. Nothing orders those two:
+        // `sessions_at` is a same-thread pipe-order fact, `turn_ended_at` is a DIFFERENT
+        // thread's own scheduling, and the two are not comparable in general. Dropped, per the
+        // review's own instruction — `submitted_at < interrupted_at` and `interrupted_at <
+        // turn_ended_at` are both genuinely ordered (the first is pipe order on one thread; the
+        // second holds because `interrupted_at` is itself the ack for the very frame that
+        // ROUTES the interrupt the turn thread's boundary poll then drains) and no claim is
+        // lost by keeping only those two plus `interrupted_at < sessions_at` (also pipe order,
+        // unaffected).
+        assert!(
+            submitted_at < interrupted_at,
+            "acceptance precedes the interrupt's own ack: {frames:?}"
+        );
+        assert!(
+            interrupted_at < sessions_at,
+            "pipe order: interrupt arrived before list_sessions: {frames:?}"
+        );
         assert!(
             interrupted_at < turn_ended_at,
-            "the ack precedes the durable close: {frames:?}"
-        );
-        assert!(
-            turn_ended_at < submitted_at,
-            "§6.2: the response follows its events: {frames:?}"
-        );
-        assert!(
-            submitted_at < deferred_at,
-            "the deferred frame is answered after the turn: {frames:?}"
+            "the durable close is the one thing that still waits on the turn thread's own \
+             boundary poll: {frames:?}"
         );
 
         // Batch integrity: the declared bash call got exactly one (synthetic denied) result.
@@ -2787,15 +2885,64 @@ mod tests {
             .count();
         assert_eq!(tool_results, 1, "every declared call answered: {frames:?}");
     }
+    // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1's own repair): this
+    // file used to carry `disconnect_mid_turn_closes_the_turn_durably` here, pinning the
+    // OLD rule that the last connection leaving aborts a running turn
+    // (`ControlInbox::evict` -> `Connections::is_idle()` -> `ControlEvent::Disconnected` ->
+    // `TurnEndReason::Aborted`). That rule is deleted, on purpose, by this task: with N
+    // turns it has no answer to WHICH turn a disconnect should abort, and concurrent-
+    // turns.md §4.5 requires a detached background child to keep running with no
+    // connection attached at all, which is unreachable while the old rule stands. A client
+    // that wants a turn stopped sends `turn/interrupt`, which it could always have done.
+    // `crate::controls::RoutedInbox::poll` (the threaded boundary poll) never synthesizes
+    // `ControlEvent::Disconnected` at all — `Server::handle_inbound`'s own `Inbound::
+    // Disconnected` arm only evicts the connection/subscription registry entries, never
+    // touches `Server.turns` directly.
+    //
+    // Review fix H2 (review-t4.md, HIGH): the paragraph above stopped there in the
+    // pre-review tree, reasoning "there is no mechanism left here for a replacement test to
+    // exercise" — the WRONG test. The new rule IS observable, exactly where the old one
+    // was: EOF mid-turn shows `TurnEnded{Completed}`, never `Aborted`, and `serve` still
+    // returns `Ok`. The deleted test's own two durability halves — a resume on a fresh
+    // `Server` over the same store repairs NOTHING, and `serve` returns `Ok` — are
+    // properties the new rule does NOT change and were left uncovered anywhere until this
+    // fix. Re-added below, inverted, keeping the identical rig (`EofFlagged`/`TestGate`/
+    // `gated_controls_server`) the deleted test used.
 
-    /// Task 7, the §6.4.3 disconnect row end to end: the client vanishes (EOF) mid-turn —
-    /// nothing but subscribe + submit ever arrives — and the turn aborts at the next
-    /// boundary, appending `TurnEnded { Aborted }` durably; `serve` returns `Ok`, and a
-    /// fresh server over the SAME store resumes the session with ZERO crash-window repairs:
-    /// the log closed cleanly (the ruling that rejected "finish and discard" and "kill the
-    /// turn" paid off).
+    /// Review fix H2 (review-t4.md): concurrent-turns.md §4.2.1's repair, the inverted
+    /// replacement for the deleted `disconnect_mid_turn_closes_the_turn_durably` (see the
+    /// comment block just above for why it was deleted and why THIS is not "no mechanism
+    /// left to test"). The client vanishes (EOF) BEFORE the turn's first step even runs — the
+    /// gate holds `GatedProvider::stream` until the reader thread's own `Drop` proves every
+    /// line is parsed and the channel is closed — so the subsequent `bash` call's `Ask` mints
+    /// NO `ApprovalId` at all: `handle_mint_approval`'s own "nobody could hear it" guard,
+    /// evaluated fresh at mint time, already sees an idle `Connections` and an absent
+    /// `local_writer`. (This is deliberately the EASY case — a listener that was never there
+    /// at mint. The harder case, where a real listener existed at mint and left mid-wait, is
+    /// H1's own regression test, `disconnect_while_an_approval_is_pending_ends_the_turn_
+    /// promptly_not_after_30_minutes`, just below.) `ThreadedApprover` falls back to the
+    /// ingredients-built approver (`DenyingApprover`) immediately, so the turn runs to
+    /// ordinary completion. Asserts the opposite of what the deleted test pinned:
+    /// `TurnEnded{Completed}`, never `Aborted`; `serve` returns `Ok`; and a resume on a FRESH
+    /// `Server` over the SAME store repairs NOTHING — the log closed cleanly.
+    ///
+    /// **Routing debug fix (2026-09-20), recorded rather than smoothed over.** The pre-fix
+    /// version of this test looked for `TurnEnded{Completed}` in `frames` — the SAME,
+    /// already-EOF'd `LOCAL` connection's own captured sink — and hung/failed by construction:
+    /// `Server::handle_inbound`'s `Inbound::Disconnected{LOCAL}` arm (H1's own fix, just above)
+    /// clears `Server.local_writer` EAGERLY, the moment the disconnect is processed, well
+    /// BEFORE the turn (which keeps running per this very test's own premise) appends its
+    /// `ToolResult`/`TurnEnded`. `fan_out_events`'s own `local_writer: Option<&Sender<_>>`
+    /// parameter is `None` from that point on, so every later `stream/event` for `LOCAL`'s own
+    /// session is a documented no-op ("Best-effort: a dead `local_writer`... nothing further to
+    /// evict here") — correct production behavior (a genuinely disconnected client cannot go on
+    /// receiving anything), but it means THIS test's own live stream can never observe what
+    /// happens after the disconnect it deliberately causes. Fixed by reading the durable log
+    /// instead of the dead stream: the resumed server below now also issues `log/events` and
+    /// asserts `TurnEnded{Completed}` is IN the persisted log, which is what the test actually
+    /// needs to prove and is unaffected by `local_writer` teardown.
     #[test]
-    fn disconnect_mid_turn_closes_the_turn_durably() {
+    fn disconnect_mid_turn_does_not_abort_the_turn() {
         let path = crate::store::temp_db_path();
         let eof = TestGate::new();
         let eof_for_provider = Arc::clone(&eof);
@@ -2804,9 +2951,6 @@ mod tests {
         let sink = SharedSink::new();
         let (session, setup_count) = setup_session_over_pipes(&mut server, &sink);
 
-        // Fix 6 (round 3B adversarial review 2026-08-28): this `serve` call is a fresh logical
-        // connection, so it opens with its own `initialize` — `response_position` below is
-        // ID-based, so the extra frame does not disturb it.
         let mut input = initialize_line(1);
         input.push_str(&line(
             3,
@@ -2836,26 +2980,36 @@ mod tests {
 
         let all = parse_output(&sink.contents());
         let frames = &all[setup_count..];
-        let turn_ended_at = event_position(frames, "TurnEnded{Aborted}", |e| {
-            matches!(
-                &e.body,
-                EventBody::Journal(JournalEvent::TurnEnded {
-                    reason: TurnEndReason::Aborted,
-                    ..
-                })
-            )
-        });
-        let submitted_at = response_position(frames, 4);
-        assert!(turn_ended_at < submitted_at);
+        // `TurnSubmitted` still answers over THIS connection (acceptance runs before the
+        // disconnect this test deliberately causes) — but its `TurnEnded` and everything
+        // after it never reach `frames`, by design: see this test's own doc, above, for why
+        // (`local_writer` is torn down eagerly, H1's own fix, the instant the disconnect is
+        // processed — a genuinely gone `LOCAL` cannot go on receiving anything). The durable
+        // claim ("the turn outlives the disconnect and closes `Completed`") is checked below,
+        // against the log itself, once this connection's own stream can no longer prove it.
+        let _submitted_at = response_position(frames, 4);
 
         // The log closed cleanly: a resume on a FRESH server over the same store finds no
-        // crash-window violations to repair.
+        // crash-window violations to repair — the identical durability check the deleted
+        // test ran, unchanged in shape, now proving the opposite rule.
         drop(server);
         let mut reopened = Server::new(
             crate::store::SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap(),
         );
         let mut input = initialize_line(1);
-        input.push_str(&line(2, Request::ResumeSession { session }));
+        input.push_str(&line(2, Request::ResumeSession { session: session.clone() }));
+        // Routing debug fix: read the durable log directly (`log/events`) rather than relying
+        // on the disconnected connection's own dead stream (this test's own doc, above) to
+        // prove `TurnEnded{Completed}` actually landed.
+        input.push_str(&line(
+            3,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 1000,
+                kinds: None,
+            },
+        ));
         let mut output = Vec::new();
         serve(&mut reopened, Cursor::new(input.into_bytes()), &mut output).unwrap();
         let messages = parse_output(&output);
@@ -2863,11 +3017,196 @@ mod tests {
             Outcome::Result(Response::SessionResumed { repaired, .. }) => {
                 assert!(
                     repaired.is_empty(),
-                    "a live-interrupted turn closed cleanly, so resume must repair NOTHING \
-                     (TurnEndReason::Interrupted stays crash-recovery-only): {repaired:?}"
+                    "a mid-turn disconnect that no longer aborts the turn must repair \
+                     NOTHING on resume: {repaired:?}"
                 );
             }
             other => panic!("expected SessionResumed, got {other:?}"),
+        }
+        match &response_of(&messages[2]).outcome {
+            Outcome::Result(Response::Events { events, .. }) => {
+                assert!(
+                    events.iter().any(|e| matches!(
+                        &e.body,
+                        EventBody::Journal(JournalEvent::TurnEnded {
+                            reason: TurnEndReason::Completed,
+                            ..
+                        })
+                    )),
+                    "the turn that outlived the disconnect must have closed durably as \
+                     `Completed`, never `Aborted`, in the log itself: {events:?}"
+                );
+            }
+            other => panic!("expected Events, got {other:?}"),
+        }
+    }
+
+    /// Review fix H1 (review-t4.md, HIGH — "a disconnect during a pending approval blocks the
+    /// turn for 30 minutes, and `serve` with it"): the regression test for
+    /// `Server::fail_pending_approvals_no_listener` (`dispatch.rs`, `handle_inbound`'s own
+    /// `Inbound::Disconnected` arm). Unlike the sibling test just above (the EASY case — no
+    /// listener ever existed at mint), this rig lets the mint succeed for real: the
+    /// `approval/request` notification is observed on the wire BEFORE the client
+    /// disconnects, so `ThreadedApprover::request` is genuinely blocked in its own
+    /// `recv_timeout(APPROVAL_TIMEOUT)` (30 minutes, `crate::controls::APPROVAL_TIMEOUT`)
+    /// wait at the moment the connection drops. Before this fix, nothing re-ran the "nobody
+    /// could hear it" guard once a listener left MID-wait — only `handle_mint_approval`'s own
+    /// copy, evaluated once, at mint — so this exact scenario hung for the full 30 minutes on
+    /// the pre-fix tree, `serve` included: the same shape as the "4 tests hung, 9h wall
+    /// clock" incident Task 3c's own selector flip produced. Asserts the turn ends PROMPTLY
+    /// (well under any plausible test timeout, let alone 30 minutes) with the SAME outcome
+    /// the inline path already produces for this scenario (`consume_during_wait`'s own
+    /// `Cancelled` -> synthetic deny, controls.rs:1030/1059) — `TurnEnded{Completed}`, never
+    /// `Aborted` (concurrent-turns.md §4.2.1's repair: a disconnect ends no turn, it only
+    /// fails closed whatever THAT turn happened to be waiting on) — and that `serve` itself
+    /// returns `Ok` promptly, which — since `dispatch_loop`'s own break condition is
+    /// `connections_idle() && pending == 0 && turns_idle()` — is itself proof `turns_idle()`
+    /// went true: `serve` could not have returned while the registry still named a live turn.
+    ///
+    /// **Routing debug fix (2026-09-20), recorded rather than smoothed over.** The pre-fix
+    /// version of this test looked for `ApprovalDecided{Cancelled}`/`TurnEnded{Completed}` in
+    /// `frames` — the SAME, now-disconnected `LOCAL` connection's own captured sink — and
+    /// failed by construction, for the identical reason `disconnect_mid_turn_does_not_abort_
+    /// the_turn`'s own fix (just above) names: `Server::handle_inbound`'s `Inbound::
+    /// Disconnected{LOCAL}` arm clears `Server.local_writer` the moment the disconnect is
+    /// processed, and every later `stream/event` for `LOCAL`'s own session is a documented
+    /// no-op from that point on (`fan_out_events`'s own doc) — correct production behavior,
+    /// not a bug, but it means this test's own live stream can never observe the fail-closed
+    /// decision or the durable close it deliberately provokes. Fixed the same way: read the
+    /// durable log (`log/events`) off a fresh `Server` over the same store, after the
+    /// disconnected one has dropped, rather than the dead stream.
+    #[test]
+    fn disconnect_while_an_approval_is_pending_ends_the_turn_promptly_not_after_30_minutes() {
+        let path = crate::store::temp_db_path();
+        // No gate: the first `stream()` call runs immediately, so the mint — and its
+        // `approval/request` broadcast — happens (and is OBSERVED on the wire, below) before
+        // this test ever closes the input, unlike the sibling test above.
+        let gate: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut server = gated_controls_server(&path, gate);
+        let sink = SharedSink::new();
+        // Routing debug fix: `setup_count` (how many frames `setup_session_over_pipes`
+        // produced) is no longer needed — this test now verifies its outcome by reading the
+        // durable log off a fresh `Server` after the fact (see the doc above), not by slicing
+        // this connection's own dead stream.
+        let (session, _setup_count) = setup_session_over_pipes(&mut server, &sink);
+
+        let state = Arc::new(FeedState {
+            state: Mutex::new((0, false)),
+            cv: Condvar::new(),
+        });
+        let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        line_tx.send(initialize_line(1).into_bytes()).unwrap();
+        line_tx
+            .send(
+                line(
+                    3,
+                    Request::Subscribe {
+                        session: session.clone(),
+                        from_seq: Seq(0),
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+        line_tx
+            .send(
+                line(
+                    4,
+                    Request::SubmitTurn {
+                        session: session.clone(),
+                        content: vec![ContentBlock::text("run curl")],
+                        skills: vec![],
+                    },
+                )
+                .into_bytes(),
+            )
+            .unwrap();
+
+        let feed = ChannelFeed {
+            lines: Mutex::new(line_rx),
+            current: Vec::new(),
+            offset: 0,
+            state: Arc::clone(&state),
+        };
+
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let sink_for_serve = Arc::clone(&sink);
+            let handle =
+                scope.spawn(move || serve(&mut server, feed, SharedWriter(sink_for_serve)));
+            // Wait for the REAL mint's own broadcast to reach the wire — proof a listener
+            // existed at mint time, so this is genuinely the mid-wait case, not the sibling
+            // test's already-idle-at-mint one.
+            sink.wait_for_substring("\"method\":\"approval/request\"");
+            drop(line_tx);
+            handle
+                .join()
+                .expect("serve must not panic")
+                .expect("serve must return Ok promptly, not hang out APPROVAL_TIMEOUT");
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the disconnect must fail the pending approval closed IMMEDIATELY, not after any \
+             fraction of the 30-minute APPROVAL_TIMEOUT: took {elapsed:?}"
+        );
+
+        // The disconnected `LOCAL` connection's own stream stops at the `approval/request`
+        // broadcast (see this test's own doc, above): `local_writer` is torn down the instant
+        // the disconnect is processed, before the fail-closed decision or the durable close
+        // this test provokes ever append. Read the durable log off a FRESH `Server` over the
+        // same store instead, exactly like `disconnect_mid_turn_does_not_abort_the_turn`'s own
+        // fix just above.
+        let mut reopened = Server::new(
+            crate::store::SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap(),
+        );
+        let mut input = initialize_line(1);
+        input.push_str(&line(
+            2,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 1000,
+                kinds: None,
+            },
+        ));
+        let mut output = Vec::new();
+        serve(&mut reopened, Cursor::new(input.into_bytes()), &mut output).unwrap();
+        let messages = parse_output(&output);
+        match &response_of(&messages[1]).outcome {
+            Outcome::Result(Response::Events { events, .. }) => {
+                let approval_decided_at = events
+                    .iter()
+                    .position(|e| {
+                        matches!(
+                            &e.body,
+                            EventBody::Journal(JournalEvent::ApprovalDecided {
+                                decision: ApprovalDecision::Cancelled,
+                                ..
+                            })
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("no ApprovalDecided{{Cancelled}} event in {events:?}")
+                    });
+                let turn_ended_at = events
+                    .iter()
+                    .position(|e| {
+                        matches!(
+                            &e.body,
+                            EventBody::Journal(JournalEvent::TurnEnded {
+                                reason: TurnEndReason::Completed,
+                                ..
+                            })
+                        )
+                    })
+                    .unwrap_or_else(|| panic!("no TurnEnded{{Completed}} event in {events:?}"));
+                assert!(
+                    approval_decided_at < turn_ended_at,
+                    "the fail-closed decision precedes the turn's own durable close: {events:?}"
+                );
+            }
+            other => panic!("expected Events, got {other:?}"),
         }
     }
 
@@ -2951,11 +3290,19 @@ mod tests {
     }
 
     /// Task 8, end to end over pipes: `turn/steer` sent while the turn runs — the provider
-    /// holds step 0 open until the steer line is provably in the inbox, and the feed stays
-    /// OPEN so nothing disconnects — is enqueued at the next boundary (`SteeringEnqueued` on
-    /// the stream BEFORE the `Steered` ack), drains into the SAME turn's next step as a
-    /// live-streamed `UserMessage { origin: Steer }`, and the turn completes normally with
-    /// the response last.
+    /// holds step 0 open until the steer line is provably in the inbox — is enqueued at the
+    /// next boundary (`SteeringEnqueued` on the stream BEFORE the `Steered` ack), drains into
+    /// the SAME turn's next step as a live-streamed `UserMessage { origin: Steer }`, and the
+    /// turn completes normally. **concurrent-turns-plan.md Task 4 (the selector flip):
+    /// `TurnSubmitted` now answers at ACCEPTANCE, before any of this — FIRST, not last** (this
+    /// test originally pinned "the response last"; concurrent-turns.md §4.3 moved it, shipped
+    /// by Task 3, reachable here for the first time now that `serve` threads). "the feed stays
+    /// OPEN so nothing disconnects" is also no longer load-bearing the way it once was: a
+    /// disconnect no longer aborts a THREADED turn at all (`crate::controls::RoutedInbox::poll`
+    /// never synthesizes `ControlEvent::Disconnected` — concurrent-turns.md §4.2.1's own
+    /// repair), so closing the feed early would not have cut this turn short either way; kept
+    /// open regardless, since every line was already queued before `serve` started and closing
+    /// early buys nothing.
     #[test]
     fn mid_turn_steer_end_to_end_over_pipes() {
         let path = crate::store::temp_db_path();
@@ -3028,7 +3375,25 @@ mod tests {
                 scope.spawn(move || serve(&mut server, feed, SharedWriter(sink_for_serve)));
             // Only close the pipe once the whole turn is answered — the steer must drain
             // into a LIVE turn, not be cut short by a disconnect.
-            sink.wait_for_substring("\"type\":\"turn_submitted\"");
+            //
+            // Routing debug fix (2026-09-20): this USED to wait for `turn_submitted`, which
+            // now answers at ACCEPTANCE (concurrent-turns.md §4.3) — essentially immediately,
+            // long before the gated provider's own `wait_quiescent(4)` gate even has a chance
+            // to resolve. That let `drop(line_tx)` race ahead of the reader thread reaching
+            // its own "parked, waiting for a 5th line" state: if the reader's `recv()` for a
+            // 5th line found the channel already closed+empty (EOF), it flipped `s.1` back to
+            // `false` before `FeedState::wait_quiescent(4)` ever observed it `true`
+            // simultaneously with `s.0 >= 4` — a missed-rendezvous that left the gate (and the
+            // whole turn) blocked for the full 10 s internal timeout, panicking the turn
+            // thread (measured: `timed out waiting for the feed to quiesce at 4 lines`). It
+            // also violates this comment's own stated intent once the pipe DOES close before
+            // the turn finishes: `local_writer` is torn down eagerly on disconnect (H1's own
+            // fix in `Server::handle_inbound`), so every event after that point — including
+            // this test's own `TurnEnded` — silently never reaches `sink`
+            // (`fan_out_events`'s documented no-op). Waiting for the durable close itself
+            // fixes both: the gate has unavoidably already resolved by then, and nothing this
+            // test asserts on is lost to a premature disconnect.
+            sink.wait_for_substring("\"type\":\"turn_ended\"");
             drop(line_tx);
             handle.join().expect("serve must not panic").unwrap();
         });
@@ -3091,6 +3456,10 @@ mod tests {
         let submitted_at = response_position(frames, 4);
         match &response_of(&frames[submitted_at]).outcome {
             Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                // Phase A's own acceptance-time stand-in (Constraint 20) — coincidentally the
+                // real end reason too, since this turn runs to ordinary completion with no
+                // interrupt, but this response was written long before the turn actually
+                // reached that state (see this test's own doc, below, for the timing).
                 assert_eq!(*reason, TurnEndReason::Completed);
             }
             other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
@@ -3108,7 +3477,13 @@ mod tests {
             steer_msg_at < turn_ended_at,
             "the steer drained into the SAME turn, live: {frames:?}"
         );
-        assert!(turn_ended_at < submitted_at, "§6.2: response last");
+        // concurrent-turns-plan.md Task 4 (the selector flip): `turn/submit`'s response moves
+        // to ACCEPTANCE (concurrent-turns.md §4.3, shipped by Task 3, reachable here for the
+        // first time now that `serve` threads) — it answers FIRST, before the turn thread has
+        // even called `AgentIngredients::build`, let alone enqueued a steer or ended. This
+        // test's own top-of-function doc ("the turn completes normally with the response
+        // last") is amended by this same edit: the response is now first, not last.
+        assert!(submitted_at < enqueued_at, "§4.3: response first (acceptance)");
     }
 
     /// Task 1b test 3: the version probe precedes the known-method lookup — a line that is
@@ -3434,7 +3809,23 @@ mod tests {
     /// under test is "never returns at all", and an assertion never runs if the call it is
     /// asserting on never comes back. Measured before this fix, with this exact rig: `serve`
     /// never settled inside a 5-second watchdog.
+    ///
+    /// **Re-ignored by concurrent-turns-plan.md Task 4's own selector flip, per Task 3c's own
+    /// coverage table** (`docs/plans/concurrent-turns-plan.md`, the row naming this test):
+    /// `PanickingIngredients::build` now runs INSIDE `Server::spawn_turn_thread`'s own
+    /// `catch_unwind` (concurrent-turns.md §3.1: "a turn thread panicking is observed as
+    /// `TurnFinished { outcome: Panicked }`... rather than a poisoned server") — the panic
+    /// this fixture exists to trigger never reaches the DISPATCH thread at all any more, so
+    /// `TeardownOnDrop`'s own dispatch-side panic-recovery mechanism, which this test's whole
+    /// point was to exercise, is never reached: `serve` simply never panics against this
+    /// fixture now, watchdog or not. Task 3c's table named this precisely: "needs a fresh
+    /// dispatch-thread-panic trigger; not Task 4's" — no such trigger exists yet in this crate
+    /// (every dispatch-side `&mut self` method this task touched stays as panic-free as it
+    /// was), so this is left `#[ignore]`d rather than guessed at.
     #[test]
+    #[ignore = "concurrent-turns-plan.md Task 3c's coverage table: needs a fresh dispatch-\
+                thread-panic trigger (PanickingIngredients::build now panics on the TURN \
+                thread's own catch_unwind, never reaching dispatch) — not Task 4's own scope"]
     fn a_panicking_dispatch_lets_serve_return_rather_than_hang() {
         let mut server = Server::with_ingredients(
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),

@@ -533,13 +533,13 @@ fn inline_and_threaded_event_sequences_are_identical_for_one_echo_turn() {
 /// ever released — direct proof `serve` selected the threaded path automatically, with no
 /// caller ever naming `Server::enable_turn_threads`.
 ///
-/// Ignored as of the coordinator's Task 3c revert (measured 2026-09-19 23:29, tree hung 9h on
-/// the flipped selector -- see `transport::serve`'s own doc): `serve` no longer calls
-/// `Server::enable_turn_threads` at its own entry, so this test's premise -- that `serve` always
-/// threads -- is false of the CURRENT tree on purpose, not a regression. Un-ignore when Task 4
-/// flips the selector back (concurrent-turns-plan.md Task 4's own Done line names this test).
+/// Was `#[ignore]`d as of the coordinator's Task 3c revert (measured 2026-09-19 23:29, tree hung
+/// 9h on the flipped selector — see `transport::serve`'s own doc): `serve` did not call
+/// `Server::enable_turn_threads` at its own entry, so this test's premise — that `serve` always
+/// threads — was false of that tree on purpose, not a regression. concurrent-turns-plan.md
+/// Task 4 flips the selector back (`transport::serve`'s own entry, unconditionally) and un-
+/// ignores this test, its own named Done-line item.
 #[test]
-#[ignore = "concurrent-turns-plan.md Task 4 flips the selector"]
 fn a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_still_runs() {
     let gate = TurnGate::new();
     let db_path = unique_temp_path("serve-selector-db");

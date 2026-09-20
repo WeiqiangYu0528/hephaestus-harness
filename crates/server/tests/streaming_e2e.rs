@@ -283,6 +283,52 @@ fn read_frame(harness: &mut Harness) -> Option<ServerMessage> {
     Some(serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("bad frame {line:?}: {e}")))
 }
 
+/// Routing debug fix (2026-09-20): sends `request` as `id`, retrying it (unbounded content —
+/// `request` is resent byte-for-byte) whenever the response comes back the documented, transient
+/// `TurnInFlight` refusal (concurrent-turns.md §4.3 — deliberately not idempotent, the client
+/// decides what to do; here, retry) rather than the real acceptance. Exists for `turn/submit`
+/// racing a PRIOR turn's own registry cleanup: `Server::handle_turn_finished` (reacting to the
+/// turn thread's own, separately-enqueued `Inbound::TurnFinished`) can still be draining when a
+/// client, having just observed that prior turn's own durable `TurnEnded` on the wire, submits
+/// the next one — the two are on different threads and nothing orders them. Every OTHER frame
+/// read while waiting (a prior turn's own trailing tail events, e.g. a `Metric{Latency}`
+/// sample) is forwarded into `seen` rather than dropped. Panics past a 10s deadline or on
+/// anything that is neither the expected response nor an ordinary notification.
+fn send_retrying_turn_in_flight(
+    harness: &mut Harness,
+    seen: &mut Vec<ServerMessage>,
+    id: u64,
+    request: Request,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    send(harness, id, request.clone());
+    loop {
+        let frame = read_frame(harness).expect("EOF before the expected response");
+        match &frame {
+            ServerMessage::Response(r) if r.id == Some(RequestId::Number(id)) => {
+                if let Outcome::Error(e) = &r.outcome {
+                    let detail = format!("{:?}", e.data);
+                    assert!(
+                        detail.contains("TurnInFlight"),
+                        "expected TurnInFlight or acceptance, got: {e:?}"
+                    );
+                    assert!(
+                        !deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .is_zero(),
+                        "the prior turn's own registry entry never cleared within 10s"
+                    );
+                    send(harness, id, request.clone());
+                    continue;
+                }
+                seen.push(frame);
+                return;
+            }
+            _ => seen.push(frame),
+        }
+    }
+}
+
 /// Reads frames into `seen` until `stop` matches one (that frame included). Panics on EOF —
 /// the connection must outlive every read this suite performs before its deliberate close.
 fn read_until(
@@ -435,6 +481,29 @@ fn handshake_create_subscribe(harness: &mut Harness) -> SessionId {
 /// verbatim, over real pipes — plus a steer buffered through the approval wait, a second
 /// turn interrupted mid-wait (`ApprovalId` strictly increasing across turns), a deferred
 /// non-control frame drained after the turn, and a clean EOF shutdown.
+///
+/// **Routing debug fix (2026-09-20), recorded rather than smoothed over.** This test's own
+/// §6.2 framing ("no response may precede the turn's own frames," "the response is LAST") is
+/// the PRE-concurrent-turns rule, and concurrent-turns.md §4.3 replaced it: `turn/submit` now
+/// answers at ACCEPTANCE, before the turn has even started, not at completion — the exact
+/// reshaping `crates/server/src/transport.rs`'s own `mid_turn_interrupt_end_to_end_over_pipes`
+/// and `mid_turn_steer_end_to_end_over_pipes` already absorbed for the unit-level pipe suite.
+/// Three consequences, fixed the identical way those two were: (1) `resp:turn_submitted:N`
+/// now lands FIRST in `pre`/`pre2`, carrying Phase A's own acceptance-time stand-in
+/// (`TurnEndReason::Completed`, Constraint 20) regardless of how the turn actually ends — the
+/// REAL reason is only ever knowable from the durable `TurnEnded` event, which this test
+/// already checks separately against the resumed log; (2) `post`'s own stopping condition
+/// (`read_until` on response id 4) no longer fires — that id already answered inside `pre` —
+/// so it now stops on the durable `event:turn_ended` instead, which is what `post`'s own
+/// assertions actually need; (3) the SAME is true of `post2` (id 7 already answered inside
+/// `pre2`), with one further correction: `submitted2 < listed` assumed a same-thread fact
+/// (`submitted2`, dispatch) preceded a DIFFERENT thread's own fact (`listed`, likewise
+/// dispatch, but racing the turn thread's own boundary poll) — the identical racy comparison
+/// review fix M2 (`crates/server/src/transport.rs`) already dropped for the unit-level sibling,
+/// for the identical reason ("the two are not comparable in general"); replaced with the one
+/// same-thread ordering that IS provable (`acked < listed`, both dispatch-thread pipe-order
+/// facts) plus `acked < ended2` (the ack IS the send that routes the very message the turn
+/// thread's boundary poll then drains).
 #[test]
 fn full_lifecycle_streams_controls_and_closes_cleanly() {
     let db_path = unique_temp_path("lifecycle");
@@ -463,8 +532,26 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         )
     });
     let pre_labels: Vec<String> = pre.iter().map(label).collect();
-    // The §6.4.6 mid-turn prefix, in order — and NO response yet: dispatch is provably still
-    // blocked inside the turn (in `ChannelApprover`'s wait) while all of this reached us.
+    // Routing debug fix: `turn/submit`'s own response now answers at ACCEPTANCE
+    // (concurrent-turns.md §4.3) — FIRST, before any of the turn's own frames, carrying
+    // Phase A's own stand-in reason (Constraint 20). The §6.4.6 mid-turn prefix follows it,
+    // in order.
+    match &pre.first().expect("pre is non-empty") {
+        ServerMessage::Response(r) => {
+            assert_eq!(r.id, Some(RequestId::Number(4)), "{pre_labels:?}");
+            match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                    assert_eq!(
+                        *reason,
+                        TurnEndReason::Completed,
+                        "the acceptance-time stand-in, not the real reason: {pre_labels:?}"
+                    );
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+        }
+        other => panic!("expected turn/submit's own acceptance response first: {other:?}"),
+    }
     let prelude = [
         "event:turn_started",
         "event:step_started",
@@ -478,14 +565,16 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
     let mut last = 0;
     for (i, needle) in prelude.iter().enumerate() {
         let at = position(&pre_labels, needle);
+        assert!(at > 0, "{needle} must follow the acceptance response: {pre_labels:?}");
         if i > 0 {
             assert!(at > last, "{needle} out of order: {pre_labels:?}");
         }
         last = at;
     }
     assert!(
-        !pre_labels.iter().any(|l| l.starts_with("resp:")),
-        "no response may precede the turn's own frames (§6.2): {pre_labels:?}"
+        !pre_labels[1..].iter().any(|l| l.starts_with("resp:")),
+        "no OTHER response may precede the turn's own frames (§6.2) — only the acceptance \
+         response itself, already checked above, is allowed ahead of them: {pre_labels:?}"
     );
 
     // ---- Mid-wait: a steer (buffered until the next boundary) and the allow_once. ----
@@ -507,11 +596,17 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             decision: ApprovalDecision::AllowOnce,
         },
     );
+    // Routing debug fix: `turn/submit`'s own response (id 4) already answered inside `pre`
+    // (acceptance, checked above) — this can no longer be the stopping condition. `post` now
+    // reads through to the durable `event:turn_ended` instead, which is what every assertion
+    // below actually needs anyway.
     let mut post = Vec::new();
     read_until(&mut harness, &mut post, |m| {
         matches!(
             m,
-            ServerMessage::Response(r) if r.id == Some(RequestId::Number(4))
+            ServerMessage::Notification(n)
+                if matches!(&n.notification, Notification::Event { event, .. }
+                    if event.kind() == "turn_ended")
         )
     });
     let post_labels: Vec<String> = post.iter().map(label).collect();
@@ -522,7 +617,6 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
     let steered = position(&post_labels, "resp:steered:5");
     let steer_echo = position(&post_labels, "event:user_message");
     let ended = position(&post_labels, "event:turn_ended");
-    let submitted = position(&post_labels, "resp:turn_submitted:4");
     assert!(
         recorded < decided,
         "ack before the decision event: {post_labels:?}"
@@ -544,10 +638,6 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         "then it drains and streams: {post_labels:?}"
     );
     assert!(steer_echo < ended, "{post_labels:?}");
-    assert!(
-        ended < submitted,
-        "§6.2: the response is LAST: {post_labels:?}"
-    );
 
     // The tool actually ran: a real, non-synthetic result with output.
     let ran = post.iter().any(|m| match m {
@@ -567,8 +657,28 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
     );
 
     // ---- Turn 2: interrupted during its approval wait; ApprovalId strictly increases. ----
-    send(
+    //
+    // Routing debug fix: turn 1's own registry entry (`Server.turns`) is cleared by
+    // `Server::handle_turn_finished`, reacting to the turn thread's OWN `Inbound::TurnFinished`
+    // — a SEPARATE message, sent strictly AFTER the durable `TurnEnded` append this test's own
+    // `post` section just read off the wire (and, measured, ALSO after at least one more of
+    // that handler's own tail events — a `Metric{Latency}` sample — that can still be in
+    // flight too). Nothing orders "the client observes `TurnEnded` on the wire" against
+    // "dispatch has ALSO finished draining `TurnFinished` and cleared the registry": they race
+    // on two different threads (the connection's own reader, racing to enqueue this section's
+    // `turn/submit`, against the just-unblocked turn thread, racing to enqueue its own
+    // `TurnFinished`) — genuinely, not just under load. `turn/submit` against a session that
+    // still (transiently) shows a live turn is the documented, deliberate `TurnInFlight`
+    // refusal (concurrent-turns.md §4.3: "deliberately not idempotent success... the client
+    // decides"), not a defect — so a real client racing this window is expected to retry,
+    // exactly like `send_retrying_turn_in_flight` does below, bounded the same way every other
+    // wait in this suite is. Any of turn 1's own trailing tail events that arrive interleaved
+    // with the retries are forwarded into `pre2` rather than dropped — they are real, ordinary
+    // frames on this connection, just not ones any assertion below happens to need.
+    let mut pre2 = Vec::new();
+    send_retrying_turn_in_flight(
         &mut harness,
+        &mut pre2,
         7,
         Request::SubmitTurn {
             session: session.clone(),
@@ -576,7 +686,21 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             skills: vec![],
         },
     );
-    let mut pre2 = Vec::new();
+    match pre2.last().expect("the acceptance response was just pushed") {
+        ServerMessage::Response(r) => {
+            assert_eq!(r.id, Some(RequestId::Number(7)), "{pre2:?}");
+            match &r.outcome {
+                Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
+                    // Phase A's own acceptance-time stand-in (Constraint 20), not the real
+                    // reason — checked against the durable log at the end of this test, never
+                    // re-derivable from this response.
+                    assert_eq!(*reason, TurnEndReason::Completed, "the acceptance-time stand-in");
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+        }
+        other => panic!("expected turn 2's own acceptance response, got {other:?}"),
+    }
     read_until(&mut harness, &mut pre2, |m| {
         matches!(
             m,
@@ -617,37 +741,81 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             hidden: hephaestus_protocol::HiddenFilter::Exclude,
         },
     );
+    // Routing debug fix: `turn/submit`'s own response (id 7) already answered inside `pre2` —
+    // stopping on response id 9 (`sessions`) alone is no longer enough, because that ordinary,
+    // same-thread pipe-order response can arrive BEFORE the turn thread's own boundary poll
+    // has drained the routed interrupt and closed the turn durably (the identical "nothing
+    // orders those two" finding review fix M2 made for the unit-level sibling test). Reading
+    // through to `event:turn_ended` instead guarantees everything this test asserts on below
+    // — id 9's own response included — has already streamed before the EOF check just after.
     let mut post2 = Vec::new();
     read_until(&mut harness, &mut post2, |m| {
         matches!(
             m,
-            ServerMessage::Response(r) if r.id == Some(RequestId::Number(9))
+            ServerMessage::Notification(n)
+                if matches!(&n.notification, Notification::Event { event, .. }
+                    if event.kind() == "turn_ended")
+        )
+    });
+    // Routing debug 2 fix (2026-09-20): two more events are STILL owed on this connection once
+    // `turn_ended` is on the wire, both already named by this file's own comment on
+    // `send_retrying_turn_in_flight` above ("at least one more of that handler's own tail
+    // events... that can still be in flight too") — turn 1's copies are absorbed for free by
+    // that helper's "forward any other frame into `seen`" catch-all; turn 2's have no such
+    // catch-all before the deliberate clean-EOF check just below, so — before this fix — that
+    // check observed the first of them as an unexpected extra frame ("nothing may follow the
+    // deferred drain"). Both are drained explicitly here instead, in the order the SAME
+    // sender's sequential sends over ONE `Inbound` channel guarantee (mpsc preserves one
+    // producer's own relative send order):
+    // 1. `Latency{TurnTotal}` — `core::turn.rs`'s own `run_turn` appends this immediately after
+    //    `TurnEnded` (turn.rs:698-702), over the turn thread's own `StoreOp::Append` send.
+    // 2. `WorkspaceSnapshotted` — appended by dispatch ITSELF, reacting to the turn thread's
+    //    `Inbound::TurnFinished` (`Server::handle_turn_finished`'s `TurnOutcome::Ended` arm,
+    //    `dispatch.rs`), which that same turn thread sends strictly after both of its own prior
+    //    appends above.
+    read_until(&mut harness, &mut post2, |m| {
+        matches!(
+            m,
+            ServerMessage::Notification(n)
+                if matches!(&n.notification, Notification::Event { event, .. }
+                    if event.kind() == "metric")
+        )
+    });
+    read_until(&mut harness, &mut post2, |m| {
+        matches!(
+            m,
+            ServerMessage::Notification(n)
+                if matches!(&n.notification, Notification::Event { event, .. }
+                    if event.kind() == "workspace_snapshotted")
         )
     });
     let post2_labels: Vec<String> = post2.iter().map(label).collect();
     let acked = position(&post2_labels, "resp:interrupted:8");
     let decided2 = position(&post2_labels, "event:approval_decided");
     let ended2 = position(&post2_labels, "event:turn_ended");
-    let submitted2 = position(&post2_labels, "resp:turn_submitted:7");
     let listed = position(&post2_labels, "resp:sessions:9");
     assert!(
         acked < decided2,
         "acked from inside the wait: {post2_labels:?}"
     );
     assert!(decided2 < ended2, "{post2_labels:?}");
-    assert!(ended2 < submitted2, "§6.2: response last: {post2_labels:?}");
     assert!(
-        submitted2 < listed,
-        "the non-control frame drains after the turn (§6.4.4): {post2_labels:?}"
+        acked < listed,
+        "pipe order: both are dispatch-thread, same-connection facts, unaffected by the turn \
+         thread's own separate scheduling: {post2_labels:?}"
     );
-    let reason2 = post2.iter().find_map(|m| match m {
-        ServerMessage::Response(r) => match &r.outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-            _ => None,
-        },
-        _ => None,
-    });
-    assert_eq!(reason2, Some(TurnEndReason::Aborted));
+    assert!(
+        acked < ended2,
+        "the ack IS the send that routes the very message the turn thread's boundary poll \
+         then drains: {post2_labels:?}"
+    );
+    // `listed` (id 9's response) vs `ended2` (the durable close) is deliberately NOT
+    // asserted either way — a same-thread pipe-order fact and a DIFFERENT thread's own
+    // scheduling are not comparable in general (review fix M2's own finding, dropped for the
+    // identical reason in `transport.rs`'s sibling test). The real end reason
+    // (`TurnEndReason::Aborted`) is checked against the durable log below, never re-derived
+    // from this response — turn 2's own `turn/submit` response, already checked in `pre2`,
+    // carries only Phase A's acceptance-time stand-in.
 
     // ---- Clean EOF: closing the client's write half ends `serve` with Ok. ----
     drop(harness.writer.take());
@@ -710,8 +878,31 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
 
 /// The §6.4.3 disconnect row over the real topology: the client vanishes (write half
 /// dropped) while the turn is blocked in the approval wait. The wait returns `Cancelled`
-/// (fail-safe deny — the tool never ran), the turn aborts at the boundary and closes
-/// durably, `serve` returns `Ok`, and a fresh store resumes with ZERO crash-window repairs.
+/// (fail-safe deny — the tool never ran); `serve` returns `Ok`, and a fresh store resumes
+/// with ZERO crash-window repairs.
+///
+/// **Routing debug fix (2026-09-20), recorded rather than smoothed over.** This test's own
+/// name and its pre-fix doc ("the turn aborts at the boundary and closes durably") pinned the
+/// PRE-concurrent-turns rule: a disconnect used to be the thing that ended a running turn.
+/// concurrent-turns.md §4.2.1 repealed that rule on purpose (a background/detached child must
+/// be able to keep running with no connection attached at all, and "which turn should a
+/// disconnect abort" has no answer once N turns can run at once) — the fail-safe deny still
+/// happens (nobody is left to hear the pending `Ask`, so it is cancelled shut, exactly as
+/// before), but the TURN itself now runs to ordinary completion, `TurnEndReason::Completed`,
+/// never `Aborted`. Two consequences this test's pre-fix body did not account for: (1) `turn/
+/// submit`'s own response now answers at ACCEPTANCE (concurrent-turns.md §4.3), so it lands in
+/// `pre`, not `tail` — the old `ended < submitted` ordering check compared two positions that
+/// no longer coexist in the same slice; (2) `Server::handle_inbound`'s `Inbound::Disconnected`
+/// arm tears down `local_writer` EAGERLY the instant the disconnect is processed
+/// (`crates/server/src/dispatch.rs`, review fix H1) — every event the turn appends AFTER that
+/// point, `TurnEnded` included, is a documented no-op for THIS connection
+/// (`fan_out_events`'s own doc: "nothing further to evict here") — correct production behavior
+/// for a genuinely gone client, but it means `tail` can no longer prove anything about how the
+/// turn ends. Fixed the same way `crates/server/src/transport.rs`'s own H1/H2 regression tests
+/// were: `tail` is asserted empty (the honest wire-level fact), and the turn's own outcome is
+/// read off the durable log instead, where `TurnEndReason::Completed` is now asserted
+/// explicitly — the claim this test exists to pin and the one thing its pre-fix body never
+/// actually checked.
 #[test]
 fn disconnect_during_approval_wait_closes_the_turn_durably() {
     let db_path = unique_temp_path("disconnect");
@@ -749,21 +940,45 @@ fn disconnect_during_approval_wait_closes_the_turn_durably() {
         .expect("server thread must not panic");
     assert!(joined.is_ok(), "serve returns Ok on reader EOF: {joined:?}");
 
-    // The turn still closed on the wire before the shutdown drained…
-    let tail_labels: Vec<String> = tail.iter().map(label).collect();
-    let ended = position(&tail_labels, "event:turn_ended");
-    let submitted = position(&tail_labels, "resp:turn_submitted:4");
+    // `turn/submit`'s own response already answered at ACCEPTANCE, inside `pre`, well before
+    // this disconnect — and `local_writer` is torn down the instant the disconnect is
+    // processed (this test's own doc, above), so nothing the turn appends AFTER that point —
+    // durably or otherwise — ever reaches this connection's stream again. `tail` being empty
+    // IS the honest wire-level fact, not a gap: the turn's own outcome is checked against the
+    // durable log below instead.
     assert!(
-        ended < submitted,
-        "§6.2 holds even while disconnecting: {tail_labels:?}"
+        tail.is_empty(),
+        "a disconnected connection's writer is torn down eagerly (H1) — nothing streams to \
+         it after that point: {:?}",
+        tail.iter().map(label).collect::<Vec<_>>()
     );
 
-    // …and durably: no repairs, `Aborted` close, a synthetic (never-ran) result, valid log.
+    // …and durably: no repairs, a synthetic (never-ran) result, valid log, and — the claim
+    // this test exists to pin (concurrent-turns.md §4.2.1) — the TURN itself closes
+    // `Completed`, never `Aborted`: the disconnect fails the pending approval closed, but it
+    // does not touch the turn's own control loop at all (`RoutedControl::ApprovalDecision`
+    // converges on the SAME match arm a real client decision would, `ThreadedApprover::
+    // request`'s own doc — never the `Interrupt` arm that would re-latch for the boundary
+    // poll).
     let mut store = SessionStore::open(&db_path, Box::new(SystemClock)).expect("reopen");
     let (_next, repaired) = store.resume(&session).expect("resume");
     assert!(repaired.is_empty(), "the log closed cleanly: {repaired:?}");
     let log = store.log(&session).expect("loaded");
     assert_eq!(validate(log), Ok(()));
+    let turn_ended_reason = log
+        .events()
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("the turn closed durably");
+    assert_eq!(
+        turn_ended_reason,
+        TurnEndReason::Completed,
+        "a disconnect ends no turn (concurrent-turns.md §4.2.1) — only the pending approval \
+         it left behind fails closed"
+    );
     let decision = log
         .events()
         .iter()

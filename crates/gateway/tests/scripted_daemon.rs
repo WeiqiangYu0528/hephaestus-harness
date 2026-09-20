@@ -561,10 +561,20 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
         },
     );
 
+    // concurrent-turns-plan.md Task 4 (the selector flip): `turn/submit`'s own response (id 3)
+    // now answers at ACCEPTANCE (concurrent-turns.md §4.3, shipped by Task 3, reachable here
+    // for the first time now that a real scripted daemon's `serve` call threads) — it is the
+    // FIRST relevant frame, well before the turn has even started running, let alone reached
+    // an `Ask`. The old loop exited the instant it saw id 3, which is no longer a signal that
+    // the turn (or its approval) is done; it is now split into three waits — the acceptance
+    // response, the approval round trip, and the turn's own durable `TurnEnded`, read off the
+    // subscribed event stream (`create_session_and_subscribe`'s own subscribe) rather than
+    // inferred from a response that no longer carries it.
     let mut approval_id = None;
-    let mut turn_reason = None;
+    let mut turn_submitted_seen = false;
+    let mut turn_ended = false;
     let mut next_id = 4u64;
-    while turn_reason.is_none() {
+    while approval_id.is_none() || !turn_submitted_seen || !turn_ended {
         match read_frame(&mut ws) {
             Frame::Notification(Notification::ApprovalRequest { approval, .. }) => {
                 approval_id = Some(approval);
@@ -583,7 +593,22 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
                 id: RequestId::Number(3),
                 outcome,
             } => {
-                turn_reason = Some(expect_result(outcome));
+                match expect_result(outcome) {
+                    Response::TurnSubmitted { reason, .. } => {
+                        // Phase A's own acceptance-time stand-in (Constraint 20) — always
+                        // `Completed`, regardless of what the turn actually does; the real
+                        // outcome is only knowable from the stream's own `TurnEnded`, awaited
+                        // below.
+                        assert_eq!(format!("{reason:?}").to_lowercase(), "completed");
+                    }
+                    other => panic!("expected TurnSubmitted, got {other:?}"),
+                }
+                turn_submitted_seen = true;
+            }
+            Frame::Notification(Notification::Event { event, .. })
+                if event.kind() == "turn_ended" =>
+            {
+                turn_ended = true;
             }
             Frame::Response { .. } | Frame::Notification(_) => continue,
         }
@@ -592,16 +617,6 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
         approval_id.is_some(),
         "the date call must have provoked an approval/request"
     );
-    match turn_reason.expect("loop only exits once this is Some") {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                format!("{reason:?}").to_lowercase(),
-                "completed",
-                "the turn must complete once the approval is answered"
-            );
-        }
-        other => panic!("expected TurnSubmitted, got {other:?}"),
-    }
 
     // Read back the log and confirm what actually happened: a real `ApprovalDecided{AllowOnce}`
     // and a real `ToolOutcome::Ok` for the `bash date` call — not merely a response that CLAIMS
@@ -673,9 +688,17 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
     );
     send_request(&mut ws, 4, Request::Interrupt { session });
 
-    let mut turn_reason = None;
+    // concurrent-turns-plan.md Task 4 (the selector flip): `turn/submit`'s own response (id 3)
+    // now answers at ACCEPTANCE, before the turn has even started running — it always carries
+    // Phase A's own `TurnEndReason::Completed` stand-in (Constraint 20), never the real
+    // outcome, so the old loop's exit condition (id 3 arriving) and its own assertion (the
+    // response names `Aborted`) are both stale. Restructured to wait for the id-3 acceptance,
+    // the id-4 interrupt ack, AND the turn's own durable `TurnEnded` on the subscribed event
+    // stream — the one place the real end reason is still knowable.
+    let mut turn_submitted_seen = false;
     let mut interrupt_acked = false;
-    while turn_reason.is_none() {
+    let mut turn_ended_reason = None;
+    while !turn_submitted_seen || !interrupt_acked || turn_ended_reason.is_none() {
         match read_frame(&mut ws) {
             Frame::Response {
                 id: RequestId::Number(4),
@@ -688,26 +711,37 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
                 id: RequestId::Number(3),
                 outcome,
             } => {
-                turn_reason = Some(expect_result(outcome));
+                match expect_result(outcome) {
+                    Response::TurnSubmitted { reason, .. } => {
+                        assert_eq!(format!("{reason:?}").to_lowercase(), "completed");
+                    }
+                    other => panic!("expected TurnSubmitted, got {other:?}"),
+                }
+                turn_submitted_seen = true;
+            }
+            Frame::Notification(Notification::Event { event, .. })
+                if event.kind() == "turn_ended" =>
+            {
+                let EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) = &event.body
+                else {
+                    panic!("a \"turn_ended\"-kind event must carry JournalEvent::TurnEnded: {event:?}");
+                };
+                turn_ended_reason = Some(*reason);
             }
             Frame::Response { .. } | Frame::Notification(_) => continue,
         }
     }
     assert!(interrupt_acked, "turn/interrupt must be answered");
-    match turn_reason.expect("loop only exits once this is Some") {
-        Response::TurnSubmitted { reason, .. } => {
-            let rendered = format!("{reason:?}").to_lowercase();
-            assert!(
-                rendered.contains("abort"),
-                "expected TurnEndReason::Aborted, got {reason:?}"
-            );
-            assert!(
-                !rendered.contains("maxsteps") && !rendered.contains("max_steps"),
-                "the interrupt must land before MAX_STEPS_PER_TURN, got {reason:?}"
-            );
-        }
-        other => panic!("expected TurnSubmitted, got {other:?}"),
-    }
+    let reason = turn_ended_reason.expect("loop only exits once this is Some");
+    let rendered = format!("{reason:?}").to_lowercase();
+    assert!(
+        rendered.contains("abort"),
+        "expected TurnEndReason::Aborted on the stream, got {reason:?}"
+    );
+    assert!(
+        !rendered.contains("maxsteps") && !rendered.contains("max_steps"),
+        "the interrupt must land before MAX_STEPS_PER_TURN, got {reason:?}"
+    );
 }
 
 // =========================================================================================

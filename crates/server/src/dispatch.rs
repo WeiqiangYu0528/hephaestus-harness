@@ -42,11 +42,11 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
-    BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
-    HookDecision, HookPoint, JournalEvent, MetricSample, PermissionMode, ScannedRootRecord, Seq,
-    SessionEndReason, SessionId, ShadowReplacement, SkillRecord, SkillSkipRecord, StepId,
-    SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnEndReason,
-    TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
+    ApprovalDecision, BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event,
+    EventBody, EventLog, HookDecision, HookPoint, JournalEvent, MetricSample, PermissionMode,
+    ScannedRootRecord, Seq, SessionEndReason, SessionId, ShadowReplacement, SkillRecord,
+    SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId,
+    ToolOutcome, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
 };
 // `HookOutcome` is named only by this module's own `#[cfg(test)]` code
 // (`a_detached_observer_leaves_no_zombie`'s `HookSettled { outcome: HookOutcome::Detached, .. }`
@@ -56,7 +56,7 @@ use hephaestus_events::{
 #[cfg(test)]
 use hephaestus_events::HookOutcome;
 use hephaestus_protocol::{
-    Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
+    ApprovalId, Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
     Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
     ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
@@ -93,8 +93,8 @@ use hephaestus_core::RecordingApprover;
 pub use hephaestus_core::{Clock as CoreClock, SystemClock as CoreSystemClock};
 
 use crate::controls::{
-    ChannelApprover, ControlInbox, Inbound, LiveControls, PendingApproval,
-    TurnShares,
+    ChannelApprover, ControlInbox, Inbound, LiveControls, PendingApproval, PendingApprovalRouting,
+    RoutedControl, RoutedInbox, ThreadedApprover, ThreadedControls, TurnShares,
 };
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
@@ -1597,6 +1597,17 @@ pub struct Server {
     /// most one live turn), so a second `turn/submit` against a busy session is a plain
     /// `contains_key` check, no linear scan.
     turns: std::collections::BTreeMap<SessionId, LiveTurn>,
+    /// The router's `ApprovalId -> SessionId` half (concurrent-turns-plan.md Task 4,
+    /// concurrent-turns.md §4.1: "`ControlInbox` splits into a router and a per-turn endpoint" —
+    /// "dispatch keeps a `ControlRouter`... `BTreeMap<SessionId, LiveTurn>` plus
+    /// `BTreeMap<ApprovalId, SessionId>`"). `BTreeMap`, not `HashMap` (Determinism, Global
+    /// Constraint 7) — though nothing here iterates it yet, only ever looked up by exact key.
+    /// `route`'s `Request::ApprovalResponse` arm consults this BEFORE falling through to the
+    /// unconditional `-32007` every idle/unknown id already answered; `Server::handle_store_op`
+    /// inserts an entry on a successful `StoreOp::MintApproval` mint and removes it once the
+    /// matching `StoreOp::ResolveApproval` (or a routed decision, first-answer-wins) consumes
+    /// it. Empty unless `turn_threads` is `true`, mirroring `turns` itself.
+    turn_approvals: std::collections::BTreeMap<ApprovalId, SessionId>,
     /// The server-wide ceiling on simultaneously running turns (concurrent-turns.md §4.3,
     /// `[concurrency] max_turns`). **Not yet wired to `AgentConfig`/`hephaestus.toml`** — that
     /// TOML surface is `crates/core/src/config.rs`'s own file, assigned to the Phase C task
@@ -1646,6 +1657,7 @@ impl Server {
             hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
+            turn_approvals: std::collections::BTreeMap::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
             // an analogy rather than a measurement.
             max_turns: 8,
@@ -1703,6 +1715,7 @@ impl Server {
             hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
+            turn_approvals: std::collections::BTreeMap::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
             // an analogy rather than a measurement.
             max_turns: 8,
@@ -1946,21 +1959,20 @@ impl Server {
     /// own wrapper), mirroring every other test-only `pub fn` seam in this file
     /// (`Server::set_approval_timeout`, `Server::set_capabilities`).
     ///
-    /// **Production wiring landed in Task 3c, then was reverted the same day** (review finding
-    /// 1, HIGH: "Amendment 7 does not name the task that flips it... that is what turns a
-    /// scaffold into a fork" — Task 3c's fix; the coordinator's own gate then measured the flip
-    /// badly, `transport::serve`'s own doc has the numbers): `transport::serve` called this at
-    /// its own entry for one commit, then had that call removed, so no `serve`/`serve_stdio`-
-    /// driven daemon threads its turns today — concurrent-turns.md §10's own ruling stays
-    /// correct as a STATEMENT, deferred as an IMPLEMENTATION to Task 4, which is what re-adds
-    /// the call. Global Constraint 20 ("the tree is NOT shippable between Task 3 and Task 6")
-    /// applies once Task 4 re-adds it: steering, approvals, MCP and the four hook points do not
-    /// yet reach a threaded turn (Task 4/8's own job, concurrent-turns.md §4.1 and Amendment 7
-    /// finding 5) — Task 3c's own job was to make every one of those gaps LOUD (a named
-    /// refusal, or a synthesized `TurnEnded`) rather than silent, not to wire them; see this
-    /// crate's own `steering_unwired_for_threaded_turn_stand_in` and
-    /// `Server::synthesize_turn_ended_on_failure`, both of which stay in place, unused by any
-    /// production `serve` call until Task 4, exactly like this method itself.
+    /// **Production wiring landed in Task 3c, was reverted the same day, and concurrent-turns-
+    /// plan.md Task 4 re-adds it for good** (review finding 1, HIGH: "Amendment 7 does not name
+    /// the task that flips it... that is what turns a scaffold into a fork" — Task 3c's fix;
+    /// the coordinator's own gate then measured the flip badly, `transport::serve`'s own doc
+    /// has the numbers): `transport::serve` now calls this at its own entry unconditionally, so
+    /// every `serve`/`serve_stdio`-driven daemon threads its turns — concurrent-turns.md §10's
+    /// own ruling, implemented rather than merely stated. What Global Constraint 20 ("the tree
+    /// is NOT shippable between Task 3 and Task 6") named as still missing when Task 3c wrote
+    /// this doc is wired now: steering and approvals reach a threaded turn for real
+    /// (`crate::controls::ThreadedControls`/`ThreadedApprover`, `route`'s own
+    /// `Request::Steer`/`Request::Interrupt`/`Request::ApprovalResponse` arms,
+    /// `Server::handle_store_op`'s `MintApproval`/`ResolveApproval`/`SteerAcked` arms). MCP and
+    /// the four hook points stay unwired for a threaded turn — `Server::spawn_turn_thread`'s own
+    /// doc has the named gaps — Task 8's own scope.
     pub fn enable_turn_threads(&mut self) {
         self.turn_threads = true;
     }
@@ -2085,6 +2097,34 @@ impl Server {
                 if connection != ConnectionId::LOCAL {
                     self.subs_mut().drop_connection(connection);
                 }
+                // Review fix H1 (review-t4.md, "a disconnect during a pending approval blocks
+                // the turn for 30 minutes, and `serve` with it"): `local_writer` is otherwise
+                // ONLY cleared by `detach_control_writer` at `TeardownOnDrop::drop` — i.e. once
+                // `dispatch_loop` has already broken — but `dispatch_loop`'s own break condition
+                // includes `turns_idle()`, so a LIVE turn blocked in an approval wait keeps the
+                // loop (and therefore `local_writer`) alive indefinitely. Clearing it HERE, at
+                // the ordinary mid-loop EOF this arm already handles, is what lets the guard
+                // below (and `handle_mint_approval`'s identical one, evaluated at MINT time) see
+                // the truth immediately rather than only after `serve` itself has returned.
+                // Harmless to call twice: `TeardownOnDrop::drop` still runs this again at the
+                // loop's eventual, now-reachable exit.
+                if connection == ConnectionId::LOCAL {
+                    self.detach_control_writer();
+                }
+                // Review fix H1 continued: the mint-time "nobody could possibly hear the
+                // broadcast" guard (`handle_mint_approval`, mirroring the inline path's
+                // `ControlInbox::request_approval`, controls.rs:975) only ever ran AT MINT time.
+                // Nothing previously re-ran it when the last listener left MID-WAIT, so a
+                // threaded turn's `ThreadedApprover::request` blocked out the full 30-minute
+                // `APPROVAL_TIMEOUT` on exactly the disconnect the INLINE path already fails
+                // closed on immediately (`consume_during_wait`'s `Disconnected` arm,
+                // controls.rs:1030/1059's own doc). Re-run the same predicate here, now that
+                // eviction (and, for `LOCAL`, the `detach_control_writer` call just above) may
+                // have made it newly true, and fail every live turn's pending approval closed
+                // rather than waiting for its `Ask` to time out.
+                if self.local_writer.is_none() && self.connections().is_idle() {
+                    self.fail_pending_approvals_no_listener();
+                }
             }
             Inbound::Store(op, reply) => self.handle_store_op(op, reply),
             Inbound::TurnFinished {
@@ -2144,9 +2184,14 @@ impl Server {
                 prompt,
             } => StoreReply::SummaryContext(self.store().summary_context(&session, range, prompt)),
             StoreOp::Blob { hash } => StoreReply::Blob(self.store().get(&hash)),
-            // See `StoreOp::MintApproval`'s own doc: minting nothing and broadcasting nothing
-            // is the deliberately conservative answer until Task 4's `ControlInbox` split.
-            StoreOp::MintApproval { .. } => StoreReply::Approval(ApprovalReply::NoListener),
+            // concurrent-turns-plan.md Task 4: see `StoreOp::MintApproval`'s own doc — mints
+            // from the ONE counter `self.controls` owns, broadcasts to the session's
+            // subscribers, and records the routing entry (`self.turn_approvals` plus the
+            // owning `LiveTurn.pending_approval`) an `approval/respond`/`StoreOp::
+            // ResolveApproval` both resolve against.
+            StoreOp::MintApproval { session, request } => {
+                StoreReply::Approval(self.handle_mint_approval(session, request))
+            }
             StoreOp::BeginChild { parent, req } => {
                 StoreReply::ChildBegun(self.handle_begin_child(&parent, req))
             }
@@ -2156,8 +2201,142 @@ impl Server {
             StoreOp::SessionSummary { session } => {
                 StoreReply::SessionSummary(self.store().session_summary(&session))
             }
+            // concurrent-turns-plan.md Task 4: the ONE point every approval-wait exit path
+            // converges on (`StoreOp::ResolveApproval`'s own doc) — mirrors `ControlInbox::
+            // request_approval`'s identical "every exit clears the registry, then resolved
+            // goes out" discipline for the inline path, just reached from a `StoreOp` instead
+            // of a return from a blocking call on the same thread.
+            StoreOp::ResolveApproval { session, approval } => {
+                self.handle_resolve_approval(&session, approval);
+                StoreReply::Ack
+            }
+            // concurrent-turns-plan.md Task 4: only dispatch can reach a connection's writer —
+            // `ThreadedControls::steer_enqueued` handed the actual send off here the moment
+            // `core` reported the durably minted `SteerItemId` back.
+            StoreOp::SteerAcked {
+                session,
+                connection,
+                request,
+                channel,
+                item,
+            } => {
+                if let Some(writer) = self.writer_for(connection) {
+                    let _ = writer.send(ok(
+                        Some(request),
+                        Response::Steered {
+                            session,
+                            item,
+                            channel,
+                        },
+                    ));
+                }
+                StoreReply::Ack
+            }
         };
         let _ = reply.send(out);
+    }
+
+    /// [`StoreOp::MintApproval`]'s own body, factored out for readability — the threaded
+    /// counterpart of [`crate::controls::ControlInbox::request_approval`]'s own mint/broadcast
+    /// half (everything up to, but not including, the blocking wait itself, which stays on the
+    /// TURN thread — [`crate::controls::ThreadedApprover::request`]).
+    fn handle_mint_approval(
+        &mut self,
+        session: SessionId,
+        request: hephaestus_core::ApprovalPrompt,
+    ) -> ApprovalReply {
+        // The identical fallback guard `ControlInbox::request_approval` runs (its own doc has
+        // the argument): nobody could possibly hear the broadcast, so mint nothing.
+        if self.local_writer.is_none() && self.connections().is_idle() {
+            return ApprovalReply::NoListener;
+        }
+        let approval = self.controls.mint_approval();
+        let wire_prompt = hephaestus_protocol::ApprovalPrompt {
+            call: request.call.id,
+            name: request.call.name.clone(),
+            args: request.call.args.clone(),
+            summary: request.summary,
+            policy: crate::controls::POLICY_LABEL.to_string(),
+        };
+        let targets: Vec<ConnectionId> = self.subs_mut().subscribers(&session).collect();
+        let mut sent_to = Vec::new();
+        for connection in targets {
+            let writer = if connection == ConnectionId::LOCAL {
+                self.local_writer.clone()
+            } else {
+                self.connections().writer_of(connection)
+            };
+            let frame = notification(Notification::ApprovalRequest {
+                approval,
+                session: session.clone(),
+                request: wire_prompt.clone(),
+            });
+            let delivered = writer.is_some_and(|w| w.send(frame).is_ok());
+            if delivered {
+                sent_to.push(connection);
+            }
+            // A failed send here is a stale registry entry for an already-gone connection —
+            // best-effort, mirroring `ControlInbox::send_to`'s own eviction discipline for the
+            // inline path; concurrent-turns.md §4.2.1 already made a disconnect harmless to a
+            // running turn, so this task does not chase the eviction the inline path performs.
+        }
+        self.turn_approvals.insert(approval, session.clone());
+        if let Some(live) = self.turns.get_mut(&session) {
+            live.pending_approval = Some(PendingApprovalRouting { approval, sent_to });
+        }
+        ApprovalReply::Minted(approval)
+    }
+
+    /// [`StoreOp::ResolveApproval`]'s own body: clears the routing entry (best-effort — a
+    /// client's own matched `approval/respond`, routed through `route`, may already have
+    /// removed `self.turn_approvals`' half) and broadcasts `Notification::ApprovalResolved` to
+    /// every connection the original request was sent to.
+    fn handle_resolve_approval(&mut self, session: &SessionId, approval: ApprovalId) {
+        self.turn_approvals.remove(&approval);
+        let Some(live) = self.turns.get_mut(session) else {
+            return;
+        };
+        let Some(pending) = live.pending_approval.take_if(|p| p.approval == approval) else {
+            return;
+        };
+        for connection in pending.sent_to {
+            let frame = notification(Notification::ApprovalResolved {
+                approval,
+                session: session.clone(),
+            });
+            if let Some(writer) = self.writer_for(connection) {
+                let _ = writer.send(frame);
+            }
+        }
+    }
+
+    /// Review fix H1 (review-t4.md) — [`Server::handle_inbound`]'s `Inbound::Disconnected` arm
+    /// calls this once it has confirmed nobody could possibly hear an approval broadcast any
+    /// more (`self.local_writer.is_none() && self.connections().is_idle()`, the identical guard
+    /// [`Server::handle_mint_approval`] runs at MINT time). Every live turn with a
+    /// [`LiveTurn::pending_approval`] gets a synthetic `RoutedControl::ApprovalDecision`
+    /// carrying [`ApprovalDecision::Cancelled`] pushed down its OWN channel — the same message
+    /// shape a real `approval/respond` sends (`route`'s `Request::ApprovalResponse` arm, just
+    /// above), so it converges on the identical match arm in
+    /// [`crate::controls::ThreadedApprover::request`]'s wait loop a genuine decision would, which
+    /// is itself what fires `StoreOp::ResolveApproval` back to dispatch. This method therefore
+    /// does not touch `self.turn_approvals` or `LiveTurn.pending_approval` directly — that
+    /// convergence point already owns clearing both, exactly as it does for a real client
+    /// decision, a timeout, or a latched interrupt.
+    ///
+    /// Every live turn, not only the disconnecting connection's own session: the guard above is
+    /// process-wide (mirroring `ControlInbox::request_approval`'s identical process-wide
+    /// predicate for the inline path), so once it is true, NO session's pending approval has a
+    /// listener left, regardless of which one it was minted for.
+    fn fail_pending_approvals_no_listener(&mut self) {
+        for live in self.turns.values() {
+            if let Some(pending) = &live.pending_approval {
+                let _ = live.controls.send(RoutedControl::ApprovalDecision {
+                    approval: pending.approval,
+                    decision: ApprovalDecision::Cancelled,
+                });
+            }
+        }
     }
 
     /// `TurnDelegate::begin`'s steps 4-5 (subagents.md §8.4(c)) — `create_session` +
@@ -2370,6 +2549,29 @@ impl Server {
     /// (`subscribe_at_seam`) is plan Task 5's own, separate job — narrowing `dispatch_subscribe`
     /// into a free function both paths share, so it has one definition. This task only fixes
     /// which connection id the ALREADY-existing idle path records.
+    /// concurrent-turns-plan.md Task 4, concurrent-turns.md §4.2.1: the ONE typed refusal
+    /// `log/append`, `turn/compact`, `session/delete`, `session/resume` and `session/close` all
+    /// answer against a session with a live turn — deleting the deferred `VecDeque` (§4.4) made
+    /// each of these reachable for the first time while a turn genuinely runs, and each is
+    /// unsafe the moment that stops being true (§4.2.1's own table has the four store-shaped
+    /// ones; `session/close` was already refused this way before this task, `route`'s own
+    /// `CloseSession` arm — unchanged, just now sharing this helper). `None` on every idle
+    /// session and on every bare `Server` (`self.turn_threads` is `false` there).
+    ///
+    /// **`session/delete`'s "or live descendant turns" half is not checked here** — no
+    /// `LiveTurn` yet carries parent-link data (background children are a later task's own
+    /// scope, concurrent-turns.md §6), so today this is equivalent to "no live descendant can
+    /// exist" rather than a narrowed check.
+    fn turn_in_flight_for(&self, session: &SessionId) -> Option<ErrorData> {
+        if self.turn_threads && self.turns.contains_key(session) {
+            Some(turn_in_flight_stand_in(format!(
+                "session {session:?} has a running turn"
+            )))
+        } else {
+            None
+        }
+    }
+
     fn route(
         &mut self,
         from: ConnectionId,
@@ -2395,7 +2597,11 @@ impl Server {
                 Err(e) => emit(store_error(Some(id), e, None)),
             },
 
-            Request::ResumeSession { session } => match self.store_mut().resume(&session) {
+            Request::ResumeSession { session } => {
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
+                }
+                match self.store_mut().resume(&session) {
                 Ok((_next_seq, repaired)) => {
                     // Every repair mints real seqs (crash-recovery events actually appended to
                     // the log), so a watching subscriber must see them — same streaming
@@ -2450,8 +2656,9 @@ impl Server {
                         Err(e) => emit(store_error(Some(id), e, Some(&session))),
                     }
                 }
-                Err(e) => emit(store_error(Some(id), e, Some(&session))),
-            },
+                    Err(e) => emit(store_error(Some(id), e, Some(&session))),
+                }
+            }
 
             Request::ListSessions { limit, cwd, hidden } => {
                 match self
@@ -2506,6 +2713,16 @@ impl Server {
                 // `SessionEnd` handler has never been allowed to block anything (§3.1's own
                 // "May block? No" cell), so an extra detached spawn beside a failed close is not
                 // a new failure mode this reordering introduces.
+                //
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2's ruling, unchanged
+                // in SHAPE by this task — the check just now shares `turn_in_flight_for` with
+                // the other four methods §4.2.1 newly exposes): sealing a log a turn thread is
+                // still appending to is the hooks-plan defect with more threads. Checked before
+                // the summary read above touches anything: a busy-session `session/close`
+                // fires no `SessionEnd` hook either.
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
+                }
                 let summary = self.store_mut().session_summary(&session);
                 if let Ok(s) = &summary
                     && !s.closed
@@ -2528,19 +2745,39 @@ impl Server {
             // Hiding does not unsubscribe (a hidden session keeps streaming to anyone watching
             // it) and does not affect the projection (`SessionHidden` is a journal event;
             // `project()` is journal-blind — spec §3.4's two stated consequences).
-            Request::DeleteSession { session } => match self.store_mut().hide_session(&session) {
-                Ok(seq) => {
-                    // Same ordering rule as `close_session`: the `SessionHidden` event is a
-                    // real mint, so a watching subscriber must see it before the response
-                    // (spec §6.2 — a subscriber never sees a response citing a `Seq` it has
-                    // not been shown).
-                    self.notify_subscribers(&session, &[seq], emit);
-                    emit(ok(Some(id), Response::SessionDeleted { session, seq }));
+            Request::DeleteSession { session } => {
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1): `session/close`'s
+                // twin and the harder case — this removes rows a turn thread is still appending
+                // to. "Or live descendant turns" is not checked yet — `turn_in_flight_for`'s own
+                // doc explains why that half is vacuous until a later task's background children
+                // give a `LiveTurn` parent-link data to walk.
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
                 }
-                Err(e) => emit(store_error(Some(id), e, Some(&session))),
-            },
+                match self.store_mut().hide_session(&session) {
+                    Ok(seq) => {
+                        // Same ordering rule as `close_session`: the `SessionHidden` event is a
+                        // real mint, so a watching subscriber must see it before the response
+                        // (spec §6.2 — a subscriber never sees a response citing a `Seq` it has
+                        // not been shown).
+                        self.notify_subscribers(&session, &[seq], emit);
+                        emit(ok(Some(id), Response::SessionDeleted { session, seq }));
+                    }
+                    Err(e) => emit(store_error(Some(id), e, Some(&session))),
+                }
+            }
 
-            Request::Append { session, events } => self.dispatch_append(id, session, events, emit),
+            Request::Append { session, events } => {
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1): `dispatch_append`
+                // appends arbitrary drafts with no turn-liveness guard of its own — a
+                // client-supplied `UserMessage` landing between an `AssistantMessage` and its
+                // declared `ToolResult`s would break the invariant CLAUDE.md calls a defect
+                // rather than a degraded case.
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
+                }
+                self.dispatch_append(id, session, events, emit)
+            }
 
             Request::GetEvents {
                 session,
@@ -2608,36 +2845,68 @@ impl Server {
             // is no longer a bare-server split for the gate above to refuse them with
             // `NotYetServed`; `Server::set_capabilities` remains a test seam that can still
             // hand-build one that does not (`every_seam_answers_not_yet_served`).
-            Request::Steer { session, .. } => {
-                // concurrent-turns-plan.md Task 3c (review finding 2, MED — "the router that
-                // would reject them is Task 4's"): a THREADED turn never calls
-                // `agent.set_controls` (`Server::spawn_turn_thread`'s own doc), so it never
-                // registers with `self.controls` the way an inline turn's `begin_turn` does —
-                // `classify_mid_turn` (`controls.rs`) is therefore never reached for one, and a
-                // `turn/steer` for that session would otherwise fall all the way through to
-                // THIS idle arm and be answered `NoActiveTurn`, which is a LIE: `self.turns`
-                // says a turn genuinely is running, just not listening yet. Checked here,
-                // before the ordinary idle answer, so the refusal names the real reason
-                // (Task 4's own job to wire) instead of claiming nothing is running.
-                if self.turn_threads && self.turns.contains_key(&session) {
-                    return emit(error_data(
-                        Some(id),
-                        steering_unwired_for_threaded_turn_stand_in(session),
-                    ));
+            Request::Steer {
+                session,
+                channel,
+                drain,
+                content,
+            } => {
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.1/§4.2): a THREADED
+                // turn's `agent.set_controls` is a real `crate::controls::ThreadedControls` now
+                // (`Server::spawn_turn_thread`), so a live threaded turn is routed here rather
+                // than falling through to the idle `NoActiveTurn` answer below. Validated by
+                // DISPATCH, exactly as `classify_mid_turn`'s own `Steer` arm validates for the
+                // inline path, BEFORE the turn thread ever sees it — a turn thread that receives
+                // a `RoutedControl::Steer` never has to re-check either gate.
+                if self.turn_threads
+                    && let Some(live) = self.turns.get_mut(&session)
+                {
+                    if !self.capabilities.serves(Capability::Blobs) && content_has_image(&content)
+                    {
+                        return emit(image_blocks_refusal(Some(id)));
+                    }
+                    if drain != live.drain_mode {
+                        let configured = live.drain_mode;
+                        return emit(error_data(
+                            Some(id),
+                            ErrorData::SteerRejected {
+                                session,
+                                requested: drain,
+                                configured,
+                            },
+                        ));
+                    }
+                    // No ack here: `RoutedInbox::poll` (on the turn thread) turns this into a
+                    // `ControlEvent::Steer` at the next boundary, and `ThreadedControls::
+                    // steer_enqueued` — called back once `core` durably enqueues it — is what
+                    // sends `Response::Steered` (`StoreOp::SteerAcked`, spec §6.4.5b:
+                    // "durability precedes the ack"). A dead turn thread (the `Sender` half
+                    // already dropped) silently drops this send — the same "no answer" a client
+                    // sees if the turn ends before ever polling again, honest rather than
+                    // synthesized.
+                    let _ = live.controls.send(RoutedControl::Steer {
+                        channel,
+                        content,
+                        request: id,
+                        connection: from,
+                    });
+                    return;
                 }
                 // Idle steer: rejected as a typed error, never an idempotent success that
                 // would claim an enqueue-into-a-turn which did not happen.
                 emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
             }
             Request::Interrupt { session } => {
-                // See `Request::Steer`'s own arm just above — identical reasoning, identical
-                // gap (`turn/interrupt` is the other of the two mid-turn control frames a
-                // threaded turn cannot yet hear).
-                if self.turn_threads && self.turns.contains_key(&session) {
-                    return emit(error_data(
-                        Some(id),
-                        steering_unwired_for_threaded_turn_stand_in(session),
-                    ));
+                // See `Request::Steer`'s own arm just above — identical routing, now real
+                // (concurrent-turns-plan.md Task 4). Acked at consumption (mirroring
+                // `classify_mid_turn`'s own rationale): the `TurnControls` contract guarantees
+                // an `Interrupt` `poll` returns WILL end the turn at this boundary, which is
+                // what licenses acking before the turn thread has actually finished.
+                if self.turn_threads
+                    && let Some(live) = self.turns.get(&session)
+                {
+                    let _ = live.controls.send(RoutedControl::Interrupt);
+                    return emit(ok(Some(id), Response::Interrupted { session }));
                 }
                 // Idle interrupt: `-32008`, deliberately NOT idempotent success (spec
                 // §6.4.4 — the TUI's Esc handler treats the typed error as its no-op).
@@ -2659,19 +2928,30 @@ impl Server {
                 paths,
             } => self.dispatch_turn_diff(id, session, turn, paths, emit),
 
-            Request::ApprovalResponse { approval, .. } => {
-                // No approval is pending while idle (the wait-loop registry is Task 10's
-                // `ChannelApprover`, and it only ever holds an entry while a turn blocks in
-                // the approval wait), so every idle respond names an unknown `ApprovalId`:
-                // `-32007` (spec §6.4.4).
-                //
-                // concurrent-turns-plan.md Task 3c (review finding 2): unlike `Steer`/
-                // `Interrupt` just above, THIS arm needs no threaded-turn special case —
-                // `StoreOp::MintApproval` answers every request `NoListener` unconditionally
-                // (Task 2's own conservative stance), so a threaded turn's `Ask` never mints an
-                // `ApprovalId` in the first place. There is therefore never a real pending
-                // approval this arm could be lying about: "unknown `ApprovalId`" is the literal
-                // truth for a threaded turn too, not a stand-in for a gap.
+            Request::ApprovalResponse { approval, decision } => {
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.1): `self.
+                // turn_approvals` names a live session for `approval` exactly while a THREADED
+                // turn's `ThreadedApprover` is blocked waiting on it — first-answer-wins
+                // (removed here, immediately, so a second respond for the SAME id falls straight
+                // through to the ordinary `-32007` below, never routed twice) — mirroring
+                // `consume_during_wait`'s identical "matching respond" interception for the
+                // inline path, just reached from `route` instead of the turn's own boundary
+                // seam.
+                if let Some(session) = self.turn_approvals.remove(&approval)
+                    && let Some(live) = self.turns.get(&session)
+                {
+                    let _ = live.controls.send(RoutedControl::ApprovalDecision {
+                        approval,
+                        decision,
+                    });
+                    return emit(ok(Some(id), Response::ApprovalRecorded { approval }));
+                }
+                // No approval is pending — either genuinely idle (the wait-loop registry is
+                // Task 10's `ChannelApprover`, only ever holding an entry while an INLINE turn
+                // blocks in the approval wait) or a stale/wrong id for a threaded turn (this
+                // `Server.turn_approvals` lookup just above already answered the live case) —
+                // either way `-32007` (spec §6.4.4), and the real pending request, if any, is
+                // untouched.
                 emit(error_data(Some(id), ErrorData::Approval { approval }));
             }
 
@@ -2679,7 +2959,19 @@ impl Server {
                 session,
                 range,
                 strategy,
-            } => self.dispatch_compact(id, session, range, strategy, emit),
+            } => {
+                // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1): `dispatch_compact`
+                // builds providers and runs a provider summarization request inline, then applies
+                // `Shadow::Replace` — against the target session that rewrites a context a turn
+                // thread is mid-step on (the cache-prefix invariant broken from outside); against
+                // every other session it would hold the append server for a model round trip
+                // (§3.4). An `turn/compact` against an IDLE session is unchanged, still served
+                // immediately.
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
+                }
+                self.dispatch_compact(id, session, range, strategy, emit)
+            }
 
             Request::PutBlob { data } => self.dispatch_put_blob(id, data, emit),
             Request::GetBlob { hash } => self.dispatch_get_blob(id, hash, emit),
@@ -4101,6 +4393,11 @@ impl Server {
         // both as separate locals for the identical reason, and `commit_timestamp_ms / 1000 !=
         // commit_timestamp` in general (truncation), so reconstructing one from the other in
         // `handle_turn_finished` would round the logged `at` down to the nearest second.
+        // concurrent-turns-plan.md Task 4: the per-turn control-routing channel — `LiveTurn`
+        // keeps the `Sender`, the turn thread's own `crate::controls::RoutedInbox` (built inside
+        // `spawn_turn_thread`) keeps the `Receiver`. Created here, before insertion, so the
+        // registry entry is never observably missing its own routing endpoint.
+        let (controls_tx, controls_rx) = std::sync::mpsc::channel::<RoutedControl>();
         self.turns.insert(
             session.clone(),
             LiveTurn {
@@ -4110,6 +4407,12 @@ impl Server {
                 commit_timestamp,
                 commit_timestamp_ms,
                 baseline_capture,
+                controls: controls_tx,
+                // See `LiveTurn.drain_mode`'s own doc: every real build's `SessionConfig::
+                // drain_mode` is this same literal, unconditionally, until a config surface
+                // exists to vary it.
+                drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                pending_approval: None,
             },
         );
 
@@ -4118,7 +4421,23 @@ impl Server {
         // `mode`: the SAME capture `dispatch_submit_turn` took at its own top, handed straight
         // through (permission-modes-plan.md Task 6) so the turn thread wraps its own policy
         // with the identical value the prelude already in `injections` was built against.
-        self.spawn_turn_thread(session.clone(), turn, injections, content, cwd, model, mode);
+        // Routing debug fix (concurrent-turns-plan.md Task 4): read the EFFECTIVE approval
+        // timeout (`ControlInbox::approval_timeout` — `APPROVAL_TIMEOUT` unless
+        // `Server::set_approval_timeout` overrode it) HERE, on dispatch, and hand the plain
+        // `Duration` in — `ThreadedApprover` used to reach for the bare constant directly,
+        // which made the override test seam a no-op for every threaded turn.
+        let approval_timeout = self.controls.approval_timeout();
+        self.spawn_turn_thread(
+            session.clone(),
+            turn,
+            injections,
+            content,
+            cwd,
+            model,
+            mode,
+            controls_rx,
+            approval_timeout,
+        );
 
         // 4. Answer at acceptance.
         emit(ok(
@@ -4149,36 +4468,40 @@ impl Server {
     ///    branch point for the two independent reasons), the `TurnSink`, the
     ///    `ChannelTurnDelegate`, and the `Agent` itself.
     ///
-    /// **What is deliberately NOT wired here, each a named gap rather than a silent one.**
-    /// `agent.set_controls` is never called: concurrent-turns.md §4.1's channel-backed
-    /// `TurnControls` is Task 4's own construction (`ControlInbox` splitting into a router and
-    /// a per-turn endpoint), and nothing in this task builds one — `Agent`'s own default
-    /// (`controls: None`) is documented as "equivalent to `NoControls`"
-    /// (`crate::delegate`'s own module doc, describing the identical default for a blocking
-    /// child), so a threaded turn's `turn/steer`/`turn/interrupt` support is simply absent
-    /// until Task 4, not silently broken. `agent.set_mcp` is never called: `AgentIngredients::
-    /// mcp()`'s own `ObservingMcp` recorder borrows `&dyn McpOperations` for a single stack
-    /// frame (`dispatch_submit_turn_inline`'s own doc on why its `mcp_handle` parameter is a
-    /// reference), so wiring MCP for a threaded turn would need a `Send`-safe recorder this
-    /// task does not build — a threaded turn's `mcp_search`/`mcp_call` tools fail cleanly with
-    /// "MCP not configured" (the same `ToolFailure` a `task` call gets when no `Delegate` is
-    /// wired) and append no `McpServerObserved`. `agent.set_compaction_hooks`/
-    /// `agent.set_tool_hooks` are never called: `ServerCompactionHooks`/`ServerToolHooks` both
-    /// hold `Rc<RefCell<SessionStore>>` shares (`!Send`), so a threaded turn's preventive
-    /// compaction pass and hook points (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/
-    /// `PostCompact`) do not fire — `core`'s own `NoHooks`/no-op defaults apply, the same
-    /// defaults `Agent`'s own tests already exercise, so eviction (which is independent of
-    /// `CompactionHooks`) is unaffected and no `AssistantMessage` ever loses its declared
-    /// `ToolResult` (Global Constraint 11) — only the ADDITIONAL, optional behavior those seams
-    /// layer on top is missing. `approver` is passed to `Agent::new` UNWRAPPED — no
-    /// `ChannelApprover` analog — so a genuine `Ask` on a threaded turn goes straight to the
-    /// ingredients-built approver (`DenyingApprover` on every production path), which is
-    /// exactly what `ChannelApprover` itself falls back to on `NoListener`, and
-    /// `StoreOp::MintApproval` already answers every request with `NoListener` unconditionally
-    /// (Task 2's own conservative stance) — so this is not a NEW gap, only the same one made to
-    /// apply here too, honestly, rather than half-built.
+    /// **concurrent-turns-plan.md Task 4 wires `agent.set_controls` and the interactive
+    /// approver.** `crate::controls::ThreadedControls` (over a fresh `crate::controls::
+    /// RoutedInbox` built from `controls_rx`) is handed to `Agent::set_controls`, and the
+    /// ingredients-built `approver` is wrapped in `crate::controls::ThreadedApprover` (as its
+    /// own fallback — the same "substitute the interactive approver, keep the ingredients-built
+    /// one as what `NoListener` falls back to" shape `dispatch_submit_turn_inline`'s
+    /// `ChannelApprover` already uses) before being handed to `Agent::new`. Both hold a clone of
+    /// the SAME `Rc<RefCell<RoutedInbox>>` — confined to this thread, never crossing one — for
+    /// the identical reason `LiveControls`/`ChannelApprover` share one `Rc<RefCell<ControlInbox>>`
+    /// on the dispatch thread (their own doc: the boundary poll and the approval wait never run
+    /// concurrently on one turn).
+    ///
+    /// **What is still deliberately NOT wired here, each a named gap rather than a silent one.**
+    /// `agent.set_mcp` is never called: `AgentIngredients::mcp()`'s own `ObservingMcp` recorder
+    /// borrows `&dyn McpOperations` for a single stack frame (`dispatch_submit_turn_inline`'s own
+    /// doc on why its `mcp_handle` parameter is a reference), so wiring MCP for a threaded turn
+    /// would need a `Send`-safe recorder this task does not build — a threaded turn's
+    /// `mcp_search`/`mcp_call` tools fail cleanly with "MCP not configured" (the same
+    /// `ToolFailure` a `task` call gets when no `Delegate` is wired) and append no
+    /// `McpServerObserved`. `agent.set_compaction_hooks`/`agent.set_tool_hooks` are never called:
+    /// `ServerCompactionHooks`/`ServerToolHooks` both hold `Rc<RefCell<SessionStore>>` shares
+    /// (`!Send`), so a threaded turn's preventive compaction pass and hook points
+    /// (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`PostCompact`) do not fire — `core`'s
+    /// own `NoHooks`/no-op defaults apply, the same defaults `Agent`'s own tests already
+    /// exercise, so eviction (which is independent of `CompactionHooks`) is unaffected and no
+    /// `AssistantMessage` ever loses its declared `ToolResult` (Global Constraint 11) — only the
+    /// ADDITIONAL, optional behavior those seams layer on top is missing.
     // Same precedent as `dispatch_submit_turn_inline`/`dispatch_submit_turn_threaded` above:
-    // Task 6's `mode: PermissionMode` parameter pushed this over clippy's default threshold.
+    // Task 6's `mode: PermissionMode` parameter pushed this over clippy's default threshold, and
+    // is the 7th. Task 4's new `controls_rx` parameter is the 8th — the same shape
+    // `dispatch_submit_turn_threaded`/`dispatch_submit_turn_inline` above already carry past
+    // clippy's default of 7, both via the identical bare allow (their own doc comments are the
+    // justification, not a second copy of it here). `approval_timeout` (routing debug fix) is
+    // the 9th, past that same threshold either way, so it rides the identical `#[allow]`.
     #[allow(clippy::too_many_arguments)]
     fn spawn_turn_thread(
         &mut self,
@@ -4189,6 +4512,8 @@ impl Server {
         cwd: PathBuf,
         model: String,
         mode: PermissionMode,
+        controls_rx: std::sync::mpsc::Receiver<RoutedControl>,
+        approval_timeout: std::time::Duration,
     ) {
         let ops = self.inbound_sender();
         let ingredients = Arc::clone(&self.ingredients);
@@ -4228,9 +4553,34 @@ impl Server {
                     let policy = wrap_mode_policy(mode, policy);
                     let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
                     let clock_ref: &dyn CoreClock = clock.as_ref();
-                    match Agent::new(&mut sink, clock_ref, providers, tools, policy, approver, cfg)
-                    {
+                    // concurrent-turns-plan.md Task 4: the turn-thread-local, `RefCell`-shared
+                    // receiver (`spawn_turn_thread`'s own doc) — cloned for `controls` and for
+                    // `delegate` (a blocking child's own `RoutedDelegatedControls`, `delegate.rs`)
+                    // before `routed_inbox` itself moves into the approver below, the identical
+                    // clone-then-move order `dispatch_submit_turn_inline` uses for its own
+                    // `Rc<RefCell<ControlInbox>>` share.
+                    let routed_inbox = Rc::new(RefCell::new(RoutedInbox::new(controls_rx)));
+                    let mut controls =
+                        ThreadedControls::new(Rc::clone(&routed_inbox), ops.clone(), session.clone());
+                    let delegate_inbox = Rc::clone(&routed_inbox);
+                    let threaded_approver: Box<dyn Approver> = Box::new(ThreadedApprover::new(
+                        routed_inbox,
+                        ops.clone(),
+                        session.clone(),
+                        approver,
+                        approval_timeout,
+                    ));
+                    match Agent::new(
+                        &mut sink,
+                        clock_ref,
+                        providers,
+                        tools,
+                        policy,
+                        threaded_approver,
+                        cfg,
+                    ) {
                         Ok(mut agent) => {
+                            agent.set_controls(&mut controls);
                             let mut delegate = crate::delegate::ChannelTurnDelegate::new(
                                 ops.clone(),
                                 Arc::clone(&clock),
@@ -4246,6 +4596,7 @@ impl Server {
                                 // shared helper `TurnDelegate::run` calls, so the inline and
                                 // threaded paths cannot drift apart.
                                 mode,
+                                delegate_inbox,
                             );
                             agent.set_delegate(&mut delegate);
                             match agent.run_turn(turn, TurnTrigger::UserInput, injections, content)
@@ -4321,6 +4672,16 @@ impl Server {
             );
             return;
         };
+        // concurrent-turns-plan.md Task 4: best-effort cleanup for a turn that ends while an
+        // approval was still pending (a `SinkFailed`/`Panicked` turn that never reached its own
+        // `ThreadedApprover::request` wait's exit — the ordinary case always sends `StoreOp::
+        // ResolveApproval` itself, which already cleared this). A stale `turn_approvals` entry
+        // would otherwise let a LATER, unrelated turn's `ApprovalId` collide only in the sense
+        // of an unreachable no-op respond — not a correctness bug, but a leak this closes
+        // rather than leaves.
+        if let Some(pending) = &live.pending_approval {
+            self.turn_approvals.remove(&pending.approval);
+        }
         debug_assert_eq!(
             live.turn, turn,
             "the registry's own turn id must match the finishing thread's"
@@ -5105,6 +5466,30 @@ pub(crate) struct LiveTurn {
     /// `Baseline` exactly once, at acceptance, and holding the RESULT until `Head` was captured
     /// too. This field is that held result, carried across the thread boundary this task adds.
     baseline_capture: hephaestus_vcs::CaptureResult,
+    /// concurrent-turns-plan.md Task 4: this turn's own end of the control-routing channel —
+    /// `route`'s `Request::Steer`/`Request::Interrupt` arms, and `Request::ApprovalResponse`
+    /// once `Server.turn_approvals` names this session, send a `crate::controls::RoutedControl`
+    /// down this `Sender`; the turn thread's own `crate::controls::RoutedInbox` holds the
+    /// matching `Receiver`. Cloned once at spawn time (`Server::dispatch_submit_turn_threaded`)
+    /// so both `crate::controls::ThreadedControls` and `crate::controls::ThreadedApprover` can
+    /// each hold their own clone of the `Receiver`'s `Rc<RefCell<_>>` share without dispatch
+    /// needing a second `Sender`.
+    controls: std::sync::mpsc::Sender<crate::controls::RoutedControl>,
+    /// This turn's configured `DrainMode` (spec §6.4.5b's drain ruling), captured here so
+    /// `route`'s `Request::Steer` arm can validate a routed steer's `drain` argument WITHOUT
+    /// calling `AgentIngredients::build` a second time (`dispatch_submit_turn`'s own doc on why
+    /// `build()` may run exactly once per `turn/submit`, on the turn thread alone). Every real
+    /// build's `SessionConfig::drain_mode` is `DrainMode::OneAtATime` unconditionally today
+    /// (`hephaestus_core::build_agent_parts`, `crates/core/src/ingredients.rs` — no config
+    /// surface varies it yet), so this is captured as that same literal rather than invented: a
+    /// future task that makes `drain_mode` configurable must widen this capture at the same time
+    /// it widens `build_agent_parts`, or the two will silently disagree.
+    drain_mode: hephaestus_events::DrainMode,
+    /// At most one pending approval routing entry (concurrent-turns.md §4.1:
+    /// "at-most-one-per-running-turn") — `Some` exactly while `Server.turn_approvals` names an
+    /// `ApprovalId` for this session, cleared by `StoreOp::ResolveApproval`'s handler (or, best-
+    /// effort, by `Server::handle_turn_finished` if the turn ends without ever resolving it).
+    pending_approval: Option<crate::controls::PendingApprovalRouting>,
 }
 
 /// What a turn-runner thread reports on [`Inbound::TurnFinished`] (concurrent-turns-plan.md
@@ -5996,27 +6381,6 @@ fn turn_in_flight_stand_in(why: String) -> ErrorData {
     }
 }
 
-/// concurrent-turns-plan.md Task 3c (review finding 2, "no silent loss"): the loud refusal
-/// `route`'s `Request::Steer`/`Request::Interrupt` arms answer with instead of the ordinary,
-/// but here DISHONEST, `ErrorData::NoActiveTurn` — a threaded turn genuinely is running for
-/// `session`, just not listening for mid-turn control frames yet (`agent.set_controls` is
-/// Task 4's own job, `Server::spawn_turn_thread`'s doc). Reuses `ErrorData::Storage` with a
-/// named marker, the SAME stand-in shape `turn_in_flight_stand_in` uses just above, rather than
-/// a new `ErrorData` variant (this plan's own "not in scope" list forbids one) — a real client
-/// only ever needs to tell this apart from an ordinary storage failure by the marker string, the
-/// same way it already does for `TurnInFlight`.
-fn steering_unwired_for_threaded_turn_stand_in(session: SessionId) -> ErrorData {
-    ErrorData::Storage {
-        detail: format!(
-            "SteeringUnwiredForThreadedTurn: session {session:?} has a running threaded turn, \
-             but turn/steer and turn/interrupt are not wired for one yet \
-             (concurrent-turns-plan.md Task 4, concurrent-turns.md §4.1) — refused rather than \
-             silently accepted and dropped, or answered NoActiveTurn, which would not be true"
-        ),
-        io_kind: None,
-    }
-}
-
 /// Builds a `ServerMessage::Response` from a `StoreError`, folding the store error's own
 /// `Display` text into `RpcError.message` instead of the generic per-`ErrorData` text
 /// `describe` produces. This is what gets a poisoned session's captured cause onto the wire:
@@ -6856,14 +7220,7 @@ mod tests {
         );
         server.turns.insert(
             SessionId::new("s1"),
-            LiveTurn {
-                turn: TurnId(0),
-                repo_root: "/tmp".to_string(),
-                turn_ref_segment: "0".to_string(),
-                commit_timestamp: 0,
-                commit_timestamp_ms: 0,
-                baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
-            },
+            live_turn_for_test(TurnId(0)).0,
         );
         assert!(
             !server.turns_idle(),
@@ -6896,14 +7253,7 @@ mod tests {
         server.turn_threads = true;
         server.turns.insert(
             session.clone(),
-            LiveTurn {
-                turn: TurnId(0),
-                repo_root: "/tmp".to_string(),
-                turn_ref_segment: "0".to_string(),
-                commit_timestamp: 0,
-                commit_timestamp_ms: 0,
-                baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
-            },
+            live_turn_for_test(TurnId(0)).0,
         );
         let before = server
             .store()
@@ -7036,15 +7386,29 @@ mod tests {
     /// A `LiveTurn` matching the shape `dispatch_submit_turn_threaded` inserts — factored out
     /// so the Task 3c tests below (which drive `handle_turn_finished` directly, never through a
     /// real spawned thread) don't each repeat the same literal.
-    fn live_turn_for_test(turn: TurnId) -> LiveTurn {
-        LiveTurn {
-            turn,
-            repo_root: "/tmp".to_string(),
-            turn_ref_segment: turn.0.to_string(),
-            commit_timestamp: 0,
-            commit_timestamp_ms: 0,
-            baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
-        }
+    /// concurrent-turns-plan.md Task 4: now also returns the routing channel's `Receiver` half
+    /// — a hand-inserted `LiveTurn` still needs a real `Sender<RoutedControl>` (dispatch's
+    /// `route` sends on it unconditionally for a session it finds in `self.turns`), and the
+    /// steer/interrupt routing tests below need the matching `Receiver` to observe what was
+    /// actually sent. Callers that don't care bind `(live_turn, _rx)`.
+    fn live_turn_for_test(
+        turn: TurnId,
+    ) -> (LiveTurn, std::sync::mpsc::Receiver<RoutedControl>) {
+        let (controls_tx, controls_rx) = std::sync::mpsc::channel();
+        (
+            LiveTurn {
+                turn,
+                repo_root: "/tmp".to_string(),
+                turn_ref_segment: turn.0.to_string(),
+                commit_timestamp: 0,
+                commit_timestamp_ms: 0,
+                baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
+                controls: controls_tx,
+                drain_mode: DrainMode::OneAtATime,
+                pending_approval: None,
+            },
+            controls_rx,
+        )
     }
 
     /// concurrent-turns-plan.md Task 3c (review finding F2, HIGH): `TurnOutcome::ConstructFailed`
@@ -7060,7 +7424,7 @@ mod tests {
         server.turn_threads = true;
         server
             .turns
-            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         server.handle_turn_finished(
             session.clone(),
@@ -7118,7 +7482,7 @@ mod tests {
         server.turn_threads = true;
         server
             .turns
-            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         server.handle_turn_finished(session.clone(), TurnId(0), TurnOutcome::Panicked);
 
@@ -7160,7 +7524,7 @@ mod tests {
         server.turn_threads = true;
         server
             .turns
-            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         server.handle_turn_finished(session.clone(), TurnId(0), TurnOutcome::Ended(TurnEndReason::Completed));
 
@@ -7184,19 +7548,66 @@ mod tests {
         );
     }
 
-    /// concurrent-turns-plan.md Task 3c (review finding 2, MED): `turn/steer` against a session
-    /// with a genuinely live THREADED turn must not be answered `NoActiveTurn` — that is false,
-    /// a turn is running — but with the named stand-in that says so.
+    /// concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.1/§4.2): `turn/steer` against a
+    /// session with a genuinely live THREADED turn is routed for real now — no response is sent
+    /// yet (the ack waits for `steer_enqueued`'s own `StoreOp::SteerAcked`, spec §6.4.5b), but
+    /// the validated `RoutedControl::Steer` reaches the turn's own channel with the originating
+    /// request id and connection carried along. Was `turn_steer_against_a_session_with_a_live_
+    /// threaded_turn_is_refused_loudly_not_as_no_active_turn` (Task 3c's own loud stand-in,
+    /// superseded now that this task wires the router it named).
     #[test]
-    fn turn_steer_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_active_turn()
-     {
+    fn turn_steer_against_a_session_with_a_live_threaded_turn_is_routed_to_its_channel() {
         let mut server = test_server();
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server
-            .turns
-            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+        let (live, controls_rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(session.clone(), live);
+
+        let out = server.handle(msg(
+            3,
+            Request::Steer {
+                session: session.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::OneAtATime,
+                content: vec![ContentBlock::text("hurry up")],
+            },
+        ));
+        assert!(
+            out.is_empty(),
+            "no response yet — the ack waits for the turn's own steer_enqueued callback: {out:?}"
+        );
+        match controls_rx
+            .try_recv()
+            .expect("the validated Steer must reach the turn's own channel")
+        {
+            RoutedControl::Steer {
+                channel,
+                content,
+                request,
+                connection,
+            } => {
+                assert_eq!(channel, SteerChannel::Steer);
+                assert_eq!(content, vec![ContentBlock::text("hurry up")]);
+                assert_eq!(request, RequestId::Number(3));
+                assert_eq!(connection, ConnectionId::LOCAL);
+            }
+            other => panic!("expected RoutedControl::Steer, got {other:?}"),
+        }
+    }
+
+    /// `turn/steer`'s drain-mode mismatch (spec §6.4.5b) is validated by DISPATCH now, against
+    /// the routed turn's own `LiveTurn.drain_mode` — refused, never forwarded, never
+    /// reinterpreted.
+    #[test]
+    fn turn_steer_with_a_mismatched_drain_mode_is_rejected_and_never_routed() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        let (live, controls_rx) = live_turn_for_test(TurnId(0));
+        assert_eq!(live.drain_mode, DrainMode::OneAtATime, "test precondition");
+        server.turns.insert(session.clone(), live);
 
         let out = server.handle(msg(
             3,
@@ -7208,31 +7619,35 @@ mod tests {
             },
         ));
         match expect_error(&out) {
-            ErrorData::Storage { detail, .. } => {
-                assert!(
-                    detail.starts_with("SteeringUnwiredForThreadedTurn: "),
-                    "expected the named stand-in, got {detail:?}"
-                );
+            ErrorData::SteerRejected {
+                session: s,
+                requested,
+                configured,
+            } => {
+                assert_eq!(s, session);
+                assert_eq!(requested, DrainMode::All);
+                assert_eq!(configured, DrainMode::OneAtATime);
             }
-            other => panic!(
-                "expected the SteeringUnwiredForThreadedTurn stand-in, got {other:?} — a plain \
-                 NoActiveTurn here would be a lie: session {session:?} has a live turn"
-            ),
+            other => panic!("expected SteerRejected, got {other:?}"),
         }
+        assert!(
+            controls_rx.try_recv().is_err(),
+            "a rejected steer must never reach the turn's own channel"
+        );
     }
 
-    /// See `turn_steer_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_
-    /// active_turn`'s own doc — identical reasoning, `turn/interrupt` instead of `turn/steer`.
+    /// concurrent-turns-plan.md Task 4 — `turn/interrupt`'s counterpart of the steer test just
+    /// above: routed for real, acked immediately (the `TurnControls` contract guarantees an
+    /// `Interrupt` `poll` returns WILL end the turn at this boundary, licensing the ack before
+    /// the turn thread has actually finished — `route`'s own comment on this arm).
     #[test]
-    fn turn_interrupt_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_active_turn()
-     {
+    fn turn_interrupt_against_a_session_with_a_live_threaded_turn_is_routed_and_acked() {
         let mut server = test_server();
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server
-            .turns
-            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+        let (live, controls_rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(session.clone(), live);
 
         let out = server.handle(msg(
             3,
@@ -7240,18 +7655,407 @@ mod tests {
                 session: session.clone(),
             },
         ));
+        match &only_response(&out).outcome {
+            Outcome::Result(Response::Interrupted { session: s }) => assert_eq!(*s, session),
+            other => panic!("expected Response::Interrupted, got {other:?}"),
+        }
+        match controls_rx.try_recv() {
+            Ok(RoutedControl::Interrupt) => {}
+            other => panic!("expected RoutedControl::Interrupt on the turn's own channel, got {other:?}"),
+        }
+    }
+
+    // ---- Review fix H3 (review-t4.md, HIGH): Task 4's own "Tests first" list, landed ----
+
+    /// Shared shape for H3's five `TurnInFlight` refusal tests (concurrent-turns.md §4.2/
+    /// §4.2.1, `Server::turn_in_flight_for`): issues `request` against a session with a live
+    /// threaded turn already registered, asserts the Phase A `TurnInFlight` stand-in
+    /// (`turn_in_flight_stand_in`, resolved to the real `-32010` by Task 6) came back, and
+    /// asserts the session's own event log is BYTE-IDENTICAL before and after — the refusal
+    /// appended nothing, not even a partial write.
+    fn assert_turn_in_flight_and_appends_nothing(server: &mut Server, session: &SessionId, id: u64, request: Request) {
+        let before = server
+            .store()
+            .get_events(session, Seq(0), 1000, None)
+            .expect("session exists");
+        let out = server.handle(msg(id, request));
         match expect_error(&out) {
             ErrorData::Storage { detail, .. } => {
                 assert!(
-                    detail.starts_with("SteeringUnwiredForThreadedTurn: "),
-                    "expected the named stand-in, got {detail:?}"
+                    detail.contains("TurnInFlight"),
+                    "expected the Phase A TurnInFlight stand-in, got {detail:?}"
                 );
             }
-            other => panic!(
-                "expected the SteeringUnwiredForThreadedTurn stand-in, got {other:?} — a plain \
-                 NoActiveTurn here would be a lie: session {session:?} has a live turn"
-            ),
+            other => panic!("expected the TurnInFlight stand-in, got {other:?}"),
         }
+        let after = server
+            .store()
+            .get_events(session, Seq(0), 1000, None)
+            .expect("session exists");
+        assert_eq!(
+            before, after,
+            "a request refused against a live turn must append nothing"
+        );
+    }
+
+    /// H3, method 1 of 5 (concurrent-turns.md §4.2.1): `log/append` against a session with a
+    /// live threaded turn. The idle-session path (no live turn) is unchanged and already
+    /// covered elsewhere in this module — this test is only the NEW "against a live turn"
+    /// half `turn_in_flight_for`'s call site (`route`'s `Request::Append` arm) added.
+    #[test]
+    fn log_append_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        // A legal minimal sequence (`TurnStarted` -> `StepStarted` -> `UserMessage`, the same
+        // three helpers `store_op_append_mints_the_next_seq_in_the_same_gap_free_sequence_as_a_
+        // direct_append` above builds by hand) — the refusal must fire before any structural
+        // validation of the drafts even runs, so what is inside them is otherwise immaterial.
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &session,
+            3,
+            Request::Append {
+                session: session.clone(),
+                events: vec![turn_started_draft(0), step_started_draft(1), user_message_draft(2)],
+            },
+        );
+
+        // Idle path unchanged: the SAME kind of request against an idle session still succeeds.
+        server.turns.remove(&session);
+        let out = server.handle(msg(
+            4,
+            Request::Append {
+                session: session.clone(),
+                events: vec![turn_started_draft(0), step_started_draft(1), user_message_draft(2)],
+            },
+        ));
+        match expect_result(&out) {
+            Response::Appended { .. } => {}
+            other => panic!("expected the idle path to still succeed, got {other:?}"),
+        }
+    }
+
+    /// H3, method 2 of 5 (concurrent-turns.md §4.2.1): `turn/compact` against a session with a
+    /// live threaded turn — the harder case named in the spec table: against the target
+    /// session it would rewrite a context the turn thread is mid-step on; against every other
+    /// session it would hold the append server for a provider round trip.
+    #[test]
+    fn turn_compact_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &session,
+            3,
+            Request::Compact {
+                session: session.clone(),
+                range: None,
+                strategy: None,
+            },
+        );
+        // Idle-path coverage for `turn/compact` already lives elsewhere in this crate's own
+        // compaction suites (compaction-plan.md) — this test's own job is only the NEW
+        // against-a-live-turn refusal.
+    }
+
+    /// H3, method 3 of 5 (concurrent-turns.md §4.2.1): `session/delete` against a session with
+    /// a live threaded turn — removes rows the turn thread is still appending to if allowed
+    /// through.
+    #[test]
+    fn session_delete_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &session,
+            3,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        );
+
+        // Idle path unchanged: the same request against an idle session still succeeds.
+        server.turns.remove(&session);
+        let out = server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: session.clone(),
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionDeleted { .. } => {}
+            other => panic!("expected the idle path to still succeed, got {other:?}"),
+        }
+    }
+
+    /// H3, method 4 of 5 (concurrent-turns.md §4.2.1): `session/resume` against a session with
+    /// a live threaded turn — re-running the recovery ladder over a log that is still growing.
+    #[test]
+    fn session_resume_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &session,
+            3,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        );
+        // Idle-path coverage for `session/resume` already lives elsewhere in this crate's own
+        // resume/recovery suites — this test's own job is only the NEW against-a-live-turn
+        // refusal.
+    }
+
+    /// H3, method 5 of 5 (concurrent-turns.md §4.2): `session/close` against a session with a
+    /// live threaded turn — pre-dates Task 4 in RULING (hooks-plan's own `CloseSession`-seals-
+    /// the-log defect, "with more threads"), but had no test against a genuinely live
+    /// THREADED turn until this one; `turn_in_flight_for` is now the SAME call site the other
+    /// four methods share.
+    #[test]
+    fn session_close_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &session,
+            3,
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        );
+
+        // Idle path unchanged: the same request against an idle session still succeeds.
+        server.turns.remove(&session);
+        let out = server.handle(msg(
+            4,
+            Request::CloseSession {
+                session: session.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionClosed { .. } => {}
+            other => panic!("expected the idle path to still succeed, got {other:?}"),
+        }
+    }
+
+    /// H3 item 2 (review-t4.md): a wrong `ApprovalId` still answers `-32007` — unchanged from
+    /// before Task 4 — and, the property this task's own `BTreeMap` registry newly makes
+    /// possible to break, does NOT burn the real pending request: a correct `approval/respond`
+    /// sent immediately afterward still resolves it.
+    #[test]
+    fn a_wrong_approval_id_answers_the_error_and_does_not_burn_the_real_pending_request() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        let (mut live, controls_rx) = live_turn_for_test(TurnId(0));
+        let real = ApprovalId(1);
+        live.pending_approval = Some(crate::controls::PendingApprovalRouting {
+            approval: real,
+            sent_to: vec![ConnectionId::LOCAL],
+        });
+        server.turns.insert(session.clone(), live);
+        server.turn_approvals.insert(real, session.clone());
+
+        // A DIFFERENT, never-minted id.
+        let wrong = ApprovalId(999);
+        let out = server.handle(msg(
+            3,
+            Request::ApprovalResponse {
+                approval: wrong,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Approval { approval } => assert_eq!(approval, wrong),
+            other => panic!("expected ErrorData::Approval, got {other:?}"),
+        }
+        assert!(
+            controls_rx.try_recv().is_err(),
+            "the wrong id must never reach the turn's own channel"
+        );
+        assert!(
+            server.turn_approvals.contains_key(&real),
+            "the real pending request must survive an unrelated wrong-id respond"
+        );
+
+        // The REAL id still resolves normally afterward.
+        let out = server.handle(msg(
+            4,
+            Request::ApprovalResponse {
+                approval: real,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+        match expect_result(&out) {
+            Response::ApprovalRecorded { approval } => assert_eq!(approval, real),
+            other => panic!("expected ApprovalRecorded, got {other:?}"),
+        }
+        match controls_rx.try_recv() {
+            Ok(RoutedControl::ApprovalDecision { approval, decision }) => {
+                assert_eq!(approval, real);
+                assert_eq!(decision, ApprovalDecision::AllowOnce);
+            }
+            other => panic!("expected the real decision to route through, got {other:?}"),
+        }
+        assert!(
+            !server.turn_approvals.contains_key(&real),
+            "first-answer-wins: the real request is removed once actually answered"
+        );
+    }
+
+    /// H3 item 1 (review-t4.md; concurrent-turns.md §4.1's own "strongest zero" — two
+    /// approvals pending on two sessions at once, each answered by `ApprovalId`): two live
+    /// threaded turns, each with its own pending approval, each answered independently by id —
+    /// first-answer-wins PER approval, never crossing sessions.
+    #[test]
+    fn two_approvals_pending_on_two_sessions_are_each_answered_independently_by_id() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session_a = expect_session_created(&mut server, 2);
+        let session_b = expect_session_created(&mut server, 3);
+        server.turn_threads = true;
+
+        let (mut live_a, rx_a) = live_turn_for_test(TurnId(0));
+        let approval_a = ApprovalId(1);
+        live_a.pending_approval = Some(crate::controls::PendingApprovalRouting {
+            approval: approval_a,
+            sent_to: vec![ConnectionId::LOCAL],
+        });
+        server.turns.insert(session_a.clone(), live_a);
+        server.turn_approvals.insert(approval_a, session_a.clone());
+
+        let (mut live_b, rx_b) = live_turn_for_test(TurnId(0));
+        let approval_b = ApprovalId(2);
+        live_b.pending_approval = Some(crate::controls::PendingApprovalRouting {
+            approval: approval_b,
+            sent_to: vec![ConnectionId::LOCAL],
+        });
+        server.turns.insert(session_b.clone(), live_b);
+        server.turn_approvals.insert(approval_b, session_b.clone());
+
+        // Answer B first, deliberately out of mint order — proves the routing is keyed by
+        // `ApprovalId`, not by insertion order or session ordering.
+        let out = server.handle(msg(
+            4,
+            Request::ApprovalResponse {
+                approval: approval_b,
+                decision: ApprovalDecision::Deny,
+            },
+        ));
+        match expect_result(&out) {
+            Response::ApprovalRecorded { approval } => assert_eq!(approval, approval_b),
+            other => panic!("expected ApprovalRecorded for B, got {other:?}"),
+        }
+        match rx_b.try_recv() {
+            Ok(RoutedControl::ApprovalDecision { approval, decision }) => {
+                assert_eq!(approval, approval_b);
+                assert_eq!(decision, ApprovalDecision::Deny);
+            }
+            other => panic!("expected B's own decision on B's own channel, got {other:?}"),
+        }
+        assert!(
+            rx_a.try_recv().is_err(),
+            "A's channel must never see B's decision"
+        );
+        assert!(
+            server.turn_approvals.contains_key(&approval_a),
+            "A's own pending approval is untouched by B's respond"
+        );
+
+        // A still resolves normally afterward, on its own channel.
+        let out = server.handle(msg(
+            5,
+            Request::ApprovalResponse {
+                approval: approval_a,
+                decision: ApprovalDecision::AllowOnce,
+            },
+        ));
+        match expect_result(&out) {
+            Response::ApprovalRecorded { approval } => assert_eq!(approval, approval_a),
+            other => panic!("expected ApprovalRecorded for A, got {other:?}"),
+        }
+        match rx_a.try_recv() {
+            Ok(RoutedControl::ApprovalDecision { approval, decision }) => {
+                assert_eq!(approval, approval_a);
+                assert_eq!(decision, ApprovalDecision::AllowOnce);
+            }
+            other => panic!("expected A's own decision on A's own channel, got {other:?}"),
+        }
+        assert!(rx_b.try_recv().is_err(), "B's channel sees nothing further");
+    }
+
+    /// H3 item 3 (review-t4.md; concurrent-turns.md §4.1): `MintApproval` with no connections
+    /// attached at all answers `NoListener` immediately — the fallback approver decides without
+    /// waiting out the 30-minute timeout, and no `ApprovalId` is minted (the registry stays
+    /// empty).
+    #[test]
+    fn mint_approval_with_no_connections_attached_answers_no_listener_immediately() {
+        let mut server = test_server();
+        // No `initialize`, no `session/create`, no connection at all: `self.local_writer` is
+        // `None` and `self.connections().is_idle()` is vacuously true — the identical steady
+        // state §4.5 newly permits a detached turn to run in. `handle_mint_approval` itself
+        // never touches the store (its own body: the listener guard, then the registries), so
+        // a synthetic `SessionId` naming no real session is enough — this test is about the
+        // routing/registry side of the mint, not session bookkeeping.
+        let session = SessionId::new("detached-session");
+        server.turn_threads = true;
+        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+
+        let reply = server.handle_mint_approval(
+            session.clone(),
+            hephaestus_core::ApprovalPrompt {
+                call: ToolCallRef {
+                    id: ToolCallId::new("call1"),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({}),
+                },
+                summary: "test".to_string(),
+            },
+        );
+        match reply {
+            ApprovalReply::NoListener => {}
+            ApprovalReply::Minted(id) => {
+                panic!("expected NoListener with no connections attached, minted {id:?} instead")
+            }
+        }
+        assert!(
+            server.turn_approvals.is_empty(),
+            "NoListener must mint no ApprovalId — the registry stays empty"
+        );
+        assert!(
+            server
+                .turns
+                .get(&session)
+                .expect("the turn is still registered")
+                .pending_approval
+                .is_none(),
+            "NoListener must record no pending routing entry either"
+        );
     }
 
     /// concurrent-turns-plan.md Task 3c (review section 6, "coverage": "a dropped reply channel
@@ -7278,6 +8082,12 @@ mod tests {
         let session = expect_session_created_with_real_cwd(&mut server, 2);
         server.turn_threads = true;
 
+        // concurrent-turns-plan.md Task 4: `spawn_turn_thread` now takes the turn's own
+        // `controls_rx` half (`LiveTurn.controls`'s doc) — a real pair here, `_controls_tx`
+        // held for the whole test so the turn thread's `RoutedInbox::poll` (a non-blocking
+        // `try_recv`, `controls.rs`) never has reason to observe a closed channel mid-turn,
+        // the same shape `live_turn_for_test` gives every other threaded test in this module.
+        let (_controls_tx, controls_rx) = std::sync::mpsc::channel::<RoutedControl>();
         server.spawn_turn_thread(
             session.clone(),
             TurnId(0),
@@ -7286,6 +8096,8 @@ mod tests {
             std::env::temp_dir(),
             "claude".to_string(),
             PermissionMode::Ask,
+            controls_rx,
+            crate::controls::APPROVAL_TIMEOUT,
         );
 
         // Drain the turn thread's FIRST `Inbound::Store` and drop its reply without answering.
@@ -13072,7 +13884,7 @@ mod tests {
     /// either way (notifications in seq order, response last; Global Constraint 4), which is
     /// exactly what this test keeps pinned. The mid-turn (wall-clock) half of the inversion
     /// is proved over `serve` in
-    /// `transport::tests::turn_events_stream_mid_turn_before_the_response`.
+    /// `transport::tests::turn_events_stream_mid_turn_after_the_acceptance_response`.
     #[test]
     fn turn_events_reach_subscribers() {
         let path = temp_db_path();

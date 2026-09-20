@@ -592,6 +592,24 @@ impl Listener {
     /// `registry_removed`'s own field doc — since both of that guard's readers (`shutdown_idle`,
     /// called from here and from `drop`) now hold `&mut self`, never a second thread.
     pub fn run(&mut self, server: &mut Server) -> Result<(), GatewayError> {
+        // Routing debug fix (concurrent-turns-plan.md Task 4, 2026-09-20): `transport::serve`/
+        // `transport::serve_stdio` each call `Server::enable_turn_threads()` at their own entry
+        // (that method's own doc: "every `serve`/`serve_stdio`-driven daemon threads its
+        // turns"), but this crate's daemon loop drives `server::transport::spawn_connection`/
+        // `dispatch_loop` DIRECTLY (this module's own doc, "entirely independently of
+        // `transport::serve`") and never called it — so a REAL WebSocket daemon (`hephaestus
+        // serve --listen`, the one `gui`/the TUI/the web client actually attach to) silently
+        // stayed on the pre-Task-4 INLINE turn path the whole time, `turn/submit` blocking
+        // dispatch for a turn's entire duration and answering only at COMPLETION rather than
+        // ACCEPTANCE — the exact defect
+        // `tests::a_controls_bearing_daemon_delivers_an_approval_request_for_a_real_tool_call`
+        // caught (its own `turn_submitted_seen` assertion failed: the `approval/request`
+        // notification arrived before `turn/submit`'s response, which is only possible on the
+        // inline path — `dispatch_submit_turn_threaded` answers at acceptance, synchronously,
+        // before a threaded turn can possibly reach an `Ask`). Called here, unconditionally,
+        // for the identical reason and at the identical "once, at entry" granularity.
+        server.enable_turn_threads();
+
         let limiter = Arc::new(HandshakeLimiter::new());
         let (admitted_tx, admitted_rx) = mpsc::channel::<WsConn>();
 
@@ -4228,7 +4246,15 @@ mod tests {
             }
         });
 
+        // concurrent-turns-plan.md Task 4 (the selector flip): `turn/submit`'s own response
+        // (id 3) now answers at ACCEPTANCE (concurrent-turns.md §4.3, shipped by Task 3,
+        // reachable here for the first time now that a real daemon's `serve` call threads) —
+        // it arrives BEFORE the turn has even started running, let alone reached the point of
+        // asking for approval, so it is expected FIRST now rather than treated as the
+        // "answered too early" defect this test originally existed to catch. Recorded, not
+        // panicked on, and the loop keeps waiting for the `approval/request` notification.
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut turn_submitted_seen = false;
         let approval = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
@@ -4255,10 +4281,18 @@ mod tests {
                         _ => continue, // e.g. a stream/event notification -- keep waiting
                     }
                 }
-                Ok(hephaestus_protocol::ServerMessage::Response(resp)) => panic!(
-                    "turn/submit (id 3) answered before any approval/request notification \
-                     arrived: {resp:?}"
-                ),
+                Ok(hephaestus_protocol::ServerMessage::Response(resp)) => {
+                    assert!(
+                        matches!(resp.id, Some(hephaestus_protocol::RequestId::Number(3))),
+                        "expected turn/submit's own acceptance-time response (id 3), got \
+                         {resp:?}"
+                    );
+                    assert!(
+                        !turn_submitted_seen,
+                        "turn/submit answered twice: {resp:?}"
+                    );
+                    turn_submitted_seen = true;
+                }
                 Err(_) => panic!(
                     "connection ended before an approval/request notification ever arrived -- \
                      exactly the symptom of the unpinned defect: the dispatch thread panics \
@@ -4266,6 +4300,12 @@ mod tests {
                 ),
             }
         };
+        assert!(
+            turn_submitted_seen,
+            "turn/submit's own acceptance-time response (id 3) must have arrived before the \
+             approval/request notification — the turn cannot reach an Ask before it was even \
+             accepted"
+        );
 
         // Deny, not allow: `hephaestus_core::catalog()` is the REAL tool catalog, so an
         // `AllowOnce` here would actually execute `curl evil.com` via a real subprocess. Denying
@@ -4282,22 +4322,26 @@ mod tests {
             ),
         );
 
+        // concurrent-turns-plan.md Task 4: `turn/submit`'s own response (id 3) already arrived
+        // in the loop above, at acceptance — what is still owed is `approval/respond`'s own ack
+        // (id 4, `Response::ApprovalRecorded`, sent by `route`'s `Request::ApprovalResponse`
+        // arm the instant it routes the matched decision to the turn's own channel).
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "turn/submit (id 3) never answered within 5s after the approval was denied"
+                "approval/respond (id 4) never answered within 5s after the approval was denied"
             );
             match rx.recv_timeout(remaining) {
                 Ok(hephaestus_protocol::ServerMessage::Response(resp)) => {
-                    if matches!(resp.id, Some(hephaestus_protocol::RequestId::Number(3))) {
+                    if matches!(resp.id, Some(hephaestus_protocol::RequestId::Number(4))) {
                         break;
                     }
-                    // else: the id-4 ApprovalRecorded response -- keep waiting for id 3.
+                    // else: an unexpected duplicate -- keep waiting for id 4.
                 }
                 Ok(_) => continue,
-                Err(_) => panic!("connection ended before turn/submit ever answered"),
+                Err(_) => panic!("connection ended before approval/respond ever answered"),
             }
         }
     }

@@ -35,23 +35,26 @@
 //! turn`'s own turn-runner thread (Task 3, gated behind `Server::enable_turn_threads` — see its
 //! own doc for why this is an explicit, opt-in mode rather than a silent behaviour change to
 //! every existing bare-`Server` test) is the first thing that ever constructs one.
-//! `#![allow(dead_code)]` stays below anyway: `crate::turnsink::StoreOp::MintApproval` is still
-//! answered conservatively (`ApprovalReply::NoListener`, unconditionally — Task 4's own job to
-//! change) and `StoreOp::SessionSummary` (added by Task 3, below) is read by
-//! `crate::delegate::ChannelTurnDelegate` alone, so not every variant this module declares has
-//! a reachable production caller yet even now.
+//! **concurrent-turns-plan.md Task 4: `StoreOp::MintApproval` is wired for real** — see its own
+//! doc — and gains two siblings, `ResolveApproval`/`SteerAcked`, the turn-side halves of
+//! `crate::controls::ThreadedApprover`/`ThreadedControls`'s own round trips back to dispatch.
+//! `#![allow(dead_code)]` stays below anyway: `StoreOp::SessionSummary` (added by Task 3) is
+//! read by `crate::delegate::ChannelTurnDelegate` alone, so not every variant this module
+//! declares has a reachable production caller from every build configuration.
 #![allow(dead_code)]
 
 use std::sync::mpsc::Sender;
 
 use hephaestus_core::{EventSink, SinkError, StorageFailure};
 use hephaestus_events::{
-    BlobBytes, BlobHash, BlobSource, EventBody, ModelContext, SessionId, Seq, SurfaceRange,
-    SystemPrompt, Timestamp,
+    BlobBytes, BlobHash, BlobSource, EventBody, ModelContext, SessionId, Seq, SteerChannel,
+    SteerItemId, SurfaceRange, SystemPrompt, Timestamp,
 };
+use hephaestus_protocol::{ApprovalId, RequestId};
 
 use crate::controls::Inbound;
 use crate::store::StoreError;
+use crate::subscriptions::ConnectionId;
 
 /// A turn thread's request to the ONE thread that may name a `SessionStore` (concurrent-
 /// turns.md §3.1). Rides [`Inbound`] — the SAME channel reader threads use, via
@@ -101,22 +104,60 @@ pub enum StoreOp {
     /// Replies `Minted(ApprovalId)` OR `NoListener` — the nobody-is-listening guard reads
     /// `Connections`, which stays on the dispatch thread (concurrent-turns.md §4.1).
     ///
-    /// **Not fully wired by this task, and deliberately so.** `ControlInbox::request_approval`
-    /// (`crates/server/src/controls.rs`) already owns minting, broadcasting AND the pending-
-    /// approval registry `approval/respond` resolves against; concurrent-turns.md §4.1 —
-    /// "`ControlInbox` splits into a router and a per-turn endpoint" — is exactly the Task 3/4
-    /// work that rebuilds that machinery around this channel. Re-deriving a second, partial
-    /// mint-and-broadcast path here, ahead of that split, would either duplicate
-    /// `ControlInbox::next_approval`'s counter (a real `ApprovalId` collision risk for Task 4 to
-    /// inherit) or reimplement the registry Task 4 owns. So `Server::handle_store_op`
-    /// (`crates/server/src/dispatch.rs`) answers every `MintApproval` with `NoListener` —
-    /// mints nothing, broadcasts nothing, creates no collision risk — honestly conservative
-    /// scaffolding rather than a half-built stand-in.
+    /// **Wired by concurrent-turns-plan.md Task 4** (concurrent-turns.md §4.1: "`ControlInbox`
+    /// splits into a router and a per-turn endpoint"): `Server::handle_store_op`
+    /// (`crates/server/src/dispatch.rs`) mints the `ApprovalId` from the ONE `next_approval`
+    /// counter `self.controls` already owns (unchanged from the inline path — no second
+    /// minter), broadcasts `Notification::ApprovalRequest` to the session's subscribers, and
+    /// records the routing entry (`Server.turn_approvals: BTreeMap<ApprovalId, SessionId>` plus
+    /// the owning `LiveTurn`'s own `pending_approval`) an `approval/respond` and
+    /// [`StoreOp::ResolveApproval`] both resolve against. `crate::controls::ThreadedApprover` is
+    /// the turn-side caller.
     MintApproval {
         /// The session the approval belongs to.
         session: SessionId,
         /// What a human (or a stand-in `Approver`) needs to decide.
         request: hephaestus_core::ApprovalPrompt,
+    },
+    /// The turn-side half of an approval wait's own exit (concurrent-turns-plan.md Task 4,
+    /// concurrent-turns.md §4.1's "at most one entry deep... at-most-one-per-running-turn"):
+    /// sent by `crate::controls::ThreadedApprover::request` exactly once, after its wait loop
+    /// ends — by a matched decision routed in from `route`'s `Request::ApprovalResponse` arm, by
+    /// [`APPROVAL_TIMEOUT`](crate::controls::APPROVAL_TIMEOUT), or by an interrupt latched
+    /// during the wait — regardless of which. `Server::handle_store_op` answers by clearing
+    /// `self.turn_approvals`/the owning `LiveTurn.pending_approval` (best-effort: a client
+    /// respond may already have cleared the routing entry) and broadcasting
+    /// `Notification::ApprovalResolved` to every connection the original request was sent to —
+    /// the ONE point every exit path converges on, mirroring `ControlInbox::request_approval`'s
+    /// own "every exit clears the registry" discipline for the inline path. Fire-and-forget: the
+    /// caller never waits for [`StoreReply::Ack`].
+    ResolveApproval {
+        /// The session the approval belonged to.
+        session: SessionId,
+        /// The approval whose wait just ended.
+        approval: ApprovalId,
+    },
+    /// The turn-side half of a delivered `turn/steer`'s ack (concurrent-turns-plan.md Task 4,
+    /// spec §6.4.5b: "durability precedes the ack"): sent by
+    /// `crate::controls::ThreadedControls::steer_enqueued`, once per delivered
+    /// `ControlEvent::Steer`, in poll order — the FIFO correlation
+    /// (`request id`/`channel`/originating connection) was captured by
+    /// `crate::controls::RoutedInbox::poll` at the moment the routed `Steer` was turned into a
+    /// `ControlEvent`, the same point `classify_mid_turn`'s own `Steer` arm captures it for the
+    /// inline path. `Server::handle_store_op` sends `Response::Steered` to `connection` —
+    /// only dispatch can reach a connection's writer (concurrent-turns.md §4.1). Fire-and-forget,
+    /// like [`StoreOp::ResolveApproval`].
+    SteerAcked {
+        /// The session the steer belonged to.
+        session: SessionId,
+        /// Who sent the original `turn/steer` and must be sent the ack.
+        connection: ConnectionId,
+        /// The original request's own id.
+        request: RequestId,
+        /// Which steering channel the content arrived on.
+        channel: SteerChannel,
+        /// The durably minted id `core` reported back via `TurnControls::steer_enqueued`.
+        item: SteerItemId,
     },
     /// `TurnDelegate::begin`'s two store calls — `create_session` + `author_preamble`
     /// (`crates/server/src/delegate.rs`) — for a BLOCKING child, which still runs inside the
@@ -195,6 +236,11 @@ pub enum StoreReply {
     ChildBegun(Result<SessionId, SinkError>),
     /// Answers `StoreOp::SessionSummary` (concurrent-turns-plan.md Task 3).
     SessionSummary(Result<hephaestus_protocol::SessionSummary, StoreError>),
+    /// Answers both `StoreOp::ResolveApproval` and `StoreOp::SteerAcked` (concurrent-turns-
+    /// plan.md Task 4) — neither caller ever calls `.recv()` on the reply channel it rides
+    /// (both are fire-and-forget), so this variant's only role is making `Server::
+    /// handle_store_op`'s match exhaustive; nothing ever reads it back.
+    Ack,
 }
 
 /// [`StoreOp::MintApproval`]'s own answer shape (concurrent-turns.md §3.2 row 6's own wording:
@@ -287,7 +333,8 @@ impl EventSink for TurnSink {
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
-            | StoreReply::SessionSummary(_) => {
+            | StoreReply::SessionSummary(_)
+            | StoreReply::Ack => {
                 unreachable!("dispatch answers StoreOp::Append with StoreReply::Appended")
             }
         }
@@ -307,7 +354,8 @@ impl EventSink for TurnSink {
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
-            | StoreReply::SessionSummary(_) => unreachable!(
+            | StoreReply::SessionSummary(_)
+            | StoreReply::Ack => unreachable!(
                 "dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch"
             ),
         }
@@ -326,7 +374,8 @@ impl EventSink for TurnSink {
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
-            | StoreReply::SessionSummary(_) => {
+            | StoreReply::SessionSummary(_)
+            | StoreReply::Ack => {
                 unreachable!("dispatch answers StoreOp::Context with StoreReply::Context")
             }
         }
@@ -351,7 +400,8 @@ impl EventSink for TurnSink {
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
-            | StoreReply::SessionSummary(_) => unreachable!(
+            | StoreReply::SessionSummary(_)
+            | StoreReply::Ack => unreachable!(
                 "dispatch answers StoreOp::SummaryContext with StoreReply::SummaryContext"
             ),
         }
@@ -409,7 +459,8 @@ impl BlobSource for ChannelBlobs {
                 | StoreReply::SummaryContext(_)
                 | StoreReply::Approval(_)
                 | StoreReply::ChildBegun(_)
-                | StoreReply::SessionSummary(_),
+                | StoreReply::SessionSummary(_)
+                | StoreReply::Ack,
             ) => unreachable!("dispatch answers StoreOp::Blob with StoreReply::Blob"),
             Err(_) => None,
         }

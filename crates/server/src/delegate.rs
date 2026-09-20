@@ -571,18 +571,28 @@ pub(crate) struct ChannelTurnDelegate {
     /// `dispatch_submit_turn`'s Task 6 capture, carried across the thread boundary unchanged),
     /// never a live re-read. Consumed by [`wrap_child_mode_policy`] in `run`.
     parent_mode: PermissionMode,
+    /// The SAME turn-thread-local, `RefCell`-shared receiver the parent's own
+    /// `crate::controls::ThreadedControls`/`ThreadedApprover` poll (concurrent-turns-plan.md
+    /// Task 4) — a blocking child runs on the SAME turn thread, so there is no separate
+    /// per-child channel to build; `run` wraps a clone of this `Rc` in a fresh
+    /// `crate::controls::RoutedDelegatedControls` for the child's own `Agent`, mirroring
+    /// `TurnDelegate::run`'s identical `DelegatedControls` wrap for the inline path (this
+    /// type's own module doc has the "give both, take neither" table).
+    inbox: Rc<RefCell<crate::controls::RoutedInbox>>,
 }
 
 impl ChannelTurnDelegate {
     /// Built inside `Server::spawn_turn_thread`'s own closure, on the turn thread, AFTER the
     /// thread starts running (concurrent-turns.md §2.3's second rule) — never before, and never
-    /// handed across from dispatch.
+    /// handed across from dispatch. `inbox` is a clone of the SAME `Rc` the parent's own
+    /// `ThreadedControls`/`ThreadedApprover` hold (concurrent-turns-plan.md Task 4).
     pub(crate) fn new(
         ops: Sender<crate::controls::Inbound>,
         clock: Arc<dyn hephaestus_core::Clock>,
         ingredients: Arc<dyn AgentIngredients>,
         parent: SessionId,
         parent_mode: PermissionMode,
+        inbox: Rc<RefCell<crate::controls::RoutedInbox>>,
     ) -> Self {
         let cfg = ingredients.subagents();
         ChannelTurnDelegate {
@@ -594,6 +604,7 @@ impl ChannelTurnDelegate {
             spawned: 0,
             child_depths: Vec::new(),
             parent_mode,
+            inbox,
         }
     }
 
@@ -630,7 +641,8 @@ impl ChannelTurnDelegate {
                 | crate::turnsink::StoreReply::SummaryContext(_)
                 | crate::turnsink::StoreReply::Blob(_)
                 | crate::turnsink::StoreReply::Approval(_)
-                | crate::turnsink::StoreReply::ChildBegun(_),
+                | crate::turnsink::StoreReply::ChildBegun(_)
+                | crate::turnsink::StoreReply::Ack,
             ) => unreachable!(
                 "dispatch answers StoreOp::SessionSummary with StoreReply::SessionSummary"
             ),
@@ -739,7 +751,8 @@ impl Delegate for ChannelTurnDelegate {
                 | crate::turnsink::StoreReply::SummaryContext(_)
                 | crate::turnsink::StoreReply::Blob(_)
                 | crate::turnsink::StoreReply::Approval(_)
-                | crate::turnsink::StoreReply::SessionSummary(_),
+                | crate::turnsink::StoreReply::SessionSummary(_)
+                | crate::turnsink::StoreReply::Ack,
             ) => {
                 unreachable!("dispatch answers StoreOp::BeginChild with StoreReply::ChildBegun")
             }
@@ -802,6 +815,11 @@ impl Delegate for ChannelTurnDelegate {
 
         let mut sink = crate::turnsink::TurnSink::new(self.ops.clone(), child.clone());
         let clock_ref: &dyn hephaestus_core::Clock = self.clock.as_ref();
+        // concurrent-turns-plan.md Task 4: the child's own `RoutedDelegatedControls`, over a
+        // clone of the SAME `Rc<RefCell<RoutedInbox>>` the parent's `ThreadedControls`/
+        // `ThreadedApprover` poll — see this type's own `inbox` field doc, and
+        // `RoutedDelegatedControls`'s own "give both, take neither" table.
+        let mut controls = crate::controls::RoutedDelegatedControls::new(Rc::clone(&self.inbox));
         let mut agent = match Agent::new(
             &mut sink,
             clock_ref,
@@ -819,8 +837,9 @@ impl Delegate for ChannelTurnDelegate {
                 };
             }
         };
-        // No `set_controls`/`set_mcp`/`set_compaction_hooks`/`set_tool_hooks` — see this
-        // type's own doc for why each is a named gap, not an oversight.
+        agent.set_controls(&mut controls);
+        // No `set_mcp`/`set_compaction_hooks`/`set_tool_hooks` — see this type's own doc for
+        // why each is still a named gap, not an oversight (`set_controls` is wired now).
         let turn_result = agent.run_turn(TurnId(0), TurnTrigger::UserInput, Vec::new(), brief);
 
         let reason = match turn_result {
@@ -1343,17 +1362,20 @@ mod tests {
     }
 
     /// concurrent-turns-plan.md Task 3c (review section 3, MED): `ChannelTurnDelegate::run`
-    /// wires none of `set_controls`/`set_mcp`/`set_compaction_hooks`/`set_tool_hooks` on the
+    /// wired none of `set_controls`/`set_mcp`/`set_compaction_hooks`/`set_tool_hooks` on the
     /// child's `Agent` — a real, tracked gap (`ChannelTurnDelegate`'s own struct doc), not an
-    /// oversight this test lets slide silently. Grep-shaped, the same idiom
-    /// `dispatch.rs`'s `constraint_2_no_lock_over_session_store_and_one_writer_connection`
-    /// already uses: scans the PRODUCTION half of this file's own source (everything before
-    /// `mod tests`, so this test's own string literals below never self-match) for the
-    /// `impl Delegate for ChannelTurnDelegate` block, and fails the moment any of the four
-    /// setters is actually CALLED there — the signal that Task 4 (controls/MCP) or Task 8
-    /// (compaction/tool hooks, Constraint 16's own "collapse or wire" instruction) has closed
-    /// this gap, at which point this test (and the doc comments it pins) should be updated, not
-    /// deleted.
+    /// oversight this test let slide silently. **Task 4 closed the `set_controls` quarter of
+    /// that gap** (`RoutedDelegatedControls`, `run`'s own body) — updated here rather than
+    /// deleted, per this test's own instruction: the remaining three (MCP, compaction, tool
+    /// hooks) are still Task 8's own scope (Constraint 16's "collapse or wire" instruction).
+    /// Grep-shaped, the same idiom `dispatch.rs`'s
+    /// `constraint_2_no_lock_over_session_store_and_one_writer_connection` already uses: scans
+    /// the PRODUCTION half of this file's own source (everything before `mod tests`, so this
+    /// test's own string literals below never self-match) for the `impl Delegate for
+    /// ChannelTurnDelegate` block, and fails the moment any of the THREE remaining setters is
+    /// actually CALLED there — the signal that Task 8 (compaction/tool hooks/MCP) has closed
+    /// the rest of this gap, at which point this test (and the doc comments it pins) should be
+    /// updated again, not deleted.
     ///
     /// **Corrected by the coordinator's Task 3c gate (2026-09-19 23:29 run): this test's own
     /// bare-name version was wrong and failed on an unmodified tree.** `run`'s own body names
@@ -1376,8 +1398,15 @@ mod tests {
             .split("impl Delegate for ChannelTurnDelegate")
             .nth(1)
             .expect("ChannelTurnDelegate's Delegate impl must exist in production code");
+        // `agent.set_controls(` is deliberately NOT in this list any more (Task 4 closed that
+        // quarter of the gap) — asserted as present, just below, rather than silently dropped.
+        assert!(
+            impl_body.contains("agent.set_controls("),
+            "concurrent-turns-plan.md Task 4 wires agent.set_controls in ChannelTurnDelegate::\
+             run (RoutedDelegatedControls) — if this fails, that call was removed and this \
+             test's own history should be consulted before assuming it is safe to leave out"
+        );
         for missing_call in [
-            "agent.set_controls(",
             "agent.set_mcp(",
             "agent.set_compaction_hooks(",
             "agent.set_tool_hooks(",

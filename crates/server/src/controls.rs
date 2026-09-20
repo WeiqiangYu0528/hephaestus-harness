@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use hephaestus_core::{ApprovalDecision, ApprovalPrompt, Approver, ControlEvent, TurnControls};
 #[cfg(test)]
 use hephaestus_events::ToolCallId;
-use hephaestus_events::{DrainMode, EventBody, SessionId, SteerChannel, SteerItemId};
+use hephaestus_events::{ContentBlock, DrainMode, EventBody, SessionId, SteerChannel, SteerItemId};
 use hephaestus_protocol::{
     ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, Capability, ClientMessage,
     ErrorData, EventDraft, JsonRpcVersion, Notification, PROTOCOL_VERSION, Request, RequestId,
@@ -40,6 +40,7 @@ use crate::dispatch::{
 };
 use crate::store::SessionStore;
 use crate::subscriptions::{ConnectionId, Subscriptions};
+use crate::turnsink::{ApprovalReply, StoreOp, StoreReply};
 
 /// How long [`ChannelApprover`] blocks on the inbox for an `approval/respond` before failing
 /// closed as `ApprovalDecision::TimedOut` (spec §6.4.5a step 3). Provenance: openclaw's
@@ -56,7 +57,7 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// (design.md 2.5 makes `decide`'s return value the seam, not an identity string), so this
 /// names the SEAM, not the concrete `impl Policy` behind the trait object. The bash-`date`
 /// end-to-end test pins that this string and the journal event's `policy` field agree.
-const POLICY_LABEL: &str = "tool-policy";
+pub(crate) const POLICY_LABEL: &str = "tool-policy";
 
 /// One unit of work from a reader thread (spec §6.4.3), now carrying its origin
 /// (docs/design/protocol-amendments-gui.md §1.3, plan Task 3).
@@ -335,6 +336,20 @@ pub(crate) struct PendingApproval {
     pub(crate) sent_to: Vec<ConnectionId>,
 }
 
+/// A threaded turn's pending-approval routing entry (concurrent-turns-plan.md Task 4) — lives
+/// on `Server.turns`'s own `LiveTurn`, at most one deep per turn (concurrent-turns.md §4.1's
+/// "at-most-one-per-running-turn"), the threaded counterpart of [`PendingApproval`]. Carries
+/// only what `StoreOp::ResolveApproval`'s handler needs to finish the exchange — the id (to
+/// confirm the resolving turn is talking about the SAME approval, not a stale one) and the
+/// broadcast's own recipients (`approval/resolved` goes to everyone `approval/request` did,
+/// spec §1.5's Ruling A4, unchanged by the split).
+pub(crate) struct PendingApprovalRouting {
+    /// This request's id.
+    pub(crate) approval: ApprovalId,
+    /// Every connection the `approval/request` broadcast was actually sent to.
+    pub(crate) sent_to: Vec<ConnectionId>,
+}
+
 impl ControlInbox {
     /// Starts with a fresh, persistent [`InboundChannel`] — `next_inbound` blocks until a
     /// connection sends something, exactly as a real one eventually will (plan Task 4). Before
@@ -383,6 +398,39 @@ impl ControlInbox {
     /// production construction calls this; the constant, with its provenance, stands.
     pub(crate) fn set_approval_timeout(&mut self, timeout: Duration) {
         self.approval_timeout = timeout;
+    }
+
+    /// Reads back the effective approval-wait timeout — [`APPROVAL_TIMEOUT`] unless
+    /// [`ControlInbox::set_approval_timeout`] overrode it. Routing debug fix
+    /// (concurrent-turns-plan.md Task 4): `Server::spawn_turn_thread` reads this ONCE, on
+    /// dispatch, before spawning the turn thread, and hands the value into
+    /// [`ThreadedApprover::new`] — the SAME test seam [`ControlInbox::request_approval`]
+    /// (the inline path's own wait) already honors via `self.approval_timeout` directly. Before
+    /// this accessor existed, `ThreadedApprover::request` used the bare [`APPROVAL_TIMEOUT`]
+    /// constant unconditionally, so `Server::set_approval_timeout` silently had NO effect on a
+    /// threaded turn's own approval wait — a test that injected a short timeout to force a
+    /// prompt synthetic deny (nobody ever answers) instead blocked for the full 30-minute
+    /// production constant (measured: `mid_turn_steer_end_to_end_over_pipes`'s own
+    /// `FeedState::wait_quiescent` panic was a downstream symptom of the turn thread never
+    /// reaching its next step).
+    pub(crate) fn approval_timeout(&self) -> Duration {
+        self.approval_timeout
+    }
+
+    /// Mints the next `ApprovalId` from the ONE process-wide counter this inbox owns
+    /// (`next_approval`'s own doc: "nothing on the connection path ever resets this field").
+    /// concurrent-turns-plan.md Task 4's own reason this exists: `Server::handle_store_op`'s
+    /// `StoreOp::MintApproval` arm mints for a THREADED turn from the identical counter
+    /// [`ControlInbox::request_approval`] mints from for an inline one — `self.controls` is
+    /// never taken/replaced for a threaded turn (only `dispatch_submit_turn_inline`'s own
+    /// `std::mem::replace` dance ever moves it out of `Server`), so dispatch can call this
+    /// directly, mid-`handle_store_op`, with no borrow conflict. Ids therefore stay strictly
+    /// increasing process-wide regardless of which path minted them, which is the property
+    /// N independent minters would silently break (concurrent-turns.md §4.1).
+    pub(crate) fn mint_approval(&mut self) -> ApprovalId {
+        let approval = ApprovalId(self.next_approval);
+        self.next_approval += 1;
+        approval
     }
 
     /// A clone of the persistent inbound `Sender` (plan Task 4, replacing the pre-Task-4
@@ -1348,6 +1396,399 @@ impl Approver for ChannelApprover {
             .request_approval(prompt, &self.shares, self.fallback.as_mut())
     }
 }
+
+// =========================================================================================
+// concurrent-turns-plan.md Task 4: the THREADED half of the split (concurrent-turns.md §4.1,
+// "`ControlInbox` splits into a router and a per-turn endpoint"). Dispatch keeps the router
+// (`Server.turns: BTreeMap<SessionId, LiveTurn>` — each entry now also carrying the turn's own
+// `Sender<RoutedControl>` and, at most, one `PendingApprovalRouting` — plus
+// `Server.turn_approvals: BTreeMap<ApprovalId, SessionId>` and the SAME `next_approval` minter
+// `self.controls` (this module's `ControlInbox`, never taken for a threaded turn — only an
+// INLINE turn's `dispatch_submit_turn_inline` ever moves it out via `std::mem::replace`) already
+// owns for the inline path — see `ControlInbox::mint_approval`, below. Each turn thread owns a
+// [`RoutedInbox`] — its own `Receiver<RoutedControl>`, its own latch, its own pending-steer FIFO
+// — through [`ThreadedControls`] (the boundary poll) and [`ThreadedApprover`] (the approval
+// wait), exactly mirroring [`LiveControls`]/[`ChannelApprover`]'s relationship to the shared
+// inline `ControlInbox`, except that NOTHING here is `Rc<RefCell<_>>`-shared with dispatch —
+// every send crosses the SAME `Inbound`/`StoreOp` channel round trip [`crate::turnsink::TurnSink`]
+// already uses, because that channel is the only thing connecting the two threads.
+// =========================================================================================
+
+/// One control input routed from dispatch to a single running turn thread (concurrent-turns-
+/// plan.md Task 4) — the threaded counterpart of the raw [`Inbound::Frame`]s
+/// [`ControlInbox::classify_mid_turn`] intercepts for the inline path. Built by `dispatch::route`
+/// once it has already validated everything dispatch alone can answer (the session names a live
+/// threaded turn, the image gate, the drain-mode match) — a turn thread that receives one of
+/// these never has to re-validate it.
+#[derive(Debug)]
+pub(crate) enum RoutedControl {
+    /// A validated `turn/steer`, carrying the ORIGINATING request's own correlation
+    /// (`request`/`connection`) so [`RoutedInbox::poll`] can queue it for
+    /// [`ThreadedControls::steer_enqueued`]'s own ack — the identical FIFO
+    /// [`TurnContext::pending_steers`] carries for the inline path, just relocated onto the
+    /// turn-thread-local [`RoutedInbox`] instead of the shared `ControlInbox`.
+    Steer {
+        /// Which steering channel the content arrived on.
+        channel: SteerChannel,
+        /// The steering content, exactly as the client sent it (already past the image gate).
+        content: Vec<ContentBlock>,
+        /// The original `turn/steer` request's own id — what the eventual `Response::Steered`
+        /// correlates against.
+        request: RequestId,
+        /// Who sent it — who the eventual ack routes back to.
+        connection: ConnectionId,
+    },
+    /// A `turn/interrupt` for this session — already acked by dispatch at consumption
+    /// (`route`'s own arm, mirroring `classify_mid_turn`'s identical "ack at consumption"
+    /// rationale: the `TurnControls` contract guarantees an `Interrupt` `poll` returns WILL end
+    /// the turn at this boundary).
+    Interrupt,
+    /// A matched `approval/respond`, routed in by `route`'s `Request::ApprovalResponse` arm
+    /// once it found `approval` in `Server.turn_approvals` naming THIS session. Carries the
+    /// `ApprovalId` so [`ThreadedApprover::request`]'s wait loop can tell a genuine match from a
+    /// stale one (there is at most one approval pending per turn, but a decision for an OLDER,
+    /// already-resolved approval could theoretically still be in flight on this same channel).
+    ApprovalDecision {
+        /// The approval this decision answers.
+        approval: ApprovalId,
+        /// What the client (or, transitively, whatever answered on its behalf) decided.
+        decision: ApprovalDecision,
+    },
+}
+
+/// The turn-thread-local receiver plus the small amount of state
+/// [`ThreadedControls`]/[`ThreadedApprover`] share (concurrent-turns-plan.md Task 4) — confined
+/// to the turn thread itself, via `Rc<RefCell<_>>`, exactly the way the inline [`ControlInbox`]
+/// is confined to the dispatch thread for a turn's duration: the boundary poll and the approval
+/// wait never run concurrently on one turn thread (`LiveControls`/`ChannelApprover`'s own doc
+/// makes the identical claim for the inline pair), so sharing this via `RefCell` rather than
+/// `Mutex` is sound, and cheaper.
+pub(crate) struct RoutedInbox {
+    /// This turn's own end of the per-turn channel `Server.turns`'s `LiveTurn` entry holds the
+    /// `Sender` half of.
+    rx: Receiver<RoutedControl>,
+    /// Control events an approval wait consumed that belong to the NEXT boundary poll instead —
+    /// a `Steer` (never delivered to the wait itself) or an `Interrupt` (acked by dispatch
+    /// already; still owed to `core`'s own step loop so the turn actually ends at the next
+    /// boundary) — drained FIRST by [`RoutedInbox::poll`], mirroring `ControlInbox.latched`'s
+    /// identical role for the inline pair.
+    latched: Vec<ControlEvent>,
+    /// FIFO correlation for delivered steers, popped by
+    /// [`ThreadedControls::steer_enqueued`]/[`ThreadedApprover::request`]'s own wait loop —
+    /// the threaded counterpart of `TurnContext::pending_steers`.
+    pending_steers: VecDeque<(RequestId, SteerChannel, ConnectionId)>,
+}
+
+impl RoutedInbox {
+    pub(crate) fn new(rx: Receiver<RoutedControl>) -> Self {
+        RoutedInbox {
+            rx,
+            latched: Vec::new(),
+            pending_steers: VecDeque::new(),
+        }
+    }
+
+    /// Non-blocking drain — [`TurnControls::poll`]'s own contract (`crates/core/src/
+    /// controls.rs`): an empty `Vec` means "nothing pending", never "wait". Mirrors
+    /// `ControlInbox::poll_turn` minus everything that method needs `TurnShares` for (this
+    /// type never touches `Connections`/`Subscriptions`/`SessionStore` at all — every send
+    /// dispatch alone can answer already happened before this turn ever saw the frame).
+    fn poll(&mut self) -> Vec<ControlEvent> {
+        let mut events: Vec<ControlEvent> = self.latched.drain(..).collect();
+        loop {
+            match self.rx.try_recv() {
+                Ok(RoutedControl::Steer {
+                    channel,
+                    content,
+                    request,
+                    connection,
+                }) => {
+                    self.pending_steers
+                        .push_back((request, channel, connection));
+                    events.push(ControlEvent::Steer { channel, content });
+                }
+                Ok(RoutedControl::Interrupt) => events.push(ControlEvent::Interrupt),
+                // An `ApprovalDecision` reaching the boundary poll means the wait it was meant
+                // for already gave up — by timeout or by a latched interrupt — before this
+                // decision arrived on the pipe: `Server.turn_approvals` no longer names it (the
+                // matching `StoreOp::ResolveApproval` already cleared it), so `route` could not
+                // have routed a SECOND one for the SAME id. Dropped, not queued: nothing on this
+                // seam is ever waiting for a decision outside an active wait.
+                Ok(RoutedControl::ApprovalDecision { .. }) => {}
+                Err(TryRecvError::Empty) => break,
+                // Dispatch's `Sender<RoutedControl>` clone (held by `LiveTurn`) closing means
+                // dispatch itself is gone — no `ControlEvent::Disconnected` is synthesized here:
+                // concurrent-turns.md §4.2.1's own repair means a disconnect (even dispatch's own
+                // channel going away) no longer ends a turn by itself; the turn simply stops
+                // hearing control input and runs to whatever `core` end it reaches on its own.
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        events
+    }
+
+    /// Pops the FIFO steer-correlation entry — called once per delivered
+    /// `ControlEvent::Steer`, in poll order (`core::TurnControls`'s own contract), by
+    /// [`ThreadedControls::steer_enqueued`].
+    fn pop_pending_steer(&mut self) -> (RequestId, SteerChannel, ConnectionId) {
+        self.pending_steers.pop_front().expect(
+            "steer_enqueued is called once per delivered Steer, in poll order \
+             (core::TurnControls' contract)",
+        )
+    }
+}
+
+/// The server-side `core::TurnControls` for a THREADED turn (concurrent-turns-plan.md Task 4) —
+/// [`LiveControls`]'s counterpart, over a [`RoutedInbox`] instead of the shared `ControlInbox`.
+/// Constructed by `Server::spawn_turn_thread`, handed to `Agent::set_controls`, and dropped when
+/// the turn thread's closure returns.
+pub(crate) struct ThreadedControls {
+    inbox: Rc<RefCell<RoutedInbox>>,
+    /// A clone of `Server::inbound_sender()` — the SAME channel [`crate::turnsink::TurnSink`]
+    /// sends `StoreOp`s on, per this module's own doc on why control input and store ops share
+    /// one channel (`std::sync::mpsc` has no `select`).
+    ops: Sender<Inbound>,
+    session: SessionId,
+}
+
+impl ThreadedControls {
+    pub(crate) fn new(inbox: Rc<RefCell<RoutedInbox>>, ops: Sender<Inbound>, session: SessionId) -> Self {
+        ThreadedControls { inbox, ops, session }
+    }
+}
+
+impl TurnControls for ThreadedControls {
+    fn poll(&mut self) -> Vec<ControlEvent> {
+        self.inbox.borrow_mut().poll()
+    }
+
+    fn steer_enqueued(&mut self, item: &SteerItemId) {
+        let (request, channel, connection) = self.inbox.borrow_mut().pop_pending_steer();
+        // Fire-and-forget (`StoreOp::SteerAcked`'s own doc): only dispatch can reach a
+        // connection's writer, so this hands the actual send off and moves on — `core`'s own
+        // `steer_enqueued` callback has nothing to return.
+        let (reply_tx, _replies) = mpsc::channel();
+        let _ = self.ops.send(Inbound::Store(
+            StoreOp::SteerAcked {
+                session: self.session.clone(),
+                connection,
+                request,
+                channel,
+                item: item.clone(),
+            },
+            reply_tx,
+        ));
+    }
+}
+
+/// The channel-backed `core::Approver` for a THREADED turn (concurrent-turns-plan.md Task 4) —
+/// [`ChannelApprover`]'s counterpart. Mints through [`StoreOp::MintApproval`] (dispatch does the
+/// actual mint/broadcast/registry-insert — only dispatch can reach `Connections`/
+/// `Subscriptions`), then blocks THIS turn thread on its own [`RoutedInbox`] for a matching
+/// [`RoutedControl::ApprovalDecision`], exactly as [`ChannelApprover`] blocks the dispatch thread
+/// on the shared inbox for the inline path. Every exit reports back via
+/// [`StoreOp::ResolveApproval`] so dispatch can emit `approval/resolved` and clear its own
+/// registry — the ONE point every exit path converges on, mirroring
+/// `ControlInbox::request_approval`'s identical discipline.
+pub(crate) struct ThreadedApprover {
+    inbox: Rc<RefCell<RoutedInbox>>,
+    ops: Sender<Inbound>,
+    session: SessionId,
+    /// The ingredients-built approver (`Agent::new`'s own `approver` parameter, before this type
+    /// wrapped it) — consulted directly, exactly like [`ChannelApprover::fallback`], whenever
+    /// nothing could mint (`ApprovalReply::NoListener`) or the round trip to dispatch itself
+    /// fails (dispatch is gone — `TurnSink::send`'s own `dispatch_gone` reasoning, fail-closed).
+    fallback: Box<dyn Approver>,
+    /// The effective approval-wait timeout — [`ControlInbox::approval_timeout`], read on
+    /// dispatch and handed in at construction (`Server::spawn_turn_thread`). Routing debug fix:
+    /// this used to be the bare [`APPROVAL_TIMEOUT`] constant, unconditionally, so
+    /// `Server::set_approval_timeout` (a test seam `ControlInbox::request_approval`, the inline
+    /// path's own wait, already honors) had NO effect here — a threaded turn's `Ask` blocked
+    /// out the full 30-minute production constant regardless of what a test injected.
+    timeout: Duration,
+}
+
+impl ThreadedApprover {
+    pub(crate) fn new(
+        inbox: Rc<RefCell<RoutedInbox>>,
+        ops: Sender<Inbound>,
+        session: SessionId,
+        fallback: Box<dyn Approver>,
+        timeout: Duration,
+    ) -> Self {
+        ThreadedApprover {
+            inbox,
+            ops,
+            session,
+            fallback,
+            timeout,
+        }
+    }
+}
+
+impl Approver for ThreadedApprover {
+    fn request(&mut self, prompt: ApprovalPrompt) -> ApprovalDecision {
+        let (reply_tx, replies) = mpsc::channel();
+        if self
+            .ops
+            .send(Inbound::Store(
+                StoreOp::MintApproval {
+                    session: self.session.clone(),
+                    request: prompt.clone(),
+                },
+                reply_tx,
+            ))
+            .is_err()
+        {
+            // Dispatch is gone. Fail closed via the ingredients-built approver, the identical
+            // answer a `NoListener` mint gets just below.
+            return self.fallback.request(prompt);
+        }
+        let approval = match replies.recv() {
+            Ok(StoreReply::Approval(ApprovalReply::Minted(id))) => id,
+            Ok(StoreReply::Approval(ApprovalReply::NoListener)) => {
+                return self.fallback.request(prompt);
+            }
+            // Dispatch answered with some OTHER `StoreOp`'s reply shape, which `Server::
+            // handle_store_op` never does for `MintApproval` — or dropped the reply without
+            // answering at all (a dispatch-side panic, the same condition `TurnSink::send`'s
+            // own `dispatch_gone()` names). Either way, fail closed via the fallback rather than
+            // propagate a mismatch this seam has no `Result` to carry.
+            Ok(
+                StoreReply::Appended(_)
+                | StoreReply::AppendedBatch(_)
+                | StoreReply::Context(_)
+                | StoreReply::SummaryContext(_)
+                | StoreReply::Blob(_)
+                | StoreReply::ChildBegun(_)
+                | StoreReply::SessionSummary(_)
+                | StoreReply::Ack,
+            )
+            | Err(_) => return self.fallback.request(prompt),
+        };
+
+        let deadline = Instant::now() + self.timeout;
+        let decision = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break ApprovalDecision::TimedOut;
+            }
+            let next = self.inbox.borrow_mut().rx.recv_timeout(remaining);
+            match next {
+                Ok(RoutedControl::ApprovalDecision {
+                    approval: a,
+                    decision,
+                }) if a == approval => break decision,
+                // A decision for an approval this wait never minted (already resolved, from an
+                // earlier wait on this same turn) — stale, keep waiting for the real one.
+                Ok(RoutedControl::ApprovalDecision { .. }) => {}
+                Ok(RoutedControl::Interrupt) => {
+                    // Latched for the NEXT boundary poll — `core`'s own step loop still needs
+                    // to see this and end the turn there (spec §6.4.5a step 4: the gate denies
+                    // THIS call as `Aborted`; the latched event ends the turn next).
+                    self.inbox.borrow_mut().latched.push(ControlEvent::Interrupt);
+                    break ApprovalDecision::Cancelled;
+                }
+                Ok(RoutedControl::Steer {
+                    channel,
+                    content,
+                    request,
+                    connection,
+                }) => {
+                    // Never delivered to the wait itself (spec §6.4.5a step 4: buffered for the
+                    // next boundary poll) — queued exactly like `RoutedInbox::poll`'s own Steer
+                    // arm would, then the wait keeps blocking for the real answer.
+                    let mut inbox = self.inbox.borrow_mut();
+                    inbox
+                        .pending_steers
+                        .push_back((request, channel, connection));
+                    inbox.latched.push(ControlEvent::Steer { channel, content });
+                }
+                Err(RecvTimeoutError::Timeout) => break ApprovalDecision::TimedOut,
+                // Dispatch's `Sender<RoutedControl>` clone closing mid-wait: dispatch is gone.
+                // `Cancelled`, mirroring `ControlInbox::request_approval`'s identical "reader
+                // EOF mid-wait" answer.
+                Err(RecvTimeoutError::Disconnected) => break ApprovalDecision::Cancelled,
+            }
+        };
+
+        // Fire-and-forget (`StoreOp::ResolveApproval`'s own doc): dispatch does the actual
+        // `approval/resolved` broadcast and registry clear; this turn thread does not wait for
+        // it before returning `decision` to `core`'s gate.
+        let (reply_tx, _replies) = mpsc::channel();
+        let _ = self.ops.send(Inbound::Store(
+            StoreOp::ResolveApproval {
+                session: self.session.clone(),
+                approval,
+            },
+            reply_tx,
+        ));
+        decision
+    }
+}
+
+/// The CHILD's `core::TurnControls` for a THREADED blocking child (concurrent-turns-plan.md
+/// Task 4) — [`DelegatedControls`]'s counterpart, over a [`RoutedInbox`] instead of the shared
+/// inline `ControlInbox`. Polls the SAME shared `RoutedInbox` the parent's own
+/// [`ThreadedControls`] does — a blocking child runs on the SAME turn thread, inside the
+/// parent's own tool call (concurrent-turns.md §6, Global Constraint 16: "same turn-runner
+/// thread, same registry entry"), so the parent's `LiveTurn.controls` `Sender` is the only
+/// per-turn channel that exists; there is no separate child registry entry for `route` to have
+/// routed anything to in the first place.
+///
+/// **"Give both, take neither" — the exact contract [`DelegatedControls`]'s own doc states,
+/// reproduced here because the mechanism is identical, just over a different `Rc`:** an
+/// `Interrupt` is returned to the child (so the child's OWN step loop ends it `Aborted` at this
+/// boundary) AND re-latched (`RoutedInbox.latched`) for the parent's next poll, once control
+/// returns to it — one `turn/interrupt` in, one ack (at DISPATCH, `route`'s own arm), two
+/// orderly aborts out, innermost first (subagents.md §9's table). A `Steer` is NEVER returned
+/// to the child (content typed into the parent's composer must never appear in a transcript the
+/// human watching the child cannot see) — re-latched instead, so it reaches the parent's own
+/// `SteeringQueues` at the parent's next boundary. The FIFO steer-correlation entry
+/// (`RoutedInbox.pending_steers`) was already pushed by the SAME underlying
+/// `RoutedInbox::poll()` call this wraps, regardless of which `TurnControls` invoked it, so the
+/// parent's own later `ThreadedControls::steer_enqueued` pops the correct entry with no extra
+/// plumbing — the identical property `DelegatedControls`/the shared `ControlInbox` already
+/// have for the inline path.
+pub(crate) struct RoutedDelegatedControls {
+    inbox: Rc<RefCell<RoutedInbox>>,
+}
+
+impl RoutedDelegatedControls {
+    pub(crate) fn new(inbox: Rc<RefCell<RoutedInbox>>) -> Self {
+        RoutedDelegatedControls { inbox }
+    }
+}
+
+impl TurnControls for RoutedDelegatedControls {
+    fn poll(&mut self) -> Vec<ControlEvent> {
+        let events = self.inbox.borrow_mut().poll();
+        let mut to_child = Vec::with_capacity(events.len());
+        let mut to_parent = Vec::new();
+        for event in events {
+            match event {
+                ControlEvent::Interrupt | ControlEvent::Disconnected => {
+                    to_parent.push(event.clone());
+                    to_child.push(event);
+                }
+                steer @ ControlEvent::Steer { .. } => to_parent.push(steer),
+            }
+        }
+        if !to_parent.is_empty() {
+            self.inbox.borrow_mut().latched.extend(to_parent);
+        }
+        to_child
+    }
+
+    fn steer_enqueued(&mut self, _item: &SteerItemId) {
+        // Never reached: `poll` never returns a `Steer` to the child (this type's own doc) —
+        // steers are re-latched, not delivered — so `core::turn`'s loop, the only caller of
+        // this callback (once per `ControlEvent::Steer` it was actually handed), never has one
+        // to report through a `RoutedDelegatedControls`. Mirrors `DelegatedControls::
+        // steer_enqueued`'s identical no-op for the identical vacuous case.
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hephaestus_core::{DenyingApprover, RecordingApprover};

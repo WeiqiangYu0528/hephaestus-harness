@@ -650,7 +650,210 @@ it landed and deferred here — see Task 3c's own addendum for the measured reas
 tests Task 3c's table names plus `concurrency_e2e.rs`'s
 `a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_still_runs` are
 un-ignored (or, per that table's third row, deleted rather than un-ignored, where the row says
-so).
+so). **Amended below**: the Done line's opening clause ("`classify_mid_turn` no longer names
+`initialize` or `stream/subscribe`") is corrected — the MECHANISM is not deleted, only
+unreachable in production; see the addendum's first item.
+
+**Addendum — the design review's fix pass (review-t4.md, 2026-09-20, CODE-ONLY).** The review's
+recommendation was (b): commit after a named fix list, not a redesign. Landed here, on the same
+uncommitted tree, before the commit:
+
+1. **H1 (HIGH, production hole), fixed.** A client disconnect while an approval is genuinely
+   pending (a listener existed at MINT time, per `handle_mint_approval`'s own guard, and then
+   left mid-wait) left `ThreadedApprover::request` blocked on the full 30-minute
+   `APPROVAL_TIMEOUT`, with nothing re-running the "nobody could hear it" guard after mint —
+   only the inline path's `consume_during_wait`/`request_approval` (controls.rs:1030/1059) had
+   this covered. Fixed in `Server::handle_inbound`'s `Inbound::Disconnected` arm (dispatch.rs): a
+   new `Server::fail_pending_approvals_no_listener` pushes a synthetic
+   `RoutedControl::ApprovalDecision { .. , Cancelled }` down every live turn's own channel once
+   the same guard (`local_writer.is_none() && connections().is_idle()`) goes true, converging on
+   the SAME `StoreOp::ResolveApproval` exit a real decision does. The `serve`/stdio path's own
+   half of the hole — `local_writer` was cleared only by `TeardownOnDrop::drop`, i.e. only once
+   `dispatch_loop` had ALREADY broken, which a live approval wait's own `turns_idle()` conjunct
+   prevented — is fixed by clearing it eagerly, at the ordinary mid-loop `Inbound::Disconnected`
+   this arm already handles for `LOCAL`, not only at teardown. Regression test:
+   `transport::tests::disconnect_while_an_approval_is_pending_ends_the_turn_promptly_not_after_30_minutes`.
+2. **H4 (HIGH, batch-blocking), `crates/tui/` casualties `#[ignore]`d, not fixed — out of file
+   list.** `crates/tui/tests/end_to_end.rs` is left FAILING/HUNG under the re-flipped selector by
+   `app.rs:1476` (`Response::on_response`'s `TurnSubmitted` arm sets `TurnState::Idle`
+   unconditionally, correct under the old completion-time contract, wrong now that the response
+   arrives at ACCEPTANCE) — a client-side gap `crates/tui/src/` is not in this task's own file
+   list to fix, ruled Task 12's (Constraint 20 already declares the tree unshippable through Task
+   6). Five were named with certainty at THIS pass and `#[ignore]`d with a reason naming Task 12
+   and `app.rs:1476` — **corrected by the routing-debug fix pass below (item 9): the coordinator's
+   own measured gate (2026-09-20 10:53) showed only THREE of the five actually fail** —
+   `approval_request_renders_and_allow_once_runs_the_tool_end_to_end`,
+   `denying_the_approval_resolves_the_call_as_a_synthetic_denial`,
+   `turn_events_render_live_mid_turn_before_the_turn_submitted_response` — **stay `#[ignore]`d**,
+   still for `app.rs:1476`'s reason, still Task 12's to fix. The other two,
+   `esc_interrupts_a_running_turn_which_ends_aborted` and `enter_mid_turn_steers_the_running_
+   turn_and_the_drain_reconciles_the_echo`, were un-ignored and RUN (not guessed) by the
+   routing-debug pass and PASS on this tree — the app.rs:1476 gap this item names evidently does
+   not reach either scenario's own assertions (neither test inspects `TurnState` directly, unlike
+   the three that still fail). **The remaining four
+   Task 3c's own text named ("plus four more that HUNG") are NOT identified here, named rather
+   than guessed**: `end_to_end.rs` holds exactly 13 tests, of which exactly 9 drive a real
+   `serve`-backed server (`start`/`start_with`/`start_controls`) — the five above account for all
+   four `ServerUnder::Controls` tests plus one `ServerUnder::Echo` test, leaving exactly four
+   more real-server tests unaccounted for
+   (`entry_lands_in_a_session_and_say_renders_chat_items`,
+   `continue_resumes_the_latest_open_session_and_replay_rebuilds_the_chat`,
+   `sessions_overlay_lists_humane_rows_and_esc_closes`,
+   `slash_quit_returns_and_the_server_thread_joins_clean`) — a count that matches "four more"
+   suggestively but not conclusively: the last of those four submits no turn at all before
+   `/quit` and has no plausible mechanism to hang by, which breaks the clean 4-for-4 match: a
+   coincidence in the ARITHMETIC is not a proof about WHICH four. Rather than `#[ignore]` tests
+   that may still be green (three of the four plausibly race `Harness::settle`'s in-flight-based
+   quiescence against the new acceptance-time ordering but are not confirmed broken; the fourth
+   very likely is NOT), this addendum leaves them un-ignored and hands Task 12 the instruction:
+   run `cargo nextest run -p hephaestus-tui` first and `#[ignore]` whatever it actually finds,
+   the same way Task 3c did for `transport.rs`/`gateway`. Task 12's own Done line is amended to
+   say so.
+3. **H2 (HIGH), fixed.** The plan's own "Tests first" paragraph (above) named the replacement
+   explicitly and it had not landed: "the last connection disconnecting does NOT end a running
+   turn." Landed as `transport::tests::disconnect_mid_turn_does_not_abort_the_turn`, inverting
+   the deleted `disconnect_mid_turn_closes_the_turn_durably` (same rig — `EofFlagged`/
+   `TestGate`/`gated_controls_server` — kept, not rebuilt) — asserts `TurnEnded{Completed}`, that
+   `serve` returns `Ok`, and that a resume on a fresh `Server` over the same store repairs
+   NOTHING. `subagents_controls_e2e.rs`'s twin
+   (`disconnect_during_a_child_aborts_child_then_parent_durably`'s own inverted replacement) is
+   **not** landed in this pass — named here as a gap this addendum did not close, since a
+   blocking child's own rig is a separate file this fix pass did not open; flagged for the same
+   fast follow-up Task 5 already owns.
+4. **H3 (HIGH), landed at minimum.** `dispatch.rs`'s `mod tests` gained: the five `TurnInFlight`
+   refusals (`log_append_against_a_live_threaded_turn_is_refused_turn_in_flight`,
+   `turn_compact_against_a_live_threaded_turn_is_refused_turn_in_flight`,
+   `session_delete_against_a_live_threaded_turn_is_refused_turn_in_flight`,
+   `session_resume_against_a_live_threaded_turn_is_refused_turn_in_flight`,
+   `session_close_against_a_live_threaded_turn_is_refused_turn_in_flight` — each refused +
+   appends nothing; the idle path is asserted unchanged for `log/append`, `session/delete` and
+   `session/close` in the same test, and left to this crate's own pre-existing compaction/resume
+   suites for `turn/compact`/`session/resume`, which Task 4 did not touch); the wrong-`ApprovalId`
+   test (`a_wrong_approval_id_answers_the_error_and_does_not_burn_the_real_pending_request`); the
+   two-session approval test
+   (`two_approvals_pending_on_two_sessions_are_each_answered_independently_by_id`); and the
+   `NoListener`-at-mint test
+   (`mint_approval_with_no_connections_attached_answers_no_listener_immediately`). **Not landed**
+   (named per this fix's own "at minimum" instruction, folded to a Task 4b below): the mid-turn
+   `initialize`/`stream/subscribe` seam-service rewrite, and `multi_client_e2e.rs`'s fan-out
+   ordering under two concurrent turns.
+5. **M2 (MED), fixed.** `transport::tests::mid_turn_interrupt_end_to_end_over_pipes`'s racy
+   `sessions_at < turn_ended_at` assertion (nothing orders a same-thread pipe answer against a
+   DIFFERENT thread's own boundary poll) is dropped; `interrupted_at < turn_ended_at` replaces it
+   (genuinely ordered: `interrupted_at` IS the ack for the frame that routes the interrupt the
+   turn thread's poll then drains), alongside the two assertions already sound
+   (`submitted_at < interrupted_at`, `interrupted_at < sessions_at`).
+6. **M4 (MED, cosmetic), fixed.** `transport::tests::turn_events_stream_mid_turn_before_the_response`
+   renamed to `turn_events_stream_mid_turn_after_the_acceptance_response` — its own assertion
+   (`at > turn_submitted_at`) now proves the opposite of what its old name claimed; substance
+   unchanged (`saw_prelude` still proves genuine mid-turn delivery, deltas still sit strictly
+   between `TurnStarted`/`TurnEnded`).
+7. **M1 (MED), this paragraph.** The Done line above ("`classify_mid_turn` no longer names
+   `initialize` or `stream/subscribe`") is false of this tree and stays false: the deferred
+   `VecDeque`, the seam service, and the `Inbound::Connected` redelivery dance
+   (concurrent-turns.md §4.4's three named mechanisms) are UNCHANGED in `controls.rs`. The
+   agent's own reasoning for not deleting them is sound and is RATIFIED here rather than merely
+   accepted in a commit message: Global Constraint 4 requires the inline path (a bare `Server`,
+   `handle`/`handle_emit` only) stay byte-identical, and this mechanism is what backs it — ~6
+   `controls.rs` tests plus all of `multi_client_e2e.rs` (which drives `dispatch_loop` directly
+   and never calls `enable_turn_threads`) depend on it. §4.4's deletion is therefore NOT free the
+   way §4.4 itself assumed, and deleting blind with no compiler is exactly how this pipeline
+   already lost 9 hours once (Task 3c's own B1 measurement). **Ruling: leave the code. Task 5 is
+   NOT the task that deletes it** (Task 5 is lifecycle, a different file's worth of scope) — a
+   new **Task 4b** is named as the owner of that deletion, gated on Task 5/6 landing first so the
+   inline path's own remaining production callers (if any survive Task 6's stand-in resolution)
+   are known before the mechanism backing them is removed. CLAUDE.md's own entry-2/entry-4
+   divergence from this plan's ORIGINAL predicted text (entry 4 narrows to drop `turn/submit`;
+   entry 2 splits) is likewise already recorded in CLAUDE.md itself (its "Server and client"
+   paragraph, 2026-09-20) — this paragraph is the plan-side half of that same Constraint 18
+   record, since a commit message is not where a plan's own false prediction gets corrected.
+8. **M3, L1, L2, L3 — not fixed, named.** M3 (coverage illusion: `multi_client_e2e.rs`, the
+   `controls.rs` seam tests and every bare-`Server` test now exercise a path no real daemon
+   takes) folds into item 4's Task 4b line above. L1 (a post-timeout `approval/respond` is acked
+   but never applied — a narrow wire lie in that one race window) is documented here rather than
+   fixed: comparing the incoming decision against `LiveTurn.pending_approval` before acking is
+   the priced repair, left to Task 4b alongside the seam-mechanism deletion it would want to
+   re-verify against anyway. L2 (re-ignoring `a_panicking_dispatch_lets_serve_return_rather_than_hang`)
+   was already correct per Task 3c's own table and needed no further action. L3 (`RoutedDelegatedControls::poll`'s
+   unreachable `ControlEvent::Disconnected` arm) is harmless and left as is.
+
+9. **Routing debug pass (2026-09-20, coordinator-directed, same uncommitted tree), the
+   coordinator's measured gate's own eight failures traced and fixed.** Two PRODUCTION defects,
+   both silent until this pass ran the eight named tests by name with `--no-capture` and added
+   temporary `eprintln!`s (removed before landing):
+   - **`crates/gateway/src/lib.rs`'s `Listener::run` never called `Server::enable_turn_threads()`.**
+     `transport::serve`/`transport::serve_stdio` each call it at their own entry (this task's own
+     "Done" line above), but `Listener::run` — the REAL WebSocket daemon's own loop
+     (`hephaestus serve --listen`, the one `gui`/the TUI/the web client actually attach to,
+     `scripted_daemon.rs`'s own `listener.run` included) — drives `transport::spawn_connection`/
+     `dispatch_loop` DIRECTLY, never through `transport::serve`, and so never opted in. Every
+     `turn/submit` over a real gateway daemon silently stayed on the pre-Task-4 INLINE path this
+     whole task's own effort was never actually reaching — `turn/submit` blocked dispatch for a
+     turn's entire duration and answered at COMPLETION, not ACCEPTANCE. Caught by
+     `hephaestus-gateway::tests::a_controls_bearing_daemon_delivers_an_approval_request_for_a_
+     real_tool_call`'s own `turn_submitted_seen` assertion (only possible on the inline path: the
+     `approval/request` notification arriving before `turn/submit`'s own response). Fixed with one
+     line, `server.enable_turn_threads();`, at `Listener::run`'s own entry, mirroring `transport::
+     serve`'s identical call.
+   - **`crate::controls::ThreadedApprover::request` read the bare `APPROVAL_TIMEOUT` constant
+     directly**, never `Server::set_approval_timeout`'s override — the inline path's own
+     `ControlInbox::request_approval` already honors that override (`self.approval_timeout`), but
+     `ThreadedApprover` was built with no way to learn it at all. A threaded turn's `Ask` therefore
+     always waited out the real 30-minute production constant regardless of what a test injected —
+     invisible whenever nothing needed the override, and a full-hang whenever it did (the FIRST
+     thing `mid_turn_steer_end_to_end_over_pipes` needs: `gated_controls_server`'s own 200ms
+     injected timeout is what is supposed to fail the "curl" `Ask` closed quickly since nobody
+     ever answers it). Fixed with a new `ControlInbox::approval_timeout()` accessor
+     (`controls.rs`), read once on dispatch in `dispatch_submit_turn_threaded` and threaded through
+     `Server::spawn_turn_thread`'s new 9th parameter into `ThreadedApprover::new`'s new `timeout`
+     field, replacing the bare constant in `request`'s own deadline computation.
+
+   Four TEST-ONLY defects, all downstream of the SAME root cause — several pipe-topology tests
+   synchronize "close the connection" against `turn/submit`'s own response, which used to fire at
+   COMPLETION (so closing right after it was safe) and now fires at ACCEPTANCE (so closing right
+   after it races ahead of the turn's own progress): `crates/server/src/transport.rs`'s
+   `mid_turn_interrupt_end_to_end_over_pipes` and `mid_turn_steer_end_to_end_over_pipes` each
+   moved their own `sink.wait_for_substring(..)` gate from `"type":"turn_submitted"` to
+   `"type":"turn_ended"`, so the deliberate `drop(line_tx)` teardown can no longer race ahead of
+   the scenario under test. Once a connection genuinely does disconnect mid-turn (the whole point
+   of `disconnect_mid_turn_does_not_abort_the_turn`,
+   `disconnect_while_an_approval_is_pending_ends_the_turn_promptly_not_after_30_minutes`, and
+   `crates/server/tests/streaming_e2e.rs`'s `disconnect_during_approval_wait_closes_the_turn_
+   durably`), `Server::handle_inbound`'s `Inbound::Disconnected{LOCAL}` arm tears down
+   `local_writer` EAGERLY (H1, item 1 above) — correct production behavior, but it means NOTHING
+   the turn appends afterward, `TurnEnded` included, can ever reach that SAME connection's own
+   captured sink again (`fan_out_events`'s own documented no-op). All three tests' pre-fix bodies
+   still looked for `TurnEnded`/`ApprovalDecided` in that now-permanently-silent stream; fixed by
+   reading the durable log off a FRESH `Server` over the same store instead (the identical
+   mechanism each test already used for its OWN "no repairs" check), with `TurnEndReason::
+   Completed` now asserted explicitly where it previously was not — the very claim concurrent-
+   turns.md §4.2.1 exists to prove and the one thing the pre-fix bodies never actually checked.
+   `streaming_e2e.rs`'s `full_lifecycle_streams_controls_and_closes_cleanly` needed the same
+   "response now answers at acceptance" correction applied throughout (both turns' own `pre`/
+   `pre2` sections, `post`/`post2`'s own stopping conditions and ordering assertions), plus
+   dropping one comparison between a same-thread dispatch fact and a different-thread turn-thread
+   fact (`submitted2`/`listed` vs `ended2`) that M2 (item 5 above) already established is not
+   provable in general — the identical racy comparison, not a new one.
+
+   Two TUI tests un-ignored and confirmed by running them, not guessed: `esc_interrupts_a_
+   running_turn_which_ends_aborted` and `enter_mid_turn_steers_the_running_turn_and_the_drain_
+   reconciles_the_echo` — item 2 (H4) above is corrected in place to name exactly the THREE that
+   still fail under `app.rs:1476`'s gap, rather than the five this pass originally `#[ignore]`d
+   sight-unseen.
+
+   Files touched: `crates/gateway/src/lib.rs`, `crates/server/src/controls.rs`,
+   `crates/server/src/dispatch.rs`, `crates/server/src/transport.rs`,
+   `crates/server/tests/streaming_e2e.rs`, `crates/tui/tests/end_to_end.rs`,
+   `docs/plans/concurrent-turns-plan.md` (this section, item 2 above). No new files, no `_` arms,
+   no new deps, `tokio` still 0.
+
+**Task 4b (new, named by item 7 above): delete concurrent-turns.md §4.4's three now-dead-in-
+production mechanisms** (the deferred `VecDeque`, `classify_mid_turn`'s seam service, the
+`Inbound::Connected` redelivery dance) from `controls.rs`, rewriting or deleting whatever subset
+of its own `#[cfg(test)]` cases and `multi_client_e2e.rs`'s tests pin the mechanism itself rather
+than the inline-path BEHAVIOR it currently implements — gated on Task 5/6 so the inline path's
+surviving production callers, if any, are known first. Also takes L1's ack-but-not-applied repair
+and M3's coverage-illusion sentence.
 
 ---
 
@@ -1025,7 +1228,22 @@ down (web-client.md §4.3's R7 instinct, TUI side); the overlay marks a session 
 **Gate:** `cargo nextest run -p hephaestus-tui`;
 `cargo clippy -p hephaestus-tui --all-targets -- -D warnings`.
 
-**Done:** the forced-line count is reported against Task 6's `≥2` prediction.
+**Done:** the forced-line count is reported against Task 6's `≥2` prediction. **Also un-ignore
+the `crates/tui/tests/end_to_end.rs` casualties Task 4's own review fix pass (review-t4.md H4,
+this plan's Task 4 addendum) named and `#[ignore]`d rather than fixed** — **corrected by the
+routing-debug fix pass (Task 4 addendum item 9): two of the original five were run (not guessed)
+and PASS on this tree, un-ignored there already** —
+`esc_interrupts_a_running_turn_which_ends_aborted` and `enter_mid_turn_steers_the_running_turn_
+and_the_drain_reconciles_the_echo`. Task 12 owns the remaining THREE, still `#[ignore]`d for
+`app.rs:1476`'s reason (`approval_request_renders_and_allow_once_runs_the_tool_end_to_end`,
+`denying_the_approval_resolves_the_call_as_a_synthetic_denial`,
+`turn_events_render_live_mid_turn_before_the_turn_submitted_response`), plus whichever of the
+remaining real-server tests in that file (`entry_lands_in_a_session_and_say_renders_chat_items`,
+`continue_resumes_the_latest_open_session_and_replay_rebuilds_the_chat`,
+`sessions_overlay_lists_humane_rows_and_esc_closes`) a fresh `cargo nextest run -p hephaestus-tui`
+confirms are ALSO broken by the acceptance-time `TurnSubmitted` ordering — Task 4's own fix pass
+could not run that command (CODE-ONLY) and named this uncertainty rather than guess at a full
+list of nine.
 
 ---
 

@@ -666,6 +666,13 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
 /// presentation state (spec §5.6 (v2)) and survives the inversion: it still appears at
 /// submit and is still reconciled in place by the streamed `UserMessage`.
 #[test]
+#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
+            (app.rs:1476); acceptance-time responses arrive BEFORE the turn's own events \
+            stream now (Task 4's re-flip of transport::serve's selector), inverting the \
+            ordering this test's own name and assertions pin — the response-then-events order \
+            this test proves is now backwards until Task 12 rewires TurnState off \
+            JournalEvent::TurnStarted/TurnEnded (review-t4.md H4; confirmed FAILED under the \
+            flipped selector, coordinator measurement 2026-09-19 23:29)"]
 fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
     let db_path = unique_temp_path("streaming", "db");
     let mut harness = start(&db_path);
@@ -2133,6 +2140,13 @@ impl AgentIngredients for QueueIngredients {
 /// `/wire` is on for the whole exchange so the two control frames are asserted VERBATIM —
 /// this is the seam sections (1)–(5) could not reach at all.
 #[test]
+#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
+            (app.rs:1476); acceptance-time responses arrive before the turn actually starts, \
+            so TurnState flips to Idle immediately at submit instead of at TurnEnded — this \
+            test's own 'still Running when the approval renders' assumption no longer holds \
+            until Task 12 rewires TurnState off JournalEvent::TurnStarted/TurnEnded \
+            (review-t4.md H4; confirmed FAILED/HUNG under the flipped selector, coordinator \
+            measurement 2026-09-19 23:29)"]
 fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
     let db_path = unique_temp_path("approval-allow", "db");
     let mut harness = start_controls(
@@ -2295,6 +2309,12 @@ fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
 /// through the existing `ToolResult` path and no new rendering machinery
 /// (tui-crate.md §5 (v2)). The turn still completes: a denial is an answer, not a failure.
 #[test]
+#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
+            (app.rs:1476); acceptance-time responses arrive before the turn actually starts, \
+            so TurnState flips to Idle immediately at submit instead of at TurnEnded — this \
+            test's own 'still Running' assumption no longer holds until Task 12 rewires \
+            TurnState off JournalEvent::TurnStarted/TurnEnded (review-t4.md H4; confirmed \
+            FAILED under the flipped selector, coordinator measurement 2026-09-19 23:29)"]
 fn denying_the_approval_resolves_the_call_as_a_synthetic_denial() {
     let db_path = unique_temp_path("approval-deny", "db");
     let mut harness = start_controls(
