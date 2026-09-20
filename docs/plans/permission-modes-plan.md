@@ -1,5 +1,15 @@
 # Implementation Plan — Permission modes (`PermissionMode`, the `ModePolicy` decorator, one method, one event)
 
+**STATUS: CLOSED 2026-09-20. All thirteen tasks landed** — `2eaf9d7`, `65d7d71` (Tasks 2+3),
+`08f6d27`, `67db8ce` (Tasks 5+8), `12e62f6`, `74aa73a`, `33afb84`, `80f1057`, `30582db`, `26aead5`,
+and this commit for Task 13. **They did not land in task order**, because the plan's own sequencing
+note and the concurrent-turns work interleaved: Tasks 1-5 and 8-10 and 12 landed 2026-09-19, then
+Tasks 6, 7 and 11 on 2026-09-20 on top of concurrent-turns Task 3. **Two things are owed and
+neither is claimed here**: the Playwright spec is written and unrun (Task 12), and §0.1 measurement
+(6), the outcome half, has no number and a pre-registered default of removal. The result record is
+[permission-modes.md](../design/permission-modes.md) **§0.2** and the **Permission modes** row in
+[docs/experiments/README.md](../experiments/README.md).
+
 Executable by implementer subagents working test-first. **Thirteen tasks** in dependency order;
 each is self-contained given the Global Constraints plus that task's own text, and each is
 independently re-launchable from a partially-built tree. The tree compiles and the workspace gate
@@ -215,6 +225,8 @@ the tree.**
 
 ## Task 1: `events` — `PermissionMode`, and nothing else
 
+**LANDED 2026-09-19, commit `2eaf9d7`.** One public type, `crates/events/src/mode.rs` (a dedicated module, not beside `DrainMode` — the implementer's call, recorded in the completion note). `SCHEMA_VERSION` measured unchanged at 7, as this task predicted. 218 events tests.
+
 **Files:** `crates/events/src/lib.rs` (the module declaration and the re-export), and one new
 module for the type (`crates/events/src/mode.rs`, or beside `DrainMode` if that file is the
 natural home — the implementer picks and says which in the completion note).
@@ -248,6 +260,8 @@ no `SCHEMA_VERSION` touch, no `ts-rs` regeneration. All four are Task 4's.
 `grep -n 'SCHEMA_VERSION' crates/events/src/lib.rs` shows the value unchanged.
 
 ## Task 2: `core` — `ModePolicy`, `MUTATING_TOOLS`, `plan_denial`, and the lattice
+
+**LANDED 2026-09-19, commit `65d7d71`** (with Task 3, one commit — both are `core`-only and small; the split was for the diff's reviewability, not a landing requirement). **`orchestrator.rs`, `step.rs`, `turn.rs` and `dispatch.rs` all changed by 0 lines — half 1 of the hypothesis, holding by construction rather than by review.** `lib.rs`'s `pub use policy::{..}` grew by exactly five names, as predicted after rule (c). 405 core tests.
 
 **Files:** `crates/core/src/policy.rs`, `crates/core/src/lib.rs` (the new `pub use`s — five after
 review 1's rule (c), not three).
@@ -335,6 +349,8 @@ this task's real output.
 
 ## Task 3: `core` — the two prelude texts and the inject-iff-changed predicate
 
+**LANDED 2026-09-19, commit `65d7d71`** (with Task 2). `crates/core/src/mode_prelude.rs`; `mode_prelude_needed(None, Ask) == false` pinned as §0.1 measurement (4)'s exact zero. Four more `pub use`s than §8's *"+5 exports"* row counted — see §0.2 (9).
+
 **Files:** `crates/core/src/policy.rs` or a small sibling module (the implementer picks; say which),
 `crates/core/src/lib.rs`.
 
@@ -375,6 +391,8 @@ changed by this plan.
 # Part II — the wire (`SCHEMA_VERSION` **+1**, `PROTOCOL_VERSION` **+1**; ONE task, run alone)
 
 ## Task 4: `events` + `protocol` — the variant, the method, the response, the field, and both bumps
+
+**LANDED 2026-09-19, commit `08f6d27`**, run alone per Global Constraint 13. Both bumps, no re-derivation needed (concurrent-turns-plan.md Task 7 was not in flight). **Measured: `SCHEMA_VERSION` 7 → 8, `PROTOCOL_VERSION` 19 → 20, `JournalEvent::VARIANTS` 36 → 37, `Request::METHODS` 22 → 23, `Response::VARIANTS` 21 → 22 — every delta as predicted.** Amendment 5 applied here, as this plan directs. **Two corrections to this task's own forced-line accounting, recorded rather than smoothed over:** `crates/server/src/dispatch.rs` was named as no forced-line site at all and took real `Request::SetMode` handling in two exhaustive `Request` matches (`route()`, `request_carries_image`) plus `dispatch_set_mode`, `permission_mode_in_force` and `summary.mode` wiring — server work this plan had filed under Task 6; and this task's completion note says *"measured exactly 6 in tui/cli"*, which is **7** — `crates/tui/src/trace_stats.rs`'s exhaustive `JournalEvent` match forced a seventh arm in this same commit's diff (spec §0.2 (1)).
 
 **Run this task alone.** Global Constraint 13. No other task may have `crates/events` or
 `crates/protocol` open.
@@ -453,6 +471,8 @@ completion note as a number.
 
 ## Task 5: the `ts-rs` regeneration and the census
 
+**LANDED 2026-09-19, commit `67db8ce`** (with Task 8, rather than left red between them — this task's own gate is red until Task 8's total records land, and the plan's Task 5 Gate line says so). Six generated files: `PermissionMode.ts` new, five modified. §8's *"`wire/generated/` **+2 files**"* measured **+1 new file** (spec §0.2 (9)).
+
 **Files:** `web/src/wire/generated/` (regenerated), `web/src/wire/kinds.ts` (hand-maintained
 census arrays).
 
@@ -483,6 +503,8 @@ note records the two tsc errors by name as proof that the compile-time partition
 # Part III — the daemon
 
 ## Task 6: `server` — the fold, the method, the append, the summary field, the policy stack, the prelude
+
+**LANDED 2026-09-20, commit `80f1057`.** The turn-start capture, the prelude, `wrap_mode_policy` over **both** the inline and the threaded turn paths, and `decide_set_mode` unifying Rulings P9/P9a/P10 across the off-turn and mid-turn seams — closing the two gaps Task 4's completion note named. **One deviation from this task's own predicted file list, amended into the spec in the same commit:** the mode fold stays a set of **pure free functions over `EventLog::events()`** (`permission_mode_in_force`, `permission_mode_outstanding`, `last_declared_mode`) rather than a `LoadedSession` field reconstructed by `load`'s walk — Task 4 made that call first and this task continued it rather than inventing a second shape. `controls.rs` was not in this task's file list and the mid-turn accept could not be built without it.
 
 **Files:** `crates/server/src/store.rs`, `crates/server/src/dispatch.rs`, `crates/server/src/lib.rs`
 (one re-export if needed).
@@ -556,6 +578,8 @@ the completion note says so explicitly rather than leaving the absence to be not
 
 ## Task 7: `server` — subagent inheritance, and one gap deliberately not fixed
 
+**LANDED 2026-09-20, commit `30582db`.** `wrap_child_mode_policy` in `delegate.rs`, called by **both** `TurnDelegate::run` and `ChannelTurnDelegate::run`. **Three call sites, not the predicted two** — see Amendment 11, raised by this task. hooks.md §10's gap opened and **deliberately not repaired**, with its own named test unmodified and still passing.
+
 **Files:** `crates/server/src/delegate.rs`, `crates/server/src/dispatch.rs` (**one call site**).
 
 The child's policy becomes `NoAsk::new(Box::new(ModePolicy::new(parent_mode, policy)))` — the
@@ -604,6 +628,8 @@ states that `Agent::set_tool_hooks` is still **not** called there.
 
 ## Task 8: `web/` — the partitions, the counts, and the journal row
 
+**LANDED 2026-09-19, commit `67db8ce`** (with Task 5). `JOURNAL_TABLE` +1 key with the pending-pair collapse as a real fold (`findPendingModeChange`), `SHOWN_JOURNAL_COUNT` 14 → 15 with `HIDDEN_JOURNAL_COUNT` unchanged at 22, `SLOT_BOUND` 16 → 17 and the sum 22 → 23, `JOURNAL_ROLE` `"ignored"` in the trace pane. web 1087 → 1099. **The `NOT_PORTED` row this task's packet named did not exist yet to update** — there was no mode-shaped `TUI_KEY_AFFORDANCES` member before Task 9/10, and the task said so rather than inventing an affordance ahead of the task that owns it.
+
 **Files:** `web/src/runtime/methods.ts`, `web/src/runtime/methods.test.ts`,
 `web/src/projection/chat.ts`, `web/src/projection/chat.test.ts`.
 
@@ -649,6 +675,8 @@ note names the two errors it cleared.
 
 ## Task 9: `web/` — the chip
 
+**LANDED 2026-09-19, commit `12e62f6`.** The chip, the two folded `AppState` fields, the `set_mode` `AppEvent` and the `awaiting_set_mode` one-shot. `TUI_KEY_AFFORDANCES` 12 → 13, `PORTED` 34 → 35, the whole set 48 → 49; `methods.test.ts`'s layer-1 carve-out list 6 → 5 now that the method has a real caller. web 1099 → 1128.
+
 **Files:** `web/src/ui/Composer.tsx`, a new `web/src/ui/ModeChip.tsx` (shaped on
 `web/src/ui/ModelChip.tsx`), `web/src/ui/App.tsx` (the fold and the handler),
 `web/src/notported/affordances.ts`, `web/src/notported/tables.ts`.
@@ -679,6 +707,8 @@ guesses is a chip that lies; the `notported` partition invariants.
 **Done:** `git diff --stat` shows `web/src/` only.
 
 ## Task 10: `crates/tui` — the keybinding and the status segment
+
+**LANDED 2026-09-19, commit `74aa73a`.** `KeyCode::BackTab`, the status segment (placed immediately after the turn state and therefore ahead of the heat gauge — Ruling P14's placement re-derived against the restyle rather than copied), `ChatItem::ModeChanged` with the same one-row collapse, and a new dated `docs/design/tui-crate.md` §14. tui 316 → 325. **One coordinator instruction was refused in favour of this task's own text and the refusal is recorded:** the brief asked for the help/shortcut overlay, and this task's file list and Done line exclude `crates/tui/src/command.rs` by name — so **`/help` still does not mention `Shift+Tab`**, and that is an open gap at closure (spec §0.2 (8)), not a decision.
 
 **Files:** `crates/tui/src/screens/session.rs`, `crates/tui/src/render.rs`,
 `crates/tui/src/app.rs` (the mode field on the client's session state).
@@ -723,6 +753,8 @@ keybinding dispatches only when no overlay is open (one case per overlay); the f
 
 ## Task 11: end-to-end, and the claude-code regression as a measurement
 
+**LANDED 2026-09-20, commit `26aead5`.** `crates/server/tests/permission_modes_e2e.rs`, **nine tests** (five over a bare `.handle()` topology, four over a real `serve()` pipe pair, because a mid-turn `session/setMode` is only reachable through `ControlInbox::classify_mid_turn`). Spec §11 gains the measurement-to-test mapping table. **Two premises in the pre-registered text were corrected at implementation rather than worked around** — `SessionStore::resume` refuses a closed session outright, so the durability claim is measured by reopening a fresh `Server`/`SessionStore` on the same file; and §9's lattice commutation is a claim about decision **kind**, so the test compares kinds and excludes the documented M6 asymmetry cell by name (spec §0.2 (6)).
+
 **Files:** `crates/server/tests/permission_modes_e2e.rs` (new).
 
 The layer-3 suite, and **measurement (2) is the point of it** (spec §0.1, §11).
@@ -762,6 +794,8 @@ The layer-3 suite, and **measurement (2) is the point of it** (spec §0.1, §11)
 completion note maps each measurement to its test name.
 
 ## Task 12: the Playwright spec and the scripted-daemon fixture
+
+**LANDED 2026-09-19, commit `33afb84`.** `web/tests/e2e/permission-modes.spec.ts`, **written and NOT RUN** — Global Constraint 23 forbids Playwright to every task in this plan, and the coordinator's batch-end `npm --prefix web run e2e` is where it is owed. Its denial case is `test.fixme`d with a ready body; **the reason it was fixmed no longer holds** (Task 6 landed the `ModePolicy` composition), so it is now enable-able and is deliberately not claimed as passing. This task amended its own text in the same commit: the filename, the "popover" copy that predates Task 9's two-arm toggle, and the "the scripted daemon gains a handler" line (it already had one, for free, the day Task 4 landed).
 
 **Files:** `web/tests/e2e/permission-modes.spec.ts` (new).
 
@@ -812,6 +846,8 @@ denial case is `test.fixme`d with its enabling task named in the comment.
 
 ## Task 13: documentation closure, the amendments, and the experiment record
 
+**LANDED 2026-09-20** — this commit. Executed as specced: **no code file is touched and no `cargo` or `npm` command was run**; every number below is read off the tree or off the ten implementation commits' own messages.
+
 **Files:** the ten amendment targets below, plus `docs/experiments/README.md`.
 
 Applies **every** amendment except two, and the two exceptions are named rather than discovered:
@@ -853,6 +889,9 @@ measured against the tree at closure rather than asserted:
 
 ## After Task 13
 
+**Filled in at closure, 2026-09-20.** Each bullet below was written before implementation; each
+now carries what actually happened to it.
+
 - **`AutoEdit` has an alarm, not a backlog entry.** `auto_edit_would_be_a_no_op` fails the day the
   policy starts asking about writes, and that failure is the trigger firing.
 - **`bypass` stays refused** until the **Scored evals** row needs unattended runs, and lands as a
@@ -868,6 +907,43 @@ measured against the tree at closure rather than asserted:
 - **Measurement (6) is owed**, on the same standing as todo's completion-rate number and
   observability's outcome half.
 
+**What closure adds to that list — the state of each, measured:**
+
+1. **`auto_edit_would_be_a_no_op` is green.** `AllowlistPolicy::v1().decide` still returns `Allow`
+   unconditionally for `write` and `edit`, and the re-aimed alarm text ships verbatim (spec §0.2
+   (4)). The refusal stands on both grounds.
+2. **`bypass` is still refused**, untouched by this pass; its trigger (the **Scored evals** row's
+   unattended runs) has not fired.
+3. **`PLAN_SAFE_COMMANDS` exists, and so does its partition test** — over `AllowlistPolicy::v1()`'s
+   `allowed` set *and* its `subcommands` map, in `crates/core/src/policy.rs`. The standing cost is
+   recorded at spec §13.1 Q3, which is **still unratified**, and §0.2's regression table now shows
+   the two rows that only rule (c) denies. That is the concrete price of the ruling, available to a
+   maintainer deciding whether to keep it.
+4. **Spec §13.1 Q1's step-boundary refinement is still the largest deferred piece**, and its trigger
+   (one `pending` mode outliving two follow-ups) has produced **no observation** — the mid-turn path
+   exists and is tested, but nobody has used it in anger.
+5. **hooks.md §10's `delegate.rs` gap is still open, still unowned, and its trigger has now fired
+   twice** — once when Task 7 opened the file, and once in the record: Task 7's own commit says so,
+   and the gap's own named test is unmodified and still passing, which is the proof it is still
+   there.
+6. **Measurement (6) is owed**, unchanged.
+
+**And three things this plan did not know it would owe:**
+
+7. **The Playwright spec is unrun.** `web/tests/e2e/permission-modes.spec.ts` is written against the
+   chip Task 9 shipped, and its `test.fixme`d denial case is now **enable-able** because Task 6
+   landed the `ModePolicy` composition it was waiting on. Owed to the coordinator's batch-end
+   `npm --prefix web run e2e`.
+8. **`/help` in `crates/tui/src/command.rs` does not mention `Shift+Tab`.** Task 10's own exclusion
+   (no `Command` variant, no `command.rs` in the diff) is what keeps `web_parity.rs` and
+   `tui-commands.generated.ts` untouched, and the copy gap is its cost. A later pass that adds the
+   line must not add a `Command` variant to do it.
+9. **`crates/tui` now has an exhaustive `JournalEvent` match** (`trace_stats.rs`, since
+   observability, 2026-09-04) as well as an exhaustive `Response` match. Every future `JournalEvent`
+   variant costs that crate a forced arm. This plan's §8 forced-line survey missed it and measured
+   7 where it predicted 6; the next spec that predicts a `crates/tui` line count should start from
+   this sentence.
+
 ---
 
 ## Amendments this plan requires
@@ -877,11 +953,25 @@ exception**: Amendment 5 is applied by **Task 4**, the task that opens that file
 method the comment must name. Any task that trips over any of the others must cite it rather than
 working around it.
 
+***APPLIED 2026-09-20 by Task 13 — all eleven, and the two exceptions the task text names are
+honoured: Amendment 5 was applied by Task 4 in `crates/protocol/src/rpc.rs` (four methods becoming
+six in the same edit that added the sixth), and Amendment 9's first half was VERIFIED rather than
+re-applied — the standing **Permission modes** row in `docs/experiments/README.md` was diffed
+against permission-modes.md §14 and is byte-identical, and the result block was appended to it
+rather than a second row inserted.*** Two amendments name files this task's own brief did not
+enumerate — Amendment 7 (`docs/design/compaction.md` §8.5) and Amendment 8
+(`docs/plans/ui-product-pass.md` §Copy). Both were applied, because "apply every amendment in the
+list" is the instruction the list exists to serve and neither file is in flight; the deviation is
+recorded here rather than left as two silently unapplied rows. Each amendment below is marked with
+what it became.
+
 **Two are corrections this plan inherits rather than causes** (spec §2.3), listed first because
 they are provenance repairs under CLAUDE.md's *"Constants cite provenance"* discipline applied to
 prose, not consequences of this work.
 
 ### Amendment 1 — the `CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS` provenance correction
+
+***APPLIED 2026-09-20*** — `docs/design/todo.md`, the *"What it does not decide"* paragraph: the identifier corrected to `codexPlanModeDeveloperInstructions(browserToolsAvailable)` with its file:line, and the deferral marked answered by this spec.
 
 `docs/design/todo.md:44` cites that identifier. It does not exist in the checked-out tree; the
 symbol is a function, `codexPlanModeDeveloperInstructions(browserToolsAvailable)`, at
@@ -890,6 +980,8 @@ survives; the citation does not. The same line gains the note that the deferral 
 answered by `docs/design/permission-modes.md`.
 
 ### Amendment 2 — the deepseek-harness "forbids" correction
+
+***APPLIED 2026-09-20*** — `docs/design/todo.md`'s corpus table, the deepseek-harness row: which half of `reports/deepseek-harness.md:154` is load-bearing is now written down.
 
 `docs/design/todo.md:163`'s row rests on `reports/deepseek-harness.md:154`, which says plan mode
 keeps the identical catalog *"listing mutation tools it forbids purely to keep the request shape
@@ -901,6 +993,8 @@ deepseek-harness's.
 
 ### Amendment 3 — `docs/design.md` 2.5 and 2.7
 
+***APPLIED 2026-09-20*** — both cells gain a dated amendment paragraph in the file's own style.
+
 2.5's rationale gains the mode decorator: the swappable policy is now also a **composable** one,
 with two shipped decorators (`NoAsk`, `ModePolicy`) and the stack order ruled at
 permission-modes.md §4.3. 2.7 gains the mode prelude as a named instance of *"content that changes
@@ -908,6 +1002,8 @@ within a session enters as append-only user messages"* — the fourth, after ski
 restatement and hook context.
 
 ### Amendment 4 — `docs/design/hooks.md` §4.1 and §10
+
+***APPLIED 2026-09-20*** — §4.1 gains the effects-not-shape cross-reference **with the measurement attached** (0 forced `core` lines against hooks' 44), and §10's subagents row gains the fired-trigger note.
 
 **§4.1** gains a cross-reference recording the scope of its own refusal: it declined the
 `Policy`-decorator shape because *"a hook subprocess is a world-mutation"*, i.e. on grounds of
@@ -923,6 +1019,8 @@ handed back, still owned by subagents.
 
 ### Amendment 5 — `crates/protocol/src/rpc.rs:252` (**applied by Task 4, not Task 13**)
 
+***APPLIED 2026-09-19 by Task 4 (`08f6d27`)*** — verified at closure, not re-applied.
+
 `Capability::Sessions`' doc comment lists four methods. It has silently omitted `session/delete`
 since that method landed (`crates/protocol/src/request.rs:300` maps it here) and now needs
 `session/setMode`. Four → six. Applied in the same edit that adds the method, because a doc repair
@@ -931,12 +1029,16 @@ exists.
 
 ### Amendment 6 — `docs/design/subagents.md` §5
 
+***APPLIED 2026-09-20*** — §5.3 gains the mode-inheritance ruling, the full stack order, and (per Amendment 11) `ChannelTurnDelegate` beside `TurnDelegate`.
+
 Gains the mode-inheritance ruling (permission-modes.md §9), its provenance — claude-code shipped a
 `mode` parameter on `Task` and **deprecated and ignored it** in favour of inheritance
 (`claude-code/CHANGELOG.md:1048`) — and the full stack order
 `NoAsk` → `ModePolicy` → `PinningPolicy` → `AllowlistPolicy`.
 
 ### Amendment 7 — `docs/design/compaction.md` §8.5
+
+***APPLIED 2026-09-20*** — §8.5 gains the considered-and-declined record with its census trigger. *(This file is outside this task's enumerated brief; see the note above.)*
 
 Gains the record that a third `ServerCompactionHooks::after` body was **considered and declined**
 (permission-modes.md §9), with the census trigger that would land it — so the ruling's
@@ -945,6 +1047,8 @@ asserted.
 
 ### Amendment 8 — `docs/plans/ui-product-pass.md` §Copy
 
+***APPLIED 2026-09-20*** — one sentence, flagged as newly proposed rather than cited as pre-existing. *(This file is outside this task's enumerated brief; see the note above.)*
+
 The Copy section (`:139-143`) carries four sentences and **no naming rule for chips** — checked,
 not assumed. It gains one sentence: **a chip names the state it is in, not the action it
 performs**, derived from the two chips that exist (the model chip names the model; the heat gauge
@@ -952,6 +1056,8 @@ names the heat) and flagged as newly proposed by permission-modes.md §12.1 rath
 pre-existing.
 
 ### Amendment 9 — `docs/experiments/README.md`
+
+***HALF VERIFIED, HALF APPLIED, 2026-09-20*** — the **Permission modes** row was confirmed byte-identical to spec §14 by diff and the result block appended to it; the **Permission policies** row gained its adjacency sentence.
 
 **Half of this amendment is already applied and Task 13 VERIFIES it rather than re-applying it.**
 The new **Permission modes** row — permission-modes.md §14's text, byte-for-byte — was appended by
@@ -967,6 +1073,8 @@ cell.)*
 
 ### Amendment 10 — `CLAUDE.md`
 
+***APPLIED 2026-09-20*** — the deferred-capabilities paragraph gains the permission-modes block, and the `Seams` bullet on `Policy` + `Approver` names both decorators. **No crate-table row and no dispatch-thread IO entry were added**, and the block says so in as many words.
+
 The deferred-capabilities paragraph gains the permission-modes block. The `Seams` bullet on
 `Policy` + `Approver` gains `ModePolicy` beside `NoAsk`. **No crate-table row is added and no entry
 is appended to the dispatch-thread IO list** — this item adds neither, and both zeros are stated in
@@ -974,6 +1082,8 @@ the paragraph rather than left to be noticed, since a reader arriving from the h
 would reasonably expect one of each.
 
 ### Amendment 11 — Task 7's own file list, and Amendment 6/permission-modes.md's "two call sites"
+
+***APPLIED 2026-09-20*** — the owed prose this amendment flagged is now written: `docs/design/subagents.md` §5.3 and `docs/design/permission-modes.md` §9's subagents row both name `ChannelTurnDelegate` and the three call sites.
 
 **Correction found at Task 7's own implementation, not by review.** Task 7's text (and
 permission-modes.md's own row on subagents inheritance) says `TurnDelegate::new` "gains an
@@ -1009,6 +1119,14 @@ ratification).
 ---
 
 ## Open questions this plan does not answer
+
+**Carried forward unchanged at closure, 2026-09-20 — every one of them is still open, and none was
+answered by having shipped.** Spec §13.1's five coordinator defaults are all **unratified**; §13.2's
+Q1 (plan mode's output home depends on todo's survival), Q2 (`MUTATING_TOOLS` vs
+`Tool::side_effect_free()`), Q4 (hooks.md §10's `delegate.rs` gap — trigger fired, still no owner)
+and Q5 (telling a resumed client that a `pending` change was dropped) are all untouched by
+implementation. The one thing closure changes is the **evidence available for Q3**: §0.2's regression
+table now shows, in a test, the two rows that only `PLAN_SAFE_COMMANDS` denies.
 
 - **Spec §13.1 Q3 is the one to look at first.** Review 1 reversed its original ruling on evidence
   (`git diff --output=<file>` and `cargo test` are allowlisted and both change the world), and the

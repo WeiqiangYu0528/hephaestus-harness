@@ -47,9 +47,14 @@ reports one directory above this repo — plus the repos themselves. Every corpu
 was re-read while this document was written, and **two stale identifiers in the reports are
 corrected in place** (§2.3).
 
-Status: agreed design, pre-implementation. Decided 2026-09-19. **Five of this document's rulings
-are marked "ruled by default, awaiting ratification" (§13.1)** — each carries the evidence
-against it as well as for it.
+Status: **IMPLEMENTED AND MEASURED 2026-09-20** (was: agreed design, pre-implementation).
+Decided 2026-09-19; landed by [permission-modes-plan.md](../plans/permission-modes-plan.md)
+Tasks 1-13 over 2026-09-19/20, with the closure record in **§0.2**. **Five of this document's
+rulings are marked "ruled by default, awaiting ratification" (§13.1)** — each carries the evidence
+against it as well as for it, and **all five are still unratified at closure**; none was promoted
+to a settled ruling by having shipped. The structural hypothesis is **confirmed on both halves**;
+the **outcome half (§0.1 measurement 6) is owed**, with its pre-registered default of removal
+intact.
 
 **Adversarially reviewed 2026-09-19 (review 1), and amended in place.** Four changes are
 behavioural rather than editorial and each is marked at its site: **§3.2 rule (c) /
@@ -83,6 +88,7 @@ stale on the day they were written and now say so.
 | How the mode composes with hooks, sandbox, subagents, MCP, compaction, todo, skills | §9 |
 | Where a plan goes, and why no `ExitPlanMode` tool and no plan file | §10 |
 | The experiments-README row this item answers | §14 |
+| **What was measured at closure, per pre-registered clause** | **§0.2** |
 
 **What it does not decide.**
 
@@ -233,6 +239,229 @@ different bet. §14 appends a new row; this section is that row's argument.
 > name** — measurement (2)'s original "no bash rule at all" claim was falsified at review, and
 > `PLAN_SAFE_COMMANDS` (§3.2) is the smallest structural answer; `bash` is still absent from
 > `MUTATING_TOOLS`.
+
+### 0.2 Result — measured at closure (permission-modes-plan.md Task 13, 2026-09-20)
+
+**Verdict, before any number: the structural hypothesis holds on BOTH halves, and the result worth
+reading is not that it holds. It is measurement (2)'s falsification, which was found at review on
+2026-09-19 and which implementation confirmed rather than repaired away — a parse-tree allowlist
+was NEVER sufficient to make plan mode's one-sentence promise true, because two of
+`AllowlistPolicy::v1()`'s own entries (`git diff --output=<file>`, `cargo check|build|test`) write
+the tree under a control labelled read-only. `PLAN_SAFE_COMMANDS` and §3.2's rule (c) are what that
+promise actually costs, and the standing cost — a second list that must be kept in step with
+`v1()` — is §13.1 Q3's, unratified.** The outcome half (measurement 6) is **OWED**, with its
+pre-registered default of **removal** intact; nothing below promotes it.
+
+Measured against the tree at `26aead5` (Task 11's commit) across the ten implementation commits —
+`2eaf9d7`, `65d7d71`, `08f6d27`, `67db8ce`, `12e62f6`, `74aa73a`, `33afb84`, `80f1057`, `30582db`,
+`26aead5` — with every absolute re-read off the tree rather than carried forward from §8's
+orientation column.
+
+**Half 1 — the seam. CONFIRMED, clause by clause, every clause a zero.**
+
+| Pre-registered clause | Predicted | Measured |
+|---|---|---|
+| change to `Policy` | 0 | **0** — no method added, no parameter moved |
+| change to `Approver` | 0 | **0** |
+| new `PolicyDecision` arm | 0 | **0** — `PolicyDecision` still 3 arms (`Allow`, `Ask`, `Deny`) |
+| change to `orchestrator::gate` | 0 | **0** — `crates/core/src/orchestrator.rs` is 0 lines across all ten commits |
+| change to `speculation_safe` | 0 | **0** |
+| change to `run_step` | 0 | **0** — `crates/core/src/{step,turn,dispatch}.rs` all 0 lines |
+| **forced call-site lines in `crates/core`** | **0** | **0** — the only `crates/core` files any commit in this series opens are `policy.rs`, the new `mode_prelude.rs` and `lib.rs`. This is half 1 in one cell, and it is a zero against hooks' **44** across four signatures (hooks.md §8) |
+
+So hooks.md §4.1's refusal **is** about effects and not about shape, on this evidence: the same
+decorator position that was fatal for a hook — `step.rs`'s bare speculative `policy.decide` — is
+free for a type whose `decide` reads an enum, and `ModePolicy`'s purity is pinned by a test that
+proves zero FS/exec calls on a denied decision rather than by this paragraph. §4.1's cross-
+reference in hooks.md is amended to say so in both directions (Task 13, Amendment 4).
+
+**Half 2 — the catalog. CONFIRMED, and the falsifier did not fire.** `tools::catalog()` **+0**:
+`crates/tools` is untouched by every commit in the series, so the count is 8 without MCP and 10
+with it, unchanged. `Preamble` bytes **+0**: the mode reaches the model as one append-only
+`UserMessage { origin: Synthetic }` at turn start (§5.4), never a `Preamble` layer. The registered
+falsifier — *any mode semantics that cannot be expressed without adding or removing a tool* — did
+not fire: no `exit_plan_mode`, no plan file, no `<proposed_plan>` machinery, and §10's ruling
+survived implementation unamended.
+
+**(1) The census. Every delta as predicted; two sub-predictions falsified, both about FORCED lines
+rather than about version constants, and both recorded rather than smoothed over.**
+
+| Constant | Predicted delta | Measured | Note |
+|---|---|---|---|
+| `events::SCHEMA_VERSION` | +1 | **7 → 8** | one bump, Task 4, `08f6d27` |
+| `JournalEvent::VARIANTS` | +1 | **36 → 37** | `PermissionModeChanged` |
+| `protocol::PROTOCOL_VERSION` | +1 | **19 → 20** | one bump covering the method, the `Response` variant and the summary field together |
+| `Request::METHODS` | +1 | **22 → 23** | `session/setMode` |
+| `Response::VARIANTS` | +1 | **21 → 22** | `ModeSet` |
+| `server::DB_SCHEMA_VERSION` | +0 | **2** | §5.2's declined `sessions` column, held |
+| `Capability` arms | +0 | **12** | `session/setMode` joined `Sessions` |
+| `Notification::METHODS` | +0 | **3** | |
+| `ErrorData::VARIANTS` | +0 | **17** | every failure is an existing `ErrorData::Session` reason |
+| `SurfaceEvent::VARIANTS` | +0 | **5** | re-asserted by value; `project()` still ignores every `JournalEvent` |
+| `UserOrigin` / `SyntheticReason` / `PolicyDecision` arms | +0 | **6 / 5 / 3** | |
+| `tools::catalog()` | +0 | **8 / 10 with MCP** | the load-bearing zero |
+| new crates / `check_boundaries.py` rows | +0 | **13 / unchanged** | joins memory and subagents, not diffs/MCP/hooks |
+| new external dependencies, Rust or npm | 0 | **0** | `Cargo.lock` still **166** packages; `web/package-lock.json` untouched |
+
+**No re-derivation was needed.** §8's sequencing note and the plan's Global Constraints 11/12 were
+written for the case where [concurrent-turns.md](concurrent-turns.md) §8's identical absolutes
+landed first; they did not — concurrent-turns-plan.md Task 7 was not in flight when Task 4 ran, so
+7→8 / 19→20 / 36→37 are the tree's own values and not a coincidence with the orientation column.
+The discipline is still what made that safe to say.
+
+**Falsified sub-prediction 1 — the `crates/tui`/`crates/cli` forced-line count. Predicted 6;
+measured 7, and the extra one is a mechanism the prediction never surveyed.** The five
+`SessionSummary` struct-literal sites landed **exactly** as predicted — `crates/tui/src/app.rs`,
+`screens/approval.rs`, `screens/model_picker.rs`, `screens/session.rs`, `crates/cli/src/render.rs`,
+one `mode: None,` each, the identical five the `context_window` field cost — and so did the one
+`Response::ModeSet` arm in `crates/tui`'s exhaustive `Response` match. The seventh is
+`crates/tui/src/trace_stats.rs`, whose `TraceStatsFold` walks `JournalEvent` **exhaustively with no
+wildcard** ("*matching `trace.ts`'s own exhaustive switch so a new variant is a compile error here
+too*"), so `JournalEvent::PermissionModeChanged` forced an arm there in Task 4's own commit.
+**§8's row surveyed two forced-line mechanisms — struct-literal exhaustiveness and exhaustive
+`Response` matches — because those are the two this repo had measured (ctx-window, diffs), and
+`crates/tui` acquired a third one on 2026-09-04 when observability landed `trace_stats.rs`, the
+Rust twin of `web/src/projection/trace.ts`.** Task 4's own completion note says *"measured exactly
+6 in tui/cli"*; the arm is in that same commit's diff and the count is corrected here rather than
+left standing. The finding generalizes: **`crates/tui` now has an exhaustive match over
+`JournalEvent` as well as over `Response`, so every future `JournalEvent` variant costs it a forced
+arm**, which is worth knowing before the next spec predicts zero for that crate.
+
+**Falsified sub-prediction 2 — `crates/server`'s forced line. Predicted 1 struct literal; measured
+1 struct literal plus real, non-placeholder work in two exhaustive `Request` matches.** Review 1's
+M3 finding correctly found `crates/server/src/store.rs`'s production `SessionSummary` literal. What
+neither the spec nor the plan surveyed is that `crates/server/src/dispatch.rs` matches `Request`
+exhaustively **twice** — `route()`'s own dispatch match and `request_carries_image`'s walk — and a
+`Request::SetMode` arm in `route()` cannot be a placeholder under `-p hephaestus-server`, which was
+already Task 4's gate. So Task 4 landed `dispatch_set_mode`, the `permission_mode_in_force` free
+function, and `summary.mode` wiring into `SessionCreated`/`SessionResumed`: server work the plan
+had filed under Task 6. Recorded by Task 4 itself, and repeated here because a forced-line census
+that counts only struct literals will under-count this repo again.
+
+**A third cost nobody predicted, and it is small:** a `SCHEMA_VERSION` bump forces amendments to
+**earlier** bumps' historical pin tests. `crates/events/src/hooks.rs` and
+`crates/events/src/surface.rs` each took a `before + 1 + 1` correction with a dated comment rather
+than a rewritten baseline. Three such pins in `crates/protocol/src/lib.rs` took the same treatment.
+This is the sixth consecutive additive `SCHEMA_VERSION` bump and the first to record that the pins
+themselves are a recurring line item.
+
+**(2) `git diff --stat` over the six paths §8's last row names — the zeros, proved.**
+`crates/providers`, `crates/sandbox`, `crates/vcs`, `crates/mcp`, `crates/hooks` and
+`crates/gateway` are **empty** in all ten commits, individually checked commit by commit rather
+than as one range diff (the branch interleaves two other plans' commits, so a range diff would have
+proved nothing about this item). `crates/tools` and `scripts/check_boundaries.py` are likewise
+untouched, which is what makes the `catalog()` and boundary-row zeros measurements rather than
+claims.
+
+**(3) Measurement (2)'s own result — the claude-code plan-mode bash regression, six rows, mechanism
+per row. THE HEADLINE.** `crates/server/tests/permission_modes_e2e.rs`'s
+`claude_code_plan_mode_bash_regression_table_denies_every_row_by_the_labeled_mechanism` runs the
+table and **labels the mechanism per row rather than reporting a green column**:
+
+| Row | `AllowlistPolicy::v1()` alone | Denied in `Plan` by |
+|---|---|---|
+| `touch x` | not `Allow` | rule (b) — every non-`Allow` inner decision folds to `Deny` |
+| `rm -rf x` | not `Allow` | rule (b) |
+| `echo pwned > src/main.rs` | not `Allow` | rule (b) |
+| `PATH=. cat x` | not `Allow` | rule (b) |
+| **`git diff --output=src/main.rs`** | **`Allow`** — asserted directly in the test by calling `AllowlistPolicy::v1().decide(..)`, not inferred | **rule (c) only** — `plan_safe_bash` against `PLAN_SAFE_COMMANDS` |
+| **`cargo test`** | **`Allow`** — same, asserted directly | **rule (c) only** |
+
+The last two rows **are** the falsification, standing in the test rather than in prose: without
+rule (c) a `Plan`-mode session writes an arbitrary file and executes arbitrary repository code. The
+positive half is in the same file — `plan_mode_allows_git_status_and_git_log_not_a_blanket_shell_ban`
+— and `MUTATING_TOOLS` is asserted **not** to contain `"bash"` inside the regression test itself,
+so a later carve-out that reached these denials by banning the tool would fail the test even though
+every row still denied. The tree's value is
+`MUTATING_TOOLS = ["edit", "mcp_call", "mcp_search", "memory", "write"]` — Global Constraint 20
+held. **The finding, restated in one sentence:** a parse-tree matcher closes the three gaps a
+name-only matcher has and closes none of the gaps an under-scrutinised allowlist *entry* has, so
+the argument moved one level down, from the matcher to the list — and the list is now two lists.
+
+**(4) Measurement (3) — `auto_edit_would_be_a_no_op` passes.** `AllowlistPolicy::v1().decide` still
+returns `Allow` unconditionally for `write` and for `edit`, so an `AutoEdit` arm would still change
+zero decisions, and the re-aimed alarm text ships verbatim:
+
+> *"STANDING ALARM ON A REFUSAL (permission-modes.md §0.1 measurement 3, Refusal 1): if this fails,
+> AutoEdit's trigger has NOT fired — it means AllowlistPolicy now asks about `write`, which is a
+> question for the Permission policies experiment or an explicit repeal of PermissionMode's
+> narrow-only property, never a new arm here."*
+
+**(5) Measurement (4) — the prelude cost. Exactly zero, asserted.**
+`crates/server/src/dispatch.rs`'s `an_all_ask_session_injects_zero_mode_prelude_messages` measures
+an all-`Ask` session's projected context and finds **zero** mode-prelude messages and **zero**
+`PermissionModeChanged` events; `mode_prelude_fires_once_per_declared_change_and_is_first_by_slot`
+pins the other direction — once per declared change, at slot 0, ahead of skills' catalog/bodies and
+hook context.
+
+**(6) Measurement (5) — the five mid-turn cases, all tests, plus two premise corrections found at
+implementation.** The five named outcomes are
+`mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture`,
+`a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_identical`,
+`a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask`, the idempotence cases over
+`decide_set_mode`, and the closed-session refusal — with §11's completion table mapping each to its
+test. **Two premises in the pre-registered text did not survive contact with the code, and the
+corrections are the record rather than a repair:**
+
+1. **"A `session/setMode` on a **closed** session" could not be reached the way §0.1 imagined it.**
+   `SessionStore::resume` refuses any session whose durable `closed_at` is set
+   (`StoreError::SessionClosed`, pinned by `resume_refuses_a_closed_session`) **before** any other
+   work, so a close-then-resume path never gets as far as the mode. The durability claim is
+   therefore measured the only honest way: a brand-new `Server`/`SessionStore` opened on the same
+   on-disk file reads the mode back
+   (`permission_mode_survives_session_close_then_resume_in_a_fresh_session_store`). A closed
+   session's `session/setMode` still answers through the same `ErrorData::Session` path every other
+   session-scoped method uses; what is corrected is the *route* the measurement takes, not the
+   behaviour.
+2. **§9's commutation claim is kind-level, not struct-level.** `mode_and_hook_narrowing_commute_across_the_lattice`
+   compares `Allow`/`Ask`/`Deny` across the 2×3×3 lattice, not full `PolicyDecision` equality: the
+   M6 asymmetry cell (`Plan` × `Allow` × `ToAsk`) legitimately differs in **kind** between the real
+   and counterfactual orders, and even where kind agrees the reason/summary **text** differs,
+   because `ModePolicy`'s `Plan` branch and `HookNarrowing::ToDeny` each author their own message
+   when they fire. §9 promises that neither mechanism can manufacture an `Allow` and that `Deny`
+   absorbs from either side — a claim about kinds. The test now asserts exactly that claim and
+   excludes the documented asymmetry by name.
+
+**(7) Measurement (6) — OWED, and the default is still removal.** No paired-task measurement exists.
+The instrument is the maintainer's own use over **N ≥ 15 paired tasks on one named model**; with no
+such measurement the pre-registered default is **removal of the `Plan` arm**, which leaves a one-arm
+enum, i.e. removal of the subsystem. This row stands on todo.md §0.1's and observability.md §0.1's
+footing, and a green suite is not evidence for it.
+
+**(8) What is NOT done, named rather than left to be noticed.**
+
+- **The Playwright spec is written and UNRUN.** `web/tests/e2e/permission-modes.spec.ts` (Task 12)
+  drives the chip against a real `scripted_daemon`; no task in this plan was allowed to run
+  Playwright (Global Constraint 23), and the coordinator's batch-end `npm --prefix web run e2e` is
+  where it is owed. Its denial case is `test.fixme`d with a ready-to-run body, and the reason it was
+  fixmed — `ModePolicy` not yet composed into `dispatch_submit_turn` — **no longer holds**: Task 6
+  landed that composition, so the case is now enable-able. It is **not** claimed as passing here.
+- **`/help` copy in `crates/tui/src/command.rs` was not updated.** Task 10's own file list and Done
+  line exclude that file by name (a `Command` variant is what §12.2 refuses), so the `Shift+Tab`
+  affordance ships in the status line, the transcript and `web/src/notported/affordances.ts` and
+  **not** in the TUI's `/help` text. Recorded as a gap, not as a decision.
+- **hooks.md §10's unwired child `ToolHooks` gap is still open.** Task 7 opened `delegate.rs`, the
+  exact file that gap names, and deliberately did not repair it (§9, §13.2 Q4). Its trigger has
+  fired and it still has no owner.
+- **All five of §13.1's coordinator defaults are UNRATIFIED.** Q1 (turn-scoped capture), Q2 (two
+  arms), Q3 (`bash` out of `MUTATING_TOOLS` plus rule (c)), Q4 (the event shown in the web
+  transcript), Q5 (a child appends no mode event). **None is promoted to a settled ruling by having
+  shipped**, and Q3 is still the one to look at first — ratifying its alternative deletes one
+  constant, one function, two regression rows and two sentences of prelude copy.
+
+**(9) Test counts at closure**, each from its own crate's scoped gate: `hephaestus-events` **218**,
+`hephaestus-core` **405**, `hephaestus-server` **476** (of which the new
+`crates/server/tests/permission_modes_e2e.rs` is **9**), `hephaestus-tui` **316 → 325**, `web/`
+vitest **1087 → 1099 → 1128**. `web/src/projection/chat.test.ts`'s census reads
+`SHOWN_JOURNAL_COUNT` **15** / `HIDDEN_JOURNAL_COUNT` **22**; `web/src/runtime/methods.test.ts`'s
+partition reads `SLOT_BOUND` **17**, `CONTROL` **3**, `NEVER` **3**, summing to `Request::METHODS`'
+**23**. `web/src/wire/generated/` gained **one** new file (`PermissionMode.ts`) with five modified —
+§8's web row predicted *"+2 files"* and that is a third, minor falsified sub-prediction: `ts-rs`
+folds a new `Response` variant into the existing `Response.ts` rather than minting a file for it.
+`crates/core`'s public API grew by **9** names (`MUTATING_TOOLS`, `ModePolicy`,
+`PLAN_SAFE_COMMANDS`, `plan_denial`, `plan_safe_bash`, `MODE_PRELUDE_ASK`, `MODE_PRELUDE_PLAN`,
+`mode_prelude`, `mode_prelude_needed`) plus one new `pub mod`, against §8's predicted *"+5
+exports"* — the row counted `policy.rs`'s five and omitted `mode_prelude.rs`'s four.
 
 ---
 
@@ -1059,6 +1288,22 @@ every value will be re-read off the tree at landing time.
 | `web/` | `JOURNAL_TABLE` **+1 key**, census **+1**, `SHOWN_JOURNAL_COUNT` **+1**, `SLOT_BOUND` **+1**, `NOT_PORTED`/`PORTED` **+1 row**, `wire/generated/` **+2 files** | see cell → | — | Compile errors by construction (CLAUDE.md), and budgeted. **Cited by symbol, not by line — both files are being edited by other work in flight.** `SHOWN_JOURNAL_COUNT` 14 → 15 and `HIDDEN_JOURNAL_COUNT` unchanged at **22** (the event is **shown**, §12.1) in `web/src/projection/chat.test.ts`. In `web/src/runtime/methods.test.ts` the partition assertions move `SLOT_BOUND` **16 → 17** and the sum **22 → 23**, with `CONTROL` 3 and `NEVER` 3 unchanged — **not** the "15 → 16, `NEVER` 4" this row first carried, which was `b0aa7f7`'s value and was superseded by the `session/delete` re-bucketing before this spec was reviewed (review 1, finding H2). Re-derive all four at landing time |
 | `crates/providers`, `crates/sandbox`, `crates/vcs`, `crates/mcp`, `crates/hooks`, `crates/gateway` (shipped code) | **0 lines** | — | — | Named so the closure task can prove it with `git diff --stat` |
 
+**Measured at closure (permission-modes-plan.md Task 13, 2026-09-20).** Every row above is read off
+the tree in **§0.2**, which is the authoritative version of this table now — the third column here
+stays as written, because it is the orientation it always claimed to be and rewriting it would
+delete the record of what was predicted. Three things this table got wrong are corrected in §0.2
+rather than here: (i) the `crates/tui`/`crates/cli` **forced**-line row predicted **6** and measured
+**7** — the miss is `crates/tui/src/trace_stats.rs`'s exhaustive `JournalEvent` match, a third
+forced-line mechanism this crate acquired at observability (2026-09-04) and that this row's survey
+did not know to look for; (ii) the `crates/server` row's **1 struct-literal site** is right as far
+as it goes, and `dispatch.rs` took real `Request::SetMode` handling besides, because that file
+matches `Request` exhaustively twice; (iii) the `web/` row's *"`wire/generated/` **+2 files**"* is
+**+1** (`PermissionMode.ts`) — `ts-rs` folds a new `Response` variant into the existing
+`Response.ts`. The `crates/core` public-API row's *"+5 exports"* is **9**: it counted `policy.rs`'s
+five names and omitted `mode_prelude.rs`'s four. Every version constant in the table landed exactly
+as predicted, and **no re-derivation against [concurrent-turns.md](concurrent-turns.md) was needed**
+— that plan's Task 7 was not in flight when Task 4 ran.
+
 ### 8.1 Is this a sixth surface variant?
 
 CLAUDE.md makes this a stop condition. **It is not.** `PermissionModeChanged` is a `JournalEvent`;
@@ -1075,7 +1320,19 @@ arm, and (ii) a `Synthetic` `ToolResult` at a denied call's declared slot, using
 |---|---|---|
 | **hooks** | Ordering of mode vs. `PreToolUse` | **The mode runs first, and it is not a choice.** `ModePolicy` is *inside* the `Policy` the gate calls, and hooks.md §4.2's stage sits *between* `policy.decide` and the match — so `gate` computes `decision = policy.decide(..)` (mode already applied) and then folds `HookNarrowing` over it. Both are narrow-only, so composition order **cannot change the outcome**: `Deny` absorbs from either side and neither can produce `Allow` — verified against `orchestrator::gate`'s own `HookNarrowing` match, which has `Unchanged`/`ToAsk`/`ToDeny` and no `Allow`-producing arm, **so a `PreToolUse` hook can never override `Plan`'s `Deny`.** That the two mechanisms commute is the argument for leaving `gate` untouched, and it is asserted by a test over the 2 × 3 × 3 lattice (`PermissionMode` × `PolicyDecision` × `HookNarrowing`), not by this sentence. **One asymmetry review 1 makes explicit (M6):** the converse does not hold — a hook's `ToAsk` applied to a call `Plan` allowed (a `read`) *does* produce an `Ask` the gate routes to an `Approver`, so "`Plan` never asks" is true of `ModePolicy` and not of `gate` (§3.2, §4.3) |
 | **sandbox** | `bypass`, and enforcement honesty | **No `bypass` arm** (§3.1 Refusal 2), on design.md 2.6 and `crates/sandbox/src/honesty.rs:13-15`. `confine` is not called differently in any mode and `SandboxPolicy` is untouched: plan mode denies *before* the sandbox is reached, at the gate, so no enforcement label changes meaning |
-| **subagents** | Does a child inherit the mode? | **Yes. `crates/server/src/delegate.rs` composes `NoAsk(ModePolicy(mode, ..))` with the parent's mode** (§4.3). **The value threaded in is the parent turn's CAPTURED mode, never a fresh read of the parent session's folded mode** (review 1, M4): the child's policy is built from `ingredients.build(..)` inside the parent's running turn, so a live re-read would let a mid-turn `session/setMode` reach a child and break §7.1's turn-scoped immutability through the one door §7 does not watch. It arrives as a parameter on `TurnDelegate::new`, whose two call sites change with it. *For:* claude-code shipped the alternative — a `mode` parameter on the `Task` tool — and **deprecated and ignored it** in favour of inheritance (`claude-code/CHANGELOG.md:1048`); t3code inherits into spawned threads (`reports/t3code.md:50`). *Against:* deepseek-harness begins newly-spawned agents inactive (`…/README.md:185`). **Inheritance wins because the alternative is a hole with a name**: `task` is `Allow`ed in `Plan` (§3.2), so a non-inheriting child is a one-tool escape from plan mode. **A child never appends its own `PermissionModeChanged` and is never independently settable** — there is no `session/setMode` path to a child session, and the mode reaches it as a constructor argument, not as a fold over its own log |
+| **subagents** | Does a child inherit the mode? | **Yes. `crates/server/src/delegate.rs` composes `NoAsk(ModePolicy(mode, ..))` with the parent's mode** (§4.3). **The value threaded in is the parent turn's CAPTURED mode, never a fresh read of the parent session's folded mode** (review 1, M4): the child's policy is built from `ingredients.build(..)` inside the parent's running turn, so a live re-read would let a mid-turn `session/setMode` reach a child and break §7.1's turn-scoped immutability through the one door §7 does not watch. It arrives as a parameter on `TurnDelegate::new`. ***Amended 2026-09-20 (permission-modes-plan.md
+Amendment 11, applied by Task 13): there are TWO delegates and THREE call sites, not one and two.***
+concurrent-turns-plan.md Task 3 landed a second, independent delegate the same day this spec was
+written — `ChannelTurnDelegate` (`crates/server/src/delegate.rs`), for a threaded turn's blocking
+child — with its own constructor and its own policy-wrapping site in `run`. Left unwired, a
+`Plan`-mode parent's child spawned from a THREADED turn would not inherit the mode at all: the exact
+one-tool escape this row exists to close, reopened through a door the row's original text did not
+know existed. Task 7 wires **both** through one shared helper, `wrap_child_mode_policy(mode, inner)`,
+which builds `NoAsk::new(Box::new(ModePolicy::new(mode, inner)))` once so the two cannot drift;
+`ChannelTurnDelegate::new` gains a `parent_mode` parameter beside `TurnDelegate::new`'s eleventh, and
+the three call sites are `dispatch.rs`'s two production sites (`dispatch_submit_turn_inline`'s
+`TurnDelegate::new` and `spawn_turn_thread`'s `ChannelTurnDelegate::new`) plus `delegate.rs`'s own
+`delegate_for` test constructor. *For:* claude-code shipped the alternative — a `mode` parameter on the `Task` tool — and **deprecated and ignored it** in favour of inheritance (`claude-code/CHANGELOG.md:1048`); t3code inherits into spawned threads (`reports/t3code.md:50`). *Against:* deepseek-harness begins newly-spawned agents inactive (`…/README.md:185`). **Inheritance wins because the alternative is a hole with a name**: `task` is `Allow`ed in `Plan` (§3.2), so a non-inheriting child is a one-tool escape from plan mode. **A child never appends its own `PermissionModeChanged` and is never independently settable** — there is no `session/setMode` path to a child session, and the mode reaches it as a constructor argument, not as a fold over its own log |
 | **subagents (2)** | hooks.md §10's recorded gap | **Not fixed here, and the non-fix is deliberate.** hooks.md §10 records that `delegate.rs` never calls `Agent::set_tool_hooks`, so a child runs on `NoToolHooks`, *"Trigger: the next subagents pass"*. This spec's plan opens that exact file. It still does not fix it: a different subsystem's gap repaired in passing, by an agent briefed on modes, is how a fix lands untested. §13.2 Q4 hands it back with the observation that the trigger has now fired |
 | **mcp** | A pinned `Allow` in `Plan` | **Denied.** `ModePolicy` sits outside `PinningPolicy` (§4.3), and `mcp_search`/`mcp_call` are both in `MUTATING_TOOLS`, so a pin earned in `Ask` does not survive into `Plan`. hooks.md §10 ruled the same direction for hooks and this is that ruling, not a new one |
 | **compaction** | Does the mode line survive a compaction? | **No, and no re-injection ships.** todo re-injects its list through `ServerCompactionHooks::after`; the obvious move is a third body there. **Declined**: `plan_denial`'s text (§4.2) names the mode at exactly the moment the model needs to know it and never otherwise, so a compacted-away prelude line is self-repairing at the cost of one step. *The trigger, named and measurable:* a census of `Denied`-by-mode results per plan-mode session, split by whether a compaction preceded them — a session showing repeated post-compaction denials is re-injection earning its place, and compaction.md §8.5's *"do not invent a second hook"* is satisfied either way because the seam would be `after`'s third body |
@@ -1264,12 +1521,24 @@ client answer. Nothing blocks on a mode change, so it takes `turn/compact`'s rou
 Each is binding on the implementation and reversible by ratification; the evidence *against* each
 is recorded beside the evidence for it, so reversing one is a decision with a written basis.**
 
+***Status at closure, 2026-09-20 (permission-modes-plan.md Task 13): all five are STILL
+UNRATIFIED.*** Each one shipped, each one is now load-bearing in code, and **none of them is
+promoted to a settled ruling by having shipped** — that is the whole point of recording them here
+rather than in the body. What implementation added to each is listed with it below; nothing was
+reversed. **Q3 remains the one to look at first**, and closure makes its cost concrete rather than
+hypothetical: `PLAN_SAFE_COMMANDS` now exists as a second list beside `AllowlistPolicy::v1()`, with
+a partition test (`crates/core/src/policy.rs`) whose job is to turn drift into a failure, and §0.2's
+regression table shows two rows that are denied by that list **alone**.
+
 **Q1 — Turn-scoped or step-scoped capture?** **Ruled: turn-scoped** (§7.1). *For:* zero new `core`
 machinery, and codex's in-flight guarantee in its strongest form. *Against:* the outer loop
 reopens the same turn, so `pending` can persist across arbitrarily many follow-ups; deepseek-harness
 chose the step boundary deliberately, and it is *"the only append point while an agent runs"*.
 *Trigger:* one observed session where a `pending` mode outlived more than two follow-ups.
-*Ratification would change:* §7.1 and one shared cell in `server`.
+*Ratification would change:* §7.1 and one shared cell in `server`. *At closure (2026-09-20): shipped
+as ruled.* The capture is a single read at the top of `dispatch_submit_turn`, before the
+inline/threaded branch, and the same captured value is threaded to the policy stack, the prelude and
+every child delegate — so there is no shared cell to race, and no trigger observation exists yet.
 
 **Q2 — Two arms, or three with `AutoEdit` shipped inert?** **Ruled: two, and `AutoEdit` refused —
 now on a structural ground, not only a measured one** (§3.1 Refusal 1, corrected by review 1). *For:*
@@ -1281,7 +1550,9 @@ narrow-only by construction, so the arm is inexpressible in this type against an
 all. *The alarm was re-aimed:* a red `auto_edit_would_be_a_no_op` signals that the `Permission
 policies` row has something to say about writes, **not** that this enum should grow an arm (§0.1
 measurement 3). *Ratification would change:* the narrow-only property itself, which is a larger
-decision than one arm — that is the point of recording it here.
+decision than one arm — that is the point of recording it here. *At closure (2026-09-20): shipped as
+ruled, and the alarm is green* — `auto_edit_would_be_a_no_op` passes, so `AutoEdit` is still a no-op
+against `AllowlistPolicy::v1()` (§0.2 (4)).
 
 **Q3 — How is `bash` narrowed in `Plan`?** **Originally ruled: not at all. REVERSED by review 1 on
 2026-09-19, before implementation, on evidence the first ruling did not have.** The *"against"* the
@@ -1311,11 +1582,22 @@ regression table.
 step with `AllowlistPolicy::v1()`. §11's partition-style test (every `v1()` entry is deliberately in
 or out of it) is what makes drift a failure rather than a silent widening.
 
+*At closure (2026-09-20): shipped as ruled, and the cost is now measured rather than forecast.* The
+partition test exists (`crates/core/src/policy.rs`, over `v1()`'s `allowed` set **and** its
+`subcommands` map), `PLAN_SAFE_COMMANDS` is `v1()`'s bare-name programs plus exactly
+`("git","status")` and `("git","log")`, and §0.2's regression table shows the two rows —
+`git diff --output=src/main.rs` and `cargo test` — that **only** rule (c) denies, with `v1()`'s own
+`Allow` for each asserted directly in the test rather than inferred. That is what ratifying the
+alternative would give back, and what it would give up.
+
 **Q4 — Is `PermissionModeChanged` shown or hidden in the web transcript?** **Ruled: shown**
 (§12.1). *For:* it is a thing the human did, and every other human act is visible. *Against:* a
 user toggling back and forth litters the transcript with rows that are not content, and this
 client's journal rows skew hidden — 22 hidden against 14 shown today. *Ratification would change:*
-one `JOURNAL_TABLE` value and two count literals.
+one `JOURNAL_TABLE` value and two count literals. *At closure (2026-09-20): shipped as ruled* —
+`SHOWN_JOURNAL_COUNT` is **15** and `HIDDEN_JOURNAL_COUNT` **22**, and the TUI's transcript shows
+the row too (`ChatItem::ModeChanged`, tui-crate.md §14), so ratifying the other way now costs two
+clients rather than one.
 
 **Q5 — Does a child session's mode appear anywhere?** **Ruled: no.** The child inherits, appends no
 `PermissionModeChanged` of its own, and has no `session/setMode` path (§9). *For:* the mode is not
@@ -1323,7 +1605,9 @@ the child's state, it is the parent's, and duplicating it into the child's log w
 sources for one fact. *Against:* a human reading a child transcript in the web client's subagent
 view cannot see why a write was denied there, except from `plan_denial`'s text in the synthetic
 result — which is real but is prose, not a typed fact. *Ratification would change:* one append in
-`delegate.rs`.
+`delegate.rs`. *At closure (2026-09-20): shipped as ruled*, and pinned —
+`plan_mode_parent_denies_child_write_with_no_approval_asked_and_no_mode_event`
+(`crates/server/src/delegate.rs`) asserts zero `PermissionModeChanged` in a child's own log.
 
 ### 13.2 Genuinely open
 
@@ -1346,7 +1630,11 @@ noting the adjacency.
 
 **Q4 — hooks.md §10's `delegate.rs` gap now has a fired trigger and no owner.** Its trigger was
 *"the next subagents pass"*; this plan opens `delegate.rs` and deliberately does not fix it (§9).
-Someone should, and it should not be an agent briefed on modes.
+Someone should, and it should not be an agent briefed on modes. ***Closed-over, not closed, 2026-09-20:*** Task 7
+opened `delegate.rs`, added `wrap_child_mode_policy` beside the untouched gap, and left
+`Agent::set_tool_hooks` uncalled — the existing named test
+(`channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`) is
+unmodified and still passes, which is the gap's own proof that it is still there. Still no owner.
 
 **Q5 — What a mode means for a *resumed* session whose log ends mid-turn.** `load` folds the mode
 from the log, including a trailing `pending: true` whose turn never completed. The fold ignores it
@@ -1366,7 +1654,10 @@ cancellation — and both have the same cheap-answer problem.
 **Permission policies** row, which is a different bet (what `AllowlistPolicy` should be *replaced
 by*, where a mode *narrows* one) and which §15 amends with one adjacency sentence. The text below
 is the standing row verbatim; the plan's closure task **verifies** it against this section and
-appends the result block, rather than inserting a second copy. **Review 1 (2026-09-19) amended the
+appends the result block, rather than inserting a second copy. ***Done 2026-09-20 (Task 13): the
+standing row was diffed against this blockquote and is byte-identical, and the result block — §0.2's
+record in the README's own form — was appended to it. This blockquote is deliberately NOT updated
+with the result: it is the pre-registration, and it stays the pre-registration.*** **Review 1 (2026-09-19) amended the
 row and this copy in the same edit, so the two are still byte-identical** — measurement (2) now
 records its own falsification, measurement (3)'s alarm is re-aimed, measurement (5) is five cases,
 and the `bash` claim is rule (c) rather than "no rule at all".

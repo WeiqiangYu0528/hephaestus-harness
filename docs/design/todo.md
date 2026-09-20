@@ -43,7 +43,22 @@ Status: agreed design, pre-implementation. Decided 2026-09-01.
 
 **What it does not decide.** Plan mode (deepseek-harness's mode toggle, t3code's
 `CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS`) — a *policy* over the existing catalog, not a tool, and
-a different experiment with a different hypothesis. Goals or acceptance criteria as a separate
+a different experiment with a different hypothesis. *(Amended 2026-09-20,
+[permission-modes.md](permission-modes.md) §2.3 / permission-modes-plan.md Amendment 1. **Two
+changes, and the first is a provenance repair.** (i) `CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS` does
+not exist in the checked-out tree; the symbol is a **function**,
+`codexPlanModeDeveloperInstructions(browserToolsAvailable)`, at
+`t3code/apps/server/src/provider/CodexDeveloperInstructions.ts:24`. The claim this sentence makes
+survives intact; only the citation changed. (ii) **The deferral is answered.** Plan mode shipped
+2026-09-19/20 behind its own spec, and the sentence above turned out to be right about the
+mechanism and to have understated how strongly: "a policy over the existing catalog" is not a
+preference there but a structural consequence of the one-`Preamble`-per-session rule, and the
+whole thing lands as a pure `Policy` **decorator** — `ModePolicy` beside `NoAsk` — with **zero**
+forced call-site lines in `crates/core` and **zero** entries changed in `tools::catalog()`
+(permission-modes.md §0.2). One thing that sentence did not anticipate: plan mode needed a
+**second** list, `PLAN_SAFE_COMMANDS`, because two of `AllowlistPolicy::v1()`'s own entries
+(`git diff --output=<file>`, `cargo test`) write the tree, so "a policy over the existing catalog"
+was true of the tools and not of the shell.)* Goals or acceptance criteria as a separate
 persistent structure (dcode's `/goal`, jcode's parallel `goals`/`plan` files) — §11 Q6. A
 rubric-grading reviewer with read-only repo access (dcode's `ReliableRubricMiddleware`) — that is
 the permission-policy experiment's neighbourhood, not this one. Anything about subagents
@@ -160,7 +175,7 @@ same discipline diffs.md §10 Q5 is held to.
 | **jcode** | one `todo` tool, write-whole-list, three parallel structures (`todos`/`goals`/`plan`) in one call | out-of-band `.jcode/todos/{session}.json`, outside the transcript entirely | live |
 | **codex** | a built-in `plan` tool | not detailed | live |
 | **openclaw** | `update_plan`, filed under the catalog's "automation" section beside `cron` | not detailed | live |
-| **deepseek-harness** | **no todo tool** — a *plan mode* toggle instead, keeping the identical catalog across modes for request-cache stability | n/a | live |
+| **deepseek-harness** | **no todo tool** — a *plan mode* toggle instead, keeping the identical catalog across modes for request-cache stability. *(Corrected 2026-09-20, [permission-modes.md](permission-modes.md) §2.3 Correction 2 / permission-modes-plan.md Amendment 2: this row rests on `reports/deepseek-harness.md:154`, which has two halves and only one of them survives a re-read of the repo. The **catalog** half — the identical catalog across modes — stands, and is the half this row relies on. The adjacent claim that plan mode "lists mutation tools it **forbids**" is contradicted by the current repo: "Plan mode guides rather than restricts: every tool stays available", `deepseek-harness/packages/plan/README.md:13`. Noted here so a later reader does not take permission-modes.md §3.2 — which genuinely denies a mutating tool set — for a copy of deepseek-harness's much looser arrangement.)* | n/a | live |
 | **deepagents** | removed in 0.7.0 | n/a | **removed** |
 | **pi** | never built | n/a | **refused** |
 | **t3code** | owns none; normalizes whatever the wrapped agent emits into a `CanonicalItemType::plan` item | n/a | wrapper |
@@ -1188,6 +1203,16 @@ deepagents removed its todo list and dcode filled the gap with `/goal` — "*a p
 plus acceptance criteria*" — graded by a rubric middleware with read-only repo access. That is a
 materially different bet: not "what are the steps" but "what does done mean." If §0.1 removes this
 tool, the honest follow-up experiment is dcode's, not a better todo list.
+
+*Amended 2026-09-20 ([permission-modes.md](permission-modes.md) §10, §13.2 Q1;
+permission-modes-plan.md Amendment list, spec §15).* **Plan mode landed WITHOUT goals or acceptance
+criteria and WITH this tool's list as its output home**, so Q6's question is **unchanged and
+unabsorbed** — nothing about plan mode answers "what does done mean," and it was declined rather
+than deferred: permission-modes.md §10 refuses an `ExitPlanMode` tool, a plan file and a
+`<proposed_plan>` block, leaving the todo list plus the assistant's own reply as the whole artifact.
+The dependency runs the other way and is registered at permission-modes.md §13.2 Q1: **if §0.1's
+default of removal fires, plan mode keeps working and loses its artifact**, falling back to prose
+alone — t3code's shape, survivable, and a second experiment's result reaching into a first one.
 
 **Q7 — The ungated `log/events` / `stream/subscribe` schema gap, inherited twice over.**
 protocol-amendments-gui.md Q11 found it; diffs.md Q9 recorded that its bump was the second

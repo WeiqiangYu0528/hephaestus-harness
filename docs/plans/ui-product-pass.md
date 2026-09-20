@@ -141,6 +141,15 @@ Nothing else moves.
 Sentence case. Verbs name outcomes: "Send", "Stop", "Compact now", "Watch child". Empty bench
 panels say what would fill them — e.g. "No plan yet — the agent writes one with the todo tool."
 
+**A chip names the state it is in, not the action it performs.** *(Proposed 2026-09-20 by
+[docs/design/permission-modes.md](../design/permission-modes.md) §12.1 and applied here by
+permission-modes-plan.md Amendment 8 — flagged as **newly proposed**, not cited as a rule that was
+already here: this section carried four sentences and no naming rule for chips, checked rather than
+assumed.)* It is derived from the two chips that existed when it was written — the model chip names
+the model, the heat gauge names the heat — and the mode chip is the first one built to it: it reads
+`ask` or `plan`, never "Switch to plan". The one qualifier the rule permits is a pending state the
+user cannot otherwise see, which is why `plan · next turn` is a state name and not an action.
+
 ## Self-critique against the AI defaults
 
 - **Not cream + serif + terracotta** — the current look, dropped wholesale; that combination is

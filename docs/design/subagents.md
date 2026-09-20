@@ -42,6 +42,7 @@ any of the following, and every one has to be ruled before a line is written:
 | Whether the child lives in the parent's SQLite file or its own | §3 |
 | What the child sees: preamble, transcript, cwd, model, instructions | §4 |
 | Whose `Policy` governs the child, and whether a child may ask a human | §5 |
+| Whether a child inherits the parent's **permission mode**, and the full decorator stack | §5.4 *(added 2026-09-20)* |
 | Depth, budget, and why there is no concurrency limit | §6 |
 | The spawning tool: its name, arguments, result, and failure mapping | §7 |
 | The exact wiring — which crate drives the child turn, and through which seams | §8 |
@@ -502,6 +503,58 @@ and it is the price of not being able to ask.
 (b) the approval broadcast set being computed over the lineage — the child's subscribers *union*
 every subscriber of any session on its parent chain — so blocker 2's empty set is impossible.
 Both are `server`-local, both cost zero protocol, and neither is built here. §13 Q1.
+
+### 5.4 The child inherits the parent's permission MODE — added 2026-09-20
+
+*Added by [permission-modes.md](permission-modes.md) §9 and §4.3 Ruling P5
+(permission-modes-plan.md Task 7, Amendments 6 and 11). This section did not exist when §5.3 was
+written, and §5.3's "whatever the parent's policy is" is what made it cheap.*
+
+> **Ruling: a child's `Policy` is `NoAsk(ModePolicy(parent_mode, <the parent's policy>))`, and the
+> value threaded in is the parent turn's CAPTURED mode — never a fresh read of the parent
+> session's folded mode.** The full stack, outside → inside, is
+> **`NoAsk` → `ModePolicy` → `PinningPolicy` → `AllowlistPolicy`.**
+
+`ModePolicy` sits *inside* `NoAsk` because a child needs both: `ModePolicy` narrows by mode, then
+`NoAsk` turns whatever `Ask` survives into a `Deny` (§5.3). One level further out than a top-level
+turn's stack, and that is the only difference between them.
+
+**Why inheritance, against a harness that chose otherwise.** claude-code shipped the alternative —
+a `mode` parameter on its `Task` tool — and then **deprecated and ignored it** in favour of
+inheritance (`claude-code/CHANGELOG.md:1048`); t3code inherits into spawned threads
+(`reports/t3code.md:50`); deepseek-harness begins newly-spawned agents inactive
+(`…/README.md:185`). Inheritance wins here because the alternative is **a hole with a name**: the
+`task` tool is `Allow`ed in `Plan` (permission-modes.md §3.2), so a non-inheriting child is a
+one-tool escape from plan mode.
+
+**Why the CAPTURED mode and not a live read** (review 1, finding M4): the child's policy is built
+inside the parent's running turn, so a live re-read would let a mid-turn `session/setMode` reach a
+child and break permission-modes.md §7.1's turn-scoped immutability through the one door §7 does
+not watch.
+
+**There are TWO delegates and THREE call sites** *(Amendment 11, found at implementation rather than
+at review — `docs/design/subagents.md` and permission-modes.md both predated it)*.
+concurrent-turns-plan.md Task 3 added `ChannelTurnDelegate` (`crates/server/src/delegate.rs`) for a
+**threaded** turn's blocking child, beside the existing `TurnDelegate`, each with its own
+constructor and its own policy-wrapping site in `run`. Left unwired, a `Plan`-mode parent's child
+spawned from a threaded turn would have inherited nothing at all — the exact escape this ruling
+exists to close, reopened through a door the ruling's first draft did not know existed. Both now
+call one shared helper, `wrap_child_mode_policy(mode, inner)`, which builds
+`NoAsk::new(Box::new(ModePolicy::new(mode, inner)))` once, so two hand-written copies of the same
+four-line wrap cannot drift; `ChannelTurnDelegate::new` gained a `parent_mode` parameter beside
+`TurnDelegate::new`'s eleventh. The three call sites are `dispatch.rs`'s two production sites
+(`dispatch_submit_turn_inline`'s `TurnDelegate::new`, `spawn_turn_thread`'s
+`ChannelTurnDelegate::new`) and `delegate.rs`'s own `delegate_for` test constructor.
+
+**A child never appends its own `PermissionModeChanged` and is never independently settable** —
+there is no `session/setMode` path to a child session, and the mode reaches it as a constructor
+argument rather than as a fold over its own log (permission-modes.md §13.1 Q5, a coordinator
+default still **unratified**). Pinned by
+`plan_mode_parent_denies_child_write_with_no_approval_asked_and_no_mode_event`, which also proves
+the denial arrives as a `Synthetic{Denied}` `ToolResult` carrying `plan_denial("write")` with zero
+`ApprovalRequested` anywhere in the child's log. **An `Ask`-mode parent's child is byte-identical to
+before this section existed**, proven directly rather than inferred:
+`ask_mode_child_policy_decides_identically_to_the_pre_task_7_stack`.
 
 ---
 

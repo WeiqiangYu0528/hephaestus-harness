@@ -1387,6 +1387,23 @@ here, as this spec's own, rather than carried alone by hooks.md.**
    subsystem that wants a post-pass extension on the idle, turn-less path — which is this
    section's ownership question, not hooks.md's.*
 
+**A third `after` body was CONSIDERED and DECLINED, 2026-09-20** ([permission-modes.md](permission-modes.md)
+§9, permission-modes-plan.md Amendment 7). *Recorded because this section's ruling — "do not invent
+a second hook" — is worth more when it is shown holding under a case that tested it than when it is
+only asserted.* Permission modes asked the obvious question: a mode's model-visible prelude line
+(permission-modes.md §5.4) is a `UserMessage { origin: Synthetic }` at turn start, and a compaction
+can summarize it away, so **should the mode re-inject through `ServerCompactionHooks::after`, as
+todo's list re-injection already does?** The answer is **no, and no re-injection ships** — not
+because a third body would have violated this section (it would not: it is the *same* seam, the
+third body on the *same* `after`, which is exactly the arrangement §8.5 prescribes for anything
+that wants a post-pass hook) but because the subsystem does not need one: `plan_denial`'s refusal
+text names the mode at precisely the moment the model needs to know it and never otherwise, so a
+compacted-away prelude line is **self-repairing at the cost of one step**. *The trigger, named and
+measurable rather than left to taste:* a census of mode-`Denied` tool results per plan-mode
+session, split by whether a compaction preceded them — a session showing **repeated
+post-compaction denials** is re-injection earning its place, and this section is satisfied either
+way, because the seam it would take is `after`'s third body and not a second hook.
+
 ### 8.6 diffs.md — one shared partition, one inherited milestone
 
 `turn/diff` and `turn/compact` both land in `web/src/runtime/methods.ts`'s `SLOT_BOUND` bucket and

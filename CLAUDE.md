@@ -205,7 +205,16 @@ degraded case: broken transcripts poison the log and the cache.
 - `EventSink` (`core::sink`) — `core`'s only way to write or read context. `core` holds no
   `EventLog`, opens no database, mints no `Seq`. `server` implements it over `SessionStore`.
 - `Policy` + `Approver` (`core`) — v1 is `AllowlistPolicy`; the deferred permission experiments
-  are alternative impls, not forks of the loop.
+  are alternative impls, not forks of the loop. **`Policy` is also DECORATED, and two decorators
+  ship** (added 2026-09-20, permission-modes.md §4.3): **`NoAsk`** (subagents.md §5.3 — a child
+  cannot reach a human, so `Ask → Deny` carrying the summary verbatim) and **`ModePolicy`**
+  (permission-modes.md §4.2 — a session-scoped permission mode, `Ask`/`Plan`). The stack order is
+  **ruled, not incidental**: `NoAsk` → `ModePolicy` → `PinningPolicy` → `AllowlistPolicy`, outside
+  → inside, asserted by a test that builds the orderings and pins which are legal. Both obey the
+  same narrowing lattice `HookNarrowing` does — **no decorator may produce `Allow` from an inner
+  decision that was not `Allow`** — and `ModePolicy` is additionally **pure** (no IO, no process,
+  no clock), which is the entire reason hooks.md §4.1's refusal of the decorator shape does not
+  reach it: `step.rs` calls `policy.decide` bare on the speculative path.
 - `confine(argv, policy) -> ConfinedCommand` (`sandbox`) — total: an unsupported platform is
   *reported* as `Enforcement::Unenforced`, never an `Err`, so no caller can route around the
   honesty label. Never drop the `Enforcement`; never try to construct one.
@@ -707,6 +716,82 @@ rules in short form.)
   outstanding work is one container run** (plan Task 5) on any host with a working Docker or
   Podman daemon; `README.md`'s and the crate table's `sandbox` rows keep saying "macOS Seatbelt"
   until it happens, because a one-line summary is the worst place to carry a `[predicted]` tag.
+
+  **Permission modes have now left the deferred list — and left it with their own experiment row
+  still carrying an owed half** (permission-modes-plan.md Tasks 1-13, 2026-09-19/20) — spec
+  [docs/design/permission-modes.md](docs/design/permission-modes.md), plan
+  [docs/plans/permission-modes-plan.md](docs/plans/permission-modes-plan.md), result recorded in
+  the experiments README's **Permission modes** row and in the spec's own §0.2. **Two arms ship,
+  `Ask` (default) and `Plan`, and two more were REFUSED rather than deferred**: `AutoEdit` because
+  `AllowlistPolicy::v1()` already returns `Allow` unconditionally for `write` and `edit` — so the
+  arm would change zero decisions — *and* because `acceptEdits` is a **widening** while
+  `PermissionMode` is narrow-only by construction, which makes it inexpressible in this type
+  against any policy; `bypass` because no v1 sandbox backend reports `Enforcement::Full`, so the
+  arm would claim another layer is holding a line that layer reports, in a type, it is not. The
+  mechanism is a **pure `Policy` decorator**, `ModePolicy` beside `NoAsk`, plus one journal event
+  folded at load and one synthetic prelude line injected only when the mode changed. **Version
+  cost:** `events::SCHEMA_VERSION` **+1** (7 → 8), `protocol::PROTOCOL_VERSION` **+1** (19 → 20),
+  one `JournalEvent` variant (`PermissionModeChanged`, `VARIANTS` 36 → 37), one method
+  (`session/setMode`, `METHODS` 22 → 23, joining the existing `Capability::Sessions` arm), one
+  `Response` variant (`ModeSet`, `VARIANTS` 21 → 22), and **+0** on `DB_SCHEMA_VERSION` (2),
+  `Capability` arms (12), `Notification::METHODS` (3), `ErrorData::VARIANTS` (17),
+  `SurfaceEvent::VARIANTS` (5), `UserOrigin` (6), `SyntheticReason` (5), `PolicyDecision` arms (3),
+  `tools::catalog()` (8 / 10 with MCP), new crates (13), `check_boundaries.py` rows, and new
+  external dependencies in either language (`Cargo.lock` still 166 packages). **No crate-table row
+  is added here and no entry is appended to the dispatch-thread IO list above, and both zeros are
+  stated rather than left to be noticed** — a reader arriving from the hooks paragraph would
+  reasonably expect one of each: permission modes add **no crate** (the code lives in
+  `crates/core/src/policy.rs` and a new `mode_prelude.rs`), and `session/setMode` performs **no IO
+  beyond the `SessionStore` append every method already performs**, including on its mid-turn path.
+  **The structural hypothesis held on both halves, and the result worth reading is the
+  falsification inside it.** Half 1 — the seam — measured **zero** forced call-site lines in
+  `crates/core` against hooks' **44** across four signatures, with `Policy`, `Approver`,
+  `PolicyDecision`, `orchestrator::gate`, `speculation_safe` and `run_step` all untouched; so
+  hooks.md §4.1's refusal of the decorator shape is about **effects, not shape**, and that
+  section is amended to say so. Half 2 — the catalog — measured **zero** entries changed, which
+  here is structural rather than chosen (one `Preamble` per session). But **measurement (2), the
+  claude-code plan-mode bash regression, falsified its own pre-registered claim before
+  implementation began and implementation confirmed it**: the claim was that `touch`/`rm` and
+  friends are denied with *no mode-specific carve-out*, because `AllowlistPolicy` decides from a
+  tree-sitter-bash parse tree — and `git diff --output=<file>` and `cargo check|build|test` are
+  **allowlisted** and both change the world, because `command_is_allowed` checks only
+  `args.first()`. A six-row regression table now labels the mechanism per row, asserting `v1()`'s
+  own `Allow` for those two directly, and only `PLAN_SAFE_COMMANDS` (a second list, rule (c))
+  denies them. **The reusable finding: a parse-tree matcher closes the three gaps a name-only
+  matcher has and closes none of the gaps an under-scrutinised allowlist *entry* has.** `bash` is
+  still absent from `MUTATING_TOOLS`, asserted inside that same test so a later carve-out cannot
+  reach the denials by banning the tool.
+
+  **Three falsified sub-predictions, recorded rather than smoothed over, and the first one is
+  worth carrying forward.** (1) `crates/tui`/`crates/cli` **forced** lines were predicted at **6**
+  — the five `SessionSummary` struct-literal sites `context_window` cost, plus one
+  `Response::ModeSet` arm — and measured **7**: `crates/tui/src/trace_stats.rs` walks
+  `JournalEvent` **exhaustively with no wildcard** (it is the Rust twin of
+  `web/src/projection/trace.ts`, landed by observability on 2026-09-04), so the new variant forced
+  an arm there too. **`crates/tui` now has an exhaustive match over `JournalEvent` as well as over
+  `Response`, so every future `JournalEvent` variant costs that crate a forced arm** — the next
+  spec that predicts a line count for it should start there. (2) `crates/server` was predicted to
+  take **one** struct-literal line and took that plus real, non-placeholder `Request::SetMode`
+  handling in **two** exhaustive `Request` matches in `dispatch.rs`. (3) `web/src/wire/generated/`
+  was predicted at **+2 files** and measured **+1** (`ts-rs` folds a new `Response` variant into
+  the existing `Response.ts`), and `crates/core`'s public API was predicted at **+5 exports** and
+  measured **9**. A fourth cost nobody predicted: a `SCHEMA_VERSION` bump forces amendments to
+  **earlier** bumps' historical pin tests, three of them here, each taking a `before + 1 + 1`
+  correction rather than a rewritten baseline. This is the **sixth** consecutive additive bump
+  relying on mcp.md §13 Q8's gap.
+
+  **What is owed, and none of it is claimed.** The **outcome half** — does plan mode produce a plan
+  the human acts on without a rollback more often than `Ask` — has **no number**, needs N ≥ 15
+  paired tasks on one named model, and its pre-registered default is **removal of the `Plan` arm**,
+  i.e. of the subsystem. The **Playwright spec is written and unrun**
+  (`web/tests/e2e/permission-modes.spec.ts`); its `test.fixme`d denial case is now enable-able
+  because the composition it waited on landed. The TUI's **`/help` text was not updated** for
+  `Shift+Tab` — Task 10's own file list excludes `command.rs` by name, which is what keeps
+  `web_parity.rs` and the generated command table untouched. **hooks.md §10's unwired child
+  `ToolHooks` gap is still open**: permission modes opened the exact file that gap names and
+  deliberately did not repair it. And **all five of the spec's §13.1 rulings are coordinator
+  defaults the maintainer has not seen, none ratified, none reversed, all five still binding** —
+  none of them promoted to a settled ruling by having shipped.
 
 ## Where the docs are
 
