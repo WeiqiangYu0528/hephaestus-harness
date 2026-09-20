@@ -122,6 +122,11 @@ pub enum UserOrigin {
     /// Submitted while the assistant was mid-turn.
     Steer,
     /// A follow-up the human sent after a turn completed.
+    ///
+    /// Amended 2026-09-21 (concurrent-turns.md §6.3): also covers the harness itself
+    /// continuing automatically after a completed turn — a detached subagent's settlement,
+    /// delivered as an ordinary follow-up either way. No new variant; `FollowUp` is reused for
+    /// both, which is what `TurnTrigger::FollowUp` already maps to.
     FollowUp,
     /// Injected project-level instructions, not typed by the human in the moment.
     ProjectInstructions,

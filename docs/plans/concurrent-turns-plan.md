@@ -1414,7 +1414,8 @@ None is a blocker for the pipeline; each is a debt with an owner or a trigger.
 5. **`UserOrigin::FollowUp`'s docstring was never amended in `crates/events/src/surface.rs`.**
    Specified in concurrent-turns.md §6.3, relied on by hooks.md's Gap 2. Constraint 13 made Task 6
    the only task licensed to open that tree and it did not make the edit; a DOCS-ONLY closure
-   cannot land it. **One line, owed.**
+   cannot land it. **One line, owed.** **Landed 2026-09-21: the docstring now carries the §6.3
+   amendment as a dated addition, in a CODE-ONLY follow-up.**
 6. **Cross-session running state in the TUI** — web-client.md §13 Q4 stays open for both clients.
    The cheaper of its two options (a status field on `SessionSummary`) is now a *smaller* change
    than when it was written, because the server has a registry that answers exactly that question.

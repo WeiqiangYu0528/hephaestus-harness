@@ -1211,6 +1211,10 @@ not this section's own original `Synthetic`, both times.
 > is 6 arms before and after, §0.2's census); what is owed is **one docstring**, and until it
 > lands, hooks.md Gap 2's complaint is still literally true of the tree while its record says it
 > was answered. Trigger: the next change that opens `crates/events/src/surface.rs` for any reason.
+>
+> **Landed 2026-09-21: `crates/events/src/surface.rs`'s `UserOrigin::FollowUp` now carries this
+> paragraph's amendment as a dated addition, so hooks.md Gap 2's complaint is no longer true of
+> the tree.**
 
 ### 6.4 Turn end, interrupt, and close
 
