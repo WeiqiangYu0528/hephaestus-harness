@@ -226,6 +226,18 @@ And one benefit, which is real and is the reason this is not merely the least-ba
 > the safe answer for free, and we lose it the day §2.4's deferral is lifted — which is worth
 > writing down *now*, so the concurrency spec inherits the problem knowingly.
 
+> **SPENT 2026-09-21 (concurrent-turns-plan.md Tasks 1-13).** The deferral was lifted and this
+> benefit was cashed exactly as written: two turns now share one working tree and one `git`
+> repository, and [concurrent-turns.md](concurrent-turns.md) §5 ships **no isolation** for that.
+> What it ships instead is a bound (`[concurrency] max_turns`), an honest client-side label on a
+> `turn/diff` whose turn overlapped another (§5.2 there), one deliberate serialization (`git`
+> capture stays on the dispatch thread so two turns cannot race `index.lock` — §3.2 there), and a
+> named trigger for the isolation work (§5.3 there: the first measured lost write). **The problem
+> was inherited knowingly, which is what this paragraph asked for; it was not solved, which is
+> what §5.3 there says.** One of the three, the diff-overlap label, is **specced and not built** —
+> the client retains no past turn's `[TurnStarted, TurnEnded]` interval to compute overlap from,
+> so the label could only have been approximated, on a label whose whole job is honesty.
+
 ### 2.4 The deferral, and its trigger — stated prominently
 
 > **BACKGROUND CHILDREN ARE EXPLICITLY OUT OF SCOPE, AND THEY ARE NOT A v1.1 NICETY.**
@@ -243,6 +255,27 @@ And one benefit, which is real and is the reason this is not merely the least-ba
 > forward reference it should resolve against. Until then, any argument shaped "we could just run
 > the child on a thread" has already been answered twice — once by server-crate.md §6.4.4 for
 > steering, once here — and the answer is the same both times.
+
+> **LIFTED 2026-09-19, landed 2026-09-21. This forward reference is resolved and the block above
+> is history, not the ruling.** *"Cashed by [concurrent-turns.md](concurrent-turns.md), which is
+> the pipeline this section named as the sole trigger. Background children ship as its consumer
+> (§6 there), on the same turn-runner threads any turn uses — no second mechanism."* The trigger
+> fired the way the section demanded: not a user request, not a benchmark, but gui.md §9 Q4's own
+> measurement, ruled by the maintainer on 2026-09-03 and answered by
+> [concurrent-turns-plan.md](../plans/concurrent-turns-plan.md) Tasks 1-13.
+>
+> **The "no second mechanism" clause was made a binding constraint rather than an aspiration**
+> (that plan's Global Constraint 16) and it held: a detached child's first turn starts through
+> `Server::dispatch_submit_turn` — the same entry point an ordinary `turn/submit` takes — reached
+> through one new fire-and-forget `StoreOp::StartChildTurn`, and it gets the same turn-runner
+> thread, the same registry entry, the same store handle and the same control routing. Neither
+> Option B (a second dispatch thread over a second file) nor Option C (the step multiplexer) was
+> built, and the rejection below is unchanged and unre-argued.
+>
+> **What it cost, and one thing it did not fix.** `core` gained exactly one `Delegate` method
+> (`detach`), `DelegateRequest` gained `background: bool` and `DelegateRefusal` gained
+> `ConcurrencyExceeded` — none of the three moves a census constant or reaches the wire. What it
+> did **not** make free is the shared workspace: see §2.3's SPENT note above.
 
 **Rejected in passing:** Option C, the cooperative step-multiplexer that round-robins parent and
 child steps on one thread. It buys partial parallelism with no new thread, and it costs a bespoke
@@ -606,6 +639,39 @@ pub max_children_per_turn: u32 = 5;
 Exceeding either limit is a **`ToolFailure`, not a silent no-op**: the model is told the budget is
 spent and by how much, so it can finish the work itself. dsh's "unsupported … fails loud" instinct.
 
+> **The second half of the ruling above is REVERSED, 2026-09-21
+> ([concurrent-turns.md](concurrent-turns.md) §6.5, concurrent-turns-plan.md Task 9).** *"There is
+> no concurrency limit, because there is no concurrency … a knob that could only ever hold the
+> value 1"* was true under §2.2 and is false now that background children ship. A third bound
+> joins the table:
+>
+> ```toml
+> [subagents]
+> enabled = true
+> max_depth = 1                  # UNCHANGED (§6.1)
+> max_children_per_turn = 5      # UNCHANGED — still a CUMULATIVE cost bound
+> max_concurrent_children = 3    # NEW — a genuine concurrency bound
+> ```
+>
+> `SUBAGENT_MAX_CONCURRENT_CHILDREN = 3` (`crates/core/src/config.rs`) carries its provenance
+> verbatim — *"NONE — an invented bound, flagged as such"* — and is deliberately set **below**
+> `max_children_per_turn` so the cumulative cap still bites on a fan-out. The corpus's caps
+> (claude-code 20, openclaw 8, hermes 10) all sit on harnesses with no server-wide turn ceiling;
+> here every background child also consumes one of `[concurrency] max_turns`'s slots, so a large
+> per-parent number would only ever be the smaller of two bounds pretending to be the binding one.
+>
+> **The bound is per TURN and monotonic within it, deliberately, and that is not an
+> approximation.** It is checked in `Delegate::begin` beside the other two, incremented on a
+> successful `background: true` accept and **never decremented** — because a `TurnDelegate` lives
+> only for the parent turn that built it, which is strictly shorter than a detached child's own
+> lifetime, so nothing on that side of the seam is ever told when a background child settles. It
+> bounds a **burst within one turn**, not a live census. A model that wants more must let its turn
+> end and be re-woken by a settlement (concurrent-turns.md §6.3), which hands the next turn a fresh
+> `TurnDelegate` with the counter at zero. `max_children_per_turn` stays cumulative over background
+> and blocking children alike; `max_depth` stays enforced by **absence** (§6.1), never by a runtime
+> refusal — proven for the new shape too, since a detached child's own detached grandchild is
+> refused by `begin` before `detach` is ever reached, which is what prevents an orphan turn.
+
 ### 6.3 Where the limits live
 
 > **Ruling: in `AgentConfig`, under a `[subagents]` table — the same swappable-configuration seam
@@ -681,7 +747,7 @@ four kilobytes of prompt; derive the brief from the label and the child is given
 | Argument | Why not |
 |---|---|
 | `subagent_type` (claude-code, codex, deepagents) | It selects an agent *definition* — frontmatter, a markdown file, a registered `SubAgent`. This repo has no agent-definition format; that is the skills/extension experiment. A field that can only take one value is noise in a schema the model reads every turn |
-| `background: bool` | §2.2 forbids the `true` branch. A boolean that can only be `false` is a lie in a JSON Schema, and the model will try it |
+| ~~`background: bool`~~ — **REVERSED 2026-09-21** | ~~§2.2 forbids the `true` branch. A boolean that can only be `false` is a lie in a JSON Schema, and the model will try it.~~ **The rejection's premise is gone**: [concurrent-turns.md](concurrent-turns.md) §6.1 lifts §2.2, so the `true` branch is no longer forbidden and the boolean is no longer a lie. `background` ships on the schema as `{ "type": "boolean", "default": false }`, named in one line of `prompt_snippet`, with `false` byte-identical to the behaviour this table described — the blocking path is untouched *code*, not merely untouched behaviour. **Quoted rather than deleted, because the reasoning was right and is exactly why the reversal is safe: a boolean that can only take one value is a lie, so the day the second value became real was the day this argument stopped applying.** (concurrent-turns-plan.md Task 8) |
 | `max_turns` / a token or dollar budget | `MAX_STEPS_PER_TURN` already bounds the child, and this repo has no budget accounting to spend against. claude-code's `--max-budget-usd` presumes per-subagent cost attribution we do not have |
 | `paths` / a file allowlist | A permission surface with no `Policy` behind it. §5.3 is the permission answer |
 
@@ -722,7 +788,8 @@ four kilobytes of prompt; derive the brief from the label and the child is given
 | `Completed` | `ToolOutcome::Ok` with the body above |
 | `Failed` | `ToolOutcome::Failed { class: ToolFailure, .. }`, body as above with `— failed` in the header |
 | `Aborted` | `ToolOutcome::Failed { class: ToolFailure, .. }`, `— aborted` |
-| refused before the child existed (depth, budget, delegation unavailable) | `ToolOutcome::Failed { class: InvalidRequest, .. }` naming the limit and its value. **No `ChildSpawned` is appended** — mirroring `orchestrator::gate`'s own rule that a `Deny` appends no `ApprovalRequested`, because nothing was asked |
+| refused before the child existed (depth, budget, **concurrency**, delegation unavailable) | `ToolOutcome::Failed { class: InvalidRequest, .. }` naming the limit and its value. **No `ChildSpawned` is appended** — mirroring `orchestrator::gate`'s own rule that a `Deny` appends no `ApprovalRequested`, because nothing was asked. *Amended 2026-09-21 (concurrent-turns.md §6.5, concurrent-turns-plan.md Tasks 8/9): the third bound is `max_concurrent_children`, refused in `Delegate::begin` — never in `detach` — through the new `DelegateRefusal::ConcurrencyExceeded { running, max }` arm. Both new `core` shapes (`DelegateRequest.background`, `DelegateRefusal::ConcurrencyExceeded`) have no wire representation and move no census constant* |
+| a **detached** child that could not be started at all (the daemon was already at `[concurrency] max_turns`) | `ChildSettled { outcome: Failed }` in the parent's log plus a follow-up naming the bound — **not** a `ToolOutcome::Failed`. *Added 2026-09-21 (concurrent-turns-plan.md Task 9): `detach` has already answered `ToolOutcome::Ok` by this point, and the receipt stays `Ok` because the detach genuinely succeeded. The refusal is a dispatch-side fact discovered after the tool call was answered, so it reaches the parent through the SAME settlement path every other detached-child outcome uses. Before this was fixed, the refusal was constructed and immediately thrown away — no `LiveTurn`, so no `Inbound::TurnFinished`, so no `ChildSettled`, and a parent left waiting on a child that silently never started. Global Constraint 6 is untouched either way: the `task` call still got exactly one `ToolResult` at its declared slot* |
 
 **Why a failed child is a failed tool call and not a successful one carrying bad news.** opencode
 ruled the same ("a child error makes the tool call itself fail — a real tool error"), and this
@@ -862,6 +929,36 @@ Steps 2–4 bracketing step 3 is `orchestrator::gate`'s `ApprovalRequested` → 
 `ApprovalDecided` sequence, verbatim, and that is why the appends live in `core` rather than in
 `server`'s `Delegate` impl: **the parent's log is `core`'s to write, through the parent's sink.**
 `Delegate` never touches the parent's log.
+
+> **NARROWED to the blocking path 2026-09-21 (concurrent-turns-plan.md Amendment 2, Task 8).** For
+> `background: false` the rule above holds **verbatim** and the code is untouched. For a detached
+> child there is a fourth step that `core` structurally cannot write: when the child settles,
+> **no `core` frame is on the parent's stack at all** — the parent's turn may have ended minutes
+> earlier — so `server` appends that `ChildSettled` from the dispatch thread
+> (concurrent-turns.md §6.3). **The property this rule existed to protect is unchanged:
+> `Delegate` still never touches the parent's log.** What moved is which *component* writes one
+> event on one path, not which *seam* does.
+>
+> `run_delegated` gains exactly one new branch, between steps 2 and 3, and nothing else:
+>
+> ```
+> 2.  sink.append(ChildSpawned { child, call })            — parent's log
+> 2b. if req.background:                                    — concurrent-turns.md §6.2
+>         delegate.detach(&child)?
+>         append_batch([ ChildDetached { child, call },     — parent's log
+>                        ToolResult(the detach receipt) ])  — the call's declared slot
+>         return                                            — the parent does not wait
+> 3.  delegate.run(&child, brief)                           — unchanged, blocking path only
+> ```
+>
+> **Those two appends are ONE `append_batch` round trip, and that is a correctness fix rather than
+> an optimization.** Written as two separate appends — which is how it first shipped — the child's
+> own turn thread can complete between them and have dispatch append `ChildSettled` into the
+> parent's log *in the gap*, because dispatch serializes messages in arrival order across every
+> producer and the parent's thread has no claim on that ordering. The plan's own stated invariant
+> (`ChildSpawned` → `ChildDetached` → `ToolResult` → later `ChildSettled`) was violated in a real
+> test run before it was closed. **The general finding: "these two appends happen in program order
+> on one thread" says nothing about what ANOTHER thread lands in the same log between them.**
 
 **Speculation is unaffected.** `speculation_safe` admits only `read`/`grep`/`glob` (core spec
 §5.1), so a `task` call can never start before its `AssistantMessage` lands — which is correct for
@@ -1057,6 +1154,31 @@ state collapsed to one 'Working' label" (`reports/t3code.md`). That is the right
 concurrent agents. We have at most one running child, ever (§2.2), so a roster would be a panel
 that renders one row. Recorded as a decision, and named as the first thing §2.4's unlock should
 build.
+
+> **BUILT 2026-09-21 (concurrent-turns.md §9.1 item 4, concurrent-turns-plan.md Task 11) — and the
+> condition above is what decided its shape.** §2.4's unlock landed, so the "one row" objection is
+> gone; t3code's design is adopted as named. **It is the SIDEBAR, not a second panel**: the
+> sidebar already lists sessions and already carries status dots, so a separate roster would have
+> been a second list of the same rows. `ui/Sidebar.tsx`'s `data-session-status` attribute,
+> previously gated on `active && status !== null`, now renders for every row with a non-null
+> status; the active row keeps the full six-state vocabulary and every other row gets the reduced,
+> honest one.
+>
+> **The honesty rule §6.2 of web-client.md states is preserved rather than relaxed**, and its
+> boundary is now precise: a non-active row can read `working` or `monitoring` — both derivable
+> from `TurnStarted`/`TurnEnded` and `ChildDetached`/`ChildSettled`, which this client already
+> folds per session — and can read nothing else, because `approval`/`input`/`failed` come from
+> state that is not session-keyed. A session this tab has **never subscribed to** has no entry at
+> all and renders no badge, because `SessionSummary` carries no running-turn field and there is no
+> wire fallback to build one from. That is the same refusal §10.1 originally made, applied to a
+> smaller set rather than abandoned. `SessionStatus` gains `monitoring` — t3code's sixth state,
+> restored with its original meaning — resolving above `ready` and below `failed`, per t3code's
+> own comment that *"a failed session outranks lingering background liveness."*
+>
+> **The `task` card's third state landed with it.** `ChildStatus` gains `"background"` between
+> `ChildDetached` and `ChildSettled`, mutating the existing child row rather than pushing a second
+> item, with the existing watch control relabelled *"running in background — watch"*. §10.1's
+> items 1-4 above are otherwise unchanged.
 
 ### 10.2 The TUI
 
@@ -1321,6 +1443,22 @@ merging, is the corpus's most-developed answer to concurrent workspace writes. �
 not need it while children block. §2.4's unlock makes it mandatory rather than optional, and it
 should be specced *with* that unlock, not after.
 
+> **The unlock landed 2026-09-21 and this instruction was DECLINED, with the reason and the
+> trigger written down** ([concurrent-turns.md](concurrent-turns.md) §5.3). It is the one place
+> that spec did not do what a parent record told it to, so it is recorded here as a declination
+> rather than as an omission. The argument: isolation is not one decision but a chain of them —
+> where the worktree lives, who creates and reaps it, what a `turn/diff` means across two of them,
+> what happens to uncommitted parent work, and how a child's changes get back — and each is a
+> ruling in its own right, none of which the concurrency pipeline needs in order to be correct.
+> What shipped instead is the honest partial set: a bound (`[concurrency] max_turns`), the
+> deliberate `index.lock` serialization (`git` capture stays on the dispatch thread), a
+> client-side label for a `turn/diff` whose turn overlapped another — **specced in §5.2 and NOT
+> built**, because the client retains no past turn's `[TurnStarted, TurnEnded]` interval to
+> compute overlap from — and a named trigger. **Trigger, unchanged and still not fired: the first
+> measured lost write between two concurrent turns.** "Mandatory rather than optional" is the
+> claim this declination contradicts, and a reader who thinks it was right should reopen §5.3
+> rather than this question.
+
 **Q6 — What does a parent's compaction do with a child?** §12.2's third bullet.
 
 **Q7 — A TUI child affordance.** §10.2 ships none. The asymmetry with the web client is the same
@@ -1346,6 +1484,34 @@ corruption (the pairing is not an `AppendError`-enforced invariant the way tool 
 UI will render a child card that spins forever. Recorded rather than patched, because the fix
 (recovery synthesising a `ChildSettled { outcome: Aborted }`) is a change to `server::recovery`'s
 ladder and deserves its own argument.
+
+> **ANSWERED and LANDED 2026-09-21** (concurrent-turns.md §8.2, concurrent-turns-plan.md Tasks
+> 5/6). The fix is exactly the one named above and it did get its own argument, because
+> `JournalEvent::ChildDetached` is what makes the question **decidable** rather than merely
+> patched: a `ChildSpawned` with no `ChildDetached` and no `ChildSettled` is a crashed **blocking**
+> child; a `ChildDetached` with no `ChildSettled` is a crashed **background** one. Both get the
+> identical repair — a synthesized `ChildSettled { outcome: Aborted }` — so `unpaired_children`
+> (`crates/server/src/recovery.rs`) deliberately still means "spawned with no settlement" and its
+> return value did not change when the variant landed; the new `child_was_detached` classifier
+> exists so a caller can know WHICH kind it repaired, not THAT it did. That is the whole reason
+> the variant earns a `SCHEMA_VERSION` bump: **without it, a recovery rule that distinguished them
+> would have to guess.**
+>
+> **One prediction inside this fix was falsified and is recorded rather than rounded off.** Task 5
+> first claimed the child's own dangling turn closes for free — *"exactly what `repair`'s existing
+> `LogViolation::UnclosedTurn` pass already does, the moment the child session is `resume`d."*
+> **False.** `events::validate`'s `UnclosedTurn` check **excludes a log's last turn on purpose**,
+> because an ordinary caller cannot tell "still genuinely running" from "crashed mid-turn" by
+> structure alone — and a crashed child's dangling turn is always its log's last one, so `repair`
+> silently did nothing for it. The repair is a new `server`-local `recovery::dangling_last_turn`,
+> called only from the unpaired-child pass, which is the one caller that *does* know the ambiguity
+> does not apply, because it reached that child only through an unpaired `ChildSpawned` in the
+> parent's log. **The reusable half: a validator that deliberately declines to judge the last row
+> is not a repair you can reuse; it is a repair you must re-derive with the extra knowledge that
+> licenses it.** A named, deliberate gap remains: neither the child's `TurnInterrupted` nor the
+> parent's synthesized `ChildSettled` is reported through the parent's own `Vec<RepairAction>`, so
+> an already-subscribed watcher learns them on its next fetch rather than as an immediate push.
+> Both appends are durable regardless.
 
 ---
 

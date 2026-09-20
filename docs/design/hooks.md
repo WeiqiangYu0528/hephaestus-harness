@@ -405,6 +405,37 @@ channel, at which point `UserOrigin` gains one arm for both of them at once and 
 share the cost. One caller does not earn a variant (design.md 1.7).* Recorded here because the
 `Stop` row's "via the follow-up's own text" cell is otherwise read as free.
 
+> **The trigger fired 2026-09-21, and the answer it produced is the OPPOSITE of what this gap
+> predicted — recorded rather than smoothed over.** The second harness-generated writer of the
+> follow-up channel arrived exactly as this paragraph anticipated: a detached subagent's
+> settlement, delivered into the parent as a follow-up
+> ([concurrent-turns.md](concurrent-turns.md) §6.3, concurrent-turns-plan.md Task 8), through
+> **both** of that section's delivery paths — a `SteerChannel::FollowUp` steer into a live parent
+> turn, and a `TurnTrigger::FollowUp` wake-up turn for an idle one. So there are two callers now,
+> and by this gap's own arithmetic `UserOrigin` should have gained an arm and the two should have
+> shared the cost.
+>
+> **It did not, and the reason is worth more than the prediction was.** The variant would have
+> labelled *provenance* — "the harness wrote this, not a human" — and `UserOrigin::Synthetic`
+> already means exactly that, while `FollowUp` labels a *channel*. §6.3 first ruled `Synthetic`
+> for the wake-up turn and then reversed itself at implementation: `core::turn::origin_for_trigger`
+> offers no seam to override a turn's content origin, path (a)'s steer produces `FollowUp`
+> regardless, and forcing the two halves of one return path to disagree about their own origin
+> would have been worse than either label. **Both halves converge on `FollowUp`, and the docstring
+> is amended instead of the enum** — which is the same repair this gap named as the alternative it
+> declined. §8's `UserOrigin` **+0** row is still numerically right, for a better reason than
+> "one caller does not earn a variant": two callers arrived and the variant still would not have
+> been the right shape.
+>
+> **What is OWED, and it is why this gap is not closed:** the replacement docstring is written in
+> concurrent-turns.md §6.3 and **has not landed in the code**.
+> `crates/events/src/surface.rs`'s `UserOrigin::FollowUp` still reads *"A follow-up the human sent
+> after a turn completed."* verbatim — concurrent-turns-plan.md's Global Constraint 13 made its
+> Task 6 the only task licensed to open `crates/events/src/`, and that task did not make the edit.
+> **So this gap's complaint is still literally true of the tree, and now for two writers instead of
+> one.** Trigger, narrowed to a one-line change: the next commit that opens
+> `crates/events/src/surface.rs` for any reason.
+
 **`PostCompact` is not this document's decision to make**, and that is the load-bearing sentence
 of this section. compaction.md §8.5 (`docs/design/compaction.md:1340-1345`) is binding:
 

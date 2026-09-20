@@ -1169,6 +1169,56 @@ Consequences, stated so they cannot be missed:
             protocol knowledge                control frames (§6.4.4)                             one frame per line
 ```
 
+> **Amended 2026-09-21 — there is a FOURTH box, and the middle one's job changed**
+> ([concurrent-turns.md](concurrent-turns.md) §2.2, concurrent-turns-plan.md Amendment 5). Dispatch
+> still owns `Server` and still never crosses a thread boundary, so §2.3's
+> single-writer-**by-type** property is untouched and `Server` still needs no `Send`. What it no
+> longer does is *run turns*:
+>
+> ```
+>    reader thread(s)           dispatch (the serve caller's thread)            writer thread(s)
+>  ──▶ parse_line only  ──mpsc─▶ owns Server: store + subs + connections  ──mpsc─▶ write_message
+>      no protocol             + the turn registry + the approval registry        one frame per line
+>      knowledge               SERVES appends; routes control frames
+>                                    ▲                    │
+>                        Inbound::Store(op, reply)   RoutedControl
+>                        Inbound::TurnFinished       (steer / interrupt / approval decision)
+>                                    │                    ▼
+>                            N turn-runner threads — one per LIVE turn, up to
+>                            [concurrency] max_turns. Each owns its whole Agent
+>                            (provider, tools, approver, delegate), reaches the
+>                            store ONLY by asking, and dies when its turn ends.
+> ```
+>
+> The diagram is redrawn from concurrent-turns.md §2.2's rather than invented a second time. Three
+> properties a reader should take from it: the turn threads reach `SessionStore` through **no
+> handle at all** — they send a `StoreOp` and block on a single-use reply channel, which is why
+> §2.3 needed no weakening; `Inbound::Store` and `Inbound::TurnFinished` ride the **same** inbound
+> channel the reader threads already use, because `std::sync::mpsc` has no `select`; and the turn
+> registry is a plain `BTreeMap` field of `Server`, so "which turns are live" is answered by
+> reading one map on one thread.
+>
+> **The shutdown table's "Reader EOF mid-turn" row is NARROWED by the same change, and this is
+> where server-crate.md carries the predicate protocol-amendments-gui.md §1.8's Ruling A8 states.**
+> That ruling moved the predicate from *"this connection's reader hit EOF"* to *"the connection set
+> is now empty"*; it is narrowed again now: **`Connections::is_idle()` stops being evidence that a
+> turn should end at all.** With N turns it has no answer to WHICH turn an empty connection set
+> should abort, and concurrent-turns.md §4.5 requires a detached child to outlive every client. It
+> keeps its other job — one conjunct of three in the idle-shutdown predicate — and
+> `ControlInbox::evict`'s return value no longer feeds `ControlEvent::Disconnected`. **Turn
+> liveness belongs to the turn registry; a client that wants a turn stopped sends
+> `turn/interrupt`.** In the code this is not a new check but the absence of one:
+> `RoutedInbox::poll` never synthesizes `ControlEvent::Disconnected`, so the old test
+> `disconnect_mid_turn_closes_the_turn_durably` was **deleted** rather than re-ignored and
+> `disconnect_mid_turn_does_not_abort_the_turn` was written to pin the inverse. One real hole was
+> found and closed on the way: a disconnect while an approval was genuinely pending used to leave
+> the turn thread blocked for the full 30-minute `APPROVAL_TIMEOUT` with `serve` unable to return,
+> because the "nobody could hear it" guard ran only at mint time — `Inbound::Disconnected` now
+> re-runs it and cancels every live turn's pending approval. **The amendment at Ruling A8's own
+> site is still owed**: concurrent-turns.md §12 Amendment 11 cites this file for it, but A8 lives
+> in [protocol-amendments-gui.md](protocol-amendments-gui.md) §1.8, which Task 13's file list does
+> not name.
+
 - **Reader** owns the read half. It runs today's `parse_line` and *nothing else* — it sends
   `Inbound::Frame(ClientMessage)` or `Inbound::Malformed { id, error }` (the four envelope
   errors, §6.3) down one channel and never constructs any other frame. On EOF it drops its
@@ -1231,7 +1281,7 @@ thread, no concurrent turns (Q1 stands).
 |---|---|
 | **Chosen: one inbound channel; dispatch-side classification; control consumed at the turn's seams** | The reader stays protocol-ignorant. Dispatch owns a `ControlInbox` (new `crates/server/src/controls.rs`): the inbound `Receiver`, a `VecDeque` of deferred non-control frames, a clone of the writer `Sender`, and the per-turn context (pending `ApprovalId`, the session's `DrainMode`). While a turn runs, the turn's two natural blocking points pull from the inbox — the approval wait (§6.4.5a) and the step-boundary poll (§6.4.5b–c). Control frames are acted on there; every other frame is deferred and served in arrival order after the turn. Ordering between control and non-control frames is thus exactly pipe order, observable in one place. |
 | **Rejected: reader-side classification onto three side channels + an atomic interrupt flag** | The reader gains protocol knowledge it otherwise doesn't need; ordering between a control frame and the non-control frame before it becomes a cross-channel race; the idle path forces dispatch to poll multiple channels with no `select` in `std::sync::mpsc`; and the atomic flag is redundant once the inbox exists — an `Interrupt` frame on the one channel wakes a blocked `recv_timeout` just as well. |
-| **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. *This rejection is cited again, at child-session scope, by [subagents.md](subagents.md) §2.1 — which reaches the same conclusion for the same two reasons and rules nested-blocking rather than a second thread. The two are one ruling applied twice, and lifting either lifts both.* |
+| **Rejected: run the turn on its own thread, keep dispatch free** | Requires `SessionStore`/`Server` behind `Arc<Mutex<_>>` — the exact "single writer as a convention, not a type" regression §2.3 forbids — or a second store connection (two writers, §6.1 forbids). And it buys nothing: the turn's seams are precisely where control input is *consumable* anyway; between seams the loop is inside a provider stream or a tool, where a steer could not legally take effect regardless. Latency between seams is bounded by the provider/tool timeouts `core` already owns and is honest: an interrupt takes effect at the next step boundary, and a running `bash` completes (or hits `EXEC_TIMEOUT`) first. *This rejection is cited again, at child-session scope, by [subagents.md](subagents.md) §2.1 — which reaches the same conclusion for the same two reasons and rules nested-blocking rather than a second thread. The two are one ruling applied twice, and lifting either lifts both.* **NARROWED 2026-09-19 by [concurrent-turns.md](concurrent-turns.md) §2.1, landed 2026-09-21. This row's disjunction — `Arc<Mutex<_>>` or a second connection — enumerated the ways to give a turn thread ACCESS to the store, and BOTH REMAIN REJECTED. It did not consider giving the turn thread no access at all: the turn asks, and the dispatch thread (still the sole owner, still the single writer) serves. The row's second reason — "it buys nothing, the turn's seams are where control input is consumable anyway" — was correct about steering, which is what this row rules on, and does not price throughput, which is what the concurrency spec rules on. The "one ruling applied twice" note is likewise NARROWED: lifting this one lifted subagents.md §2.1, exactly as predicted, and §2.4's deferral of background children was cashed in the same pipeline.** *The narrowing is measured, not merely argued: no `Mutex`/`RwLock` over `SessionStore` exists anywhere in `crates/server/src/`, and there is still exactly one read-write `rusqlite::Connection` (`SessionStore::open`) plus the one pre-existing read-only `BlobReader` — both pinned by `constraint_2_no_lock_over_session_store_and_one_writer_connection`.* |
 
 *(Amended 2026-08-23: two more frames are consumed at the seams — `initialize` and
 `stream/subscribe` — because with N connections a five-minute turn would otherwise leave a
@@ -1246,6 +1296,23 @@ originally cover: `Inbound::Connected` itself. A brand-new connection cannot rea
 immediately AND still redelivered via the deferred queue afterward, solely so
 `transport::dispatch_loop`'s `pending` admission counter — a mechanism entirely private to that
 loop — still sees it.)*
+
+*(Amended 2026-09-21, [concurrent-turns.md](concurrent-turns.md) §4.4 / §12 Amendment 4,
+concurrent-turns-plan.md Tasks 4 and 4b. **Everything the 2026-08-23 amendment above describes —
+the mid-turn seam service of `initialize` and `stream/subscribe`, the `Inbound::Connected`
+redelivery dance, and the deferred `VecDeque` all three sit on — is DEAD IN PRODUCTION.** The
+problem it solved does not exist any more: dispatch no longer blocks inside a turn, so a
+five-minute turn cannot leave a newly attached client unable to handshake, and `classify_mid_turn`
+is never reached by any `serve` / `serve_stdio` / `Listener::run` daemon. **The mechanism is
+nonetheless STILL IN THE TREE, and that distinction is the honest one.** A bare `Server` driven
+only through `handle`/`handle_emit` — concurrent-turns-plan.md Global Constraint 4's inline path,
+now test-only — still takes it, and roughly six `controls.rs` tests plus all of
+`multi_client_e2e.rs` pin that mechanism rather than the behaviour it implements. Deleting it
+blind, with no compiler in the deleting task, is what cost this pipeline a nine-hour gate run
+once; the deletion is named as that plan's **Task 4b** and is **not done**. Read this amendment as
+history of a real problem, not as a description of a live code path — and read the coverage it
+still carries with suspicion, since every test exercising it exercises a path no real daemon
+takes.)*
 
 **Validation, ruled per frame** (all typed, none silent):
 
@@ -1287,7 +1354,17 @@ supplies `ChannelApprover` (in `server::controls`), which on `request(prompt)`:
 1. Mints the next `ApprovalId` (the `next_approval` counter §6.1 reserved on `Server`;
    strictly increasing per connection) and records `(ApprovalId, ToolCallId)` as the pending
    registry entry — the registry §7 promised, at most one entry deep because approvals are
-   serialized by construction.
+   serialized by construction. *(Amended 2026-09-21,
+   [concurrent-turns.md](concurrent-turns.md) §4.1 / §12 Amendment 4: **at most one entry per
+   RUNNING TURN**, not one entry server-wide. N turns can each be parked on their own `Ask` at
+   once, so the registry is a second `BTreeMap<ApprovalId, SessionId>` on `Server` beside the turn
+   registry, and each `LiveTurn` carries its own `pending_approval`. The ids still come from the
+   one `next_approval` counter, so they stay strictly increasing regardless of which path minted
+   them, and `approval/respond` is still first-answer-wins per approval — a decision for one
+   session's id can never resolve another's. The mint itself is a single non-blocking round trip:
+   the turn thread asks, dispatch mints and broadcasts and replies `Minted`/`NoListener`, and the
+   turn thread then blocks on ITS OWN channel for the decision, so dispatch is never blocked on a
+   human.)*
 2. Emits `Notification::ApprovalRequest { approval, session, request }` (wire shape already in
    `rpc.rs:140-149`). Note the order on the wire: the gate's `ApprovalRequested` journal event
    was appended — and therefore flushed as `stream/event` (§6.4.2) — *before* this

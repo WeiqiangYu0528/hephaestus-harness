@@ -25,6 +25,18 @@ Hard rules: [CLAUDE.md](../../CLAUDE.md), [AGENTS.md](../../AGENTS.md). Experime
 [docs/experiments/README.md](../experiments/README.md) — the **Concurrent turns** row, appended by
 this plan's own scaffolding and **measured by Task 13**.
 
+> **STATUS: LANDED 2026-09-21. Tasks 1-13 are all committed — see
+> [the closure record](#the-closure-record--every-task-with-its-hash) for the hash and the
+> one-line result of each, and [concurrent-turns.md](../design/concurrent-turns.md) §0.2 for the
+> measurement.** Both halves of the hypothesis held and no falsifier clause fired. **One named
+> task is NOT done and is not a discovery — it was deferred deliberately, with a reason, and is
+> gated on nothing any more: Task 4b** (deleting §4.4's three now-dead-in-production mechanisms).
+> Nine more follow-ups are listed with the closure record, of which the two a reader should notice
+> first are that **the Playwright spec is written and unrun** and that **the registered throughput
+> instrument was substituted** for an in-process fixture. Constraint 20's "the tree is NOT
+> shippable between Task 3 and Task 6" window is **closed**: both Phase A stand-ins are
+> `grep`-asserted gone as of Task 6.
+
 Form and closest content precedent: [hooks-plan.md](hooks-plan.md) (a seam landed across `core`
 and `server` with a single events/protocol task in the middle and a client slice after it) and
 [subagents-plan.md](subagents-plan.md) (the `Delegate` seam this plan extends by exactly one
@@ -1334,6 +1346,92 @@ predicted*, which is the sentence that closes both forward references at once.
 **RESOLVED**, and the experiments README's Subagents row's half-2 split points at the Concurrent
 turns row.
 
+**Landed 2026-09-21 (DOCS-ONLY — no cargo/npm command run by this task, no code edited).** All
+three Done clauses hold. Amendments 1-5 and 7-12 applied at the sections they name; Amendment 6
+was applied early by Task 4 per Constraint 5, with **two thirds of its predicted text not landing**
+and both divergences recorded at CLAUDE.md's entry 3 and in concurrent-turns.md §12's own heading
+note. **Amendment 11 cites the wrong file** — Ruling A8 lives in
+[protocol-amendments-gui.md](../design/protocol-amendments-gui.md) §1.8, not in server-crate.md;
+the narrowing is applied where server-crate.md carries the predicate (§6.4.3's shutdown table) and
+the edit at A8's own site is **owed**, in a file this task's own list does not name. Four
+task-level items deferred to this task were also applied rather than left: Task 2's correction of
+concurrent-turns.md **§3.2 row 6** (the reused-`Sender` liveness defect, flagged by a CODE-ONLY task
+"for the plan/spec owner to reconcile in the spec itself"), Task 12's pointer at **web-client.md
+§13 Q4**, Task 11's web-side additions in **web-client.md §9**, and Task 8's **§6.3** ordering
+correction, whose second half — the `UserOrigin::FollowUp` docstring — **could not be applied here
+at all, because it is a code change**, and is recorded as owed in three places (§6.3, hooks.md's
+Gap 2, and the experiments row).
+
+Measurement (1)-(6) are recorded in **concurrent-turns.md §0.2** and in the experiments README's
+**Concurrent turns** row, not duplicated here. Two of the six carry a qualification rather than a
+clean number: **(4) the throughput ratio was measured on Task 3b's `TimedProvider` fixture, not on
+the `scripted_daemon` instrument §0.1 registered** — the method is unchanged, the instrument is
+not, and the registered run is still owed; and **(6) the forced-line counts held on their floors
+and missed one mechanism** (`crates/tui/src/trace_stats.rs`'s exhaustive `JournalEvent` match,
+which permission-modes had recorded as its own falsified sub-prediction one item earlier and this
+plan did not carry forward).
+
+---
+
+## The closure record — every task, with its hash
+
+Each row is the commit that landed that task. Where a task's own text was corrected against the
+code, the correction lives in that task's own section above or in its commit message; this table
+is the index, not a second account.
+
+| Task | Commit | Landed | Note |
+|---|---|---|---|
+| 1 — the `Send` audit | `c1f302e` | ✅ | `Server.ingredients`/`clock` → `Arc`. Predicted ~14 external construction-site edits, **measured 0 files outside `crates/server/src`** — falsified downward. Three shared-service audits written as doc comments with real findings: `mcp::Pool::call`'s TOCTOU gap **filed, not fixed**; `PinStore::pin` confirmed safe; `DetachedReaper::reap_with_deadline` holding its guard across a blocking `wait()` filed as the exception §3.2's locking story carries. `core::Agent` is deliberately `!Send`, exactly as §2.3 anticipated |
+| 2 — the append server | `b14a74a` | ✅ | `StoreOp`/`StoreReply`/`TurnSink`/`ChannelBlobs` land as real, tested types on `Inbound::Store`. The turn-share dance ends for **five of six** restore sites — Amendment 6's own correction, made in the commit rather than smoothed over. Overran Constraint 19 (~600-650 non-test lines) and said so. Post-commit: the reused-`Sender` hang and its fix (spec §3.2 row 6, reconciled by Task 13) |
+| 3 + 3c — turn-runner threads | `0a49129` | ✅ | Threads spawn and own the whole `Agent`; the turn registry lands; `turn/submit` answers at acceptance behind Constraint 20's two stand-ins. **3c flipped the selector and the coordinator reverted it the same day** after a gate run put ≥12 tests FAILED and 4 hung for nine hours. B2-B5 kept, B1 deferred to Task 4. `.config/nextest.toml` added |
+| 3b — the concurrency fixture | `6c30acb` | ✅ | The two-session suite and **the first throughput number** (1.107 ratio, 1.807× against serial-two). A real incident inside it, fixed rather than smoothed: a wrong assertion unwound past `gate.release()` and hung `std::thread::scope` — `ReleaseOnDrop` and a `catch_unwind` cleanup are the repair |
+| 4 — the control router | `e672d93` | ✅ | `RoutedControl`/`RoutedInbox`/`ThreadedControls`/`ThreadedApprover`; `MintApproval`/`ResolveApproval`/`SteerAcked`; five `TurnInFlight` refusals; the selector re-flipped for good. **CLAUDE.md's IO list shrinks for the first time in this repo's history.** Includes the review fix pass (H1's disconnect-while-pending hole, `fail_pending_approvals_no_listener`) and the routing-debug pass that found `Listener::run` had never opted in at all |
+| 5 — lifecycle | `1ce4d00` | ✅ | The interrupt cascade (innermost first, `BTreeMap` order), the lineage refusal Task 4 left open, idle shutdown asking the registry by name, and the unpaired-child recovery rule — **with one falsified prediction recorded**: the child's dangling last turn does NOT repair for free, because `events::validate` excludes a log's last turn on purpose |
+| 6 — events + protocol | `4999778` | ✅ | `ChildDetached`, `ErrorData::TurnInFlight`, the `TurnSubmitted` reshape, two bumps. Both Phase A stand-ins `grep`-asserted gone. ≈290 non-test production lines, **under** Constraint 19. Absolutes re-derived off the tree (8→9, 20→21, 37→38, 17→18, 22 and 23 unmoved); three version-pin tests amended plus a fourth a fix-up pass caught; `crates/cli`'s e2e suite re-sequenced for acceptance-time responses |
+| 7 — the `ts-rs` regeneration | `6a37f6e` | ✅ | `JOURNAL_TABLE` shown 15 → 16; `turn_submitted`'s `reason` cost **seven test-fixture sites and zero reducer logic** — `rpc_reply` already freed the slot on any reply, so this task's own packet's prediction that `reducer.ts` needed a production change was wrong and is recorded as such. 1132 web tests |
+| 8 — `background: true` | `79cd3ec` | ✅ | `Delegate::detach`, `StoreOp::StartChildTurn`, the atomic detach receipt batch, and the §6.3 return path. **Four post-hoc debug passes**, of which two found real defects: the `ChildDetached`/`ToolResult` ordering window (closed with one `append_batch`) and the lost path-(a) settlement (`pending_child_follow_ups`, booked and cleared on `SteerAcked`). Deviation recorded: `UserOrigin::FollowUp`, not §6.3's original `Synthetic` |
+| 9 — limits and `NoAsk` | `7f9ee2e` | ✅ | `SUBAGENT_MAX_CONCURRENT_CHILDREN`, `ConcurrencyConfig.max_turns` wired through `cli` in **7 lines against a ≤10 prediction**, and the adversarial end-to-end suite. **Two real defects found by it**: a detached child's missing `NoAsk` (`wrap_session_policy`), and `parent.is_some()` mistaken for detachment (`Server::detached_children`). A third fixed quietly: a `StartChildTurn` refusal that settles `Failed` naming the bound instead of being thrown away |
+| 10 — `web/` runtime | `4c6ae33` | ✅ | `AppState.turnBySession`, the sixth sidebar status `monitoring`, and the deliberate decision **not** to clear a session's state on switch. Recorded gap: `SessionSummary` carries no running-turn field, so an unsubscribed row still gets no badge |
+| 11 — `web/` UI | `b28e523` | ✅ | The roster **is the sidebar**; the `task` card's `background` state; `concurrent-turns.spec.ts` **WRITTEN, NOT RUN**. Two things named rather than shipped: §5.2's diff-overlap label (no data source for the interval) and `AppState.approvals` not being session-keyed |
+| 12 — TUI | `6521282` | ✅ | `TurnState` re-anchored off `TurnStarted`/`TurnEnded`; `TurnInFlight` no longer tears down a running turn; the per-active-session ledger marker; the three `#[ignore]`d e2e tests un-ignored. **A "traced, not run" claim in its own note was wrong and a real run caught it** — the tests also pinned `Client::in_flight` staying occupied for the approval's whole wait, which acceptance-time responses deliberately removed |
+| merge fix — permission-modes × concurrent-turns | `11b3cd1` | ✅ | `dispatch_set_mode` never learned about the live turn registry, so a mid-turn `session/setMode` against a real threaded daemon applied immediately instead of pending; and `permission_modes_e2e.rs`'s four `serve()` tests still read `TurnSubmitted` **after** their mid-turn round trip. **Two plans' assumptions, each correct alone, neither re-checked against the other** |
+| 13 — documentation closure | *this commit* | ✅ | DOCS-ONLY. The twelve amendments, §0.2's result block, the experiment record, and this table |
+| **4b — delete §4.4's dead mechanisms** | — | ❌ **NOT DONE** | Named by Task 4's addendum item 7, gated on Tasks 5/6 (both landed). Owns the deferred `VecDeque`, `classify_mid_turn`'s seam service, the `Inbound::Connected` redelivery dance, L1's ack-but-not-applied approval repair, M3's coverage-illusion sentence, and `subagents_controls_e2e.rs`'s missing disconnect twin |
+
+**Follow-ups this plan is closing WITH, named so a reader can tell a deferral from an oversight.**
+None is a blocker for the pipeline; each is a debt with an owner or a trigger.
+
+1. **Task 4b**, above. The only one that is already planned rather than merely named.
+2. **`npm --prefix web run e2e` has not run against `web/tests/e2e/concurrent-turns.spec.ts`.**
+   Written by Task 11, two tests plus a `test.fixme` that Tasks 8/9 have since made enable-able.
+   **Recorded as pending, never as passing.**
+3. **`AppState.approvals` is not session-scoped** (`web/src/ui/App.tsx`). Pre-existing; N turns make
+   it reachable. The spec's second test asserts the requirement; whether the client meets it is
+   unverified.
+4. **A detached child's permission mode is its own session's folded mode**, not the parent turn's
+   captured mode a blocking child inherits. Carrying it means widening `StoreOp::StartChildTurn`'s
+   payload. `NoAsk` is mode-independent, so §6.6's claim holds regardless.
+5. **`UserOrigin::FollowUp`'s docstring was never amended in `crates/events/src/surface.rs`.**
+   Specified in concurrent-turns.md §6.3, relied on by hooks.md's Gap 2. Constraint 13 made Task 6
+   the only task licensed to open that tree and it did not make the edit; a DOCS-ONLY closure
+   cannot land it. **One line, owed.**
+6. **Cross-session running state in the TUI** — web-client.md §13 Q4 stays open for both clients.
+   The cheaper of its two options (a status field on `SessionSummary`) is now a *smaller* change
+   than when it was written, because the server has a registry that answers exactly that question.
+7. **concurrent-turns.md §5.2's diff-overlap label** is specced and not built, investigated and
+   declined rather than skipped quietly.
+8. **The narrowing of Ruling A8 at its own site** (protocol-amendments-gui.md §1.8), which
+   Amendment 11 mis-filed under server-crate.md.
+9. **§11 Q10 (provider rate limits under N turns) and Q11 (refuse vs defer) stay OPEN**, and **Q7
+   keeps its honesty: `max_turns = 8` is still an analogy, not a measurement.** The only throughput
+   figure this pipeline has is at N = 2; the N = 2, 4, 8 sweep Q7 names was not run.
+10. **The registered throughput instrument** (`crates/gateway/examples/scripted_daemon.rs`) has not
+    been run; §0.2's number comes from Task 3b's in-process fixture.
+
+*Not this plan's debt, recorded only so it is not mistaken for one:* the Linux-container sandbox
+run (sandbox-linux-plan.md Task 5) is still blocked on a Docker daemon and belongs to an unrelated
+stream.
+
 ---
 
 ## After Task 13
@@ -1343,6 +1441,18 @@ one-off `cargo clippy --all-targets -- -D warnings`, `python3 scripts/check_boun
 `npm --prefix web run check`, `npm --prefix web run e2e`,
 `cargo test -p hephaestus-gateway --example scripted_daemon` — run **outside** any task
 (Constraint 12).
+
+**Run, with results (2026-09-21).**
+
+| Gate | Result |
+|---|---|
+| `cargo nextest run --workspace` | **2977 tests**, green **except seven `crates/gateway/tests/scripted_daemon.rs` tests that time out under `--workspace` load and pass when run alone.** Diagnosed, not waved away: macOS Gatekeeper's first-launch verification of the freshly built example binary costs roughly **160 s per spawn** under that load. **A `--workspace` timeout on that file is a scheduling artifact and must be re-run in isolation before it is believed** |
+| `cargo clippy --all-targets -- -D warnings` | clean, no `#[allow]` added anywhere in this plan's diff |
+| `python3 scripts/check_boundaries.py` | green; **no row moved in either direction**, as §1.1 required |
+| `npm --prefix web run check` | **1148 tests**, `tsc --noEmit` and `eslint` clean |
+| `cargo test -p hephaestus-gateway --example scripted_daemon` | green (the example's own `#[cfg(test)]` module, which `--workspace` never runs) |
+| `npm --prefix web run e2e` | **PENDING at the time this record was written — recorded as pending, not claimed.** `web/tests/e2e/concurrent-turns.spec.ts` has never been executed |
+| `cargo tree -e normal`, every workspace member | **0** occurrences of `tokio`; `Cargo.lock` **166** packages, unchanged |
 
 ---
 

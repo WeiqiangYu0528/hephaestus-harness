@@ -281,9 +281,26 @@ framing. `SessionStore` is the single writer and the only holder of the `rusqlit
 A `Server` serves **N connections from one dispatch thread**, not one client per process — that
 ruling was reopened and superseded 2026-08-23 (`docs/design/server-crate.md` §10 Q1,
 `docs/design/protocol-amendments-gui.md` §1): "N connections" means N reader threads, N writer
-threads and N entries in two `BTreeMap`s, never N things running at once, and `handle`'s pure
+threads and N entries in two `BTreeMap`s, and `handle`'s pure
 `(state, frame) -> Vec<frames>` contract and `SessionStore`'s single-writer property are
-unchanged by it.
+unchanged by it. **The clause that used to end that sentence — "never N things running at once" —
+is struck, 2026-09-21 (`docs/design/concurrent-turns.md` §2.2, concurrent-turns-plan.md Tasks
+1-13): N turns DO run at once now, one per session, up to `[concurrency] max_turns` (default 8).**
+Every `serve` / `serve_stdio` / `gateway::Listener::run` daemon threads its turns; `turn/submit`
+answers `Response::TurnSubmitted` at **acceptance**, before the turn has run, and a second submit
+on a session that is already busy is refused `-32010 ErrorData::TurnInFlight` rather than queued
+invisibly. What did **not** change is the part that clause was protecting: the dispatch thread
+still owns `Server`, `SessionStore`, `Subscriptions` and `Connections` outright, still crosses no
+thread boundary, and is still the single writer. **It stopped being where turns run and became
+where appends are served** — a turn thread holds no store handle at all; it sends an
+`Inbound::Store(StoreOp, reply)` on the same inbound channel the reader threads already use and
+blocks on a single-use reply channel. There is no `Mutex`/`RwLock` over `SessionStore` anywhere,
+no second `rusqlite::Connection` beyond the pre-existing read-only `BlobReader`, and zero `tokio`
+— all three pinned by tests, not by convention. A bare `Server` driven only through
+`handle`/`handle_emit` still runs its turn inline on the caller's thread, unchanged and
+byte-identical, which is what keeps every pure-`handle` test meaning what it meant; that path is
+now **test-only**, and the coverage illusion that creates is recorded in
+concurrent-turns-plan.md's Task 4b rather than papered over.
 
 Capabilities are advertised at `initialize` as served vs. `not_yet_served`. **Since
 server-collapse-plan.md Task 2 (2026-09-04) every `Server` — `new`, `with_ingredients`, and the
@@ -457,9 +474,16 @@ rules in short form.)
   README's Subagents row (2026-09-03). What ships is **nested-blocking** child sessions: a
   `core`-owned `task` tool, advertised only when `[subagents] enabled` (default **off**), whose
   child turn runs *inside* the parent's tool call on the dispatch thread, in the same SQLite file,
-  through the same `SessionStore`. **Background children remain deferred, and their trigger is
+  through the same `SessionStore`. ~~**Background children remain deferred, and their trigger is
   named rather than left to judgement**: gui.md §9 Q4's concurrent-turns pipeline (subagents.md
-  §2.4) — not a scheduling decision someone may take in passing. Its whole version cost is a
+  §2.4) — not a scheduling decision someone may take in passing.~~ **That trigger FIRED and
+  background children SHIPPED 2026-09-21 — see the Concurrent turns paragraph below.** They are
+  that pipeline's consumer, on the same turn-runner threads any turn uses, with no second spawn
+  mechanism: `task` gains `background: true`, a detach receipt returns to the model in the same
+  step, and the child's result comes back later as an ordinary follow-up `UserMessage` in the
+  parent. What did **not** change is the ruling underneath it: a child still **cannot ask a
+  human**, and the detached case makes that argument stronger rather than weaker, since a detached
+  child runs in a session the operator never opened. Its whole version cost is a
   **delta of zero**: `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION` and
   `DB_SCHEMA_VERSION` all unchanged by it, no new `JournalEvent` variant (events-crate.md §10
   Q5's reservation was complete — `ChildSpawned`/`ChildSettled`/`ChildOutcome`/`ParentLink`/
@@ -792,6 +816,109 @@ rules in short form.)
   deliberately did not repair it. And **all five of the spec's §13.1 rulings are coordinator
   defaults the maintainer has not seen, none ratified, none reversed, all five still binding** —
   none of them promoted to a settled ruling by having shipped.
+
+  **Concurrent turns have now landed — the pipeline gui.md §9 Q4 named as the next core
+  milestone, and the one subagents.md §2.4 named as the sole trigger for background children**
+  (concurrent-turns-plan.md Tasks 1-13, 2026-09-19/21) — spec
+  [docs/design/concurrent-turns.md](docs/design/concurrent-turns.md), plan
+  [docs/plans/concurrent-turns-plan.md](docs/plans/concurrent-turns-plan.md), result recorded in
+  the experiments README's **Concurrent turns** row and in the spec's own §0.2. **N turns now run
+  at once, one per SESSION, up to `[concurrency] max_turns` (default 8).** The claim underneath it
+  is that this is an **ownership** change rather than a locking one, and it held: the dispatch
+  thread stopped running turns and became an **append server**, keeping sole ownership of
+  `SessionStore`, `Subscriptions` and `Connections` while N turn-runner threads reach it only by
+  asking, over the same single inbound channel the reader threads already use. **Version cost:**
+  `events::SCHEMA_VERSION` **+1** (8 → 9), `protocol::PROTOCOL_VERSION` **+1** (20 → 21), one
+  `JournalEvent` variant (`ChildDetached`, `VARIANTS` 37 → 38), one `ErrorData` variant
+  (`TurnInFlight`, `VARIANTS` 17 → 18), one **reshaped** `Response` variant (`TurnSubmitted` drops
+  `reason`, so `VARIANTS` stays 22) — and **+0** on `DB_SCHEMA_VERSION` (2), `Request::METHODS`
+  (23), `Notification::METHODS` (3), `Capability` arms (12), `SurfaceEvent::VARIANTS` (5),
+  `UserOrigin` (6), `SyntheticReason` (5), `ChildOutcome` (3), new crates (13),
+  `scripts/check_boundaries.py` rows, and external dependencies in either language (`Cargo.lock`
+  still **166** packages, `tokio` still **0** occurrences). The absolutes are each one higher than
+  the spec's own `now:` column because permission-modes landed between that column being written
+  and this work starting — **the deltas, which are the claim, are exactly as predicted**, which is
+  the entire reason this project records deltas. `crates/providers`, `crates/sandbox`,
+  `crates/vcs`, `crates/mcp`, `crates/hooks` and `crates/tools` changed by **zero lines**, checked
+  commit by commit rather than as one range diff. **The outcome half held too**, with its
+  instrument qualified rather than claimed: two scripted turns of equal length on two sessions ran
+  in **0.5535×** the wall clock of the same two run serially — a **1.807× speedup** against a
+  registered 1.7× target and a 1.5× falsifier — measured five runs with the spread, but on a test
+  fixture rather than on the `scripted_daemon` instrument the hypothesis registered.
+
+  **The two results worth reading are findings the hypothesis had no way to predict, and both are
+  about the same mistake in two places.** (1) **A detached background child's policy stack was
+  missing `NoAsk` entirely.** A blocking child's `Agent` is built in `crates/server/src/delegate.rs`,
+  which wraps it; a detached child's first turn starts through `Server::dispatch_submit_turn`
+  instead — the same path an ordinary `turn/submit` takes — which wrapped with `ModePolicy` alone.
+  So a detached child's off-allowlist `bash` call reached the approval gate, logged
+  `ApprovalRequested` into a session nobody had opened, broadcast a request nobody asked for, and
+  parked for the full 30-minute timeout, so it never settled and its parent never learned. **The
+  reusable half: "the mechanism is already identical for both kinds of child" was a claim about
+  the code that builds a BLOCKING child and said nothing about the path a detached one takes — a
+  shared-mechanism claim is only as good as the enumeration of callers behind it.** The repair is
+  one seam, `wrap_session_policy`, that both submit paths call. (2) **`parent.is_some()` is not
+  "detached".** Both that repair and the child-settlement return path derived detachment from
+  `SessionSummary::parent`, on the theory that only `StoreOp::BeginChild` sets it —
+  but `Request::CreateSession { parent }` lets an ordinary client set the identical field, which is
+  exactly what makes a detached child individually addressable. Plain lineage sessions were
+  therefore wrongly `NoAsk`-wrapped and their ordinary turn ends misread as child settlements.
+  `Server::detached_children: BTreeSet<SessionId>`, populated in exactly one place, is the repair:
+  **`parent` is a lineage fact and detachment is a provenance fact, and the spec used one word for
+  both.**
+
+  **One paragraph of the spec was falsified by implementation and is corrected in place.**
+  concurrent-turns.md §6.3's *"the race that would exist in any other design does not exist in this
+  one"* answers "did the parent's turn end between the check and the inject?" — window-free, and
+  the wrong question. The real one is *"will the parent's turn ever LOOK at this steer?"*, which
+  the turn registry cannot answer, because `core::turn` polls `TurnControls` at exactly one site:
+  a settlement steered into a parent running its final step was reproducibly lost. The repair
+  books each steered settlement and clears the booking on the turn thread's own durable
+  `SteerAcked`, re-delivering anything still booked through the wake-up-turn path — no scheduler,
+  and still one map read on one thread.
+
+  **Three falsified or corrected sub-predictions, recorded rather than smoothed over.** (a)
+  `crates/tui`'s forced arms were predicted at **≥2** with the mechanism named, and measured
+  **3** — the two predicted (`render.rs`'s `TurnInFlight`, `app.rs`'s `TurnSubmitted`
+  destructuring) plus `trace_stats.rs`'s `ChildDetached` arm, **which is the exact cost permission
+  modes had recorded one item earlier as its own falsified sub-prediction** and which this spec,
+  written the same day, did not carry forward. `crates/cli` was predicted ≥1 and measured exactly
+  1 forced arm. (b) **CLAUDE.md's dispatch-thread IO list shrank for the first time in this repo's
+  history, but only by one third of what was predicted**: entry 3 is struck, entry 4 did **not**
+  narrow and entry 2 was **not** split, because `UserPromptSubmit` hook dispatch and skill
+  resolution both still run on dispatch for BOTH paths, ahead of the branch point — both
+  divergences are recorded at entry 3 itself. (c) **The "this pipeline removes more mechanism than
+  it adds" sub-prediction is a claim in credit, not collected**: the four-field turn-share dance is
+  genuinely gone, but `ControlInbox`'s deferred queue, its mid-turn seam service and the
+  `Inbound::Connected` redelivery dance are **dead in production and still in the tree**, because
+  the now test-only inline path is what backs them and deleting them blind is what cost one gate
+  run nine hours. Named as that plan's **Task 4b** and not done.
+
+  **What is owed, and none of it is claimed.** Task 4b, above. The Playwright spec
+  (`web/tests/e2e/concurrent-turns.spec.ts`) is **written and unrun**. `AppState.approvals` is
+  **not session-keyed**, a pre-existing web gap that N turns make reachable for the first time.
+  concurrent-turns.md §5.2's diff-overlap label is **specced and not built**, because the client
+  retains no past turn's `[TurnStarted, TurnEnded]` interval to compute overlap from. A detached
+  child's permission **mode** is its own session's folded mode, not the parent turn's captured one
+  a blocking child inherits. `UserOrigin::FollowUp`'s docstring amendment — specified in
+  concurrent-turns.md §6.3 and relied on by hooks.md's Gap 2 — **never landed in
+  `crates/events/src/surface.rs`** and is owed as a one-line change. **Worktree isolation is NOT
+  built**, declining subagents.md §13 Q5's explicit instruction to spec it *with* this unlock, with
+  the reason and the trigger written down (§5.3) — two turns share one working tree and that debt
+  was inherited knowingly. And §11's eleven open questions all stay open, **Q7 included: 8 is
+  still an analogy, not a measurement**, and the only throughput figure this pipeline has is at
+  N = 2.
+
+  **One operational finding, worth more than it looks.** A test waiting forever on an approval a
+  threaded turn could not deliver blocked one gate run for **nine hours** before it was killed;
+  this repo had no `.config/nextest.toml` at all. One was added
+  (`slow-timeout = { period = "120s", terminate-after = 2 }`), so a hung test now FAILS in four
+  minutes instead of blocking indefinitely. **A deadlock introduced by a threading change presents
+  as an infinite gate, not as a failure, and a repo with no slow-timeout cannot tell them apart.**
+  A second, narrower one: under `cargo nextest run --workspace` load, seven
+  `crates/gateway/tests/scripted_daemon.rs` tests time out and pass in isolation — macOS
+  Gatekeeper's first-launch verification of the freshly built example binary costs roughly 160 s
+  per spawn under that load. Re-run that file alone before believing a `--workspace` timeout on it.
 
 ## Where the docs are
 

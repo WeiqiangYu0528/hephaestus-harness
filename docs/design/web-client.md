@@ -1050,6 +1050,47 @@ comment claims; its code now has six states and four hues (`Sidebar.logic.ts:462
 `monitoring`). We take the five that mean something here and leave `monitoring` out, since
 nothing in this harness backgrounds a session.
 
+> **REVERSED 2026-09-21 — that last sentence is the one
+> [concurrent-turns.md](concurrent-turns.md) falsifies** (§9.1 item 2, concurrent-turns-plan.md
+> Tasks 10/11). Something in this harness backgrounds a session now: a `task` call with
+> `background: true` detaches a child that keeps running after its parent's turn ends.
+> `SessionStatus` gains **`monitoring`** — t3code's sixth state, restored with its original
+> meaning — resolving exactly where `Sidebar.logic.ts:486-487`'s own comment puts it, above
+> `ready` and below `failed` (*"a failed session outranks lingering background liveness"*):
+> **`approval → input → working → failed → monitoring → ready`**. It is a web-only TypeScript
+> union with no generated `kinds.ts` array, so it costs zero protocol and zero census. A session
+> reads `monitoring` when its own turn is not running and it has at least one detached child with
+> no matching `ChildSettled` — tracked as a **count**, not a flag, because
+> `max_concurrent_children` lets one session detach several at once and the status must hold until
+> the last sibling settles.
+>
+> **The ruling at the top of this section is NARROWED, not reversed, and the boundary is exact.**
+> Rows for other sessions are no longer badge-free, but they do **not** get the six-state
+> vocabulary either: `AppState.turnBySession` is fed by `TurnStarted`/`TurnEnded` and
+> `ChildDetached`/`ChildSettled` keyed by the event's **own** session, so any row this tab has
+> subscribed to can honestly read `working` or `monitoring` — and nothing else, because
+> `approval`, `input` and `failed` read `state.approvals` / `state.chat` /
+> `state.lastTurnEndReason`, none of which are session-keyed. Applying those three to a non-active
+> row would be exactly the invented badge this section refuses. **A session this tab has never
+> subscribed to has no entry at all and renders no badge**, honestly: `SessionSummary` carries no
+> running-turn field, so there is no wire fallback to build one from (§13 Q4's other half, still
+> open). The per-session map is deliberately **never cleared on a session switch** — a row left on
+> screen keeps its last known state and self-heals on the next replay, this file's own
+> "honesty over freshness" precedent, rather than being silently blanked to `false`.
+>
+> **One sentence above is now simply history**: *"gui.md §3.6 rules one turn at a time,
+> server-wide, so at most one session can be 'working' … the one the user is looking at."* gui.md
+> §3.6 is superseded; N sessions can be `working` at once, which is what made the split necessary.
+>
+> **A recorded gap this reversal exposed and did not fix: `AppState.approvals` is not
+> session-keyed.** `ui/App.tsx` renders `state.approvals[0]` with no session filter and
+> `installSessionForSwitch` neither clears nor filters it, though `PendingApproval` already carries
+> a `session` field nothing reads. Under one turn at a time this could not misfire; under N it can,
+> and an approval raised in session A could hijack session B's screen after a switch. The
+> Playwright spec asserts the honest requirement (`web/tests/e2e/concurrent-turns.spec.ts`), and
+> that spec is **written and unrun**, so whether the client meets it today is **unverified**.
+> Pre-existing, not introduced by Tasks 10/11, and named rather than assumed green.
+
 Sidebar actions: switch (the `stream/unsubscribe` → `session/resume` → `stream/subscribe` chain,
 sequential per §4.3), new, and close (`session/close`). No delete: gui.md §7.4 rules
 `session/delete` as a hidden-marking append, and it is gui.md §8's item **8**, after this client.
@@ -1595,6 +1636,31 @@ amendment's own recorded figure two paragraphs above; the intervening `/export` 
 own §10.4 companion note rather than a separate dated paragraph here — a pre-existing gap in this
 particular table's own paragraph trail, named rather than silently smoothed over by this item's
 arithmetic.*
+
+**Amended 2026-09-21 (concurrent-turns-plan.md Task 11/13, concurrent-turns.md §9.3 / §12
+Amendment 9) — two more *web-only* additions, and the counts are unchanged by both.** This is the
+third time this table has recorded the reverse direction, after the diff panel (diffs.md §10 Q10)
+and the child card two paragraphs above, and the reason is unchanged: `ALL_TUI_AFFORDANCES`
+enumerates *TUI* affordances the web client lacks, never the converse, so neither of these belongs
+in `PORTED` or `NOT_PORTED`. `web/src/notported/tables.ts` and
+`crates/tui/tests/web_parity.rs` are **byte-identical** before and after this item, asserted by
+`git diff` rather than assumed — **34 `PORTED` / 14 `NOT_PORTED`, `ALL_TUI_AFFORDANCES` still
+48** — because this pipeline adds no TUI command and the two additions below are web-side.
+
+- **The roster — which is the sidebar.** subagents.md §10.1 declined a roster panel and named the
+  condition that would build one (*"the first thing §2.4's unlock should build"*); that unlock
+  landed, so the panel is built — as live status on **every** sidebar row this tab has data for,
+  not as a second list of the same rows. §6.2's own amendment above has the vocabulary and its
+  honesty boundary.
+- **The `task` card's `background` state.** `ChildStatus` gains a fifth member between
+  `ChildDetached` and `ChildSettled`, mutating the existing child row rather than pushing a second
+  chat item, with the existing watch control relabelled *"running in background — watch"*. The
+  TUI deliberately renders **neither**: concurrent-turns.md §9.2 rules it gains per-session
+  running state in its session overlay *and nothing else*, so a background-child card stays
+  web-only for the same reason the diff panel does. subagents.md §13 Q7 is unchanged and still
+  open; **the new question this pipeline opens is §13 Q4's, not Q7's** — a roster showing every
+  session's running state is exactly what a TUI holding one connection and one subscription cannot
+  honestly render, and both clients now stop at the same line for the same reason.
 
 The initial table, walked from tui-crate.md §5.3's command list, §5.5's deferral list, and
 §5.1/§5.2/§5.8's affordances.
@@ -2413,6 +2479,31 @@ the same core change, so neither is proposed now.
 > `updated_at`, the turn count from `last_turn`, the cwd basename, the short id, `closed` — and
 > the five-state badge appears on the **active** row alone. Nothing was invented for the others.
 > This stays blocked behind concurrent turns, exactly as written.
+
+> **PARTIALLY ANSWERED 2026-09-21, and the half that is still open is the half this question
+> actually asked** (concurrent-turns-plan.md Tasks 10/11/12). Concurrent turns landed, and neither
+> of the two options above was taken: **not** N subscriptions, **not** a status field on
+> `SessionSummary`. What shipped is the third thing this question did not consider — the client
+> already folds `TurnStarted`/`TurnEnded` and `ChildDetached`/`ChildSettled` per session from
+> `Seq(0)`, so any session **this tab has subscribed to at some point** has an honest
+> `working`/`monitoring` answer with no new wire at all (§6.2's amendment). That is free and it is
+> real; it is also strictly less than the question asked for.
+>
+> **Still OPEN, unchanged:** a session this tab has **never** opened has no entry to fold and no
+> wire fallback, so it renders no badge — which is the original refusal, now applying to a smaller
+> set. `SessionSummary` still carries no running-turn field (checked against
+> `wire/generated/SessionSummary.ts`), and gui.md §5.6's backpressure gap is still what makes N
+> subscriptions the expensive option. **The cheaper one — a status field on `SessionSummary` — is
+> still the one to consider first**, and it is now a *smaller* change than when this was written,
+> because the server has a turn registry that answers exactly that question by reading one map.
+>
+> **The TUI is the other half, and it stops at the same line for the same reason.** Task 12 gives
+> `/sessions` a running marker on the row for the session that is BOTH active AND running, and
+> **no marker at all on any other row** — one connection, one subscription, so it learns nothing
+> about a session it is not watching. Neither a `BTreeMap<SessionId, _>` nor a second subscription
+> was added; the honesty rule was ported from `ui/Sidebar.tsx` rather than reinvented. **A roster
+> showing every session's own running state stays out of scope on BOTH clients until this question
+> is answered**, which is the sentence to keep.
 
 **Q5 — What a tab does when the daemon restarts at a different build. → RULED (maintainer,
 2026-08-23): fatal, force a page reload.** §4.2 shows a reload banner and keeps working, which is
