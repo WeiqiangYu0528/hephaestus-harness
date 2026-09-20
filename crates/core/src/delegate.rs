@@ -49,6 +49,22 @@ pub trait Delegate {
     /// `sandbox::confine`'s exact shape — CLAUDE.md, Seams). No caller can route around the
     /// outcome by matching on a `Result` and forgetting the `Err` arm, because there is none.
     fn run(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> DelegateResult;
+
+    /// Starts `child`'s turn on its own turn-runner thread and returns immediately
+    /// (concurrent-turns-plan.md Task 8, concurrent-turns.md §6.2). Sits on [`Delegate::begin`]'s
+    /// side of this trait's split, NOT [`Delegate::run`]'s: it governs a PRECONDITION — can this
+    /// turn start at all — and therefore returns a `Result`, exactly as `begin` does. `run` stays
+    /// TOTAL because it governs an OUTCOME; nothing here changes that. An earlier draft of
+    /// concurrent-turns.md §6.2 described this method as "TOTAL, like `run`: a refusal is a value,
+    /// never an `Err`" over this exact signature — self-contradictory, and corrected in the spec
+    /// rather than copied here.
+    ///
+    /// The child's outcome does NOT come back through this call — it arrives later, as a
+    /// follow-up on the parent's session (concurrent-turns.md §6.3), delivered entirely by
+    /// `server` on the dispatch thread. `child` must already exist (a prior, successful
+    /// [`Delegate::begin`] call) — this method only starts its first turn; it does not create the
+    /// session or author its `Preamble`.
+    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal>;
 }
 
 /// What `core` asks a [`Delegate`] to begin. `call` is the parent's `task` tool call id, carried
@@ -66,6 +82,13 @@ pub struct DelegateRequest {
     /// `core::ingredients::resolve_profile` the parent's own model came from. `None` means
     /// inherit the parent's model (subagents.md §4.3).
     pub model: Option<String>,
+    /// Whether this call asked to run in the background (concurrent-turns-plan.md Task 8,
+    /// concurrent-turns.md §6.1/§6.5). A `core` type with no wire representation — no
+    /// `SCHEMA_VERSION`/`PROTOCOL_VERSION`/census-constant move (concurrent-turns.md §6.5's own
+    /// ruling) — so [`Delegate::begin`] can enforce `max_concurrent_children` (Task 9) alongside
+    /// `max_depth`/`max_children_per_turn`, instead of [`Delegate::detach`] re-deriving a bound
+    /// `begin` already checked.
+    pub background: bool,
 }
 
 /// The settled result of one child turn (subagents.md §7.3, §7.4). Never wrapped in a `Result` —
@@ -123,6 +146,18 @@ pub enum DelegateRefusal {
         /// The store's own failure text.
         detail: String,
     },
+    /// This turn already has `max_concurrent_children` background children running at once
+    /// (concurrent-turns-plan.md Task 9, concurrent-turns.md §6.5) — a genuine CONCURRENCY bound,
+    /// unlike [`DelegateRefusal::BudgetExceeded`]'s cumulative one. Checked in [`Delegate::begin`]
+    /// (which already enforces depth and budget) rather than [`Delegate::detach`], so a
+    /// `background: true` call refused for concurrency appends no `ChildSpawned`, exactly as a
+    /// depth refusal does.
+    ConcurrencyExceeded {
+        /// How many background children are already running for this turn.
+        running: u32,
+        /// The configured `max_concurrent_children` it would exceed.
+        max: u32,
+    },
 }
 
 impl DelegateRefusal {
@@ -145,6 +180,11 @@ impl DelegateRefusal {
             DelegateRefusal::Storage { detail } => {
                 format!("could not create the child session: {detail}")
             }
+            DelegateRefusal::ConcurrencyExceeded { running, max } => format!(
+                "cannot start this subagent in the background: {running} of {max} allowed \
+                 background children are already running for this turn; wait for one to settle, \
+                 spawn it blocking instead, or finish the remaining work directly"
+            ),
         }
     }
 }
@@ -185,6 +225,16 @@ impl Delegate for NoDelegate {
              calls run() after a successful begin() (subagents.md §8.2)"
         )
     }
+
+    /// Never reachable, for the identical reason [`NoDelegate::run`] is not: `begin` always
+    /// refuses, and `core::dispatch::run_delegated` only ever calls `detach` after a successful
+    /// `begin` (concurrent-turns.md §6.2's own step order).
+    fn detach(&mut self, _child: &SessionId, _brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+        unreachable!(
+            "NoDelegate::detach is never called: NoDelegate::begin always refuses, and core only \
+             calls detach() after a successful begin() (concurrent-turns.md §6.2)"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +247,7 @@ mod tests {
             call: ToolCallId::new("c1"),
             description: "do the thing".to_string(),
             model: None,
+            background: false,
         }
     }
 
@@ -249,6 +300,7 @@ mod tests {
             DelegateRefusal::Storage {
                 detail: "disk full".to_string(),
             },
+            DelegateRefusal::ConcurrencyExceeded { running: 3, max: 3 },
         ];
 
         let rendered: Vec<String> = variants.iter().map(DelegateRefusal::render).collect();
@@ -303,6 +355,17 @@ mod tests {
             detail: "disk full".to_string(),
         };
         assert!(refusal.render().contains("disk full"));
+    }
+
+    #[test]
+    fn concurrency_exceeded_render_names_both_numbers_and_actionable_alternatives() {
+        let refusal = DelegateRefusal::ConcurrencyExceeded { running: 3, max: 3 };
+        let text = refusal.render();
+        assert!(text.contains('3'), "must name the running/max count");
+        assert!(
+            text.to_lowercase().contains("background"),
+            "must say what the model is bumping into, got {text:?}"
+        );
     }
 
     #[test]

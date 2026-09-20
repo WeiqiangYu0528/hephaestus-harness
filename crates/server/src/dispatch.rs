@@ -42,11 +42,12 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use hephaestus_events::VcsStatus;
 use hephaestus_events::{
-    ApprovalDecision, BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event,
-    EventBody, EventLog, HookDecision, HookPoint, JournalEvent, MetricSample, PermissionMode,
-    ScannedRootRecord, Seq, SessionEndReason, SessionId, ShadowReplacement, SkillRecord,
-    SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId,
-    ToolOutcome, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
+    ApprovalDecision, BlobBytes, BlobHash, BlobSource, ChildOutcome, CompactionStrategy,
+    ContentBlock, Event, EventBody, EventLog, HookDecision, HookPoint, JournalEvent, MetricSample,
+    PermissionMode, ScannedRootRecord, Seq, SessionEndReason, SessionId, ShadowReplacement,
+    SkillRecord, SkillSkipRecord, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp,
+    ToolCallId, ToolOutcome, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
+    todo_reinjection,
 };
 // `HookOutcome` is named only by this module's own `#[cfg(test)]` code
 // (`a_detached_observer_leaves_no_zombie`'s `HookSettled { outcome: HookOutcome::Detached, .. }`
@@ -1855,6 +1856,41 @@ pub struct Server {
     /// matching `StoreOp::ResolveApproval` (or a routed decision, first-answer-wins) consumes
     /// it. Empty unless `turn_threads` is `true`, mirroring `turns` itself.
     turn_approvals: std::collections::BTreeMap<ApprovalId, SessionId>,
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, **bug fix — the settlement
+    /// that never reached its parent**): the settlement follow-up bodies
+    /// [`Server::settle_detached_child`] has handed to a LIVE parent turn (§6.3 path (a),
+    /// `RoutedControl::Steer` on `SteerChannel::FollowUp`) and that have NOT yet been
+    /// acknowledged as durably enqueued by that turn.
+    ///
+    /// **Why path (a) needs a safety net at all.** `self.turns.contains_key(&parent)` answers
+    /// "does the parent have a registry entry", which §6.3 read as "is the parent live, so a
+    /// steer will be seen". Those are not the same question: `core::turn`'s loop polls
+    /// `TurnControls` at exactly ONE site — the top of each step iteration
+    /// (`crates/core/src/turn.rs`, "the boundary poll") — and `has_pending_follow_up()` is
+    /// checked against what that poll already enqueued. A steer that lands while the parent is
+    /// running its FINAL step is therefore pushed into a `RoutedInbox` that will never be polled
+    /// again, and the turn ends having never seen it. The registry entry is still present for
+    /// that whole window (it is removed only when `Inbound::TurnFinished` reaches
+    /// [`Server::handle_turn_finished`]), so dispatch cannot tell the two apart by looking — and
+    /// a detached child whose own turn is SHORT settles squarely inside it. That is not a
+    /// tolerable loss: `ChildSettled` is already durable in the parent's log by then, so the
+    /// parent would be left saying a child finished while never being told what it said (§6.3's
+    /// own "dropping it is never an option").
+    ///
+    /// **How it is closed.** The body is recorded here BEFORE the steer is sent, keyed by the
+    /// same sentinel `RequestId` that steer carries; `StoreOp::SteerAcked` (the turn thread's
+    /// own report that `core::steering::SteeringQueues::enqueue` appended `SteeringEnqueued`
+    /// durably) removes it again. Both messages travel the ONE `Sender<Inbound>` every turn
+    /// thread shares (`ThreadedControls::steer_enqueued` and `spawn_turn_thread`'s own
+    /// `Inbound::TurnFinished` send), so an ack for a steer the turn really did take is always
+    /// processed BEFORE that turn's `TurnFinished` — which makes "still in this map when the
+    /// parent's turn finishes" an exact, race-free test for "the steer was dropped", answered by
+    /// reading a map on the one dispatch thread exactly as §2.2 requires. Whatever is still here
+    /// at that point is re-delivered through §6.3's OTHER path, the wake-up turn.
+    ///
+    /// `BTreeMap` (Determinism, Global Constraint 7). Empty unless `turn_threads` is `true`,
+    /// mirroring `turns` itself — an inline-path `Server` never steers a settlement anywhere.
+    pending_child_follow_ups: std::collections::BTreeMap<SessionId, Vec<(RequestId, String)>>,
     /// The server-wide ceiling on simultaneously running turns (concurrent-turns.md §4.3,
     /// `[concurrency] max_turns`). **Not yet wired to `AgentConfig`/`hephaestus.toml`** — that
     /// TOML surface is `crates/core/src/config.rs`'s own file, assigned to the Phase C task
@@ -1905,6 +1941,7 @@ impl Server {
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
+            pending_child_follow_ups: std::collections::BTreeMap::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
             // an analogy rather than a measurement.
             max_turns: 8,
@@ -1963,6 +2000,7 @@ impl Server {
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
+            pending_child_follow_ups: std::collections::BTreeMap::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
             // an analogy rather than a measurement.
             max_turns: 8,
@@ -2475,6 +2513,15 @@ impl Server {
                 channel,
                 item,
             } => {
+                // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, bug fix): this op
+                // is `core`'s own report that `SteeringQueues::enqueue` appended
+                // `SteeringEnqueued` durably to `session`'s log — i.e. that the steer really was
+                // taken by the turn rather than left unread in a `RoutedInbox` the turn will
+                // never poll again. For a settlement follow-up that is exactly the delivery
+                // proof `Server::pending_child_follow_ups` is waiting for (see that field's own
+                // doc); a real client's `turn/steer` id is never booked there, so this is a
+                // no-op for every ordinary steer.
+                self.clear_pending_child_follow_up(&session, &request);
                 if let Some(writer) = self.writer_for(connection) {
                     let _ = writer.send(ok(
                         Some(request),
@@ -2485,6 +2532,30 @@ impl Server {
                         },
                     ));
                 }
+                StoreReply::Ack
+            }
+            // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2, Global Constraint 16):
+            // `TurnDelegate::detach`/`ChannelTurnDelegate::detach`'s own send — starts `child`'s
+            // first turn through the SAME `Server::dispatch_submit_turn` path an ordinary
+            // `turn/submit` takes. No client is asking, so `id` is a synthetic marker and `emit`
+            // is a no-op — the parent's own `ChildDetached`/receipt is the only acknowledgement a
+            // caller gets, and it is appended AFTER this op is sent, never before (corrected
+            // comment, bug fix, concurrent-turns-plan.md Task 8: `core::dispatch::run_delegated`
+            // calls `TurnDelegate::detach` — which sends exactly this op — strictly BEFORE its
+            // own `ChildDetached`/`ToolResult` `append_batch`, precisely so this op's handling on
+            // dispatch, and the child turn thread it spawns, can never race ahead of the parent's
+            // own remaining appends: both are minted in ONE round trip immediately after this
+            // send returns, closing the window a two-`sink.append` version left open).
+            // `StoreOp::StartChildTurn`'s own doc explains why this arm's `StoreReply::Ack` is
+            // never read back either.
+            StoreOp::StartChildTurn { child, brief } => {
+                self.dispatch_submit_turn(
+                    RequestId::Text("internal-subagent-detach".to_string()),
+                    child,
+                    brief,
+                    Vec::new(),
+                    &mut |_| {},
+                );
                 StoreReply::Ack
             }
         };
@@ -4162,6 +4233,7 @@ impl Server {
                 summary,
                 frozen_skills_catalog,
                 mode,
+                TurnTrigger::UserInput,
                 emit,
             );
             return;
@@ -4200,6 +4272,7 @@ impl Server {
             commit_timestamp_ms,
             baseline_capture,
             mode,
+            TurnTrigger::UserInput,
             emit,
         );
     }
@@ -4229,8 +4302,23 @@ impl Server {
         summary: hephaestus_protocol::SessionSummary,
         frozen_skills_catalog: Option<String>,
         mode: PermissionMode,
+        // concurrent-turns-plan.md Task 8: which `TurnTrigger` (and therefore which
+        // `UserOrigin`) this turn's own `content` is attributed to — `TurnTrigger::UserInput`
+        // for the ordinary `Request::SubmitTurn` caller (unchanged from before this task) and
+        // `TurnTrigger::FollowUp` for `Server::dispatch_start_wake_up_turn`'s own caller
+        // (concurrent-turns.md §6.3's return path). Threaded through rather than hardcoded so
+        // both callers reach the SAME function (Global Constraint 16) instead of a second one.
+        trigger: TurnTrigger,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // concurrent-turns-plan.md Task 8: captured HERE, before this function's own
+        // `std::mem::replace(&mut self.controls, ..)` dance below — `ControlInbox::new` mints a
+        // FRESH `InboundChannel` every time it is called, so a sender read AFTER that swap would
+        // clone the throwaway placeholder inbox's own channel, never the `Server`'s real,
+        // persistent one `next_inbound()`/`dispatch_loop` actually drain (`TurnDelegate.ops`'s
+        // own field doc, `delegate.rs`). Handed to `TurnDelegate::new` below so `TurnDelegate::
+        // detach` can reach dispatch the same way `ChannelTurnDelegate` already does.
+        let ops = self.inbound_sender();
         let (providers, tools, policy, approver, cfg) = match self
             .ingredients
             .build(Path::new(&summary.cwd), &summary.model)
@@ -4496,6 +4584,11 @@ impl Server {
                 // policy stack wraps it via `TurnDelegate::run`'s own `wrap_child_mode_policy`
                 // call (`delegate.rs`).
                 mode,
+                // concurrent-turns-plan.md Task 8: the persistent inbound sender captured at
+                // this function's own top, before the `self.controls` swap below — see that
+                // capture's own comment. Moved, not cloned: nothing else in this function reads
+                // `ops` again.
+                ops,
             );
             let mut sink = StoreSink::new(
                 Rc::clone(&store_share),
@@ -4535,7 +4628,7 @@ impl Server {
                     // (`crate::delegate`'s own module doc references this precedent) rather than
                     // ever being routed here.
                     agent.set_delegate(&mut turn_delegate);
-                    Ok(agent.run_turn(turn, TurnTrigger::UserInput, injections, content))
+                    Ok(agent.run_turn(turn, trigger, injections, content))
                 }
                 Err(policy_err) => Err(ErrorData::Storage {
                     detail: policy_err.to_string(),
@@ -4721,6 +4814,7 @@ impl Server {
     /// "`Response::TurnSubmitted` stops carrying the turn's outcome... the response is emitted
     /// at acceptance, not at completion".
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_submit_turn_threaded(
         &mut self,
         id: RequestId,
@@ -4736,6 +4830,9 @@ impl Server {
         commit_timestamp_ms: u64,
         baseline_capture: hephaestus_vcs::CaptureResult,
         mode: PermissionMode,
+        // concurrent-turns-plan.md Task 8: see `dispatch_submit_turn_inline`'s identical
+        // parameter for why this is threaded through rather than hardcoded.
+        trigger: TurnTrigger,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // 2. Insert BEFORE spawning: concurrent-turns.md §2.2, "the turn registry is
@@ -4794,6 +4891,7 @@ impl Server {
             cwd,
             model,
             mode,
+            trigger,
             controls_rx,
             approval_timeout,
         );
@@ -4867,6 +4965,9 @@ impl Server {
         cwd: PathBuf,
         model: String,
         mode: PermissionMode,
+        // concurrent-turns-plan.md Task 8: see `dispatch_submit_turn_inline`'s identical
+        // parameter for why this is threaded through rather than hardcoded.
+        trigger: TurnTrigger,
         controls_rx: std::sync::mpsc::Receiver<RoutedControl>,
         approval_timeout: std::time::Duration,
     ) {
@@ -4954,8 +5055,7 @@ impl Server {
                                 delegate_inbox,
                             );
                             agent.set_delegate(&mut delegate);
-                            match agent.run_turn(turn, TurnTrigger::UserInput, injections, content)
-                            {
+                            match agent.run_turn(turn, trigger, injections, content) {
                                 Ok(reason) => TurnOutcome::Ended(reason),
                                 Err(turn_err) => TurnOutcome::SinkFailed(turn_err.sink),
                             }
@@ -5041,6 +5141,15 @@ impl Server {
             live.turn, turn,
             "the registry's own turn id must match the finishing thread's"
         );
+        // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3): computed from a REFERENCE,
+        // before `outcome` is consumed by the existing `match` below — a detached child's
+        // settlement (this function's own tail, after that `match`) needs the SAME mapping
+        // `TurnDelegate::run`/`ChannelTurnDelegate::run` already apply to a BLOCKING child's own
+        // `TurnEndReason`, widened by one case: a threaded turn can fail before it ever reaches
+        // `TurnEndReason` at all (`ConstructFailed`/`Panicked`/`SinkFailed`), and all three map to
+        // `Failed` for the identical reason `Error`/`MaxSteps`/`Interrupted` already do — the
+        // parent is owed a real outcome, never silence, however the child's turn actually ended.
+        let child_outcome = Self::turn_outcome_to_child_outcome(&outcome);
         match outcome {
             TurnOutcome::Ended(_reason) => {
                 let head_capture = hephaestus_vcs::capture(
@@ -5099,6 +5208,265 @@ impl Server {
                 self.synthesize_turn_ended_on_failure(&session, live.turn, live.commit_timestamp_ms);
             }
             TurnOutcome::SinkFailed(_) => {}
+        }
+
+        // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, **bug fix — the settlement
+        // that never reached its parent**): the other half of `Server::pending_child_follow_ups`
+        // (that field's own doc carries the argument). Anything still booked for `session` here
+        // is a settlement follow-up that was steered into this turn and never acknowledged as
+        // durably enqueued — the turn was already past `core::turn`'s one boundary poll when it
+        // landed, so it was read by nobody. The `StoreOp::SteerAcked` for a steer this turn DID
+        // take always precedes its own `Inbound::TurnFinished` on the one `Sender<Inbound>` both
+        // travel, so "still booked" is exact, not a guess. Re-delivered through §6.3's OTHER
+        // path — the wake-up turn — which is now legal again for the first time since this
+        // function removed the registry entry a few lines above.
+        //
+        // Every booked body goes into ONE wake-up turn, joined by a blank line, never one turn
+        // each: `dispatch_start_wake_up_turn` inserts a `LiveTurn` under this same session key,
+        // so a second call would silently displace the first turn's registry entry and violate
+        // §2.2's "ONE TURN PER SESSION" outright.
+        let undelivered = self
+            .pending_child_follow_ups
+            .remove(&session)
+            .unwrap_or_default();
+        if !undelivered.is_empty() {
+            let body = undelivered
+                .into_iter()
+                .map(|(_, body)| body)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.dispatch_start_wake_up_turn(session.clone(), body);
+        }
+
+        // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3): the return path. A session
+        // with its OWN `LiveTurn` registry entry (this function's whole reason to run) AND a
+        // `.parent` link is, by construction, a DETACHED background child — a BLOCKING child
+        // (`TurnDelegate::run`/`ChannelTurnDelegate::run`) never registers a `LiveTurn` of its
+        // own: its whole turn runs nested inside the PARENT's own turn thread and reports no
+        // `Inbound::TurnFinished` of its own (subagents.md §8.4(c)/(e), unchanged by this task).
+        // So this branch is unreachable for anything but a Task 8 background child, and every
+        // background child reaches it — there is no other exit from `self.turns` for one.
+        if let Ok(summary) = self.store().session_summary(&session)
+            && let Some(parent_link) = summary.parent
+        {
+            self.settle_detached_child(session, parent_link.session, child_outcome);
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, steps 2-4): reads `child`'s own
+    /// final assistant text, appends `ChildSettled` to the PARENT's log (the one place this
+    /// departs from subagents.md §8.3's "the parent's log is `core`'s to write" — no `core` frame
+    /// is on the parent's stack at this point, `Server::handle_turn_finished` runs entirely on
+    /// the dispatch thread), then delivers the framed follow-up by reading ONE map:
+    /// `self.turns.contains_key(&parent)`.
+    fn settle_detached_child(&mut self, child: SessionId, parent: SessionId, outcome: ChildOutcome) {
+        let final_message = self
+            .store()
+            .context(&child)
+            .map(|context| crate::delegate::final_assistant_text(&context))
+            .unwrap_or_default();
+        let body = hephaestus_core::dispatch::render_child_result(&child, outcome, &final_message);
+
+        let draft = EventDraft {
+            at: self.clock.now(),
+            body: EventBody::Journal(JournalEvent::ChildSettled {
+                child: child.clone(),
+                outcome,
+            }),
+        };
+        let seqs = match self.store_mut().append(&parent, &[draft]) {
+            Ok(seqs) => seqs,
+            // Best-effort, like `WorkspaceSnapshotted`/`synthesize_turn_ended_on_failure` above:
+            // the parent's own log being unappendable here (e.g. the process is mid-shutdown) is
+            // no worse than the silence it replaces — the CHILD's own log is complete regardless,
+            // which is the property that makes this failure mode "an orphan you can open" rather
+            // than "a loss" (concurrent-turns.md §6.3 step 5's own argument, one layer over).
+            Err(_) => return,
+        };
+        self.notify_subscribers(&parent, &seqs, &mut |_| {});
+
+        // concurrent-turns.md §6.3 step 4: choosing between the two existing delivery paths by
+        // reading ONE map. No race to reason about — the check, a turn's start and a turn's
+        // finish are all writes to `self.turns` on this one dispatch thread (§6.3's own argument
+        // for why this return path needed no new mechanism).
+        if self.turns.contains_key(&parent) {
+            // Path (a): the parent has a live turn. Delivered through the EXACT `turn/steer`
+            // machinery `route`'s own `Request::Steer` arm uses for a real client (concurrent-
+            // turns.md §6.3's own words) — on the `FollowUp` channel, so `turn.rs`'s outer loop
+            // drains it only once the current step would otherwise stop and reopens the SAME
+            // turn (CLAUDE.md, "The loop"), never interrupting work already in flight the way the
+            // immediate `Steer` channel would. `SteerChannel::FollowUp` is what forces
+            // `UserOrigin::FollowUp` on the resulting `UserMessage` (`core::steering`'s own
+            // `drain_follow_up`) — recorded here, per concurrent-turns.md §6.3's own instruction
+            // ("record which UserOrigin the follow-up path actually forced"), together with path
+            // (b) below, which is made to match it exactly rather than left to disagree.
+            //
+            // `connection: ConnectionId(u64::MAX)` — a sentinel no real connection is ever
+            // assigned (`ConnectionId::FIRST_REMOTE` starts at 1 and counts up) — so the eventual
+            // `StoreOp::SteerAcked`'s own `Response::Steered` send finds nobody registered and is
+            // silently dropped, exactly as it would be for any other connection that has gone
+            // away; there is no real client `turn/steer` request here to acknowledge.
+            //
+            // **Recorded as undelivered first (bug fix — the settlement that never reached its
+            // parent; `Server::pending_child_follow_ups`'s own doc carries the full argument).**
+            // A registry entry says the parent has a turn, NOT that the turn will poll its inbox
+            // again: `core::turn`'s loop polls controls only at the top of a step iteration, so a
+            // steer arriving while the parent runs its LAST step is dropped on the floor and the
+            // turn ends without it. Dispatch cannot see which of the two it is, so it does not
+            // guess — the body is booked here, cleared by the turn's own `StoreOp::SteerAcked`,
+            // and anything still booked when the parent's `Inbound::TurnFinished` arrives is
+            // re-delivered as a wake-up turn by `Server::handle_turn_finished`. The sentinel
+            // request id names the CHILD so two children settling into the same live parent book
+            // and clear independently.
+            let request = RequestId::Text(format!("internal-subagent-settle:{}", child.as_str()));
+            self.pending_child_follow_ups
+                .entry(parent.clone())
+                .or_default()
+                .push((request.clone(), body.clone()));
+            let parent_live = self
+                .turns
+                .get(&parent)
+                .expect("checked immediately above, on this same single-threaded dispatch call");
+            let _ = parent_live.controls.send(RoutedControl::Steer {
+                channel: hephaestus_events::SteerChannel::FollowUp,
+                content: vec![ContentBlock::text(body)],
+                request,
+                connection: ConnectionId(u64::MAX),
+            });
+        } else {
+            // Path (b): the parent is idle. Starts a wake-up turn — EXEMPT from `[concurrency]
+            // max_turns` by ruling (concurrent-turns.md §6.3: "dropping it is never an option" —
+            // `ChildSettled` is already durable in the parent's log by this point, so a refusal
+            // delivered nowhere would be a silent loss of exactly the work this pipeline exists
+            // to produce).
+            self.dispatch_start_wake_up_turn(parent, body);
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, bug fix): removes ONE booked
+    /// settlement follow-up — the one whose sentinel `RequestId` this ack names — from
+    /// [`Server::pending_child_follow_ups`], and the session's whole entry once its last booking
+    /// clears. Called from `StoreOp::SteerAcked`; a no-op for every steer id that was never
+    /// booked (i.e. every real client `turn/steer`).
+    fn clear_pending_child_follow_up(&mut self, session: &SessionId, request: &RequestId) {
+        let Some(booked) = self.pending_child_follow_ups.get_mut(session) else {
+            return;
+        };
+        if let Some(at) = booked.iter().position(|(id, _)| id == request) {
+            booked.remove(at);
+        }
+        if booked.is_empty() {
+            self.pending_child_follow_ups.remove(session);
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3 path b): starts the parent's
+    /// wake-up turn. Deliberately NOT `Server::dispatch_submit_turn` — that function's own
+    /// acceptance-time `TurnInFlight`/`max_turns` refusal is exactly the ceiling §6.3 rules this
+    /// turn EXEMPT from, and its skill/hook/mode-prelude machinery is exactly what §6.3 rules
+    /// this turn carries NONE of ("an empty skills list, no injections... the harness picks none
+    /// on their behalf"). Calls `dispatch_submit_turn_inline`/`dispatch_submit_turn_threaded`
+    /// DIRECTLY instead — the SAME two functions the ordinary path funnels into, so Global
+    /// Constraint 16 still holds: this is a second, narrower CALLER of the one mechanism that
+    /// exists, never a second mechanism.
+    ///
+    /// `TurnTrigger::FollowUp`, not `UserInput`: concurrent-turns.md §6.3's own text says "the
+    /// message's own `origin: Synthetic`", but `core::turn::origin_for_trigger` has no seam for a
+    /// caller to override a `TurnTrigger::UserInput` turn's own content origin away from `Human`
+    /// — and stamping a harness-injected message `UserOrigin::Human` would be a lie in the log
+    /// (CLAUDE.md's cache-prefix/provenance discipline). `TurnTrigger::FollowUp` already exists,
+    /// already means "the harness continued automatically after a completed turn" (its own doc),
+    /// and already maps to `UserOrigin::FollowUp` — matching path (a) above's own steering-
+    /// channel outcome exactly, so both halves of this return path converge on the SAME honestly
+    /// labelled origin. This is the answer concurrent-turns.md §6.3's own instruction asks this
+    /// task to record: `FollowUp`, both times, not `Synthetic` — filed as an amendment
+    /// (`docs/design/concurrent-turns.md` §6.3, §12) rather than smoothed over.
+    fn dispatch_start_wake_up_turn(&mut self, parent: SessionId, body: String) {
+        let content = vec![ContentBlock::text(body)];
+        let summary = match self.store_mut().session_summary(&parent) {
+            Ok(summary) => summary,
+            // Best-effort, like `settle_detached_child`'s own store failures: `ChildSettled` is
+            // already durable, so an unloadable parent here is no worse than the silence a
+            // refused response would be.
+            Err(_) => return,
+        };
+        let turn = summary.last_turn.map(|t| TurnId(t.0 + 1)).unwrap_or(TurnId(0));
+        // The session's OWN currently-in-force mode (never `outstanding` — there is no client
+        // request here to resolve a pending change against, and this synthetic turn does not
+        // itself change what mode is in force) so a `Plan`-mode session's wake-up turn runs under
+        // the SAME policy stack its ordinary turns do.
+        let mode = match self.store().log(&parent) {
+            Ok(log) => permission_mode_in_force(log.events()),
+            Err(_) => return,
+        };
+        let synthetic_id = RequestId::Text("internal-subagent-wake".to_string());
+
+        if !self.turn_threads {
+            self.dispatch_submit_turn_inline(
+                synthetic_id,
+                parent,
+                turn,
+                Vec::new(),
+                content,
+                summary,
+                None,
+                mode,
+                TurnTrigger::FollowUp,
+                &mut |_| {},
+            );
+            return;
+        }
+
+        let repo_root = summary.cwd.clone();
+        let turn_ref_segment = turn.0.to_string();
+        let commit_timestamp_ms = self.clock.now().0;
+        let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
+        let baseline_capture = hephaestus_vcs::capture(
+            Path::new(&repo_root),
+            parent.as_str(),
+            &turn_ref_segment,
+            VcsStage::Baseline,
+            commit_timestamp,
+        );
+        self.dispatch_submit_turn_threaded(
+            synthetic_id,
+            parent,
+            turn,
+            Vec::new(),
+            content,
+            PathBuf::from(&summary.cwd),
+            summary.model.clone(),
+            repo_root,
+            turn_ref_segment,
+            commit_timestamp,
+            commit_timestamp_ms,
+            baseline_capture,
+            mode,
+            TurnTrigger::FollowUp,
+            &mut |_| {},
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3): `TurnOutcome` -> `ChildOutcome`
+    /// for a DETACHED child's own settlement — the same three-way mapping subagents.md §7.4's
+    /// table already gives a `TurnEndReason` (`Completed` -> `Completed`; `Error`/`MaxSteps`/
+    /// `Interrupted` -> `Failed`; `Aborted` -> `Aborted`), widened by one case a top-level or
+    /// blocking-child turn never has to answer: a THREADED turn can fail before it ever reaches a
+    /// `TurnEndReason` at all. `ConstructFailed`/`Panicked`/`SinkFailed` all map to `Failed` for
+    /// the identical reason the three failure-shaped `TurnEndReason`s do — the parent is owed a
+    /// real outcome, never silence, however the child's turn actually ended.
+    fn turn_outcome_to_child_outcome(outcome: &TurnOutcome) -> ChildOutcome {
+        match outcome {
+            TurnOutcome::Ended(reason) => match reason {
+                TurnEndReason::Completed => ChildOutcome::Completed,
+                TurnEndReason::Error | TurnEndReason::MaxSteps | TurnEndReason::Interrupted => {
+                    ChildOutcome::Failed
+                }
+                TurnEndReason::Aborted => ChildOutcome::Aborted,
+            },
+            TurnOutcome::ConstructFailed(_) | TurnOutcome::Panicked | TurnOutcome::SinkFailed(_) => {
+                ChildOutcome::Failed
+            }
         }
     }
 
@@ -7929,6 +8297,137 @@ mod tests {
         );
     }
 
+    /// **Regression, concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3) — "late
+    /// settlement after the parent's `TurnFinished`".** A detached child whose own turn is SHORT
+    /// settles while the parent is still IN the registry but already past `core::turn`'s one
+    /// boundary poll (that loop polls `TurnControls` only at the top of a step iteration), so
+    /// §6.3 path (a)'s `RoutedControl::Steer` lands in a `RoutedInbox` nobody will ever read —
+    /// modelled here exactly, by holding the parent's `Receiver` and never polling it. Before
+    /// this fix the parent got `ChildSettled` and then silence: no follow-up, ever, on either
+    /// path. Now the undelivered body is booked (`Server::pending_child_follow_ups`) and
+    /// re-delivered through §6.3's other path — a wake-up turn — the moment the parent's own
+    /// `Inbound::TurnFinished` proves the steer was never taken.
+    ///
+    /// Inline (`turn_threads` left `false`) so the wake-up turn runs synchronously inside
+    /// `handle_turn_finished` and this test can read its result straight off the log; the
+    /// registry entries are hand-inserted exactly as the Task 3c tests above do. The threaded
+    /// end-to-end shape is `crates/server/tests/subagents_e2e.rs`'s own
+    /// `background_task_call_gets_an_immediate_receipt_and_later_rewakes_the_parent_with_the_
+    /// childs_result`, which is the test this defect was actually caught by.
+    #[test]
+    fn a_settlement_steered_into_a_parent_past_its_last_poll_is_redelivered_as_a_wake_up_turn() {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(CoreSystemClock),
+        );
+        server.handle(initialize(1));
+        let parent = expect_session_created_with_real_cwd(&mut server, 2);
+        let child = {
+            let out = server.handle(msg(
+                3,
+                Request::CreateSession {
+                    cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                    model: "claude".to_string(),
+                    parent: Some(ParentLink {
+                        session: parent.clone(),
+                        at: Seq(0),
+                    }),
+                    forked_from: None,
+                },
+            ));
+            match expect_result(&out) {
+                Response::SessionCreated { summary } => summary.id,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            }
+        };
+
+        // Both turns are "live" as far as the registry can tell. `parent_rx` is held and NEVER
+        // polled — that is the whole defect: a turn past its last boundary poll is
+        // indistinguishable, from dispatch, from one that will poll again.
+        let (parent_live, parent_rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(parent.clone(), parent_live);
+        server
+            .turns
+            .insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+
+        server.handle_turn_finished(
+            child.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Completed),
+        );
+
+        assert!(
+            matches!(
+                parent_rx.try_recv(),
+                Ok(RoutedControl::Steer {
+                    channel: SteerChannel::FollowUp,
+                    ..
+                })
+            ),
+            "path (a) still fires first — the fix does not replace the steer, it books it"
+        );
+        assert!(
+            server.pending_child_follow_ups.contains_key(&parent),
+            "the steered body is booked as undelivered until a StoreOp::SteerAcked clears it"
+        );
+        assert_eq!(
+            follow_up_messages_for_test(&server, &parent).len(),
+            0,
+            "nothing has drained the steer — no follow-up UserMessage can exist yet"
+        );
+
+        // The parent's own turn now ends having never polled that steer.
+        server.handle_turn_finished(
+            parent.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Completed),
+        );
+
+        assert!(
+            !server.pending_child_follow_ups.contains_key(&parent),
+            "the booking is consumed by the re-delivery, never left to leak"
+        );
+        let follow_ups = follow_up_messages_for_test(&server, &parent);
+        assert_eq!(
+            follow_ups.len(),
+            1,
+            "exactly one wake-up turn, carrying exactly one follow-up: {follow_ups:?}"
+        );
+        let text = follow_ups[0]
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            text.contains(child.as_str()) && text.contains("completed"),
+            "the re-delivered body is the SAME render_child_result text path (a) carried: \
+             {text:?}"
+        );
+    }
+
+    /// Every `UserMessage { origin: FollowUp }` in `session`'s log — the one observable both
+    /// halves of concurrent-turns.md §6.3's return path converge on, whichever of them fired.
+    fn follow_up_messages_for_test(server: &Server, session: &SessionId) -> Vec<UserMessage> {
+        server
+            .store()
+            .get_events(session, Seq(0), 1000, None)
+            .expect("session exists")
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::FollowUp =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.1/§4.2): `turn/steer` against a
     /// session with a genuinely live THREADED turn is routed for real now — no response is sent
     /// yet (the ack waits for `steer_enqueued`'s own `StoreOp::SteerAcked`, spec §6.4.5b), but
@@ -8670,6 +9169,7 @@ mod tests {
             std::env::temp_dir(),
             "claude".to_string(),
             PermissionMode::Ask,
+            TurnTrigger::UserInput,
             controls_rx,
             crate::controls::APPROVAL_TIMEOUT,
         );

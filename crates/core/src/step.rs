@@ -737,6 +737,21 @@ mod tests {
         }
     }
 
+    /// The `background: true` twin of [`task_call`] (concurrent-turns-plan.md Task 8,
+    /// concurrent-turns.md §6.1).
+    fn background_task_call(id: &str, slot: u16, description: &str, prompt: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new(id),
+            slot,
+            name: TASK_TOOL_NAME.to_string(),
+            args: serde_json::json!({
+                "description": description,
+                "prompt": prompt,
+                "background": true,
+            }),
+        }
+    }
+
     /// A `Tool` whose `execute` panics — used only to prove a `task` call never reaches
     /// `dispatch::start_call` (Task 4's own test list): if `step.rs`'s routing ever regressed
     /// to looking `"task"` up in the ordinary catalog and dispatching it like any other tool,
@@ -784,8 +799,13 @@ mod tests {
     struct ScriptedDelegate {
         begin_script: Option<Result<SessionId, DelegateRefusal>>,
         run_outcome: Option<DelegateResult>,
-        begin_calls: Vec<(String, String, Option<String>)>, // (call id, description, model)
+        // concurrent-turns-plan.md Task 8: `detach`'s own one-shot script, mirroring
+        // `run_outcome`'s shape (`Result<(), DelegateRefusal>` — `Delegate::detach`'s own
+        // signature — rather than `run`'s TOTAL `DelegateResult`).
+        detach_script: Option<Result<(), DelegateRefusal>>,
+        begin_calls: Vec<(String, String, Option<String>, bool)>, // (call id, description, model, background)
         run_calls: Vec<(SessionId, Vec<ContentBlock>)>,
+        detach_calls: Vec<(SessionId, Vec<ContentBlock>)>,
     }
 
     impl ScriptedDelegate {
@@ -806,6 +826,30 @@ mod tests {
                 ..Default::default()
             }
         }
+
+        /// concurrent-turns-plan.md Task 8: `begin` succeeds and `detach` succeeds — the
+        /// `background: true` happy path. `run` is never scripted here on purpose: a background
+        /// call must never reach it (`run_delegated`'s own branch), and `ScriptedDelegate::run`'s
+        /// `.expect(..)` on an empty `run_outcome` is what makes a regression that DID call it
+        /// panic loudly rather than silently returning a default.
+        fn detaching(child: SessionId) -> Self {
+            ScriptedDelegate {
+                begin_script: Some(Ok(child)),
+                detach_script: Some(Ok(())),
+                ..Default::default()
+            }
+        }
+
+        /// concurrent-turns-plan.md Task 8: `begin` succeeds (a child session WAS created) but
+        /// `detach` itself refuses — the "spawned but never started" case `run_delegated`'s own
+        /// doc argues belongs in `ToolFailure`, not `InvalidRequest`.
+        fn detach_refusing(child: SessionId, refusal: DelegateRefusal) -> Self {
+            ScriptedDelegate {
+                begin_script: Some(Ok(child)),
+                detach_script: Some(Err(refusal)),
+                ..Default::default()
+            }
+        }
     }
 
     impl crate::delegate::Delegate for ScriptedDelegate {
@@ -814,6 +858,7 @@ mod tests {
                 req.call.as_str().to_string(),
                 req.description.clone(),
                 req.model.clone(),
+                req.background,
             ));
             self.begin_script
                 .take()
@@ -825,6 +870,17 @@ mod tests {
             self.run_outcome
                 .take()
                 .expect("run() called more times than this test scripted")
+        }
+
+        fn detach(
+            &mut self,
+            child: &SessionId,
+            brief: Vec<ContentBlock>,
+        ) -> Result<(), DelegateRefusal> {
+            self.detach_calls.push((child.clone(), brief));
+            self.detach_script
+                .take()
+                .expect("detach() called more times than this test scripted")
         }
     }
 
@@ -2779,6 +2835,223 @@ mod tests {
                     other => panic!("expected Ok, got {other:?}"),
                 }
             }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    // ---- concurrent-turns-plan.md Task 8: `background: true` ----
+
+    #[test]
+    fn background_true_calls_detach_not_run_and_log_is_dispatched_then_spawned_then_detached_then_result()
+     {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("background-log-order", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = background_task_call("t1", 0, "audit in the background", "do it later");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        // `detaching`, not `succeeding`: `run_outcome`/`run_calls` stay empty, so a regression
+        // that fell through to the blocking path would panic on `ScriptedDelegate::run`'s own
+        // `.expect(..)` rather than silently passing.
+        let mut delegate = ScriptedDelegate::detaching(SessionId::new("s-child"));
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut NoToolHooks,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        assert_eq!(
+            delegate.begin_calls.len(),
+            1,
+            "begin() must still run exactly once for a background call"
+        );
+        assert!(
+            delegate.begin_calls[0].3,
+            "DelegateRequest::background must reach begin() as true"
+        );
+        assert_eq!(
+            delegate.detach_calls.len(),
+            1,
+            "detach() must run exactly once for a background call"
+        );
+        assert_eq!(delegate.detach_calls[0].0, SessionId::new("s-child"));
+        assert!(
+            delegate.run_calls.is_empty(),
+            "run() must NEVER be called for background: true — that is the whole point of \
+             backgrounding"
+        );
+
+        let pos_dispatched = position_of(&rig.sink, |b| {
+            matches!(
+                b,
+                EventBody::Journal(JournalEvent::ToolCallDispatched { .. })
+            )
+        });
+        let pos_spawned = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildSpawned { .. }))
+        });
+        let pos_detached = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Journal(JournalEvent::ChildDetached { .. }))
+        });
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        assert!(
+            pos_dispatched < pos_spawned,
+            "ToolCallDispatched must precede ChildSpawned"
+        );
+        assert!(
+            pos_spawned < pos_detached,
+            "ChildSpawned must precede ChildDetached"
+        );
+        assert!(
+            pos_detached < pos_result,
+            "ChildDetached must precede the parent's own ToolResult"
+        );
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Journal(JournalEvent::ChildSettled { .. })
+            )),
+            0,
+            "a detached child settles later, through server's own dispatch-thread return path \
+             (concurrent-turns.md §6.3) — never from run_delegated itself"
+        );
+
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => {
+                assert_eq!(r.slot, call.slot);
+                match &r.outcome {
+                    ToolOutcome::Ok { content } => {
+                        let text = content
+                            .iter()
+                            .find_map(|c| match c {
+                                ContentBlock::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .expect("the receipt must be a text block");
+                        assert!(
+                            text.contains("s-child"),
+                            "the receipt must name the child session, got {text:?}"
+                        );
+                        assert!(
+                            text.contains("background"),
+                            "the receipt must say it started in the background, got {text:?}"
+                        );
+                        assert!(
+                            !text.contains("the child's answer"),
+                            "a detach receipt is not the child's own answer — that arrives \
+                             later, as a follow-up (concurrent-turns.md §6.2)"
+                        );
+                    }
+                    other => panic!("expected Ok (concurrent-turns.md §6.2: Ok, not Synthetic), got {other:?}"),
+                }
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detach_refusal_after_successful_begin_leaves_child_spawned_with_no_child_detached_and_fails_the_call()
+     {
+        let step = StepId::new(0, 0);
+        let mut rig = task_rig("detach-refusal", step);
+        let ctx_fs = hephaestus_tools::LocalFsOperations;
+        let ctx_exec = hephaestus_tools::LocalExecOperations::new().unwrap();
+        let ctx = tool_context(&rig.dir, &ctx_fs, &ctx_exec);
+        let mut w = None;
+        let tools: Vec<Box<dyn Tool>> = vec![];
+
+        let call = background_task_call("t1", 0, "audit", "do it");
+        let events = vec![
+            tool_call_parsed(0, call.clone()),
+            Ok(finished(StopReason::ToolUse, None, false)),
+        ];
+        let provider = ScriptedProvider::new(witness(&[]), events);
+
+        let mut delegate = ScriptedDelegate::detach_refusing(
+            SessionId::new("s-child"),
+            DelegateRefusal::Storage {
+                detail: "the append server's reply channel closed before answering \
+                         StoreOp::StartChildTurn"
+                    .to_string(),
+            },
+        );
+        let mut delegate_opt: Option<&mut dyn crate::delegate::Delegate> = Some(&mut delegate);
+
+        run_step(
+            &mut rig.sink,
+            &rig.clock,
+            &provider,
+            &tools,
+            &ctx,
+            &rig.policy,
+            &mut rig.approver,
+            &mut NoToolHooks,
+            &mut w,
+            false,
+            step,
+            &rig.cfg,
+            &mut delegate_opt,
+        )
+        .unwrap();
+
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Journal(JournalEvent::ChildSpawned { .. })
+            )),
+            1,
+            "ChildSpawned is appended before detach() is even called — a failed detach() must \
+             not un-append it"
+        );
+        assert_eq!(
+            count_of(&rig.sink, |b| matches!(
+                b,
+                EventBody::Journal(JournalEvent::ChildDetached { .. })
+            )),
+            0,
+            "a refused detach() must append no ChildDetached — this is what leaves the SAME \
+             shape a crashed blocking child leaves for crate::recovery::unpaired_children to \
+             repair identically"
+        );
+
+        let pos_result = position_of(&rig.sink, |b| {
+            matches!(b, EventBody::Surface(SurfaceEvent::ToolResult(_)))
+        });
+        match &rig.sink.log().events()[pos_result].body {
+            EventBody::Surface(SurfaceEvent::ToolResult(r)) => match &r.outcome {
+                ToolOutcome::Failed { class, .. } => {
+                    assert_eq!(
+                        *class,
+                        hephaestus_events::ErrorClass::ToolFailure,
+                        "something WAS spawned, so this is a failed call, not InvalidRequest"
+                    );
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            },
             other => panic!("expected ToolResult, got {other:?}"),
         }
     }

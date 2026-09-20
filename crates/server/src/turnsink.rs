@@ -47,8 +47,8 @@ use std::sync::mpsc::Sender;
 
 use hephaestus_core::{EventSink, SinkError, StorageFailure};
 use hephaestus_events::{
-    BlobBytes, BlobHash, BlobSource, EventBody, ModelContext, SessionId, Seq, SteerChannel,
-    SteerItemId, SurfaceRange, SystemPrompt, Timestamp,
+    BlobBytes, BlobHash, BlobSource, ContentBlock, EventBody, ModelContext, SessionId, Seq,
+    SteerChannel, SteerItemId, SurfaceRange, SystemPrompt, Timestamp,
 };
 use hephaestus_protocol::{ApprovalId, RequestId};
 
@@ -189,7 +189,38 @@ pub enum StoreOp {
         /// The session to summarize.
         session: SessionId,
     },
-    // Tasks 4 and 8 append to this enum; nothing else does (Task 3 already has, above).
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2, Global Constraint 16):
+    /// `TurnDelegate::detach`/`ChannelTurnDelegate::detach`'s own one send — asks dispatch to
+    /// start `child`'s first turn through the SAME `Server::dispatch_submit_turn` path an
+    /// ordinary `turn/submit` takes (no second spawn path). `child` must already exist (a prior,
+    /// successful `begin`/`StoreOp::BeginChild`) — this op only starts its turn.
+    ///
+    /// **Fire-and-forget, the same shape [`StoreOp::ResolveApproval`]/[`StoreOp::SteerAcked`]
+    /// already are** (their own docs, this module's — a fresh, single-use reply channel is still
+    /// built and sent per [`Inbound::Store`]'s own shape, but the sender drops its receiving end
+    /// immediately rather than blocking on it): `detach` returns "immediately" (concurrent-
+    /// turns.md §6.2's own words), so it waits only for THIS SEND to succeed, never for dispatch
+    /// to finish starting the child's turn — `Delegate::detach`'s own `Result` can therefore only
+    /// ever report "the append server's channel is gone", never "the child was refused" (Task 9's
+    /// `max_concurrent_children` check lives in `begin`, precisely so `detach` never has to
+    /// re-derive a bound and never has anything else to refuse here).
+    StartChildTurn {
+        /// The child session `detach` is starting a turn for.
+        child: SessionId,
+        /// The child's first `UserMessage` content (the parent's own `task` call's `prompt`).
+        brief: Vec<ContentBlock>,
+    },
+    // A recorded gap, not silently dropped: on a `Server` with `self.turn_threads == false`
+    // (every bare/inline test that never calls `Server::enable_turn_threads` — no real daemon,
+    // since `transport::serve` calls it unconditionally), this op's own handler runs the
+    // child's ENTIRE turn synchronously (`Server::dispatch_submit_turn`'s own inline branch)
+    // but produces no `Inbound::TurnFinished` for it (only the threaded path's own turn
+    // thread ever sends one) — so `Server::handle_turn_finished`'s own return-path logic
+    // (concurrent-turns.md §6.3) never runs, and the parent is never told the child settled.
+    // `background: true` is therefore only genuinely observable end to end with
+    // `enable_turn_threads()` on; every Task 8 end-to-end test in `subagents_e2e.rs` opts in
+    // for exactly this reason, unlike this file's older, purely-inline blocking-child tests.
+    // Task 8 appends to this enum; nothing else does (Tasks 3 and 4 already have, above).
 }
 
 /// What [`StoreOp::BeginChild`] needs to run `TurnDelegate::begin`'s steps 4-5

@@ -192,9 +192,9 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
 /// `ChildSettled`) and a crashed background child (`ChildDetached`, no `ChildSettled`) get the
 /// IDENTICAL repair — a synthesized `ChildSettled { outcome: Aborted }` — so "unpaired" stays
 /// exactly "spawned with no settlement," regardless of whether a detach happened in between.
-/// Background children are not reachable in this tree until Task 8 wires `Delegate::detach`, so
-/// every hit here today is still, in practice, a crashed blocking child — but the function no
-/// longer NEEDS that fact to be correct, which is the actual payoff of the bump.
+/// Background children have been reachable since concurrent-turns-plan.md Task 8 wired
+/// `Delegate::detach` — a hit here can now be either kind, and this function does not need to
+/// know which, which is the actual payoff of the Task 6 bump [`child_was_detached`] answers.
 ///
 /// Order is the log's own spawn order (a plain forward scan), which is already deterministic —
 /// no `HashSet`/`HashMap` here reaches this return value's own order (Global Constraint 7); the
@@ -222,9 +222,10 @@ pub fn unpaired_children(log: &EventLog) -> Vec<SessionId> {
 /// from a crashed BACKGROUND one (`ChildSpawned`, `ChildDetached`, no `ChildSettled`), for a
 /// caller that wants to know WHICH it repaired rather than only THAT it did — a diagnostic
 /// fact, not a repair-behavior one: [`unpaired_children`]'s own doc explains why
-/// `SessionStore::resume` treats both identically regardless of this answer. Not reachable with
-/// a `true` result until Task 8 wires `Delegate::detach` (nothing in this tree appends
-/// `ChildDetached` yet), so this is exercised today only by directly-constructed test logs.
+/// `SessionStore::resume` treats both identically regardless of this answer. Reachable with a
+/// `true` result in production since concurrent-turns-plan.md Task 8 wired `Delegate::detach` —
+/// this module's own tests still exercise it only over directly-constructed logs, the cheaper
+/// way to pin a pure function's behavior.
 pub fn child_was_detached(log: &EventLog, child: &SessionId) -> bool {
     log.events().iter().any(|event| {
         matches!(

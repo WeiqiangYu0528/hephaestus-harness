@@ -65,6 +65,33 @@ fn wrap_child_mode_policy(
     Box::new(hephaestus_core::policy::NoAsk::new(mode_wrapped))
 }
 
+/// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2, Global Constraint 16): both
+/// [`TurnDelegate::detach`] and [`ChannelTurnDelegate::detach`] call this one function rather
+/// than each sending `StoreOp::StartChildTurn` independently, for the same reason
+/// [`wrap_child_mode_policy`] above is shared — a background child's ONE start mechanism must
+/// stay ONE mechanism, not two copies that could drift. Fire-and-forget
+/// (`StoreOp::StartChildTurn`'s own doc): the only failure this can report is the send itself
+/// failing — dispatch is gone — never a refusal FROM dispatch, since nothing here waits for one.
+fn send_start_child_turn(
+    ops: &Sender<crate::controls::Inbound>,
+    child: SessionId,
+    brief: Vec<ContentBlock>,
+) -> Result<(), DelegateRefusal> {
+    let (reply_tx, _replies) = std::sync::mpsc::channel();
+    let sent = ops.send(crate::controls::Inbound::Store(
+        crate::turnsink::StoreOp::StartChildTurn { child, brief },
+        reply_tx,
+    ));
+    if sent.is_err() {
+        return Err(DelegateRefusal::Storage {
+            detail: "the append server's reply channel closed before answering \
+                     StoreOp::StartChildTurn"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// The `Delegate` impl over one turn's shares (subagents.md §8.4(c)). See the module doc for
 /// the Task 9 stub this type currently carries.
 pub(crate) struct TurnDelegate<'a, 'b> {
@@ -136,6 +163,16 @@ pub(crate) struct TurnDelegate<'a, 'b> {
     /// `PermissionModeChanged` and has no `session/setMode` path of its own (spec §13.1 Q5), so
     /// this field is the ONLY route the mode reaches a child at all.
     parent_mode: PermissionMode,
+    /// concurrent-turns-plan.md Task 8: a clone of `Server::inbound_sender()`, captured by
+    /// `dispatch_submit_turn_inline` BEFORE its own `std::mem::replace(&mut self.controls, ..)`
+    /// dance (that function's own doc) — `ControlInbox::new` mints a FRESH `InboundChannel` each
+    /// time it is called, so a sender read AFTER that swap would clone the throwaway placeholder
+    /// inbox's own channel, not the `Server`'s real, persistent one `next_inbound()`/
+    /// `dispatch_loop` actually drain. [`TurnDelegate::detach`] sends `StoreOp::StartChildTurn`
+    /// on this — the SAME channel [`ChannelTurnDelegate`]'s own `ops` field already is for the
+    /// threaded path, so both delegates reach dispatch through one mechanism (Global
+    /// Constraint 16).
+    ops: Sender<crate::controls::Inbound>,
 }
 
 impl<'a, 'b> TurnDelegate<'a, 'b> {
@@ -154,6 +191,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
         parent: SessionId,
         controls: Option<Rc<RefCell<crate::controls::ControlInbox>>>,
         parent_mode: PermissionMode,
+        ops: Sender<crate::controls::Inbound>,
     ) -> Self {
         let cfg = ingredients.subagents();
         TurnDelegate {
@@ -171,6 +209,7 @@ impl<'a, 'b> TurnDelegate<'a, 'b> {
             child_depths: Vec::new(),
             controls,
             parent_mode,
+            ops,
         }
     }
 
@@ -303,6 +342,16 @@ impl Delegate for TurnDelegate<'_, '_> {
         self.spawned += 1;
         self.child_depths.push((child.clone(), child_depth));
         Ok(child)
+    }
+
+    /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2): sends `StoreOp::
+    /// StartChildTurn` on this turn's own `ops` — the SAME persistent channel
+    /// `Server::inbound_sender()` hands out, captured by `dispatch_submit_turn_inline` before its
+    /// own `std::mem::replace` dance (`ops`'s own field doc). `child` must already exist — this
+    /// only starts its first turn, through `Server::dispatch_submit_turn`, the identical entry
+    /// point an ordinary `turn/submit` reaches (Constraint 16: no second spawn path).
+    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+        send_start_child_turn(&self.ops, child.clone(), brief)
     }
 
     /// subagents.md §8.4(c): builds the child's `Agent` — every setter the parent's own gets
@@ -468,7 +517,14 @@ impl Delegate for TurnDelegate<'_, '_> {
 /// concatenated in order. `Thinking`/`Image` blocks are skipped: `INJECTION_FRAMING` wraps this
 /// text for the PARENT's `ToolResult` body (`core::dispatch::render_child_result`), which is
 /// plain text, not a content-block list.
-fn final_assistant_text(context: &ModelContext) -> String {
+///
+/// `pub(crate)`, not private, since concurrent-turns-plan.md Task 8: `crate::dispatch::
+/// handle_turn_finished` reuses this SAME function to read a DETACHED child's own final answer
+/// off ITS context (dispatch has a direct, unshared `&SessionStore` there — no `Rc<RefCell<_>>`
+/// to borrow) — the identical extraction a BLOCKING child's `TurnDelegate::run`/
+/// `ChannelTurnDelegate::run` already do, just called from dispatch's own settlement path
+/// instead of from inside a running turn.
+pub(crate) fn final_assistant_text(context: &ModelContext) -> String {
     context
         .nodes()
         .iter()
@@ -767,6 +823,16 @@ impl Delegate for ChannelTurnDelegate {
         self.spawned += 1;
         self.child_depths.push((child.clone(), child_depth));
         Ok(child)
+    }
+
+    /// The channel counterpart of `TurnDelegate::detach` — identical shape, over `self.ops`
+    /// (already the persistent `Sender<Inbound>` this type is built from, `ChannelTurnDelegate`'s
+    /// own struct doc). Constraint 16, restated: this is the SAME `StoreOp::StartChildTurn` ->
+    /// `Server::dispatch_submit_turn` path `TurnDelegate::detach` uses, not a second one — the
+    /// two delegates differ only in HOW they already reach dispatch, which is the same difference
+    /// `begin`/`run` already have between them.
+    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+        send_start_child_turn(&self.ops, child.clone(), brief)
     }
 
     /// The channel counterpart of `TurnDelegate::run` — identical shape (build the child's real
@@ -1089,6 +1155,11 @@ mod tests {
             parent,
             None,
             PermissionMode::Ask,
+            // concurrent-turns-plan.md Task 8: a throwaway channel — every EXISTING test in this
+            // module exercises `begin`/`run` only, neither of which ever reads `self.ops`; the
+            // `detach`-specific tests below build their own `TurnDelegate` directly, with a real
+            // `Sender`/`Receiver` pair they can assert against.
+            std::sync::mpsc::channel().0,
         )
     }
 
@@ -1100,6 +1171,7 @@ mod tests {
             call: hephaestus_events::ToolCallId::new("call-1"),
             description: "do the thing".to_string(),
             model: model.map(str::to_string),
+            background: false,
         }
     }
 
@@ -1331,6 +1403,86 @@ mod tests {
             "got: {}",
             result.final_message
         );
+    }
+
+    // ---- concurrent-turns-plan.md Task 8: TurnDelegate::detach ----
+
+    #[test]
+    fn detach_sends_a_start_child_turn_store_op_naming_the_child_and_the_brief() {
+        let (store, ingredients, clock, parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 5,
+            max_children_per_turn: 5,
+        });
+        let mut noop = |_msg: ServerMessage| {};
+        let (ops, ops_rx) = std::sync::mpsc::channel();
+        let mut delegate = TurnDelegate::new(
+            Rc::clone(&store),
+            Rc::new(RefCell::new(Subscriptions::default())),
+            Rc::new(RefCell::new(Connections::new())),
+            Rc::new(RefCell::new(&mut noop as &mut dyn FnMut(ServerMessage))),
+            None,
+            &ingredients,
+            &clock,
+            None,
+            parent,
+            None,
+            PermissionMode::Ask,
+            ops,
+        );
+
+        let child = delegate.begin(&request(None)).expect("begin succeeds");
+        let brief = vec![ContentBlock::text("go do it in the background")];
+        let result = delegate.detach(&child, brief.clone());
+        assert!(result.is_ok(), "detach must succeed when dispatch is reachable: {result:?}");
+
+        match ops_rx.try_recv() {
+            Ok(crate::controls::Inbound::Store(
+                crate::turnsink::StoreOp::StartChildTurn {
+                    child: sent_child,
+                    brief: sent_brief,
+                },
+                _reply,
+            )) => {
+                assert_eq!(sent_child, child, "StartChildTurn must name the same child begin() created");
+                assert_eq!(sent_brief, brief, "StartChildTurn must carry the brief verbatim");
+            }
+            _other => panic!("expected Inbound::Store(StoreOp::StartChildTurn, ..), got something else"),
+        }
+    }
+
+    #[test]
+    fn detach_refuses_with_storage_when_dispatch_is_gone() {
+        let (store, ingredients, clock, parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 5,
+            max_children_per_turn: 5,
+        });
+        let mut noop = |_msg: ServerMessage| {};
+        let (ops, ops_rx) = std::sync::mpsc::channel();
+        drop(ops_rx); // Nobody will ever drain this channel — the "dispatch is gone" case.
+        let mut delegate = TurnDelegate::new(
+            Rc::clone(&store),
+            Rc::new(RefCell::new(Subscriptions::default())),
+            Rc::new(RefCell::new(Connections::new())),
+            Rc::new(RefCell::new(&mut noop as &mut dyn FnMut(ServerMessage))),
+            None,
+            &ingredients,
+            &clock,
+            None,
+            parent,
+            None,
+            PermissionMode::Ask,
+            ops,
+        );
+
+        let child = delegate.begin(&request(None)).expect("begin succeeds");
+        match delegate.detach(&child, vec![ContentBlock::text("go")]) {
+            Err(DelegateRefusal::Storage { detail }) => {
+                assert!(detail.contains("StartChildTurn"), "got: {detail}");
+            }
+            other => panic!("expected Err(DelegateRefusal::Storage {{ .. }}), got {other:?}"),
+        }
     }
 
     // ---- `DelegateRequest::parent` is never read ----
@@ -1727,6 +1879,9 @@ mod tests {
             parent,
             None,
             mode,
+            // concurrent-turns-plan.md Task 8: see `delegate_for`'s own comment on the identical
+            // throwaway channel — these mode tests exercise `run` only.
+            std::sync::mpsc::channel().0,
         )
     }
 

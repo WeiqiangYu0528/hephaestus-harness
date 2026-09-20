@@ -11,7 +11,8 @@
 use std::thread;
 
 use hephaestus_events::{
-    ChildOutcome, ContentBlock, EventBody, JournalEvent, Seq, SessionId, StepId, ToolCallRef,
+    ChildOutcome, ContentBlock, EventBody, JournalEvent, Seq, SessionId, StepId, SurfaceEvent,
+    ToolCallRef, ToolOutcome, ToolResult,
 };
 use hephaestus_tools::{FsOperations, ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
@@ -179,7 +180,7 @@ pub fn run_delegated(
         );
     };
 
-    let (description, prompt, model) = task_args(&call.args);
+    let (description, prompt, model, background) = task_args(&call.args);
 
     // subagents.md §8.2: `core` has no seam that returns its own `SessionId` — `EventSink`
     // (this crate's only way to write or read context, `crate::sink::EventSink`) exposes none,
@@ -198,6 +199,7 @@ pub fn run_delegated(
         call: call.id.clone(),
         description,
         model,
+        background,
     };
 
     let child = match delegate.begin(&req) {
@@ -230,6 +232,85 @@ pub fn run_delegated(
     hooks.on_subagent_start(sink, clock, &child, &call.id, step)?;
 
     let brief = vec![ContentBlock::text(prompt)];
+
+    // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2): the one new branch, between
+    // steps 2 and 3 of the five-step sequence this function's own doc numbers. `ChildSpawned` is
+    // ALREADY appended above regardless of `background` — a `detach` that itself fails to start
+    // (the append server's channel is gone) therefore leaves the SAME shape a crashed blocking
+    // child leaves (`ChildSpawned`, no `ChildDetached`, no `ChildSettled`), which
+    // `crate::recovery`'s existing unpaired-child repair already covers without needing to know
+    // which kind it was (`server::recovery::unpaired_children`'s own doc).
+    if background {
+        if let Err(refusal) = delegate.detach(&child, brief) {
+            // Something WAS spawned (unlike a `begin` refusal), so this is a failed call, never
+            // `InvalidRequest` — subagents.md §7.4's table has no row for this exact case
+            // (detach failing after a successful begin) because it did not exist before this
+            // task; `ToolFailure` is the correct bucket by the same argument §7.4 makes for a
+            // child that failed or aborted after it started.
+            return record_result(
+                sink,
+                clock,
+                fs,
+                cfg,
+                &TaskTool,
+                &call,
+                step,
+                Err(ToolFailure::failed(refusal.render())),
+            );
+        }
+
+        // concurrent-turns.md §6.2's own receipt, verbatim: `ToolOutcome::Ok`, not `Synthetic`
+        // — something real happened and it succeeded (a session was created and a turn was
+        // started). Names the session id and tells the model it cannot wait — there is no
+        // `wait_for_child` tool (§11 Q4).
+        //
+        // `ChildDetached` and the `ToolResult` are appended in ONE `append_batch`, not two
+        // separate `sink.append` calls (bug fix, concurrent-turns-plan.md Task 8): `detach`
+        // above already sent `StoreOp::StartChildTurn` fire-and-forget, so the child's OWN turn
+        // thread is racing this one from that moment on — it is a real, independently
+        // dispatch-scheduled thread, not something this function's own sequencing controls. A
+        // two-`sink.append` version leaves a window between the `ChildDetached` round trip
+        // returning and the `ToolResult` round trip even being SENT (building this receipt
+        // string, `record_result`'s own setup) during which the child — for a short scripted
+        // turn — can run to completion and have dispatch append `ChildSettled` to THIS SAME
+        // parent log (concurrent-turns.md §6.3) ahead of the parent's own `ToolResult`,
+        // contradicting concurrent-turns-plan.md's own stated parent event order
+        // ("`ChildSpawned` -> `ChildDetached` -> `ToolResult` -> (later) `ChildSettled`") and
+        // panicking `subagents_e2e.rs`'s "the child cannot have settled yet in this same poll"
+        // assertion. Batching closes the window to nothing observable: both events are minted
+        // in the SAME `StoreOp::AppendBatch` round trip, so nothing dispatch processes for any
+        // OTHER session's thread can land between them, and the receipt is durable the instant
+        // `ChildDetached` is. This bypasses `record_result`'s general eviction sequence
+        // deliberately — safe here because `render_detach_receipt`'s output is a short,
+        // fixed-format string that can never cross `EVICTION_THRESHOLD_BYTES`, and the `task`
+        // tool defines no `journal_mirror` — so `record_result`'s only observable effect for
+        // this exact call shape is the single `ToolResult` append this replicates directly.
+        let body = render_detach_receipt(&child);
+        let seqs = sink.append_batch(&[
+            (
+                clock.now(),
+                EventBody::Journal(JournalEvent::ChildDetached {
+                    child: child.clone(),
+                    call: call.id.clone(),
+                }),
+            ),
+            (
+                clock.now(),
+                EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
+                    call: call.id.clone(),
+                    step,
+                    slot: call.slot,
+                    outcome: ToolOutcome::Ok {
+                        content: vec![ContentBlock::text(body)],
+                    },
+                })),
+            ),
+        ])?;
+        return Ok(*seqs
+            .get(1)
+            .expect("append_batch with two drafts mints two seqs or returns Err"));
+    }
+
     let result = delegate.run(&child, brief);
 
     sink.append(
@@ -255,12 +336,12 @@ pub fn run_delegated(
     record_result(sink, clock, fs, cfg, &TaskTool, &call, step, outcome)
 }
 
-/// Pulls `description`/`prompt`/`model` off a `task` call's args, degrading to an empty string
-/// (never panicking) on anything malformed — the same discipline `TaskTool::render_call` uses
-/// for the identical fields, one file over (`crates/core/src/task_tool.rs`). The provider only
-/// ever sends args the schema already validated in practice; this is a defensive fallback, not
-/// the expected path.
-fn task_args(args: &serde_json::Value) -> (String, String, Option<String>) {
+/// Pulls `description`/`prompt`/`model`/`background` off a `task` call's args, degrading to an
+/// empty string or `false` (never panicking) on anything malformed — the same discipline
+/// `TaskTool::render_call` uses for the identical fields, one file over
+/// (`crates/core/src/task_tool.rs`). The provider only ever sends args the schema already
+/// validated in practice; this is a defensive fallback, not the expected path.
+fn task_args(args: &serde_json::Value) -> (String, String, Option<String>, bool) {
     let description = args
         .get("description")
         .and_then(serde_json::Value::as_str)
@@ -275,14 +356,41 @@ fn task_args(args: &serde_json::Value) -> (String, String, Option<String>) {
         .get("model")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    (description, prompt, model)
+    // concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.1): `default: false` in the
+    // schema — a missing or malformed `background` degrades to blocking, never to backgrounding
+    // a call that never asked for it.
+    let background = args
+        .get("background")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (description, prompt, model, background)
+}
+
+/// concurrent-turns.md §6.2's detach receipt, verbatim: names the child session, tells the
+/// model it cannot wait for it, and says where the answer will actually show up. The one line
+/// every harness that thought about backgrounding converged on for the blocking case
+/// (`render_child_result`, below) has its background twin here.
+fn render_detach_receipt(child: &SessionId) -> String {
+    format!(
+        "[child session {} — started in the background. Its result will arrive as a follow-up \
+         message in this session when it settles; you do not need to wait for it, and you \
+         cannot read it before then.]",
+        child.as_str()
+    )
 }
 
 /// subagents.md §7.3's body, verbatim: a header line naming the child session and its outcome
 /// plus the injection framing, a blank separator line, then the child's final assistant text.
 /// `word` is exhaustive over `ChildOutcome` (Global Constraint 9 — no `_` arm), matching §7.4's
 /// table: `Completed` -> "completed", `Failed` -> "failed", `Aborted` -> "aborted".
-fn render_child_result(child: &SessionId, outcome: ChildOutcome, message: &str) -> String {
+///
+/// `pub`, not private, since concurrent-turns-plan.md Task 8: `server::dispatch::
+/// handle_turn_finished` reuses this SAME function — imported as `hephaestus_core::dispatch::
+/// render_child_result` — to frame a DETACHED child's settlement (concurrent-turns.md §6.3) the
+/// IDENTICAL way a blocking child's own `ToolResult` body is framed here, rather than a second
+/// hand-typed copy of subagents.md §7.3's wording drifting from this one on `server`'s side of
+/// the crate boundary.
+pub fn render_child_result(child: &SessionId, outcome: ChildOutcome, message: &str) -> String {
     let word = match outcome {
         ChildOutcome::Completed => "completed",
         ChildOutcome::Failed => "failed",
