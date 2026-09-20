@@ -660,19 +660,22 @@ fn sessions_overlay_lists_humane_rows_and_esc_closes() {
 /// chat gained ONLY the submit's local echo. That quiescence claim is the part that flipped
 /// (spec §10's "to actively retire" paragraph names this test): the server now emits each
 /// turn event at append time through its writer thread, so the turn's `stream/event`s
-/// arrive — and render, in both views — live, WHILE the turn state is still `Running`,
-/// strictly before the `TurnSubmitted` response that closes it (server spec §6.2's
-/// response-last ordering is unchanged, now held by construction). The local echo itself is
-/// presentation state (spec §5.6 (v2)) and survives the inversion: it still appears at
-/// submit and is still reconciled in place by the streamed `UserMessage`.
+/// arrive — and render, in both views — live, WHILE the turn state is still `Running`.
+///
+/// **This test's own NAME is now a second-order inversion, recorded rather than smoothed
+/// over (concurrent-turns-plan.md Task 12, tui-crate.md §15).** `Response::TurnSubmitted`
+/// answers at the turn's ACCEPTANCE now (concurrent-turns-plan.md Task 4/6): the response this
+/// test's name calls a closing marker in fact arrives FIRST, essentially immediately after
+/// submit — *before* any of the turn's own `stream/event`s, not after. What the name still
+/// correctly claims is the part that matters: every turn event streams and renders live, one
+/// at a time, WHILE `TurnState::Running` (re-anchored off this session's own `TurnStarted`/
+/// `TurnEnded`, `App::project_event` — never off the response, `App::on_response`'s
+/// `TurnSubmitted` arm) — a live sequence, not a post-turn burst, exactly as the original
+/// burst-vs-stream claim this test exists to pin. The response itself is simply one more
+/// frame the loop below steps through mid-sequence: `is_stream_event` is `false` for it (it is
+/// a `Response`, not a `Notification`), so it changes no counted assertion, and `App::
+/// on_response`'s own comment records why it must not touch `self.turn` any more.
 #[test]
-#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
-            (app.rs:1476); acceptance-time responses arrive BEFORE the turn's own events \
-            stream now (Task 4's re-flip of transport::serve's selector), inverting the \
-            ordering this test's own name and assertions pin — the response-then-events order \
-            this test proves is now backwards until Task 12 rewires TurnState off \
-            JournalEvent::TurnStarted/TurnEnded (review-t4.md H4; confirmed FAILED under the \
-            flipped selector, coordinator measurement 2026-09-19 23:29)"]
 fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
     let db_path = unique_temp_path("streaming", "db");
     let mut harness = start(&db_path);
@@ -700,10 +703,14 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
     );
 
     // The stream: every one of the turn's `stream/event` notifications arrives — and feeds
-    // both views — while the running state is still open, i.e. before the `TurnSubmitted`
-    // response that closes it. Chat/transcript growth is snapshotted at the LAST mid-turn
-    // moment so the render-live claim is proved against pre-response state, not against
-    // whatever the response's own handling might have added.
+    // both views — while the running state is still open, i.e. before its own `TurnEnded`
+    // closes it (Task 12: `TurnState` is anchored to THIS session's `TurnStarted`/`TurnEnded`
+    // now, never to `Response::TurnSubmitted`, which answers at acceptance and streams no
+    // later than the first of these notifications — see this test's own header comment).
+    // Chat/transcript growth is snapshotted at the LAST mid-turn moment so the render-live
+    // claim is proved against pre-`TurnEnded` state, not against whatever `TurnEnded`'s own
+    // handling might have added (for a normal completion it adds nothing — chat.rs renders a
+    // `TurnNote` only when `reason != Completed` — so the snapshot is stable either way).
     let mut turn_events = 0usize;
     let mut mid_turn_chat_len = harness.app.chat().len();
     let mut mid_turn_confirmed_user = 0usize;
@@ -719,8 +726,10 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
         if is_stream_event {
             assert!(
                 was_running,
-                "every turn event streams in while the turn is still running — before the \
-                 TurnSubmitted response (server spec §6.4.2; §6.2's response-last ordering)"
+                "every turn event streams in while the turn is still running — before this \
+                 session's own TurnEnded closes it (server spec §6.4.2; TurnState is anchored \
+                 to TurnStarted/TurnEnded, tui-crate.md §15, not to the acceptance-time \
+                 TurnSubmitted response, which answers before any of these ever streams)"
             );
             turn_events += 1;
             // Snapshot what has rendered so far, STILL mid-turn.
@@ -738,7 +747,7 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
                 .count();
         }
         if matches!(harness.app.turn(), TurnState::Idle) {
-            break; // the destructured TurnSubmitted closed the running state (spec §5.2)
+            break; // this session's own TurnEnded closed the running state (tui-crate.md §15)
         }
     }
     // The minimum served-turn event set (cli e2e's documented shape): TurnStarted,
@@ -747,10 +756,10 @@ fn turn_events_render_live_mid_turn_before_the_turn_submitted_response() {
         turn_events >= 6,
         "the whole turn streamed, got {turn_events} events"
     );
-    // THE INVERSION: the conversation rendered MID-TURN. Before the response closed the
-    // running state, the chat had already grown past the echo, the streamed `UserMessage`
-    // had already reconciled the pending echo in place (spec §5.6 (v2) — exactly one
-    // confirmed item, never a duplicate), and the assistant's text had already rendered.
+    // THE INVERSION: the conversation rendered MID-TURN. Before this session's own TurnEnded
+    // closed the running state, the chat had already grown past the echo, the streamed
+    // `UserMessage` had already reconciled the pending echo in place (spec §5.6 (v2) — exactly
+    // one confirmed item, never a duplicate), and the assistant's text had already rendered.
     assert!(
         mid_turn_chat_len > chat_baseline + 1,
         "chat items render live, mid-turn — not as a post-turn burst (server spec §6.4.2)"
@@ -2139,14 +2148,28 @@ impl AgentIngredients for QueueIngredients {
 ///
 /// `/wire` is on for the whole exchange so the two control frames are asserted VERBATIM —
 /// this is the seam sections (1)–(5) could not reach at all.
+// Un-ignored by concurrent-turns-plan.md Task 12 (tui-crate.md §15): `App::on_response`'s
+// `Response::TurnSubmitted` arm no longer sets `TurnState::Idle` (it fires at ACCEPTANCE now,
+// before the turn has even started blocking on this approval); `TurnState` is anchored to this
+// session's own `JournalEvent::TurnStarted`/`TurnEnded` instead (`App::project_event`).
+// `TurnEnded` (streamed after the approval resolves and the tool runs) is the one and only
+// thing that closes it, which is what the final `TurnState::Idle` assertion now actually
+// proves rather than assumes.
+//
+// **A first pass at this trace claimed "nothing else in this body encodes an ordering
+// assumption the acceptance-time response reshape disturbs" — that claim was wrong, and the
+// correction is recorded rather than smoothed over.** The body DID encode one: two assertions
+// read `harness.app.client().in_flight().map(|p| p.method) == Some("turn/submit")` to prove
+// "the blocked turn's request still occupies the single in-flight slot", the old
+// completion-time reasoning for why an approval answer has to use the control path. Under the
+// acceptance-time reshape the main slot empties as soon as `TurnSubmitted` answers — before
+// this approval is ever asked for (`Routed`'s own doc in client.rs: the response arrives,
+// THEN `TurnStarted` first, `TurnEnded` last) — so the slot is already `None` by the time
+// `pump_until` observes the approval. Both assertions now check `in_flight() == None` instead,
+// with `TurnState::Running` (not the RPC slot) standing as the proof that the turn is still
+// genuinely inside the gate — and a fresh `TurnState::Running` assertion was added right after
+// the keypress for the same reason.
 #[test]
-#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
-            (app.rs:1476); acceptance-time responses arrive before the turn actually starts, \
-            so TurnState flips to Idle immediately at submit instead of at TurnEnded — this \
-            test's own 'still Running when the approval renders' assumption no longer holds \
-            until Task 12 rewires TurnState off JournalEvent::TurnStarted/TurnEnded \
-            (review-t4.md H4; confirmed FAILED/HUNG under the flipped selector, coordinator \
-            measurement 2026-09-19 23:29)"]
 fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
     let db_path = unique_temp_path("approval-allow", "db");
     let mut harness = start_controls(
@@ -2169,16 +2192,23 @@ fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
         !app.ui().approvals.is_empty()
     });
 
-    // The server is provably still inside the gate: the turn's own response has not come
-    // back, so `turn/submit` still holds the single slot.
+    // The server is provably still inside the gate — via `TurnState`, not the main RPC slot.
+    // `Response::TurnSubmitted` now answers at ACCEPTANCE (concurrent-turns-plan.md Task 4/6,
+    // `Routed`'s own doc in client.rs), so it — and the turn's own `TurnStarted` event right
+    // behind it — already arrived and freed the single in-flight slot, long before the model
+    // asked for this approval. `TurnState::Running` (re-anchored off this session's own
+    // `TurnStarted`/`TurnEnded`, `App::project_event`, Task 12/tui-crate.md §15) is what
+    // actually proves the turn is still inside the gate now.
     assert!(
         matches!(harness.app.turn(), TurnState::Running { .. }),
         "the turn is still running while the answer is owed"
     );
     assert_eq!(
-        harness.app.client().in_flight().map(|p| p.method),
-        Some("turn/submit"),
-        "the blocked turn's request still occupies the single in-flight slot (spec §3.1)"
+        harness.app.client().in_flight(),
+        None,
+        "the main slot emptied at TurnSubmitted's acceptance-time answer, well before this \
+         approval — the answer below goes out on the control path on its own merits, not \
+         because it is waiting behind a busy main slot"
     );
     let pending = harness
         .app
@@ -2211,9 +2241,14 @@ fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
         "the answer went out on the CONTROL path (server spec §6.4.4)"
     );
     assert_eq!(
-        harness.app.client().in_flight().map(|p| p.method),
-        Some("turn/submit"),
-        "…while `turn/submit` was STILL outstanding — the point of the control path"
+        harness.app.client().in_flight(),
+        None,
+        "…the main slot stays empty (it emptied back at acceptance) — the control path is not \
+         standing in for a busy main slot here, it is simply how every approval answer travels"
+    );
+    assert!(
+        matches!(harness.app.turn(), TurnState::Running { .. }),
+        "the turn itself — not the main RPC slot's occupancy — is what this approval blocks"
     );
     assert!(
         harness.app.ui().approvals.is_empty(),
@@ -2308,13 +2343,17 @@ fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
 /// still gets exactly one result), and the chat resolves the card to `⊘` WITH the reason,
 /// through the existing `ToolResult` path and no new rendering machinery
 /// (tui-crate.md §5 (v2)). The turn still completes: a denial is an answer, not a failure.
+// Un-ignored by concurrent-turns-plan.md Task 12 — same trace as
+// `approval_request_renders_and_allow_once_runs_the_tool_end_to_end`, above, and the same
+// correction applies here too (recorded rather than smoothed over): a first pass claimed this
+// test's only affected assertion was the FINAL `TurnState::Idle` (now genuinely meaning
+// `TurnEnded` streamed, rather than merely that the acceptance-time response arrived). That
+// missed the `in_flight().map(|p| p.method) == Some("turn/submit")` check right after the
+// keypress, which pinned the same stale "the main slot is still occupied by the blocked turn"
+// reasoning — the main slot is already empty by then (`TurnSubmitted` answers at acceptance),
+// so that assertion now reads `in_flight() == None` with a fresh `TurnState::Running` check
+// standing in as the actual proof the turn is still running underneath.
 #[test]
-#[ignore = "concurrent-turns-plan.md Task 12: the TUI treats TurnSubmitted as turn end \
-            (app.rs:1476); acceptance-time responses arrive before the turn actually starts, \
-            so TurnState flips to Idle immediately at submit instead of at TurnEnded — this \
-            test's own 'still Running' assumption no longer holds until Task 12 rewires \
-            TurnState off JournalEvent::TurnStarted/TurnEnded (review-t4.md H4; confirmed \
-            FAILED under the flipped selector, coordinator measurement 2026-09-19 23:29)"]
 fn denying_the_approval_resolves_the_call_as_a_synthetic_denial() {
     let db_path = unique_temp_path("approval-deny", "db");
     let mut harness = start_controls(
@@ -2333,10 +2372,13 @@ fn denying_the_approval_resolves_the_call_as_a_synthetic_denial() {
         1,
         "the denial goes out on the control path too"
     );
-    assert_eq!(
-        harness.app.client().in_flight().map(|p| p.method),
-        Some("turn/submit")
-    );
+    // The main slot is already empty — `Response::TurnSubmitted` answered at acceptance, well
+    // before this approval (concurrent-turns-plan.md Task 4/6, `Routed`'s own doc in
+    // client.rs). The turn is still genuinely running underneath: `TurnState` is re-anchored
+    // off this session's own `TurnStarted`/`TurnEnded` now (Task 12, tui-crate.md §15), not
+    // off the main RPC slot's occupancy.
+    assert_eq!(harness.app.client().in_flight(), None);
+    assert!(matches!(harness.app.turn(), TurnState::Running { .. }));
 
     harness.settle();
 

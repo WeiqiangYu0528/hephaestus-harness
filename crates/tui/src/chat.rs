@@ -34,9 +34,12 @@ pub const SUMMARY_MAX_CHARS: usize = 60;
 /// A tool-call card's lifecycle (spec §5 (v2)): declared `Running` when its
 /// `AssistantMessage` lands, resolved in place when the matching `ToolResult` arrives.
 ///
-/// Because today's server flushes a turn's events as one burst after the turn returns
-/// (spec §4), cards typically resolve within the same burst; the `Running` state still
-/// renders during the subscribe replay's interleaving and is what future streaming updates.
+/// The server flushes a turn's `stream/event`s live, one at a time, at append-commit time
+/// (server spec §6.4.2) — cards resolve exactly when their own `ToolResult` streams in, no
+/// sooner, whether or not `Response::TurnSubmitted` has already answered (it answers at
+/// acceptance now, before any card can resolve — concurrent-turns-plan.md Task 12, tui-crate.md
+/// §15). The `Running` state renders for however long that takes, live or during the
+/// subscribe replay's interleaving alike.
 #[derive(Clone, PartialEq, Debug)]
 pub enum ToolCardState {
     /// The call is declared but its result has not arrived.

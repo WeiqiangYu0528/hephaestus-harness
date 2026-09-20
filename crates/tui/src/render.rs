@@ -55,8 +55,11 @@ pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"
 pub enum TurnStatus {
     /// No turn is running.
     Idle,
-    /// A `turn/submit` is outstanding: the server is synchronously running this turn and the
-    /// events will arrive as one burst when it completes (spec §4).
+    /// A turn is running for the active session — `App::turn`'s own `TurnState::Running`,
+    /// anchored to this session's `TurnStarted`/`TurnEnded` rather than to the (acceptance-
+    /// time) `turn/submit` response (concurrent-turns-plan.md Task 12, tui-crate.md §15): the
+    /// turn's own `stream/event`s arrive and render live, one at a time, not as a post-turn
+    /// burst (server spec §6.4.2).
     Running {
         /// The turn ordinal, as reported by the server (the TUI never mints one — Global
         /// Constraint 3).

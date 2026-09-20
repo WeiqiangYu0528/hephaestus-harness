@@ -1271,3 +1271,118 @@ Task 10's own "Done" criterion. No new `theme.rs` token: the mode segment and th
 both reach for the existing `theme::dim()`. No change to `events::SCHEMA_VERSION`,
 `protocol::PROTOCOL_VERSION`, a capability, or any wire shape — those all landed already, in
 permission-modes-plan.md Task 4.
+
+## 15. Per-session running state, off `TurnStarted`/`TurnEnded` (2026-09-20)
+
+concurrent-turns-plan.md Task 12, concurrent-turns.md §9.2's ruling ("the TUI gains per-session
+running state in its session overlay and nothing else"). Task 6 already forced the two arms its
+own prediction named — `ErrorData::TurnInFlight` (`render.rs`'s `render_error`) and
+`Response::TurnSubmitted`'s dropped `reason` (the destructuring site in `App::on_response`) —
+before this task started; both already existed on this tree. This task's own work is not a
+forced arm at all: it is the deliberate repair Task 4's review fix pass (review-t4.md H4) left
+`#[ignore]`d and named in advance, `app.rs:1476`'s line at the time — `Response::on_response`'s
+`TurnSubmitted` arm setting `TurnState::Idle` unconditionally, correct under the old
+completion-time contract and wrong now that every serve-driven daemon threads turns
+(`Server::enable_turn_threads`, concurrent-turns-plan.md Task 4): the response answers at the
+turn's ACCEPTANCE, before it has run at all.
+
+### 15.1 `TurnState`, re-anchored
+
+`App::on_response`'s `Response::TurnSubmitted` arm no longer touches `self.turn`. It still warns
+on an ordinal skew (the display guess vs. the server's authoritative ordinal) and still mirrors
+`summary.last_turn` (that field's own doc — "highest turn OPENED" — makes acceptance the right
+moment, unchanged). `App::project_event` is the new anchor: on this session's own
+`JournalEvent::TurnStarted`, `self.turn` becomes `Running { turn, since_ticks: 0 }` (correcting
+the display guess and mirroring `last_turn` again, idempotently for a local submit); on this
+session's own `TurnEnded`, it becomes `Idle` (with the same skew check, now against the closing
+ordinal). Both arms are guarded on `event.session` matching the ACTIVE session — the only one
+this client's single subscription can honestly speak for.
+
+One case `Response::TurnSubmitted` structurally cannot cover, and `TurnStarted` now does: a
+**server-driven continuation** — the injected follow-up a settled background child appends
+(concurrent-turns.md §6.2) — opens a turn with no local `turn/submit` at all. Before this task
+such a turn would render as `Idle` in the composer and status line for its entire run; now
+`TurnStarted` opens the running state for it exactly as it does for a local submit, because both
+arrive by the same mechanism (this session's own event stream) and neither depends on which one
+issued the `turn/submit`.
+
+Replay is not a special case: `stream/subscribe`'s historical replay delivers past `Notification::
+Event`s through the identical `App::project_event` path, so resuming a session with a genuinely
+unfinished turn (the crash-recovery case) or a session whose last turn is long closed both leave
+`self.turn` in the objectively correct state by construction, with no separate "derive initial
+turn state" code required.
+
+### 15.2 `ErrorData::TurnInFlight` does not tear down what it did not break
+
+`App::on_reply`'s `turn/submit` error arm used to force `self.turn = Idle` on ANY refusal — correct
+for a rejection that means nothing is running (no provider, a malformed request), wrong for
+`TurnInFlight`: that refusal fires precisely BECAUSE a turn genuinely is running for the session
+(a race between this client's optimistic guess and a server-driven continuation, or another
+client's own submit). Forcing `Idle` there would have hidden a real running turn from the
+composer, the ledger (§15.3) and `App::submit_line`'s Steering-vs-queue branch — the web client's
+R7 instinct (web-client.md §4.4: "a healthy transport is never torn down for a domain failure"),
+carried to the one TUI-side case that instinct reaches. `self.turn` is left exactly as it was;
+the next `TurnStarted`/`TurnEnded` for the session corrects it, same as a successful accept would
+have. The refusal still renders — through the ordinary typed-error path (`App::push_error`), the
+same one every other `RpcError` already takes — so the failure is never silent, only non-destructive.
+In practice this closes a latent bug of its own: before §15.1's fix, a stale `Idle` right after
+acceptance let `submit_line` send a genuine SECOND `turn/submit` instead of routing a mid-turn
+Enter through `turn/steer` (the Steering-vs-queue branch's own condition, `matches!(self.turn,
+TurnState::Running { .. })`) — the exact, self-inflicted way this client could have manufactured
+its own `TurnInFlight` refusal. §15.1 makes that path correct by construction; §15.2 is what
+happens on the residual races (multi-client, or a continuation this client has not yet observed)
+that remain.
+
+### 15.3 The ledger's running marker
+
+`screens/overlay.rs`'s `/sessions` modal ("the ledger", §13.4's copy pass) gains one column: a
+`theme::GLYPH_RUNNING` glyph in `theme::heat()` — the SAME glyph/token pair a running tool card
+already carries (§13.2's table) — on the row for a session that is BOTH the active one
+(`App::session()`) AND currently `TurnState::Running` (`App::turn()`, §15.1). Every other row
+renders no marker at all, deliberately: this client holds one connection and one subscription,
+so it never learns whether a session it is not watching has a live turn — the exact honesty rule
+`web/src/ui/Sidebar.tsx`'s Global Constraint 10 states for the same reason ("a row for any
+session OTHER than the one on screen renders no live status text at all"), ported rather than
+reinvented. web-client.md §13 Q4 records this as a genuinely OPEN question — a `SessionSummary`
+status field or N subscriptions would answer it — and this task adds neither; a roster showing
+every session's own running state stays out of scope on both clients until that question is
+answered, not only on this one (concurrent-turns.md §9.3's own citation of the same gap).
+
+### 15.4 `ChildDetached` needed zero lines, on purpose
+
+The plan's own working note for this task raised whether `ChildDetached` should render a
+transcript row or move a `task` card to a "background" state. Neither needed writing.
+`Notification::Event`'s handling (`App::on_notification`) already pushes EVERY event —
+`ChildDetached` included — onto the raw `Transcript` unconditionally
+(`self.transcript.push(Block::event(event))`, unchanged by this task): the raw/`/wire` view
+already renders it, by the same generic mechanism that renders every other `JournalEvent`
+`chat.rs` hides. A background-state `task` card is deliberately NOT added: concurrent-turns.md
+§9.2's own ruling is "the TUI gains per-session running state in its session overlay and
+nothing else," and §9.3 names the roster and the background-child card as `web`-only additions
+the ported/not-ported tables do not model in either direction. Task 11 (`web/`) owns that
+surface; this crate's `chat.rs` is untouched by this task.
+
+### 15.5 Tests
+
+Three `crates/tui/tests/end_to_end.rs` layer-2 tests, `#[ignore]`d by Task 4's review fix pass
+for exactly this gap, are un-ignored: `approval_request_renders_and_allow_once_runs_the_tool_
+end_to_end`, `denying_the_approval_resolves_the_call_as_a_synthetic_denial`, and
+`turn_events_render_live_mid_turn_before_the_turn_submitted_response` (whose own name is now a
+second-order inversion, recorded in its own header comment rather than silently renamed: the
+response it names now arrives FIRST, not last, and what the name still correctly claims — live,
+incremental streaming, not a post-turn burst — is what the body actually proves). Two new
+`#[cfg(test)]` unit tests: `App`'s own `turn_in_flight_reply_renders_a_notice_and_leaves_the_
+running_state_intact` (§15.2) and `screens::overlay`'s `TestBackend` render test `the_active_
+running_session_carries_the_heat_marker_and_no_other_row_does` (§15.3), which also pins the
+marker's color against `theme::HEAT` the same way the existing selection-marker test pins
+`theme::STEEL` — so `theme::tests::color_literals_live_only_in_theme_rs` (§13.1) stays green by
+the same discipline every other restyled surface already follows.
+
+### 15.6 What this task did not touch
+
+No wire change: `events::SCHEMA_VERSION`, `protocol::PROTOCOL_VERSION`, `Capability`, `Request`,
+`Response` and `Notification` are all untouched by this task (Task 6 owns every wire shape this
+task reads). `crates/tui/src/chat.rs`, `theme.rs` and `command.rs` are untouched (§15.4 explains
+`chat.rs`; no new token or slash command was needed). `crates/tui/tests/web_parity.rs` and
+`web/src/notported/tables.ts` are unchanged, asserted rather than assumed: this task adds no TUI
+affordance, so neither partition moves.

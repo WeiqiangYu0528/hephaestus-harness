@@ -23,7 +23,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Effect, PendingIntent};
+use crate::app::{App, Effect, PendingIntent, TurnState};
 use crate::render;
 
 /// The overlay's state: the listed sessions (already sorted for display) and the
@@ -263,8 +263,29 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
             } else {
                 Span::raw("  ".to_string())
             };
+            // THE RUNNING MARKER (concurrent-turns-plan.md Task 12, tui-crate.md §15):
+            // per-session running state, shown ONLY for the row this client can actually
+            // vouch for. This client holds one connection and one subscription — it never
+            // learns whether a session it is not watching has a live turn (concurrent-
+            // turns.md §9.3's own web-client.md §13 Q4, unresolved: a status field on
+            // `SessionSummary` or N subscriptions would answer it, and this task adds
+            // neither) — so a row for any OTHER session renders no live marker at all,
+            // exactly `web/src/ui/Sidebar.tsx`'s Global Constraint 10 honesty rule, ported.
+            // The active row's own state comes straight off [`App::turn`], itself now
+            // anchored to this session's `TurnStarted`/`TurnEnded` (`App::project_event`).
+            let running = app.session().is_some_and(|active| active.id == summary.id)
+                && matches!(app.turn(), TurnState::Running { .. });
+            let running_marker = if running {
+                Span::styled(
+                    format!("{} ", crate::theme::GLYPH_RUNNING),
+                    crate::theme::heat(),
+                )
+            } else {
+                Span::raw("  ".to_string())
+            };
             lines.push(Line::from(vec![
                 marker,
+                running_marker,
                 Span::styled(row_text(summary, now_ms), style),
             ]));
         }
@@ -281,7 +302,7 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &App<W>, area: Rect) {
 mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
-    use hephaestus_events::{Seq, SessionId};
+    use hephaestus_events::{Seq, SessionId, TurnId};
     use hephaestus_protocol::{Capabilities, ServerMessage};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -514,6 +535,102 @@ mod tests {
             cell_fg(&mut app, 70, 12, x, y),
             crate::theme::STEEL,
             "the selection cursor is steel"
+        );
+    }
+
+    /// The running marker (concurrent-turns-plan.md Task 12, tui-crate.md §15): the ACTIVE
+    /// session's own row — and ONLY that row — carries `theme::GLYPH_RUNNING` in
+    /// `theme::heat()` while `App::turn()` is `Running`, tracing app.rs's new
+    /// `TurnStarted`/`TurnEnded` anchoring straight through to the ledger. The other two
+    /// listed sessions (never subscribed by this client) render no marker at all — the
+    /// honesty rule `web/src/ui/Sidebar.tsx`'s Global Constraint 10 states for the same
+    /// reason, ported.
+    #[test]
+    fn the_active_running_session_carries_the_heat_marker_and_no_other_row_does() {
+        let mut app = app();
+        // Install "01JD8AAAA" (cwd "/w/hephaestus") as the CURRENT session — the same id
+        // `d_on_the_active_session_leaves_current_session_state_untouched` uses to install
+        // one directly via `App::set_session`, ahead of any `/sessions` list.
+        app.set_session(summary_json_typed(
+            "01JD8AAAA",
+            "/w/hephaestus",
+            NOW_MS - 2 * HOUR_MS,
+            Some(2),
+            false,
+        ));
+        assert_eq!(app.turn(), TurnState::Idle, "no turn yet");
+
+        // A live `TurnStarted` for that SAME session — the one signal `App::project_event`
+        // now anchors `TurnState` to (app.rs's `TurnSubmitted` arm no longer does).
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0",
+            "method": "stream/event",
+            "params": {
+                "session": "01JD8AAAA",
+                "event": {
+                    "seq": 10,
+                    "session": "01JD8AAAA",
+                    "at": 0,
+                    "body": {"journal": {
+                        "type": "turn_started", "turn": 3, "trigger": "user_input"
+                    }}
+                }
+            }
+        })));
+        assert!(effects.is_empty());
+        assert!(
+            matches!(app.turn(), TurnState::Running { turn: TurnId(3), .. }),
+            "TurnStarted opened the running state: {:?}",
+            app.turn()
+        );
+
+        // Open `/sessions` — the canned list carries the SAME three rows every other overlay
+        // test uses, "01JD8AAAA" (the now-running active session) among them.
+        let mut effects = Vec::new();
+        for c in "/sessions".chars() {
+            effects.extend(app.update(key(KeyCode::Char(c))));
+        }
+        effects.extend(app.update(key(KeyCode::Enter)));
+        perform(&mut app, &effects);
+        let effects = app.update(frame_event(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": {"type": "sessions", "sessions": [
+                summary_json("01JB2CCCC", "/w/other", NOW_MS - 3 * DAY_MS, Some(7), true),
+                summary_json("01JC4BBBB", "/w/scratch", NOW_MS - 30 * MINUTE_MS, None, false),
+                summary_json("01JD8AAAA", "/w/hephaestus", NOW_MS - 2 * HOUR_MS, Some(2), false),
+            ]}
+        })));
+        assert!(effects.is_empty());
+
+        let rows = snapshot(&mut app, 70, 12);
+        let active_row = rows
+            .iter()
+            .find(|r| r.contains("hephaestus"))
+            .expect("the active session's row is on screen");
+        assert!(
+            active_row.contains(crate::theme::GLYPH_RUNNING),
+            "the active row carries the running marker: {active_row}"
+        );
+        for other in ["scratch", "(closed)"] {
+            let row = rows
+                .iter()
+                .find(|r| r.contains(other))
+                .unwrap_or_else(|| panic!("row for {other} is on screen: {rows:?}"));
+            assert!(
+                !row.contains(crate::theme::GLYPH_RUNNING),
+                "a session this client never subscribed to renders no live marker \
+                 (Global Constraint 10, ported): {row}"
+            );
+        }
+
+        // The marker's own color is heat — happening now, the same token every OTHER
+        // "running" glyph in this restyle carries (tui-crate.md §13.2's table).
+        let (x, y) = find_cell(&mut app, 70, 12, crate::theme::GLYPH_RUNNING)
+            .expect("the running marker is on screen");
+        assert_eq!(
+            cell_fg(&mut app, 70, 12, x, y),
+            crate::theme::HEAT,
+            "the running marker is heat, not an ad-hoc color"
         );
     }
 

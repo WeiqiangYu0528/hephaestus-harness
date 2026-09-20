@@ -80,23 +80,38 @@ impl Clock for SystemClock {
     }
 }
 
-/// Turn state (plan Task 4: `Idle | Running { turn, since }`).
+/// Turn state, scoped to the ACTIVE session (plan Task 4: `Idle | Running { turn, since }`;
+/// re-anchored off `JournalEvent::TurnStarted`/`TurnEnded` by concurrent-turns-plan.md Task 12,
+/// tui-crate.md §15). Every serve-driven daemon threads turns now
+/// (`Server::enable_turn_threads`, concurrent-turns-plan.md Task 4): `Response::TurnSubmitted`
+/// answers at ACCEPTANCE, before the turn has run at all — a client-agnostic timing change, not
+/// a TUI-specific one — so it is no longer this field's closing signal (nor, for a
+/// server-initiated continuation with no local submit, its opening one). Only this session's own
+/// `TurnStarted`/`TurnEnded` are, read off the same `stream/event` subscription that already
+/// feeds the chat and raw views (`App::project_event`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TurnState {
-    /// No `turn/submit` outstanding.
+    /// No turn running for the active session: its last `TurnStarted` was closed by a
+    /// matching `TurnEnded`, or none has opened yet this session.
     Idle,
-    /// A `turn/submit` is on the wire: the server is synchronously running the turn and its
-    /// events will arrive as one burst when it completes (spec §4).
+    /// A turn is running for the active session — opened either by THIS client's own
+    /// `turn/submit` (optimistically, at send time, before any server answer) or by a
+    /// `JournalEvent::TurnStarted` observed with no local submit at all (a server-driven
+    /// continuation — e.g. the injected follow-up a settled background child appends,
+    /// concurrent-turns.md §6.2) — closed only by this session's own `TurnEnded`, never by a
+    /// response.
     Running {
-        /// The ordinal being run — derived at submit time from the session summary's
-        /// `last_turn` (the same derivation as `cli::session::next_turn_from`), for display
-        /// only: the server mints the real ordinal and `TurnSubmitted.turn` is authoritative.
-        /// The TUI keeps no `next_turn` counter (plan Global Constraint 3).
+        /// The ordinal running. At submit time this is a DISPLAY GUESS (derived from the
+        /// session summary's `last_turn`, the same derivation as `cli::session::
+        /// next_turn_from` — the TUI keeps no `next_turn` counter, plan Global Constraint 3);
+        /// `JournalEvent::TurnStarted { turn, .. }` corrects it to the server's authoritative
+        /// ordinal the moment the turn actually opens, for a local submit exactly as for a
+        /// server-driven continuation.
         turn: TurnId,
-        /// Ticks observed since the submit — plan Task 4's `since`, measured in ticks
-        /// because `update` is pure and owns no clock (Constraint 10). One tick is
-        /// [`TICK_MS`], so elapsed seconds are derived, not measured; while a turn runs no
-        /// frames arrive (spec §4's burst), so ticks flow at the full 4 Hz.
+        /// Ticks observed since [`TurnState::Running`] was (re-)entered — plan Task 4's
+        /// `since`, measured in ticks because `update` is pure and owns no clock
+        /// (Constraint 10). One tick is [`TICK_MS`]; `TurnStarted` resets it to 0, so a long
+        /// wait for acceptance never inflates the displayed elapsed time.
         since_ticks: u64,
     },
 }
@@ -1313,8 +1328,56 @@ impl<W: Write> App<W> {
 
     /// Fold one wire event into the presentation models (spec §5 (v2)): accumulate
     /// `Metric { Tokens }` into the status bar's totals AND the heat gauge's latest sample,
+    /// re-anchor [`TurnState`] off this session's own `TurnStarted`/`TurnEnded` (Task 12, below),
     /// then project into the chat.
     fn project_event(&mut self, event: &Event) {
+        // THE TASK 12 FIX (tui-crate.md §15): `TurnState` follows this session's own
+        // `TurnStarted`/`TurnEnded` journal events, never `Response::TurnSubmitted` (which now
+        // answers at acceptance — see that arm's own comment). Guarded on `event.session`
+        // matching the ACTIVE session, the same "one connection, one subscription" scope
+        // `Notification::Event`'s own doc already argues `session` is safe to read loosely —
+        // here it is read explicitly, because unlike that doc's case this app tracks running
+        // state per event, not just per reply.
+        let is_active_session = self
+            .session
+            .as_ref()
+            .is_some_and(|summary| summary.id == event.session);
+        if is_active_session
+            && let EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) = &event.body
+        {
+            // Opens the running state — for THIS client's own submit (correcting the display
+            // guess to the authoritative ordinal and resetting the elapsed-tick clock) exactly
+            // as for a server-driven continuation this client never submitted at all (a settled
+            // background child's injected follow-up, concurrent-turns.md §6.2 — the scenario
+            // `Response::TurnSubmitted` never fires for, so only this arm opens it there).
+            self.turn = TurnState::Running {
+                turn: *turn,
+                since_ticks: 0,
+            };
+            if let Some(summary) = &mut self.session {
+                // Mirrors `Response::TurnSubmitted`'s own mirror (that arm's comment) —
+                // idempotent for a local submit, and the ONLY mirror site for a server-driven
+                // continuation, which never gets a `TurnSubmitted` reply to mirror from.
+                summary.last_turn = Some(*turn);
+            }
+        }
+        if is_active_session
+            && let EventBody::Journal(JournalEvent::TurnEnded { turn, .. }) = &event.body
+        {
+            if let TurnState::Running { turn: current, .. } = self.turn
+                && current != *turn
+            {
+                // A session runs at most one turn at a time (`turn/submit` against a busy
+                // session is refused `TurnInFlight`, concurrent-turns.md §4.3), so a genuine
+                // mismatch here is a defect worth surfacing rather than silently trusting —
+                // the same honesty `Response::TurnSubmitted`'s own skew check applies.
+                self.push_banner(format!(
+                    "turn ordinal skew at TurnEnded: displayed {} but the server ended {}",
+                    current.0, turn.0
+                ));
+            }
+            self.turn = TurnState::Idle;
+        }
         if let EventBody::Journal(JournalEvent::Metric {
             sample:
                 MetricSample::Tokens {
@@ -1386,13 +1449,29 @@ impl<W: Write> App<W> {
         match outcome {
             Ok(response) => self.on_response(response),
             Err(error) => {
-                // A failed turn/submit ends the running state — the server answered, the
-                // turn is not running (its error is the answer).
                 if pending.method == "turn/submit" {
-                    self.turn = TurnState::Idle;
+                    // `TurnInFlight` (concurrent-turns-plan.md Task 12) is the ONE turn/submit
+                    // refusal that is not "the turn is not running": it fires precisely because
+                    // a turn genuinely IS running for this session (this client's own optimistic
+                    // guess raced a server-driven continuation, or another client's submit) —
+                    // forcing `Idle` here would hide a real running turn from the composer, the
+                    // ledger and `submit_line`'s Steering-vs-queue branch (tui-crate.md §15's R7
+                    // instinct: a domain refusal renders, it does not tear down known state).
+                    // `self.turn` is left exactly as it was (Running, on its pre-send display
+                    // guess) — the next `TurnStarted`/`TurnEnded` for this session
+                    // (`project_event`) is what actually corrects it, same as it would have for
+                    // a successful accept.
+                    let turn_genuinely_running =
+                        matches!(&error.data, Some(ErrorData::TurnInFlight { .. }));
+                    if !turn_genuinely_running {
+                        // Every OTHER turn/submit refusal really does mean nothing is running —
+                        // the server answered, the turn never opened.
+                        self.turn = TurnState::Idle;
+                    }
                     // Its local echo will never confirm — no burst came, so the oldest
                     // pending echo is this submit's; mark it failed rather than leaving a
-                    // pending marker implying delivery (spec §5.6 (v2)).
+                    // pending marker implying delivery (spec §5.6 (v2)). True whether or not a
+                    // turn is running: THIS submit did not land either way.
                     self.chat.fail_oldest_pending_echo();
                 }
                 // A failed fallback say never happened server-side: discard the ordinal
@@ -1550,29 +1629,42 @@ impl<W: Write> App<W> {
         match response {
             Response::TurnSubmitted { session, turn } => {
                 // Destructured, both fields (spec §5.2, reshaped by concurrent-turns-plan.md
-                // Task 6 — concurrent-turns.md §2.2, §8.1): `turn` closes the running state for
-                // exactly that turn, `session` guards the summary mirror below. `reason` is
-                // GONE — the response now answers at turn-thread ACCEPTANCE, before the turn
-                // has even run, so there is no outcome to report here even in principle; a
-                // client that wants the detail reads it back off the stream/log instead
-                // (`Response::TurnSubmitted`'s own docstring), exactly as the not-subscribed
-                // branch below used to fake from this field and no longer can.
+                // Task 6 — concurrent-turns.md §2.2, §8.1): `turn` names the ordinal the server
+                // just OPENED, `session` guards the summary mirror below. `reason` is GONE —
+                // the response now answers at turn-thread ACCEPTANCE, before the turn has even
+                // run, so there is no outcome to report here even in principle; a client that
+                // wants the detail reads it back off the stream/log instead
+                // (`Response::TurnSubmitted`'s own docstring).
+                //
+                // **Task 12 fix (tui-crate.md §15, app.rs:1476's own former line): this arm no
+                // longer touches `self.turn` at all.** Under the old completion-time contract
+                // this response WAS the turn's end and flipping to `Idle` here was correct;
+                // under acceptance-time answers it fires the instant the turn OPENS, and
+                // flipping to `Idle` here — for a turn that has not even started running —
+                // left the composer, `/sessions` ledger and mid-turn Enter routing (`App::
+                // submit_line`'s Steering-vs-queue branch) all believing the session was free
+                // while the server was still genuinely inside it. Only `TurnEnded` for this
+                // session (`App::project_event`, below) closes the running state now.
                 if let TurnState::Running { turn: expected, .. } = self.turn
                     && expected != turn
                 {
-                    // The display ordinal was derived from a stale summary; the server's
-                    // is authoritative (Constraint 3). Say so rather than hide it.
+                    // The display ordinal was derived from a stale summary; the server's is
+                    // authoritative (Constraint 3). Say so rather than hide it — `TurnStarted`
+                    // (which streams moments after this same response, `project_event` below)
+                    // corrects `self.turn`'s ordinal itself, so this is a notice, not a repair.
                     self.push_banner(format!(
                         "turn ordinal skew: displayed {} but the server ran {}",
                         expected.0, turn.0
                     ));
                 }
-                self.turn = TurnState::Idle;
                 if let Some(summary) = &mut self.session
                     && summary.id == session
                 {
-                    // Mirror the server-confirmed ordinal so the next derivation is
-                    // fresh — still no next_turn counter (Constraint 3).
+                    // Mirror the server-confirmed ordinal so the next derivation is fresh —
+                    // still no next_turn counter (Constraint 3). `last_turn`'s own doc: "highest
+                    // turn OPENED" — acceptance is exactly that moment, so this does not wait
+                    // for `TurnStarted` (which mirrors it too, for the server-driven-
+                    // continuation case this response never fires for).
                     summary.last_turn = Some(turn);
                 }
                 // The "ended by anything other than completion" notice this arm used to build
@@ -2307,13 +2399,16 @@ mod tests {
     }
 
     // Plan Task 4 test (1), reshaped by concurrent-turns-plan.md Task 6 (concurrent-turns.md
-    // §2.2, §8.1): the submit effect moves state to Running, and the destructured
-    // `TurnSubmitted { session, turn }` reply — no `reason` any more — returns it to Idle for
-    // exactly that turn. No notice is fabricated from a field the wire no longer carries: a
-    // client that wants the detail reads it back off the stream/log instead (the response's
-    // own docstring), which this not-subscribed fixture has none of.
+    // §2.2, §8.1) and again by Task 12 (tui-crate.md §15): the submit effect moves state to
+    // Running, and the destructured `TurnSubmitted { session, turn }` reply — answering at
+    // ACCEPTANCE now, before the turn has run at all — leaves `Running` intact rather than
+    // closing it; only this session's own `TurnEnded` journal event (read off `project_event`,
+    // never this response) returns it to Idle. No notice is fabricated from a field the wire
+    // no longer carries: a client that wants the detail reads it back off the stream/log
+    // instead (the response's own docstring), which this not-subscribed fixture has none of.
     #[test]
-    fn turn_submit_runs_and_the_destructured_reply_returns_idle_with_no_fabricated_notice() {
+    fn turn_submitted_leaves_running_intact_and_turn_ended_returns_idle_with_no_fabricated_notice(
+    ) {
         let mut app = app();
         app.set_session(summary(Some(3)));
 
@@ -2333,7 +2428,17 @@ mod tests {
         let chat_len_before = app.chat().len();
         let effects = app.update(turn_submitted(1, 4));
         assert!(effects.is_empty(), "nothing queued, nothing to send");
-        assert_eq!(app.turn(), TurnState::Idle);
+        // Task 12: acceptance-time `TurnSubmitted` does NOT end the turn — the server is still
+        // genuinely running it, and flipping to Idle here would free the composer, the
+        // `/sessions` ledger and mid-turn Enter routing while the slot is still busy.
+        assert_eq!(
+            app.turn(),
+            TurnState::Running {
+                turn: TurnId(4),
+                since_ticks: 0
+            },
+            "TurnSubmitted answers at acceptance now — it must not end the turn"
+        );
         assert_eq!(
             app.chat().len(),
             chat_len_before,
@@ -2341,6 +2446,16 @@ mod tests {
         );
         // The summary mirrors the server-confirmed ordinal for the next derivation.
         assert_eq!(app.session().unwrap().last_turn, Some(TurnId(4)));
+
+        // Only this session's own `TurnEnded` — streamed in behind the response — closes the
+        // running state.
+        app.update(frame(json!({
+            "jsonrpc": "2.0", "method": "stream/event",
+            "params": {"session": "s1", "event": {
+                "seq": 10, "session": "s1", "at": 0,
+                "body": {"journal": {"type": "turn_ended", "turn": 4, "reason": "completed"}}}}
+        })));
+        assert_eq!(app.turn(), TurnState::Idle, "TurnEnded is what closes the turn now");
     }
 
     // Plan Task 4 test (2): a `stream/event` notification appends exactly one raw block AND
@@ -2622,6 +2737,57 @@ mod tests {
                 ("doomed".to_string(), EchoState::Failed),
                 ("next".to_string(), EchoState::Pending),
             ]
+        );
+    }
+
+    // concurrent-turns-plan.md Task 12 (tui-crate.md §15): `ErrorData::TurnInFlight` is the
+    // one `turn/submit` refusal that means a turn IS running (this client's own optimistic
+    // guess raced a server-driven continuation or another client's submit) — it renders as an
+    // ordinary notice, exactly like `submit_error_reply_fails_the_in_flight_echo_only`'s
+    // no-provider case, but must NOT tear down the running state the way every other
+    // turn/submit refusal correctly does (R7's instinct, web-client.md §4.4, TUI side).
+    #[test]
+    fn turn_in_flight_reply_renders_a_notice_and_leaves_the_running_state_intact() {
+        use crate::chat::EchoState;
+        let mut app = app();
+        app.set_session(summary(None));
+        let effects = app.submit_line("hello".to_string());
+        perform(&mut app, &effects);
+        assert!(
+            matches!(app.turn(), TurnState::Running { .. }),
+            "the optimistic submit opened the running state"
+        );
+
+        // The server refuses: a turn is ALREADY running for this session (another client, or
+        // a server-driven continuation this client has not yet seen `TurnStarted` for).
+        let effects = app.update(frame(json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": {"code": -32010, "message": "a turn is already running for session s1",
+                       "data": {"kind": "turn_in_flight", "session": "s1"}}
+        })));
+        assert!(effects.is_empty(), "nothing queued, nothing to dispatch");
+
+        // THE FIX: unlike every other turn/submit refusal (the no-provider test above), the
+        // running state survives — a turn genuinely IS running, so showing `Idle` would hide
+        // it from the composer, the ledger and `submit_line`'s Steering-vs-queue branch.
+        assert!(
+            matches!(app.turn(), TurnState::Running { .. }),
+            "TurnInFlight does not report the session as idle: {:?}",
+            app.turn()
+        );
+        // THE NOTICE: it renders — R7's "a healthy transport is never torn down for a domain
+        // failure" instinct, ported — through the ordinary typed-error path, same as any other
+        // `RpcError` (`App::push_error`).
+        assert!(
+            matches!(app.chat().last(), Some(ChatItem::Error(_))),
+            "the refusal renders as a notice, not silence: {:?}",
+            app.chat().last()
+        );
+        // This submit's own echo never confirmed — it did not land, whether or not SOME turn
+        // is running.
+        assert_eq!(
+            user_items(&app),
+            vec![("hello".to_string(), EchoState::Failed)]
         );
     }
 

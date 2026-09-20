@@ -119,9 +119,14 @@ pub struct Connected {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Routed {
     /// A notification, passed through untouched in arrival order. `update` handles it
-    /// identically on either side of a response — notifications-before-response
-    /// (`log/append`, `turn/submit`; server spec §6.2) and response-before-notifications
-    /// (`stream/subscribe` replay) both land here unchanged (spec §3.1).
+    /// identically on either side of a response — notifications-before-response (`log/append`;
+    /// server spec §6.2) and response-before-notifications (`stream/subscribe` replay, and, as
+    /// of concurrent-turns-plan.md Task 4/6, `turn/submit` itself: every serve-driven daemon
+    /// threads turns now, so `Response::TurnSubmitted` answers at the turn's ACCEPTANCE and its
+    /// own `stream/event`s — `TurnStarted` first, `TurnEnded` last — stream in afterward, the
+    /// inverse of the old completion-time contract `turn/submit` used to be grouped with above)
+    /// both land here unchanged (spec §3.1). `App::project_event` (tui-crate.md §15) is what
+    /// reads `TurnStarted`/`TurnEnded` off this same unchanged path to track running state.
     Notification(Notification),
     /// The response matching the in-flight request. The slot is empty again; the app layer
     /// may dispatch its queued submit (spec §3.1).
