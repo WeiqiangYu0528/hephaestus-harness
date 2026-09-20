@@ -119,6 +119,32 @@ export function attemptsOf(status: ConnectionStatus): number {
  * Constraint 7). `data-turn`'s source of truth. */
 export type TurnState = "idle" | "running";
 
+/** One session's own slice of {@link AppState.turnBySession} (concurrent-turns-plan.md Task 10,
+ * concurrent-turns.md §9.1 item 1). `running`/`since` are the per-session generalisation of the
+ * old single `turnRunning`/`turnRunningSince` flags, fed by that session's own
+ * `TurnStarted`/`TurnEnded`. `liveDetachedChildren` is a COUNT, not a boolean, of that session's
+ * own `JournalEvent::ChildDetached` calls with no matching `ChildSettled` yet -- a count because
+ * `max_concurrent_children` (subagents.md §6.5) lets one session detach more than one child at
+ * once, and the `monitoring` status ({@link SessionStatus}) must stay true until every one of
+ * them settles, which a boolean would clear on the first sibling to finish. */
+export interface SessionTurnState {
+  readonly running: boolean;
+  readonly since: number | null;
+  readonly liveDetachedChildren: number;
+}
+
+/** The honest default for a session {@link AppState.turnBySession} has no entry for -- one this
+ * client has never subscribed to, so nothing about it is known live. Never mutated; shared by
+ * every lookup that misses. */
+const NO_TURN_STATE: SessionTurnState = { running: false, since: null, liveDetachedChildren: 0 };
+
+/** {@link AppState.turnBySession}'s one sanctioned reader: a missing entry reads as
+ * {@link NO_TURN_STATE} rather than `undefined`, so every caller gets a total, honest default
+ * instead of re-deriving the same `?? fallback` at each call site. */
+export function sessionTurnState(turnBySession: ReadonlyMap<SessionId, SessionTurnState>, session: SessionId): SessionTurnState {
+  return turnBySession.get(session) ?? NO_TURN_STATE;
+}
+
 /** Task 15/16's own multi-step chains -- `crates/tui/src/app.rs`'s `PendingIntent` enum, ported
  * (`app.rs:152-177`; the coordinator's own codegraph excerpt). Unlike the Rust source, this port
  * spells out EVERY step a chain waits on as its own variant (mirroring `runtime/entry.ts`'s own
@@ -239,13 +265,30 @@ export interface SkillsCatalog {
   readonly catalogDigestNow: string;
 }
 
-/** The five-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
+/** The six-state session status vocabulary (spec §6.2, gui.md §4.4; t3code's
  * `Sidebar.logic.ts:475-499`, the precedent this port keeps verbatim down to the resolution
- * order -- t3code's own comment: "the ordering is the design"). `monitoring` is deliberately
- * left out: nothing in this harness backgrounds a session (spec §6.2's correction to gui.md
- * §4.4). Applies in full only to the ACTIVE session -- a sidebar row for any OTHER session
- * renders none of this (spec §6.2's own ruling; see `ui/Sidebar.tsx`). */
-export type SessionStatus = "approval" | "input" | "working" | "failed" | "ready";
+ * order -- t3code's own comment: "the ordering is the design"). `monitoring` was deliberately
+ * left out through web-client.md §6.2/§9's own text -- *"nothing in this harness backgrounds a
+ * session"* -- and that sentence is reversed by concurrent-turns-plan.md Task 10
+ * (concurrent-turns.md §9.1 item 2): background children now exist, so t3code's sixth state is
+ * restored with its ORIGINAL meaning (`Sidebar.logic.ts:462-468`), not invented fresh. It reads
+ * true for a session with no turn of its own running whose only observed activity is a still-open
+ * detached child (`AppState.turnBySession`'s `liveDetachedChildren`) -- `working` still wins if a
+ * turn genuinely is running, per t3code's own `:486-487` comment, restated in
+ * `docs/design/web-client.md` §6.2: "a failed session outranks lingering background liveness."
+ * The resolution order stays t3code's, unchanged in every other position, `monitoring` slotted in
+ * where that comment puts it -- immediately above `ready`, below `failed`:
+ * approval -> input -> working -> failed -> monitoring -> ready.
+ *
+ * Applies in FULL only to the ACTIVE session -- `approval`/`input`/`failed` read
+ * `state.approvals`/`state.chat`/`state.lastTurnEndReason`, none of which are session-keyed
+ * (web-client.md §6.2's own ruling stands for those three: a badge built from data belonging to
+ * a DIFFERENT session would be exactly the invented fact Global Constraint 10 refuses). `working`
+ * and `monitoring` are the two states this task's own per-session map (`AppState.turnBySession`)
+ * makes honestly derivable for ANY session this client has data for, active or not -- see
+ * {@link sessionStatusFor} for that reduced, any-session form, and `ui/Sidebar.tsx` (Task 11) for
+ * where it is actually rendered. */
+export type SessionStatus = "approval" | "input" | "working" | "failed" | "monitoring" | "ready";
 
 export interface AppState {
   readonly connection: ConnectionStatus;
@@ -322,24 +365,33 @@ export interface AppState {
    * (`fail_pending_echo_matching`, matched by text, never "oldest") rather than the running
    * turn's own, older submit. */
   readonly steersInFlight: readonly string[];
-  /** F9 fix (design, adversarial review 2026-08-29): whether a turn is ACTUALLY running on the
-   * session right now, per the event stream's own `TurnStarted`/`TurnEnded` journal frames --
-   * `true` between the two, regardless of which CLIENT started it. Before this field existed,
-   * `data-turn` and every steer/interrupt decision were derived from `turn` alone (this
-   * client's own slot occupancy), which diverges the instant another connected tab starts a
-   * turn on the same session (fan-out): this tab would show idle, offer no Stop button, and let
-   * `Esc` do nothing, even though a turn genuinely IS running. `turnIsRunning` below is the
-   * single source of truth every caller should read instead of `turn` directly -- it ORs this
-   * field with `turn === "running"` so THIS client's own optimistic local echo (set the instant
-   * ITS OWN submit is dispatched, before any journal event could possibly have streamed back)
-   * keeps working exactly as before. */
-  readonly turnRunning: boolean;
-  /** The epoch-ms `Event.at` of the `TurnStarted` journal event that set {@link turnRunning}
-   * `true` -- `null` whenever it is `false`. A wire-sourced timestamp, never `Date.now()`
-   * (Global Constraint 20: the reducer stays pure) -- `ui/Composer.tsx` is where "elapsed since
-   * then" gets computed against a real clock, at RENDER time, which is a presentation concern,
-   * not reducer state. */
-  readonly turnRunningSince: number | null;
+  /** F9 fix (design, adversarial review 2026-08-29), SPLIT BY SESSION by concurrent-turns-
+   * plan.md Task 10 (concurrent-turns.md §9.1 item 1): whether a turn is ACTUALLY running on
+   * EACH session this client has data for, per the event stream's own `TurnStarted`/`TurnEnded`
+   * journal frames -- `true` between the two, regardless of which CLIENT started it. Before F9,
+   * `data-turn` and every steer/interrupt decision were derived from `turn` alone (this client's
+   * own slot occupancy), which diverges the instant another connected tab starts a turn on the
+   * same session (fan-out). F9's own fix collapsed the honest fact into ONE global flag -- which
+   * was accurate only because this client has only ever subscribed to one session at a time
+   * (web-client.md §6.2), so `installSessionForSwitch` could blank it on every switch and be
+   * right again the instant the new session's replay caught up. Now that N sessions can each
+   * have a live turn (concurrent-turns.md §2), that single flag would either lose the session
+   * just switched away from (blanked to `false`, a LIE if its turn is still genuinely running)
+   * or bleed a stale reading from a different one -- so the fact is keyed by session instead.
+   * Entries are never cleared by {@link installSessionForSwitch}: a session left on screen keeps
+   * showing its LAST KNOWN state (this file's own "honesty over freshness" precedent -- it
+   * self-heals the next time this client re-subscribes and replays, never on a timer), and the
+   * entry for the session switched INTO is overwritten as its own replay streams back through
+   * `stream_event`, exactly like the single flag used to be, just addressed by session now. A
+   * session this client has never subscribed to has no entry at all -- `session/list`'s own
+   * `SessionSummary` carries no running-turn field to fall back to (checked against
+   * `wire/generated/SessionSummary.ts`), so there is nothing honest to show for it; see
+   * {@link sessionTurnState}'s own default. `turnIsRunning`/{@link turnIsRunningFor} below are
+   * the single sources of truth every caller should read instead of `turn` directly -- they OR
+   * this map's `running` bit with `turn === "running"` so THIS client's own optimistic local
+   * echo (set the instant ITS OWN submit is dispatched, before any journal event could possibly
+   * have streamed back) keeps working exactly as before. */
+  readonly turnBySession: ReadonlyMap<SessionId, SessionTurnState>;
   /** Task 15's own sidebar source of truth: the last `session/list` reply's rows, sorted
    * (`sortSessions` below, `overlay.rs:53-59` ported: open sessions newest-first by
    * `updated_at`, closed sessions after them, also newest-first). Populated by the entry
@@ -524,17 +576,46 @@ export interface AppState {
   readonly queuedSkillSubmit: { readonly name: string; readonly arguments: string | null } | null;
 }
 
-/** THE single source of truth for "is a turn running right now" (F9 fix): the union of this
- * client's OWN optimistic slot occupancy (`turn === "running"`, true the instant THIS client's
- * own `turn/submit` is dispatched, before any event could have streamed back) and the
- * event-stream-derived {@link AppState.turnRunning} (true for ANY running turn on the session,
- * including one started by another connected client). Every caller that used to read `turn`
+/** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
+ * any session by concurrent-turns-plan.md Task 10): the union of this client's OWN optimistic
+ * slot occupancy for that session (`turn === "running"` AND `session` is the one the slot is
+ * actually FOR -- the active session, since the slot only ever carries `turn/submit`s this client
+ * itself sends to `state.entry.summary.id`, true the instant THIS client's own `turn/submit` is
+ * dispatched, before any event could have streamed back) and the event-stream-derived
+ * {@link AppState.turnBySession}'s `running` bit for that session (true for ANY running turn on
+ * it, including one started by another connected client, as of the last time this client was
+ * subscribed to it). See {@link turnIsRunning} for the "the active session" convenience every
+ * existing caller keeps using unchanged. */
+export function turnIsRunningFor(state: Pick<AppState, "turn" | "turnBySession" | "entry">, session: SessionId): boolean {
+  const ownSlot = state.turn === "running" && state.entry.kind === "ready" && state.entry.summary.id === session;
+  return ownSlot || sessionTurnState(state.turnBySession, session).running;
+}
+
+/** {@link turnIsRunningFor} for the ACTIVE session -- every caller that used to read `turn`
  * directly for a "is a turn happening" decision (`shouldSteer`'s condition, `interrupt_turn`'s
- * gate, `data-turn`, the Stop button) now reads this instead -- `turn` alone stays reachable for
- * the one thing it is still authoritative for: whether THIS client's own ordinary slot is free
- * to send another `turn/submit` (the queue-vs-submit branch). */
-export function turnIsRunning(state: Pick<AppState, "turn" | "turnRunning">): boolean {
-  return state.turn === "running" || state.turnRunning;
+ * gate, `data-turn`, the Stop button) reads this. `turn` alone stays reachable for the one thing
+ * it is still authoritative for: whether THIS client's own ordinary slot is free to send another
+ * `turn/submit` (the queue-vs-submit branch). Before `entry.kind === "ready"` there is no active
+ * session to look up in {@link AppState.turnBySession} at all, so this falls back to the slot
+ * alone -- the honest answer during the entry sequence's own bootstrap, where `turnBySession` can
+ * hold no entry for a session this client does not know about yet. */
+export function turnIsRunning(state: Pick<AppState, "turn" | "turnBySession" | "entry">): boolean {
+  if (state.entry.kind !== "ready") {
+    return state.turn === "running";
+  }
+  return turnIsRunningFor(state, state.entry.summary.id);
+}
+
+/** The ACTIVE session's own {@link SessionTurnState.since} -- `ui/Composer.tsx`'s placeholder
+ * text reads this (formerly `AppState.turnRunningSince` directly; that single field is now
+ * {@link AppState.turnBySession}, keyed by session, so this is the lookup `ui/App.tsx` does in
+ * its place). `null` before `entry.kind === "ready"` (no active session to look up) and whenever
+ * the active session's own turn is not running, the same two cases the old field was `null` for. */
+export function activeTurnRunningSince(state: Pick<AppState, "turnBySession" | "entry">): number | null {
+  if (state.entry.kind !== "ready") {
+    return null;
+  }
+  return sessionTurnState(state.turnBySession, state.entry.summary.id).since;
 }
 
 export type AppEvent =
@@ -808,7 +889,7 @@ export function blobsServed(connected: Connected | null): boolean {
  * file, so both halves of the AND are independently testable with no DOM at all. Uses
  * {@link turnIsRunning} (F9), not `state.turn` alone, so a bystander tab correctly offers Stop
  * for a turn another client started, provided Steering is still served. */
-export function canStopButton(state: Pick<AppState, "turn" | "turnRunning" | "connected">): boolean {
+export function canStopButton(state: Pick<AppState, "turn" | "turnBySession" | "entry" | "connected">): boolean {
   return turnIsRunning(state) && steeringServed(state.connected);
 }
 
@@ -926,8 +1007,7 @@ export function initialState(): AppState {
     seqHigh: null,
     approvals: initialApprovalQueue(),
     answeredApprovals: [],
-    turnRunning: false,
-    turnRunningSince: null,
+    turnBySession: new Map(),
     queuedSubmit: null,
     queuedBeforeReady: null,
     steersInFlight: [],
@@ -1066,8 +1146,15 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     trace: new TraceLog(),
     seqHigh: null,
     steersInFlight: [],
-    turnRunning: false,
-    turnRunningSince: null,
+    // `turnBySession` is deliberately ABSENT from this literal (spread from `...state` above
+    // keeps it as is) -- concurrent-turns-plan.md Task 10's whole point: a session switch must
+    // NOT blank per-session turn state the way the old single `turnRunning`/`turnRunningSince`
+    // flags were blanked here, because that would lose the FROM session's own last-known state
+    // (still true, or still honestly `monitoring`) the instant this client stops watching it.
+    // The TO session's own entry is overwritten as its replay streams back through
+    // `stream_event` below, exactly like the single flag used to be seeded, just addressed by
+    // session now instead of assumed to be "whichever session is active" (this function's own
+    // whole reason for existing).
     lastTurnEndReason: null,
     lastRequestFailed: false,
     tokens: null,
@@ -1749,15 +1836,20 @@ function pushRepairNotice(chat: ChatLog, count: number): void {
   });
 }
 
-/** spec §6.2's five-state resolution order, t3code's, verbatim (`Sidebar.logic.ts:475-499`):
- * approval -> input -> working -> failed -> ready. "input" is web-client.md §6.2's own
- * correction to gui.md §4.4: "idle with a failed echo or an unanswered notice" -- read here as
- * the most recent local echo having failed, OR the app currently showing one of `runtime/
+/** spec §6.2's resolution order, t3code's, verbatim (`Sidebar.logic.ts:475-499`), WIDENED from
+ * five states to six by concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2):
+ * approval -> input -> working -> failed -> monitoring -> ready. "input" is web-client.md §6.2's
+ * own correction to gui.md §4.4: "idle with a failed echo or an unanswered notice" -- read here
+ * as the most recent local echo having failed, OR the app currently showing one of `runtime/
  * entry.ts`'s/`noComposerNoticeFor`'s honest-empty notices (both are, in effect, "something is
  * unresolved and needs the human," which is exactly what distinguishes `input` from a plain
- * `ready`). */
+ * `ready`). `monitoring` slots directly above `ready` and below `failed` --
+ * `Sidebar.logic.ts:486-487`'s own comment, restated in web-client.md §6.2: "a failed session
+ * outranks lingering background liveness." Only ever computed for the ACTIVE session
+ * ({@link SessionStatus}'s own doc has why); {@link sessionStatusFor} is the reduced,
+ * any-session form Task 11's roster reads for every OTHER row. */
 export function sessionStatus(
-  state: Pick<AppState, "approvals" | "turn" | "turnRunning" | "connected" | "entry" | "chat" | "lastTurnEndReason" | "lastRequestFailed">,
+  state: Pick<AppState, "approvals" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed">,
 ): SessionStatus {
   if (state.approvals.length > 0) {
     return "approval";
@@ -1773,7 +1865,37 @@ export function sessionStatus(
   if ((state.lastTurnEndReason !== null && state.lastTurnEndReason !== "completed") || state.lastRequestFailed) {
     return "failed";
   }
+  if (state.entry.kind === "ready" && sessionTurnState(state.turnBySession, state.entry.summary.id).liveDetachedChildren > 0) {
+    return "monitoring";
+  }
   return "ready";
+}
+
+/** The REDUCED status a sidebar row can honestly show for ANY session this client has data for,
+ * active or not (concurrent-turns-plan.md Task 10, concurrent-turns.md §9.1 item 2) -- `working`
+ * and `monitoring` are the only two of {@link SessionStatus}'s six states derivable from data
+ * that is actually SESSION-KEYED (`AppState.turnBySession`): a live turn, or a still-open
+ * detached child with no turn of its own running. `approval`/`input`/`failed` stay active-
+ * session-only ({@link sessionStatus} above) -- they read `state.approvals`/`state.chat`/
+ * `state.lastTurnEndReason`, none of which are keyed by session, so applying them to another
+ * session's row would be exactly the invented badge web-client.md §6.2 refuses ("a badge on an
+ * unsubscribed row would be either stale or invented"). `null` when neither fact holds -- the
+ * row then falls back to no live status at all, the SAME honest default a session this client has
+ * no data for ever had (a missing {@link AppState.turnBySession} entry reads as
+ * {@link sessionTurnState}'s own default, so this never distinguishes "never subscribed" from
+ * "subscribed, nothing live to report" -- both render nothing, which is the correct behaviour for
+ * both). */
+export function sessionStatusFor(
+  state: Pick<AppState, "turn" | "turnBySession" | "entry">,
+  session: SessionId,
+): "working" | "monitoring" | null {
+  if (turnIsRunningFor(state, session)) {
+    return "working";
+  }
+  if (sessionTurnState(state.turnBySession, session).liveDetachedChildren > 0) {
+    return "monitoring";
+  }
+  return null;
 }
 
 /** Colour is reserved for act-now/in-motion/broken (spec §6.2): amber approval, indigo input,
@@ -1792,6 +1914,14 @@ export const SESSION_STATUS_COLOR: { readonly [K in SessionStatus]: string | nul
   input: "indigo",
   working: "sky",
   failed: "red",
+  // `monitoring` (concurrent-turns-plan.md Task 10): t3code's real source has grown to four hues
+  // over six states (`Sidebar.logic.ts:462-468`, this file's own header doc already cites it),
+  // but the mapping itself is not vendored into this repo to copy verbatim -- no PROVENANCE
+  // figure to cite. `null`, the same as `ready`, is this task's own scope decision: "act-now /
+  // in-motion / broken" (this comment's opening sentence) is reserved for a fact the human should
+  // look at, and a background child quietly running is, by construction, the one state this
+  // pipeline exists to let a human NOT have to watch (concurrent-turns.md §6.1's whole point).
+  monitoring: null,
   ready: null,
 };
 
@@ -2089,8 +2219,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const seqHigh = state.seqHigh === null || seq > state.seqHigh ? seq : state.seqHigh;
       let approvals = state.approvals;
       const body = event.event.body;
-      let turnRunning = state.turnRunning;
-      let turnRunningSince = state.turnRunningSince;
+      let turnBySession = state.turnBySession;
       let turn = state.turn;
       let queuedSubmit = state.queuedSubmit;
       let lastTurnEndReason = state.lastTurnEndReason;
@@ -2143,14 +2272,23 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // same session (fan-out). `TurnStarted`/`TurnEnded` are journal events on the SAME
       // subscription every connected client of a session receives, so they are the honest
       // source of truth for "is a turn running right now," independent of who started it.
+      // concurrent-turns-plan.md Task 10: keyed by `event.event.session` (the event's own
+      // session, the same key `applySessionHidden` above already uses) rather than assumed to be
+      // the active session -- true in practice today, since this client subscribes to exactly
+      // one session at a time (web-client.md §6.2), but writing it this way costs nothing and
+      // means the map is keyed honestly rather than by an assumption a future multi-subscribe
+      // change could silently violate.
       if ("journal" in body) {
         if (body.journal.type === "turn_started") {
-          turnRunning = true;
-          turnRunningSince = event.event.at;
+          const prev = sessionTurnState(turnBySession, event.event.session);
+          turnBySession = new Map(turnBySession).set(event.event.session, { ...prev, running: true, since: event.event.at });
         } else if (body.journal.type === "turn_ended") {
-          turnRunning = false;
-          turnRunningSince = null;
-          // spec §6.2's `failed` bucket, half one: "the last turn ended non-Completed."
+          const prev = sessionTurnState(turnBySession, event.event.session);
+          turnBySession = new Map(turnBySession).set(event.event.session, { ...prev, running: false, since: null });
+          // spec §6.2's `failed` bucket, half one: "the last turn ended non-Completed." Stays a
+          // single ACTIVE-session-only field (unchanged by Task 10) -- see `sessionStatus`'s own
+          // doc for why `failed` is not one of the two states {@link sessionStatusFor} can
+          // honestly derive for another session's row.
           lastTurnEndReason = body.journal.reason;
           // THE NEW DRAIN (F9): a submit that queued because ANOTHER client's turn was
           // running (branch 3 of `submit_turn`, below, now keys on `turnIsRunning`) never put
@@ -2203,6 +2341,34 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
               ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]),
             );
           }
+        } else if (body.journal.type === "child_detached") {
+          // concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2): `ChildDetached`
+          // is appended to the PARENT's own log (§8.2), so `event.event.session` here IS the
+          // session the sidebar's `monitoring` status is about -- incremented, not set to `true`,
+          // because `max_concurrent_children` lets this session detach more than one child at
+          // once and `monitoring` must stay true until every one of them settles
+          // ({@link SessionTurnState.liveDetachedChildren}'s own doc). `projection/chat.ts`'s own
+          // `child_detached` case (Task 11) is a SEPARATE, per-tool-call fold over the identical
+          // event -- this one is the session-level fact the sidebar reads, that one is the `task`
+          // card's own row; neither substitutes for the other (Global Constraint 26 territory,
+          // the same split `blobsRequested`'s own doc names for an unrelated pair of folds).
+          const prev = sessionTurnState(turnBySession, event.event.session);
+          turnBySession = new Map(turnBySession).set(event.event.session, {
+            ...prev,
+            liveDetachedChildren: prev.liveDetachedChildren + 1,
+          });
+        } else if (body.journal.type === "child_settled") {
+          // The settle side of the same count -- `ChildSettled` is ALSO appended to the parent's
+          // log (§6.3), so `event.event.session` is the same parent again. `Math.max(0, …)` is
+          // defensive floor, not an expected path: a `ChildSettled` with no matching
+          // `ChildDetached` this client ever saw (e.g. a session resumed mid-way through a
+          // detached child's lifetime, replay starting after the detach) must not go negative and
+          // silently corrupt every later detach's count.
+          const prev = sessionTurnState(turnBySession, event.event.session);
+          turnBySession = new Map(turnBySession).set(event.event.session, {
+            ...prev,
+            liveDetachedChildren: Math.max(0, prev.liveDetachedChildren - 1),
+          });
         }
       }
       // Case (b) of spec §7.5's "two clients, one approval": `orchestrator::gate` appends
@@ -2314,8 +2480,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         approvals,
         seqHigh,
         turn: flushed.turn,
-        turnRunning,
-        turnRunningSince,
+        turnBySession,
         queuedSubmit,
         queuedBeforeReady: flushed.queuedBeforeReady,
         lastTurnEndReason,
@@ -2624,10 +2789,10 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       // Task 16: a control frame requires a live transport just as much as an ordinary one does
-      // -- `turnRunning` can still read `true` here (frozen at its last known value by
-      // `applyTransportLoss`, which deliberately does not fabricate a change to it), so this
-      // guard is what stops a stale "running" belief from constructing a `turn/interrupt` this
-      // client has no socket to send it on.
+      // -- the active session's `turnBySession` entry can still read `running: true` here
+      // (frozen at its last known value by `applyTransportLoss`, which deliberately does not
+      // fabricate a change to it), so this guard is what stops a stale "running" belief from
+      // constructing a `turn/interrupt` this client has no socket to send it on.
       if (state.connection.type !== "connected") {
         state.chat.push({ kind: "notice", text: "not connected — cannot interrupt right now." });
         return [applied, []];

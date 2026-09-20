@@ -64,6 +64,9 @@ export const SESSION_STATUS_LABEL: { readonly [K in SessionStatus]: string } = {
   input: "needs input",
   working: "working",
   failed: "failed",
+  // concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2): t3code's sixth state,
+  // restored -- "a still-open detached child, no turn of this session's own running."
+  monitoring: "monitoring",
   ready: "ready",
 };
 
@@ -79,6 +82,10 @@ const STATUS_PILL_CLASS: { readonly [K in SessionStatus]: string } = {
   input: "border-good bg-tint-good text-good",
   working: "border-heat bg-tint-heat text-heat",
   failed: "border-bad bg-tint-bad text-bad",
+  // Neutral, not heat: `reducer.ts`'s `SESSION_STATUS_COLOR` makes the identical call for the
+  // identical reason (its own comment, quoted there) -- a quietly running background child is
+  // not a fact that needs the human's attention the way `working`/`approval` are.
+  monitoring: "border-rule bg-surface-card text-body",
   ready: "border-good bg-tint-good text-good",
 };
 

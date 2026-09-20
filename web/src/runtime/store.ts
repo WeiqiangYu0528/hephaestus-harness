@@ -18,8 +18,9 @@ import type { AppEvent, AppState, Effect } from "./reducer";
 // `ui/` for anything else, per `UI_RUNTIME_ALLOWED_MODULES`).
 export type { Connected } from "./connection";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SkillsCatalog, TurnState } from "./reducer";
+export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SessionTurnState, SkillsCatalog, TurnState } from "./reducer";
 export {
+  activeTurnRunningSince,
   attemptsOf,
   bannerFor,
   blobsServed,
@@ -30,8 +31,11 @@ export {
   noComposerNoticeFor,
   SESSION_STATUS_COLOR,
   sessionStatus,
+  sessionStatusFor,
+  sessionTurnState,
   turnExecutionServed,
   turnIsRunning,
+  turnIsRunningFor,
   turnNoteText,
 } from "./reducer";
 // Task 15's own sidebar/status/commands domain: `ui/Sidebar.tsx`, `ui/StatusBar.tsx`,

@@ -16,8 +16,10 @@ import {
   MAX_PENDING_ATTACHMENTS,
   noComposerNoticeFor,
   sessionStatus,
+  sessionStatusFor,
   turnExecutionServed,
   turnIsRunning,
+  turnIsRunningFor,
   turnNoteText,
   update,
 } from "./reducer";
@@ -1039,13 +1041,13 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
 
     const [afterStart] = update(bystander, { type: "stream_event", event: turnStartedEvent(1, 12345) });
     expect(afterStart.turn).toBe("idle"); // OUR OWN slot is still untouched.
-    expect(afterStart.turnRunning).toBe(true);
+    expect(afterStart.turnBySession.get(sessionId("s1"))?.running).toBe(true);
     expect(turnIsRunning(afterStart)).toBe(true); // the union is what callers actually read.
-    expect(afterStart.turnRunningSince).toBe(12345);
+    expect(afterStart.turnBySession.get(sessionId("s1"))?.since).toBe(12345);
 
     const [afterEnd] = update(afterStart, { type: "stream_event", event: turnEndedEvent(2) });
-    expect(afterEnd.turnRunning).toBe(false);
-    expect(afterEnd.turnRunningSince).toBeNull();
+    expect(afterEnd.turnBySession.get(sessionId("s1"))?.running).toBe(false);
+    expect(afterEnd.turnBySession.get(sessionId("s1"))?.since).toBeNull();
     expect(turnIsRunning(afterEnd)).toBe(false);
   });
 
@@ -1055,7 +1057,7 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
     // possibly have arrived. `turnIsRunning` must not regress that.
     const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
     expect(afterSubmit.turn).toBe("running");
-    expect(afterSubmit.turnRunning).toBe(false); // no event streamed back yet.
+    expect(afterSubmit.turnBySession.get(sessionId("s1"))?.running).toBeUndefined(); // no event streamed back yet.
     expect(turnIsRunning(afterSubmit)).toBe(true); // still true, via the slot half of the union.
   });
 
@@ -2049,7 +2051,13 @@ describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () =>
     return { ...base, turn: "running" as const };
   }
   function bystanderWorking(): AppState {
-    return { ...base, turnRunning: true };
+    return { ...base, turnBySession: new Map([[sessionId("s1"), { running: true, since: null, liveDetachedChildren: 0 }]]) };
+  }
+  // concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2): the active session's own
+  // turn is NOT running, but it has a still-open detached child (`ChildDetached` seen, no
+  // `ChildSettled` yet) -- t3code's restored sixth state.
+  function monitoring(): AppState {
+    return { ...base, turnBySession: new Map([[sessionId("s1"), { running: false, since: null, liveDetachedChildren: 1 }]]) };
   }
   function failedTurn(): AppState {
     return { ...base, lastTurnEndReason: "error" };
@@ -2078,6 +2086,11 @@ describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () =>
     ["working outranks a stale failed reason", { ...working(), lastTurnEndReason: "error" }, "working"],
     ["failed: the last turn ended non-Completed", failedTurn(), "failed"],
     ["failed: the last request errored", failedRequest(), "failed"],
+    // Task 10's own two new cases: `monitoring` slots below `working` and above `ready`, and a
+    // FAILED session outranks lingering background liveness (t3code's own `:486-487` comment,
+    // restated in web-client.md §6.2).
+    ["monitoring: idle, only activity is a still-open detached child", monitoring(), "monitoring"],
+    ["failed outranks monitoring", { ...failedTurn(), turnBySession: monitoring().turnBySession }, "failed"],
     ["ready: nothing pending, idle, last turn completed", ready(), "ready"],
   ];
 
@@ -2086,6 +2099,148 @@ describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () =>
       expect(sessionStatus(state)).toBe(expected);
     });
   }
+});
+
+// =========================================================================================
+// concurrent-turns-plan.md Task 10: per-session turn state, the sixth sidebar status.
+// =========================================================================================
+
+describe("turnBySession / sessionStatusFor (Task 10, concurrent-turns.md §9.1 items 1-2): N sessions can each have a live turn", () => {
+  it("two DIFFERENT sessions both read running at once -- turnIsRunningFor and sessionStatusFor agree, per session, independently", () => {
+    const s1 = sessionId("s1");
+    const s2 = sessionId("s2");
+    const state: AppState = {
+      ...readyState(),
+      turnBySession: new Map([
+        [s1, { running: true, since: 100, liveDetachedChildren: 0 }],
+        [s2, { running: true, since: 200, liveDetachedChildren: 0 }],
+      ]),
+    };
+    expect(turnIsRunningFor(state, s1)).toBe(true);
+    expect(turnIsRunningFor(state, s2)).toBe(true);
+    expect(sessionStatusFor(state, s1)).toBe("working");
+    expect(sessionStatusFor(state, s2)).toBe("working");
+  });
+
+  it("a sidebar row for a NON-active session with a live turn resolves to working", () => {
+    const active = sessionId("s1"); // readyState()'s own active session.
+    const other = sessionId("s2");
+    const state: AppState = { ...readyState(), turnBySession: new Map([[other, { running: true, since: 100, liveDetachedChildren: 0 }]]) };
+    // The active session itself is idle -- only the OTHER row is live.
+    expect(sessionStatusFor(state, active)).toBeNull();
+    expect(sessionStatusFor(state, other)).toBe("working");
+  });
+
+  it("a session whose only activity is a still-open detached child resolves to monitoring, active or not", () => {
+    const active = sessionId("s1");
+    const other = sessionId("s2");
+    const state: AppState = {
+      ...readyState(),
+      turnBySession: new Map([
+        [active, { running: false, since: null, liveDetachedChildren: 2 }],
+        [other, { running: false, since: null, liveDetachedChildren: 1 }],
+      ]),
+    };
+    expect(sessionStatus(state)).toBe("monitoring"); // the active session's own full vocabulary.
+    expect(sessionStatusFor(state, other)).toBe("monitoring"); // the reduced any-session form.
+  });
+
+  it("a session neither running nor monitoring (or one this client has no data for at all) resolves to null -- no invented badge", () => {
+    const state = readyState();
+    expect(sessionStatusFor(state, sessionId("s1"))).toBeNull(); // known, idle, no live child.
+    expect(sessionStatusFor(state, sessionId("never-subscribed"))).toBeNull(); // no map entry at all.
+  });
+
+  it("switching the active session does NOT clear the session just left's own turnBySession entry", () => {
+    const s1 = sessionId("s1");
+    const s2 = sessionId("s2");
+    const started = update(readyState(), { type: "stream_event", event: turnStartedEvent(1, 555) })[0];
+    expect(started.turnBySession.get(s1)?.running).toBe(true);
+
+    // Drive the full switch chain: unsubscribe -> its reply -> session/resume's own reply, which
+    // is what `installSessionForSwitch` runs from (`switchSessionInto`'s own doc covers the
+    // first two legs; this test needs the third too, since Task 10's own claim is about what
+    // `installSessionForSwitch` does to the map, not about the request sequence -- already
+    // covered by the `switch_session` describe block above).
+    const [afterUnsub] = update(started, { type: "switch_session", target: s2 });
+    const [afterUnsubReply] = update(afterUnsub, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: s1 } },
+    });
+    const [afterResumed] = update(afterUnsubReply, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: s2 }), repaired: [] } },
+    });
+
+    expect(afterResumed.entry).toMatchObject({ kind: "ready", summary: { id: s2 } });
+    // The session just left keeps its LAST KNOWN state -- never blanked by the switch.
+    expect(afterResumed.turnBySession.get(s1)?.running).toBe(true);
+    expect(afterResumed.turnBySession.get(s1)?.since).toBe(555);
+    // The new active session has no entry yet (its own replay has not streamed anything back in
+    // this test) -- honestly absent, not fabricated as `false`.
+    expect(afterResumed.turnBySession.has(s2)).toBe(false);
+    expect(sessionStatusFor(afterResumed, s2)).toBeNull();
+  });
+
+  it("ChildDetached increments and ChildSettled decrements the session's own liveDetachedChildren, floored at zero", () => {
+    const detached = update(readyState(), {
+      type: "stream_event",
+      event: { seq: 1 as never, session: sessionId("s1"), at: 10 as never, body: { journal: { type: "child_detached", child: sessionId("child-1"), call: "c1" as never } } },
+    })[0];
+    expect(detached.turnBySession.get(sessionId("s1"))?.liveDetachedChildren).toBe(1);
+    expect(sessionStatus(detached)).toBe("monitoring");
+
+    const settled = update(detached, {
+      type: "stream_event",
+      event: { seq: 2 as never, session: sessionId("s1"), at: 20 as never, body: { journal: { type: "child_settled", child: sessionId("child-1"), outcome: "completed" } } },
+    })[0];
+    expect(settled.turnBySession.get(sessionId("s1"))?.liveDetachedChildren).toBe(0);
+    expect(sessionStatus(settled)).toBe("ready");
+
+    // A defensive floor, not an expected path (this file's own doc on the production site): a
+    // stray ChildSettled with nothing outstanding must not go negative.
+    const strayFloor = update(settled, {
+      type: "stream_event",
+      event: { seq: 3 as never, session: sessionId("s1"), at: 30 as never, body: { journal: { type: "child_settled", child: sessionId("child-2"), outcome: "aborted" } } },
+    })[0];
+    expect(strayFloor.turnBySession.get(sessionId("s1"))?.liveDetachedChildren).toBe(0);
+  });
+
+  it("the slot's two cases differ: a SECOND submit on the SAME session queues visibly and sends nothing, while a submit on a DIFFERENT session (no turn running there) is an ordinary send", () => {
+    const s1 = sessionId("s1");
+    const running = update(readyState(), { type: "stream_event", event: turnStartedEvent(1, 1) })[0];
+    expect(turnIsRunningFor(running, s1)).toBe(true);
+
+    // Case A: a second submit on the SAME (active) session -- queued, nothing sent.
+    const [queued, queuedEffects] = update(running, { type: "submit_turn", text: "second line, same session" });
+    expect(queuedEffects).toEqual([]);
+    expect(queued.queuedSubmit).toBe("second line, same session");
+
+    // Case B: switch to a DIFFERENT session with no turn running there -- an ordinary submit,
+    // sent immediately, nothing queued. `s1`'s own `turnBySession` entry is untouched by the
+    // switch (the test just above), so this is the "two submits on different sessions contend
+    // for nothing" case spec §9.1 item 1 names.
+    const s2 = sessionId("s2");
+    const [afterUnsub] = update(running, { type: "switch_session", target: s2 });
+    const [afterUnsubReply] = update(afterUnsub, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "unsubscribed", session: s1 } },
+    });
+    const [onS2] = update(afterUnsubReply, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "session_resumed", summary: summary({ id: s2 }), repaired: [] } },
+    });
+    expect(turnIsRunningFor(onS2, s2)).toBe(false);
+    const [afterSubmit, submitEffects] = update(onS2, { type: "submit_turn", text: "different session, ordinary send" });
+    expect(afterSubmit.queuedSubmit).toBeNull();
+    expect(afterSubmit.turn).toBe("running");
+    expect(submitEffects).toEqual([
+      { type: "send_request", body: { method: "turn/submit", params: { session: s2, content: [{ type: "text", text: "different session, ordinary send" }] } } },
+    ]);
+    // `s1`'s own state is still exactly as it was -- the different-session submit contended for
+    // nothing belonging to it.
+    expect(turnIsRunningFor(afterSubmit, s1)).toBe(true);
+  });
 });
 
 // =========================================================================================
@@ -3483,8 +3638,9 @@ describe("submit_skill deferred behind an in-flight awaiting_skills catalog refr
     const [afterOpen] = update(readyState(), { type: "open_skill_menu" });
     const [afterDefer] = update(afterOpen, { type: "submit_skill", name: "code-review", arguments: null });
     // A bystander turn started on the same session while the catalog refresh was still in
-    // flight -- `turnRunning` (F9's own bystander flag), not this client's own `turn` field.
-    const raced: AppState = { ...afterDefer, turnRunning: true };
+    // flight -- `turnBySession` (F9's own bystander flag, now per-session), not this client's
+    // own `turn` field.
+    const raced: AppState = { ...afterDefer, turnBySession: new Map([[sessionId("s1"), { running: true, since: null, liveDetachedChildren: 0 }]]) };
 
     const [state, effects] = update(raced, {
       type: "rpc_reply",
