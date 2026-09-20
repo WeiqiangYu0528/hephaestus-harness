@@ -594,13 +594,11 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
                 outcome,
             } => {
                 match expect_result(outcome) {
-                    Response::TurnSubmitted { reason, .. } => {
-                        // Phase A's own acceptance-time stand-in (Constraint 20) — always
-                        // `Completed`, regardless of what the turn actually does; the real
-                        // outcome is only knowable from the stream's own `TurnEnded`, awaited
-                        // below.
-                        assert_eq!(format!("{reason:?}").to_lowercase(), "completed");
-                    }
+                    // concurrent-turns-plan.md Task 6: no `reason` here any more at all
+                    // (concurrent-turns.md §2.2, §8.1) — Phase A's own acceptance-time
+                    // stand-in (Constraint 20) is gone with the field; the real outcome is
+                    // only knowable from the stream's own `TurnEnded`, awaited below.
+                    Response::TurnSubmitted { .. } => {}
                     other => panic!("expected TurnSubmitted, got {other:?}"),
                 }
                 turn_submitted_seen = true;
@@ -712,9 +710,7 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
                 outcome,
             } => {
                 match expect_result(outcome) {
-                    Response::TurnSubmitted { reason, .. } => {
-                        assert_eq!(format!("{reason:?}").to_lowercase(), "completed");
-                    }
+                    Response::TurnSubmitted { .. } => {}
                     other => panic!("expected TurnSubmitted, got {other:?}"),
                 }
                 turn_submitted_seen = true;

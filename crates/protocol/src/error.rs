@@ -57,6 +57,12 @@ pub mod codes {
     /// configured `DrainMode` (docs/design/server-crate.md §6.4.5b). A tenth category because
     /// its client action — "fix the steer and resend" — matches none of the nine above.
     pub const STEER_REJECTED: i32 = -32009;
+    /// A turn is already running where one was asked for (docs/design/concurrent-turns.md
+    /// §4.3). An eleventh category: the exact inverse of `NOT_FOUND` in spirit ("the session
+    /// exists and is busy," not "the thing asked for does not exist"), so it is not folded into
+    /// that category the way `SteerRejected` was folded away from it (concurrent-turns-plan.md
+    /// Task 6).
+    pub const TURN_IN_FLIGHT: i32 = -32010;
 }
 
 /// The typed value behind `RpcError::data` — the full taxonomy the numeric `code` only
@@ -139,6 +145,18 @@ pub enum ErrorData {
     /// it would claim an effect that did not happen.
     NoActiveTurn {
         /// The session that has no running turn.
+        session: SessionId,
+    },
+    /// A turn is already running where one was asked for (docs/design/concurrent-turns.md
+    /// §4.3). Answers `turn/submit` on a busy session, `turn/submit` when `[concurrency]
+    /// max_turns` are already running, and `session/close`/`session/delete`/`log/append`/
+    /// `turn/compact`/`session/resume` against a session with a live turn (or, for
+    /// `session/close`/`session/delete`, a live descendant turn) — concurrent-turns.md
+    /// §4.2/§4.2.1's one typed refusal, one category. The exact inverse of `NoActiveTurn`, and
+    /// deliberately NOT an idempotent success or an implicit steer: the client decides which it
+    /// meant (concurrent-turns-plan.md Task 6).
+    TurnInFlight {
+        /// The session that is busy.
         session: SessionId,
     },
     /// A `turn/steer` whose `drain` disagrees with the running session's configured
@@ -236,7 +254,11 @@ impl ErrorData {
     /// (skills-plan.md Task 11, docs/design/skills.md §7.2, Global Constraint 17 — a delta,
     /// captured here rather than remembered from an earlier spec): `UnknownSkill` and
     /// `SkillUnreadable` are the two additions.
-    pub const VARIANTS: usize = 17;
+    ///
+    /// 17 -> 18 (concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §4.3, §8.1 —
+    /// a delta, never a literal, per Global Constraint 14 of that plan): `TurnInFlight` is the
+    /// one addition.
+    pub const VARIANTS: usize = 18;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "kind")]` value each variant serializes as.
@@ -253,6 +275,7 @@ impl ErrorData {
         "approval",
         "unknown_seq",
         "no_active_turn",
+        "turn_in_flight",
         "steer_rejected",
         "unknown_blob",
         "no_snapshot",
@@ -275,6 +298,7 @@ impl ErrorData {
             ErrorData::Approval { .. } => "approval",
             ErrorData::UnknownSeq { .. } => "unknown_seq",
             ErrorData::NoActiveTurn { .. } => "no_active_turn",
+            ErrorData::TurnInFlight { .. } => "turn_in_flight",
             ErrorData::SteerRejected { .. } => "steer_rejected",
             ErrorData::UnknownBlob { .. } => "unknown_blob",
             ErrorData::NoSnapshot { .. } => "no_snapshot",
@@ -331,6 +355,9 @@ mod error_data_census_tests {
                 seqs: vec![],
             },
             ErrorData::NoActiveTurn {
+                session: SessionId::new("s"),
+            },
+            ErrorData::TurnInFlight {
                 session: SessionId::new("s"),
             },
             ErrorData::SteerRejected {
@@ -411,6 +438,11 @@ impl ErrorData {
             ErrorData::Approval { .. } => codes::APPROVAL,
             ErrorData::UnknownSeq { .. } | ErrorData::NoActiveTurn { .. } => codes::NOT_FOUND,
             ErrorData::SteerRejected { .. } => codes::STEER_REJECTED,
+            // concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §4.3: its own
+            // eleventh category, not folded into `NOT_FOUND` — the session exists and is BUSY,
+            // the inverse charter from `NoActiveTurn`'s "the session exists; the thing asked
+            // for inside it does not."
+            ErrorData::TurnInFlight { .. } => codes::TURN_IN_FLIGHT,
             ErrorData::UnknownBlob { .. } => codes::NOT_FOUND,
             // Task 8 (diffs-plan.md), diffs.md §5.5: no new numeric code — same charter as
             // `UnknownSeq`/`UnknownBlob`, "the session exists; the thing asked for inside it
@@ -556,6 +588,9 @@ mod tests {
             ErrorData::NoActiveTurn {
                 session: sample_session(),
             },
+            ErrorData::TurnInFlight {
+                session: sample_session(),
+            },
             ErrorData::SteerRejected {
                 session: sample_session(),
                 requested: DrainMode::All,
@@ -682,6 +717,16 @@ mod tests {
             .code(),
             -32009
         );
+        // concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3): `TurnInFlight`
+        // is the new eleventh category, deliberately not folded into `NOT_FOUND` — the session
+        // exists and is BUSY, the inverse charter from `NoActiveTurn`.
+        assert_eq!(
+            ErrorData::TurnInFlight {
+                session: sample_session(),
+            }
+            .code(),
+            -32010
+        );
         // Task 15: `UnknownBlob` reuses the existing `NOT_FOUND` category — same charter as
         // `UnknownSeq` ("the thing asked for does not exist"), deliberately not a new code.
         assert_eq!(
@@ -737,6 +782,7 @@ mod tests {
             codes::APPROVAL,
             codes::NOT_FOUND,
             codes::STEER_REJECTED,
+            codes::TURN_IN_FLIGHT,
         ];
         for code in application_codes {
             assert!(
@@ -970,6 +1016,12 @@ mod tests {
             (
                 "no_active_turn",
                 ErrorData::NoActiveTurn {
+                    session: sample_session(),
+                },
+            ),
+            (
+                "turn_in_flight",
+                ErrorData::TurnInFlight {
                     session: sample_session(),
                 },
             ),

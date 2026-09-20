@@ -130,6 +130,24 @@ fn run_step(
 /// Test 10 (brief): the spec §8 transcript — `new`, `say`, `context`, `seq`, `export`, `quit` —
 /// over the real topology. Asserts the context output contains the said text and the export
 /// file exists with the line count the REPL itself reported.
+///
+/// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20, concurrent-turns.md §2.2, §4.1,
+/// §4.2, §8.1):* `turn/submit` now answers `Response::TurnSubmitted` at ACCEPTANCE, before the
+/// turn's own append even lands (Task 3/4's own acceptance-time response, reachable here for
+/// the first time now that this harness's `serve` threads every turn —
+/// `Server::enable_turn_threads`'s own doc). `say` immediately followed by `context` used to
+/// work because dispatch answered `turn/submit` only once the turn genuinely finished; today
+/// that guarantee is gone, and `context` sent right after would race the turn thread's own
+/// store round trips rather than prove anything about the FINISHED turn (`crates/server/src/
+/// transport.rs`'s own `dispatch_loop` answers every non-control request immediately, with
+/// nothing left to defer it behind — concurrent-turns.md §4.4). The fix `watch`es the session
+/// before `say`, then blocks on real `wait` frames (`Connection::wait_notifications`, one
+/// notification at a time, no hardcoded count — `subscription_notifications_arrive_after_the_
+/// acceptance_response`'s own docstring makes the identical "core's event count, not this
+/// test's" argument) until the durable `journal/turn_ended` line actually streams, and only
+/// THEN runs `context`/`seq`/`export` — on the very same connection, so no reconnect and no
+/// risk of the still-running turn being aborted by this connection disconnecting early (spec
+/// §1.8 Ruling A8: the *last* connection leaving mid-turn aborts it).
 #[test]
 fn full_session_over_real_pipes() {
     let db_path = unique_temp_path("full-session", "db");
@@ -146,8 +164,34 @@ fn full_session_over_real_pipes() {
     // directory (`hephaestus_sandbox::SandboxPolicy::new`'s `RootUnresolvable`), unlike the
     // pre-Task-10 fabricated path where `cwd` was never touched.
     let script = format!(
-        "new {} claude-opus-5\nsay fix the failing test\ncontext\nseq 4\nexport {}\nquit\n",
+        "new {} claude-opus-5\nwatch\nsay fix the failing test\n",
         std::env::temp_dir().display(),
+    );
+    let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
+    assert!(result.is_ok(), "{result:?}");
+
+    // Drain real `wait` frames, one notification at a time, until the turn's own durable close
+    // streams — the ordering property `subscription_notifications_arrive_after_the_acceptance_
+    // response` pins from the other side, used here as the synchronization primitive it implies
+    // rather than merely asserted on. Bounded, not an infinite loop: `core`'s own event list for
+    // a one-step echo turn is small and fixed (TurnStarted/StepStarted/UserMessage/
+    // AssistantMessage/StepEnded/TurnEnded/a latency Metric, per that same test's own doc), so
+    // 20 is generous headroom, not a guess at the exact count.
+    let mut waited = 0;
+    while !String::from_utf8_lossy(&output).contains("journal/turn_ended") {
+        assert!(
+            waited < 20,
+            "the turn never closed after {waited} notifications: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let result = run_step(&mut harness, &mut state, &clock, "wait\n", &mut output);
+        assert!(result.is_ok(), "{result:?}");
+        waited += 1;
+    }
+
+    // Only now — the turn durably over — does asking for its context/seq/export mean anything.
+    let script = format!(
+        "context\nseq 4\nexport {}\nquit\n",
         export_path.display()
     );
     let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
@@ -277,14 +321,34 @@ fn repl_blob_put_then_get_round_trips_over_the_wire() {
 }
 
 /// Test 11 (brief): `watch` then `say` — the `··` notification lines for the turn's appended
-/// events must appear in the output BEFORE the `turn submitted` response line. Pins the
-/// server's streaming contract (server spec §6.2) from the client side, through a REAL
-/// `turn/submit` (Task 10) rather than the pre-`core` fabricated `log/append`: the exact event
-/// count is `core`'s to decide (`TurnStarted`/`StepStarted`/`UserMessage`/`AssistantMessage`/
-/// `StepEnded`/`TurnEnded`/a latency `Metric`, at minimum), so this asserts the ORDERING
-/// property rather than a hardcoded seq range.
+/// events must appear in the output AFTER the `turn submitted` response line now.
+///
+/// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20, concurrent-turns.md §4.1, §4.2,
+/// §8.1):* the exact inverse of this test's original claim. `turn/submit` now answers
+/// `Response::TurnSubmitted` at ACCEPTANCE (Task 3/4's own acceptance-time response, reachable
+/// here for the first time now that this harness's `serve` threads every turn —
+/// `Server::enable_turn_threads`'s own doc), so the response is the FIRST frame this
+/// connection reads for `say`, strictly before the turn's own live events stream at all — a
+/// subscriber now sees the acceptance response BEFORE any `Seq` from the turn it accepted, the
+/// mirror image of the old claim. Renamed from `subscription_notifications_arrive_before_the_
+/// response`; the substance this test pins is unchanged (the turn's own `TurnStarted`/
+/// `TurnEnded` still stream, in order, over the SAME subscription) — only the ordering
+/// relative to the response inverts, exactly the correction `crates/server/src/transport.rs`'s
+/// `turn_events_stream_mid_turn_after_the_acceptance_response` (née `..._before_the_response`)
+/// made for the server-side sibling of this same claim. The exact event count is still `core`'s
+/// to decide — this checks the two named anchors (`TurnStarted`, `TurnEnded`) rather than a
+/// hardcoded seq range, same discipline as before.
+///
+/// *Sequencing fix (2026-09-20):* the drain loop below now runs through `journal/
+/// workspace_snapshotted`, not `journal/turn_ended` — see the loop's own comment. Stopping at
+/// `turn_ended` left the turn's own trailing tail (`journal/metric`, then
+/// `journal/workspace_snapshotted`, appended by dispatch reacting to `Inbound::TurnFinished`)
+/// still in flight when `shut_down_and_assert_clean` dropped the client's reader, which could
+/// lose the race and fail `serve` with a documented, ordinary broken-pipe `ServeError` — a test
+/// sequencing gap, not a `transport::serve` defect (see `crates/server/tests/streaming_e2e.rs`'s
+/// `full_lifecycle_streams_controls_and_closes_cleanly`, which already drained this exact tail).
 #[test]
-fn subscription_notifications_arrive_before_the_response() {
+fn subscription_notifications_arrive_after_the_acceptance_response() {
     let db_path = unique_temp_path("notif-order", "db");
     let mut harness = start_server(&db_path);
     let mut output: Vec<u8> = Vec::new();
@@ -294,30 +358,76 @@ fn subscription_notifications_arrive_before_the_response() {
     let clock = FixedClock::new(1_700_000_000_000);
 
     let script = format!(
-        "new {} none\nwatch\nsay fix the failing test\nquit\n",
+        "new {} none\nwatch\nsay fix the failing test\n",
         std::env::temp_dir().display()
     );
     let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
     assert!(result.is_ok(), "{result:?}");
 
-    let text = String::from_utf8(output).unwrap();
-    let submitted_at = text
+    let submitted_at = String::from_utf8_lossy(&output)
         .find("turn submitted")
-        .unwrap_or_else(|| panic!("missing 'turn submitted' line: {text}"));
-    let notification_positions: Vec<usize> = text.match_indices("·· ").map(|(i, _)| i).collect();
-    assert!(
-        notification_positions.len() >= 2,
-        "expected at least the turn's own events to stream (beyond the subscribe replay): {text}"
-    );
-    // Every `··` notification — the subscribe's historical replay AND the turn's own live
-    // events alike — must precede the response that reports the turn as submitted: a
-    // subscriber must never see a response citing a `Seq` it has not been shown yet.
-    for &at in &notification_positions {
+        .unwrap_or_else(|| {
+            panic!(
+                "missing 'turn submitted' line: {}",
+                String::from_utf8_lossy(&output)
+            )
+        });
+
+    // Drain real `wait` frames, one notification at a time, until the turn's own durable close
+    // streams — see `full_session_over_real_pipes`'s identical loop for why this is bounded,
+    // not a hardcoded count: `core`'s own event list for a one-step echo turn is small and
+    // fixed, and 20 is generous headroom, not a guess at the exact count.
+    //
+    // `journal/turn_ended` is NOT the last frame this turn owes the connection — two more are
+    // still in flight once it streams, the same tail `crates/server/tests/streaming_e2e.rs`'s
+    // `full_lifecycle_streams_controls_and_closes_cleanly` names and drains explicitly:
+    // `journal/metric` (`core::turn::run_turn` appends `Latency{TurnTotal}` immediately after
+    // `TurnEnded`, over the turn thread's own append) and `journal/workspace_snapshotted`
+    // (appended by DISPATCH itself, reacting to that same turn thread's `Inbound::TurnFinished`
+    // — `Server::handle_turn_finished`'s `TurnOutcome::Ended` arm, `crates/server/src/
+    // dispatch.rs`). Stopping the drain at `turn_ended` — as this test did before — leaves that
+    // tail still in flight when `shut_down_and_assert_clean` below drops the client's reader:
+    // dispatch's own `WorkspaceSnapshotted` append (or the writer thread's attempt to write it)
+    // can lose the race against the now-closed pipe and fail with a broken-pipe `ServeError`,
+    // which is real, documented `serve` behavior (`ServeError::Io`'s own doc: a write racing a
+    // disconnected reader surfaces here, for `main` to map to a clean exit) rather than a defect
+    // in `transport::serve` — the fix belongs in this test's own sequencing, draining the SAME
+    // tail `full_lifecycle_streams_controls_and_closes_cleanly` does before ending the
+    // connection. Draining through `workspace_snapshotted` (the later of the two) proves both
+    // arrived, since one dispatch thread preserves send order.
+    let mut waited = 0;
+    while !String::from_utf8_lossy(&output).contains("journal/workspace_snapshotted") {
         assert!(
-            at < submitted_at,
-            "a '··' notification at {at} must precede 'turn submitted' at {submitted_at}: {text}"
+            waited < 20,
+            "the turn's own trailing tail never streamed after {waited} notifications: {}",
+            String::from_utf8_lossy(&output)
         );
+        let result = run_step(&mut harness, &mut state, &clock, "wait\n", &mut output);
+        assert!(result.is_ok(), "{result:?}");
+        waited += 1;
     }
+    let result = run_step(&mut harness, &mut state, &clock, "quit\n", &mut output);
+    assert!(result.is_ok(), "{result:?}");
+
+    let text = String::from_utf8(output).unwrap();
+    let turn_started_at = text
+        .find("journal/turn_started")
+        .unwrap_or_else(|| panic!("missing a 'journal/turn_started' notification line: {text}"));
+    let turn_ended_at = text
+        .find("journal/turn_ended")
+        .unwrap_or_else(|| panic!("missing a 'journal/turn_ended' notification line: {text}"));
+    // The turn's own close streamed only once — `wait`'s own loop above already proved it
+    // arrived at all; this proves where, relative to the response and to its own start.
+    assert!(
+        turn_started_at > submitted_at,
+        "'journal/turn_started' at {turn_started_at} must follow 'turn submitted' at \
+         {submitted_at}: {text}"
+    );
+    assert!(
+        turn_ended_at > turn_started_at,
+        "'journal/turn_ended' at {turn_ended_at} must follow 'journal/turn_started' at \
+         {turn_started_at}: {text}"
+    );
 
     shut_down_and_assert_clean(harness);
     remove_db(&db_path);

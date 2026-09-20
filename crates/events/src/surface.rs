@@ -1042,15 +1042,20 @@ mod tests {
     /// again, by one more, for `JournalEvent::PermissionModeChanged` — this live check is
     /// extended to `before + 1 + 1` rather than rewritten, the same delta-chaining discipline
     /// used in `crates/events/src/hooks.rs`'s equivalent test.
+    ///
+    /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* `SCHEMA_VERSION` has moved
+    /// again, by one more, for `JournalEvent::ChildDetached` — extended to `before + 1 + 1 + 1`
+    /// rather than rewritten, the same discipline one bump later.
     #[test]
     fn schema_version_bumped_by_exactly_one_for_hook_events() {
         let before = 6;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            before + 1 + 1,
+            before + 1 + 1 + 1,
             "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps SCHEMA_VERSION by one \
-             for JournalEvent::HookInvoked/HookSettled, and permission-modes-plan.md Task 4 \
-             bumps it by one more for PermissionModeChanged"
+             for JournalEvent::HookInvoked/HookSettled, permission-modes-plan.md Task 4 bumps \
+             it by one more for PermissionModeChanged, and concurrent-turns-plan.md Task 6 \
+             bumps it by one more still for ChildDetached"
         );
     }
 }

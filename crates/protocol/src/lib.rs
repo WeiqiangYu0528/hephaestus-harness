@@ -199,7 +199,23 @@ pub use view::*;
 /// `Notification::METHODS` +0, `Capability`'s arm count +0 (`session/setMode` joins the
 /// existing `Sessions` arm), `ErrorData::VARIANTS` +0 (every failure reuses the existing
 /// `ErrorData::Session` reason set, §6.2).
-pub const PROTOCOL_VERSION: u32 = 20;
+///
+/// 20 -> 21 (concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §4.3, §8.1,
+/// Global Constraint 14 of that plan): one bump covering two deltas together —
+/// `ErrorData::TurnInFlight` (the new `-32010` category, concurrent-turns.md §4.2/§4.2.1's one
+/// typed refusal for a busy session) and `Response::TurnSubmitted` RESHAPED to drop `reason`
+/// (concurrent-turns.md §2.2: the response is now emitted at turn-thread acceptance, not at
+/// completion, so there is no outcome to report there — a client reads it back off the
+/// stream/log instead). A client built before this change has no arm to decode
+/// `TurnInFlight`'s typed data, and would try to read a `reason` field `TurnSubmitted` no
+/// longer carries. This spec's delta to the protocol census: `ErrorData::VARIANTS` +1,
+/// `Response::VARIANTS` +0 (a reshape, not a new variant), `Request::METHODS` +0,
+/// `Notification::METHODS` +0, `Capability`'s arm count +0. Permission-modes-plan.md Task 4
+/// landed first the same day (concurrent-turns-plan.md's own "Sequencing against
+/// permission-modes" note), so this bump's own absolute is 20 -> 21, not the plan's own
+/// parenthesised `now:` figure of 19, which was read off the tree before either same-day
+/// plan's events/protocol task.
+pub const PROTOCOL_VERSION: u32 = 21;
 
 #[cfg(test)]
 mod tests {
@@ -337,6 +353,11 @@ mod tests {
     /// task's own delta, layered on top of this task's own (zero) delta — the same "historical
     /// delta, not a fresh literal" discipline as every `PROTOCOL_VERSION` amendment above,
     /// applied to a census axis instead of the version constant itself.
+    ///
+    /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* `ErrorData::VARIANTS` +1
+    /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
+    /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
+    /// task's own delta, the same discipline one axis over.
     #[test]
     fn protocol_census_unchanged_by_mcp_server_observed() {
         let baseline_request_methods = 22;
@@ -363,8 +384,10 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
-            "mcp-plan.md Task 13's delta to ErrorData::VARIANTS must be zero (mcp.md §8.2)"
+            baseline_error_data_variants + 1,
+            "mcp-plan.md Task 13's delta to ErrorData::VARIANTS must be zero (mcp.md §8.2); \
+             the +1 is concurrent-turns-plan.md Task 6's LATER TurnInFlight addition, not this \
+             task's own delta"
         );
     }
 
@@ -384,6 +407,11 @@ mod tests {
     /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's own
     /// delta, layered on top of this task's own (zero) delta — the same discipline as
     /// `protocol_census_unchanged_by_mcp_server_observed`'s own amendment above.
+    ///
+    /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* `ErrorData::VARIANTS` +1
+    /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
+    /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
+    /// task's own delta, the same discipline one axis over.
     #[test]
     fn protocol_census_unchanged_by_hook_events() {
         let baseline_request_methods = 22;
@@ -411,8 +439,10 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
-            "hooks-plan.md Task 7's delta to ErrorData::VARIANTS must be zero (hooks.md §8)"
+            baseline_error_data_variants + 1,
+            "hooks-plan.md Task 7's delta to ErrorData::VARIANTS must be zero (hooks.md §8); \
+             the +1 is concurrent-turns-plan.md Task 6's LATER TurnInFlight addition, not this \
+             task's own delta"
         );
         assert_eq!(
             crate::Response::VARIANTS,
@@ -429,15 +459,22 @@ mod tests {
     /// protocol change, not three. `before` is the value this constant carried immediately
     /// before this task landed (hooks-plan.md Task 7's own result), so this asserts the DELTA,
     /// not an absolute post-bump number — the same discipline as every test above.
+    ///
+    /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* PROTOCOL_VERSION +1
+    /// (20 -> 21) for `ErrorData::TurnInFlight` and the `TurnSubmitted` reshape, so this can no
+    /// longer assert against the LIVE `crate::PROTOCOL_VERSION` — the same fate the tests above
+    /// recorded for themselves one bump earlier. Kept as a static historical record of
+    /// permission-modes-plan.md Task 4's own delta, exactly as that task's own comment
+    /// predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_permission_modes() {
         let before = 19;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "permission-modes-plan.md Task 4 (docs/design/permission-modes.md §6.4) bumps \
-             PROTOCOL_VERSION by exactly one for session/setMode, Response::ModeSet and \
-             SessionSummary.mode together -- one bump, not three"
+            20,
+            "historical record of permission-modes-plan.md Task 4's own bump, kept as a delta \
+             rather than rewritten now that concurrent-turns-plan.md Task 6 has moved the \
+             constant again"
         );
     }
 
@@ -448,6 +485,11 @@ mod tests {
     /// while `Request::METHODS` and `Response::VARIANTS` each move by exactly `+1` — asserted
     /// as deltas over the same baseline, never as absolutes, per Global Constraint 11 of this
     /// plan.
+    ///
+    /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* `ErrorData::VARIANTS` +1
+    /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
+    /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
+    /// task's own delta, the same discipline this file's other census tests use.
     #[test]
     fn protocol_census_deltas_for_permission_modes() {
         let baseline_request_methods = 22;
@@ -477,16 +519,83 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
+            baseline_error_data_variants + 1,
             "permission-modes-plan.md Task 4's delta to ErrorData::VARIANTS must be zero \
              (permission-modes.md §6.2 -- every failure reuses the existing \
-             ErrorData::Session reason set)"
+             ErrorData::Session reason set); the +1 is concurrent-turns-plan.md Task 6's LATER \
+             TurnInFlight addition, not this task's own delta"
         );
         assert_eq!(
             crate::Response::VARIANTS,
             baseline_response_variants + 1,
             "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
              (permission-modes.md §6.2)"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3, §8.1, Global
+    /// Constraint 14 of that plan): `PROTOCOL_VERSION` moves by exactly one, once, covering two
+    /// deltas together — `ErrorData::TurnInFlight` and `Response::TurnSubmitted`'s reshape are
+    /// one protocol change, not two. `before` is the value this constant carried immediately
+    /// before this task landed (permission-modes-plan.md Task 4's own result — that plan landed
+    /// first the same day), so this asserts the DELTA, not an absolute post-bump number — the
+    /// same discipline as every test above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_concurrent_turns() {
+        let before = 20;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3, §8.1) \
+             bumps PROTOCOL_VERSION by exactly one for ErrorData::TurnInFlight and \
+             Response::TurnSubmitted's reshape together -- one bump, not two"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 6's own claim (docs/design/concurrent-turns.md §8.1), as
+    /// a test: `Request::METHODS`, `Notification::METHODS`, `Capability`'s arm count and
+    /// `Response::VARIANTS` are unchanged by this task (asserted against the values
+    /// permission-modes-plan.md Task 4's own investigation found on HEAD before landing — a
+    /// DELTA of zero, not a fresh literal), while `ErrorData::VARIANTS` moves by exactly `+1`
+    /// — asserted as a delta over the same baseline, never as an absolute, per this plan's own
+    /// Global Constraint 14.
+    #[test]
+    fn protocol_census_deltas_for_concurrent_turns() {
+        let baseline_request_methods = 23;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 17;
+        let baseline_response_variants = 22;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods,
+            "concurrent-turns-plan.md Task 6's delta to Request::METHODS must be zero \
+             (concurrent-turns.md §8.3 -- no new protocol method)"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "concurrent-turns-plan.md Task 6's delta to Notification::METHODS must be zero \
+             (concurrent-turns.md §8.3 -- the wire was multi-turn-ready before the server was)"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "concurrent-turns-plan.md Task 6's delta to Capability's arm count must be zero \
+             (concurrent-turns.md §8.1)"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants + 1,
+            "concurrent-turns-plan.md Task 6 adds exactly one ErrorData variant, TurnInFlight \
+             (concurrent-turns.md §4.3)"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants,
+            "concurrent-turns-plan.md Task 6's delta to Response::VARIANTS must be zero -- \
+             TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1)"
         );
     }
 }

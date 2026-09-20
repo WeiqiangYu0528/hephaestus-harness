@@ -434,6 +434,25 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
     }
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every `bare_server`-driven call site in this file that
+/// used to read it off the response now reads the durable `TurnEnded` journal event instead,
+/// exactly as the response's own docstring always said a client "that wants the detail"
+/// should. Not used by the `Harness`-driven (threaded, real-socket) tests further down — those
+/// already synchronize on `wait_for_turn_ended`/`wait_for_approval_request` instead, per this
+/// file's own routing-debug-fix doc comments, because the response answers at ACCEPTANCE and
+/// carries no outcome even in principle.
+fn last_turn_ended_reason(events: &[Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
+}
+
 fn journal_events(events: &[Event]) -> Vec<&JournalEvent> {
     events
         .iter()
@@ -579,11 +598,12 @@ fn claude_code_plan_mode_bash_regression_table_denies_every_row_by_the_labeled_m
 
     let out = submit_turn(&mut server, 4, &session, "run every row");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     assert!(
         journal_events(&events)
             .iter()
@@ -638,11 +658,12 @@ fn plan_mode_allows_git_status_and_git_log_not_a_blanket_shell_ban() {
 
     let out = submit_turn(&mut server, 4, &session, "check status and log");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     for id in ["gs", "gl"] {
         let result = tool_results(&events)
             .into_iter()
@@ -785,11 +806,12 @@ fn hook_to_ask_over_a_plan_allowed_read_still_reaches_the_approver() {
 
     let out = submit_turn(&mut server, 4, &session, "please read notes.txt");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     let journal = journal_events(&events);
     assert!(
         journal.iter().any(|j| matches!(
@@ -1204,11 +1226,11 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
     // Routing debug fix (2026-09-20, concurrent-turns.md §4.3): `Response::TurnSubmitted` now
     // answers at ACCEPTANCE, before the turn thread has even started, so this response is read
     // right here rather than after the mid-turn round trip below — see `wait_for_turn_ended`'s
-    // own doc for why the old completion-shaped call site would hang. `reason` is Phase A's
-    // acceptance-time stand-in (`TurnEndReason::Completed`, `dispatch_submit_turn_threaded`'s
-    // own doc), not the turn's real outcome — the real one is read off the stream below.
+    // own doc for why the old completion-shaped call site would hang. concurrent-turns-plan.md
+    // Task 6's reshape (concurrent-turns.md §2.2, §8.1) means the response carries no `reason`
+    // at all any more — the real outcome is read off the stream below.
     match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
@@ -1271,7 +1293,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
         },
     );
     match response_for(&mut harness, 8) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     wait_for_turn_ended(&mut harness);
@@ -1350,7 +1372,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
         // Routing debug fix (2026-09-20, concurrent-turns.md §4.3): read at acceptance, right
         // after send — see `wait_for_turn_ended`'s own doc.
         match response_for(&mut harness, 4) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
         let approval = wait_for_approval_request(&mut harness);
@@ -1387,7 +1409,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
             },
         );
         match response_for(&mut harness, 4) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
         let approval = wait_for_approval_request(&mut harness);
@@ -1463,7 +1485,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         },
     );
     match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let approval = wait_for_approval_request(&mut harness);
@@ -1524,7 +1546,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         },
     );
     match response_for(&mut harness, 8) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     wait_for_turn_ended(&mut harness);
@@ -1611,7 +1633,7 @@ fn a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode(
         },
     );
     match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let approval = wait_for_approval_request(&mut harness);

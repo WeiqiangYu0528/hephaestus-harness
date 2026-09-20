@@ -185,10 +185,16 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
 /// **Not a `LogViolation`, deliberately — `events::validate` has no ChildSpawned/ChildSettled
 /// pairing rule and cannot gain one here**: Global Constraint 13 (concurrent-turns-plan.md) —
 /// only Task 6 may touch `crates/events`. Written against `ChildSpawned`/`ChildSettled` only, as
-/// the plan's own Task 5 text says, and extended to `ChildDetached` by Task 8 once that variant
-/// exists (Task 6's own scope) — until then every hit here is unambiguously a crashed blocking
-/// child, never a legitimately-running background one, because nothing in this tree can detach
-/// a child from its parent's turn yet.
+/// the plan's own Task 5 text says. `JournalEvent::ChildDetached` has now landed (Task 6,
+/// docs/design/concurrent-turns.md §8.2) — subagents.md §13 Q10 is decidable at last, via
+/// [`child_was_detached`] below — but this function's own return value is UNCHANGED by that:
+/// spec §8.2 is explicit that a crashed blocking child (`ChildSpawned`, no `ChildDetached`, no
+/// `ChildSettled`) and a crashed background child (`ChildDetached`, no `ChildSettled`) get the
+/// IDENTICAL repair — a synthesized `ChildSettled { outcome: Aborted }` — so "unpaired" stays
+/// exactly "spawned with no settlement," regardless of whether a detach happened in between.
+/// Background children are not reachable in this tree until Task 8 wires `Delegate::detach`, so
+/// every hit here today is still, in practice, a crashed blocking child — but the function no
+/// longer NEEDS that fact to be correct, which is the actual payoff of the bump.
 ///
 /// Order is the log's own spawn order (a plain forward scan), which is already deterministic —
 /// no `HashSet`/`HashMap` here reaches this return value's own order (Global Constraint 7); the
@@ -208,6 +214,24 @@ pub fn unpaired_children(log: &EventLog) -> Vec<SessionId> {
         }
     }
     spawned.into_iter().filter(|c| !settled.contains(c)).collect()
+}
+
+/// concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §8.2, subagents.md §13
+/// Q10 "now answerable"): whether `child`'s own `ChildDetached` was appended to `log` — the
+/// structural test that tells a crashed BLOCKING child (`ChildSpawned`, no `ChildDetached`)
+/// from a crashed BACKGROUND one (`ChildSpawned`, `ChildDetached`, no `ChildSettled`), for a
+/// caller that wants to know WHICH it repaired rather than only THAT it did — a diagnostic
+/// fact, not a repair-behavior one: [`unpaired_children`]'s own doc explains why
+/// `SessionStore::resume` treats both identically regardless of this answer. Not reachable with
+/// a `true` result until Task 8 wires `Delegate::detach` (nothing in this tree appends
+/// `ChildDetached` yet), so this is exercised today only by directly-constructed test logs.
+pub fn child_was_detached(log: &EventLog, child: &SessionId) -> bool {
+    log.events().iter().any(|event| {
+        matches!(
+            &event.body,
+            EventBody::Journal(JournalEvent::ChildDetached { child: c, .. }) if c == child
+        )
+    })
 }
 
 /// concurrent-turns-plan.md Task 5: `log`'s own LAST turn, if it is still open — `None`
@@ -960,6 +984,107 @@ mod tests {
             vec![SessionId::new("child-b")],
             "only the unsettled child must be reported"
         );
+    }
+
+    // concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §8.2, subagents.md §13
+    // Q10 "now answerable"): a crashed BLOCKING child — `ChildSpawned`, no `ChildDetached`, no
+    // `ChildSettled` — is still unpaired (unchanged) AND `child_was_detached` says `false`.
+    #[test]
+    fn child_was_detached_is_false_for_a_crashed_blocking_child() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        // The process died here — no `ChildDetached`, no `ChildSettled`: a blocking child.
+
+        assert_eq!(
+            unpaired_children(&log),
+            vec![SessionId::new("child-1")],
+            "still unpaired — child_was_detached is a diagnostic fact, not a repair-behavior one"
+        );
+        assert!(!child_was_detached(&log, &SessionId::new("child-1")));
+    }
+
+    // The paired twin: a crashed BACKGROUND child — `ChildSpawned`, `ChildDetached`, no
+    // `ChildSettled` — is ALSO still unpaired (spec §8.2's own ruling: identical repair either
+    // way) but `child_was_detached` now says `true`, the decidability subagents.md §13 Q10 asks
+    // for.
+    #[test]
+    fn child_was_detached_is_true_for_a_crashed_background_child() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(3),
+            EventBody::Journal(JournalEvent::ChildDetached {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        // The process died here — detached, but never settled: a background child.
+
+        assert_eq!(
+            unpaired_children(&log),
+            vec![SessionId::new("child-1")],
+            "still unpaired — the same repair as the blocking case, per spec §8.2"
+        );
+        assert!(child_was_detached(&log, &SessionId::new("child-1")));
+    }
+
+    // A settled child (detached or not) is excluded from `unpaired_children` — `ChildDetached`
+    // changes nothing about pairing, only about which KIND of unpaired child this was.
+    #[test]
+    fn child_was_detached_does_not_affect_pairing_once_settled() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(3),
+            EventBody::Journal(JournalEvent::ChildDetached {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(4),
+            EventBody::Journal(JournalEvent::ChildSettled {
+                child: SessionId::new("child-1"),
+                outcome: ChildOutcome::Completed,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            unpaired_children(&log),
+            Vec::<SessionId>::new(),
+            "a settled child is paired regardless of whether it was ever detached"
+        );
+        assert!(child_was_detached(&log, &SessionId::new("child-1")));
     }
 
     // Test 5 (brief): with both an unanswered call and an unclosed turn present, the

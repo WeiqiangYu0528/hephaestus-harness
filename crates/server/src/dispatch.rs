@@ -2825,9 +2825,9 @@ impl Server {
     /// one of its descendants is running).
     fn turn_in_flight_for(&self, session: &SessionId) -> Option<ErrorData> {
         if self.turn_threads && self.turns.contains_key(session) {
-            Some(turn_in_flight_stand_in(format!(
-                "session {session:?} has a running turn"
-            )))
+            Some(ErrorData::TurnInFlight {
+                session: session.clone(),
+            })
         } else {
             None
         }
@@ -2845,9 +2845,9 @@ impl Server {
             return Some(refusal);
         }
         if self.turn_threads && !self.live_descendants_innermost_first(session).is_empty() {
-            return Some(turn_in_flight_stand_in(format!(
-                "session {session:?} has a live descendant turn"
-            )));
+            return Some(ErrorData::TurnInFlight {
+                session: session.clone(),
+            });
         }
         None
     }
@@ -3886,19 +3886,22 @@ impl Server {
             if self.turns.contains_key(&session) {
                 return emit(error_data(
                     Some(id),
-                    turn_in_flight_stand_in(format!(
-                        "session {session:?} already has a running turn"
-                    )),
+                    ErrorData::TurnInFlight {
+                        session: session.clone(),
+                    },
                 ));
             }
             if self.turns.len() >= self.max_turns as usize {
-                return emit(error_data(
+                return emit(error_data_with_message(
                     Some(id),
-                    turn_in_flight_stand_in(format!(
+                    ErrorData::TurnInFlight {
+                        session: session.clone(),
+                    },
+                    format!(
                         "the server-wide limit of {} concurrently running turns is already \
                          reached",
                         self.max_turns
-                    )),
+                    ),
                 ));
             }
         }
@@ -4696,14 +4699,13 @@ impl Server {
         }
 
         match outcome {
-            Ok(Ok(reason)) => emit(ok(
-                Some(id),
-                Response::TurnSubmitted {
-                    session,
-                    turn,
-                    reason,
-                },
-            )),
+            // concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries
+            // `reason` (concurrent-turns.md §2.2, §8.1) — the inline path's own real outcome
+            // is discarded here rather than reported, the same as the threaded acceptance-time
+            // response just below never had one to report in the first place. A reader who
+            // wants the reason reads it back off the `TurnEnded` journal event just appended
+            // above, exactly as the docstring on `Response::TurnSubmitted` says.
+            Ok(Ok(_reason)) => emit(ok(Some(id), Response::TurnSubmitted { session, turn })),
             Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
             Err(data) => emit(error_data(Some(id), data)),
         }
@@ -4713,11 +4715,11 @@ impl Server {
     /// steps 2-4 (step 1, the refusal, already ran — see `dispatch_submit_turn`'s own early
     /// check, run BEFORE the skill/hook work above so a busy session appends nothing). Inserts
     /// the registry entry, spawns the turn-runner thread, and answers `Response::TurnSubmitted`
-    /// immediately, at acceptance, carrying Phase A's `TurnEndReason::Completed` stand-in
-    /// (Constraint 20) — the real outcome is not known yet and does not belong on this
-    /// response even once it is (concurrent-turns.md §2.4's own table: "`Response::
-    /// TurnSubmitted` stops carrying the turn's outcome... the response is emitted at
-    /// acceptance, not at completion").
+    /// immediately, at acceptance — Phase A's own `TurnEndReason::Completed` stand-in
+    /// (Constraint 20) is gone since Task 6's reshape dropped `reason` from the response
+    /// entirely, which is the real shape concurrent-turns.md §2.4's own table always described:
+    /// "`Response::TurnSubmitted` stops carrying the turn's outcome... the response is emitted
+    /// at acceptance, not at completion".
     #[allow(clippy::too_many_arguments)]
     fn dispatch_submit_turn_threaded(
         &mut self,
@@ -4796,15 +4798,11 @@ impl Server {
             approval_timeout,
         );
 
-        // 4. Answer at acceptance.
-        emit(ok(
-            Some(id),
-            Response::TurnSubmitted {
-                session,
-                turn,
-                reason: TurnEndReason::Completed,
-            },
-        ));
+        // 4. Answer at acceptance. concurrent-turns-plan.md Task 6: the real shape at last —
+        // `Response::TurnSubmitted` carries no `reason` (concurrent-turns.md §2.2, §8.1), so
+        // there is no outcome to fill in here even as a placeholder; Phase A's own
+        // `TurnEndReason::Completed` stand-in (Constraint 20) is gone.
+        emit(ok(Some(id), Response::TurnSubmitted { session, turn }));
     }
 
     /// concurrent-turns-plan.md Task 3: builds and spawns the turn-runner thread.
@@ -5089,10 +5087,11 @@ impl Server {
             }
             // concurrent-turns-plan.md Task 3c (review finding F2, HIGH — "the one place the
             // threaded path is strictly worse than the inline path for a failure users will
-            // actually hit"): the client was already told `Response::TurnSubmitted { reason:
-            // Completed }` at acceptance (Constraint 20's stand-in) — there is no request id
-            // and no per-connection `emit` left by the time this runs, so the ONLY honest
-            // channel left is the session's own event stream. `SinkFailed` is deliberately NOT
+            // actually hit"): the client was already told `Response::TurnSubmitted { session,
+            // turn }` at acceptance, with no outcome to report even in the real shape Task 6
+            // landed (concurrent-turns.md §2.2, §8.1) — there is no request id and no
+            // per-connection `emit` left by the time this runs, so the ONLY honest channel left
+            // is the session's own event stream. `SinkFailed` is deliberately NOT
             // handled here (review section 5: "not a hang. Correct" — a `SinkFailed` turn
             // thread only exists because dispatch answered its `TurnFinished` send, so dispatch
             // is demonstrably alive and reachable; nothing further needs synthesizing).
@@ -6737,25 +6736,23 @@ pub(crate) fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessag
     })
 }
 
-/// Phase A's own internal stand-in for `-32010 ErrorData::TurnInFlight` (concurrent-turns-
-/// plan.md's Global Constraint 20; concurrent-turns.md §4.2's ruling names the real shape:
-/// `-32010 ErrorData::TurnInFlight { session }`). The real variant does not exist yet —
-/// `crates/protocol/src/error.rs` is Task 6's own file, and Global Constraint 13 makes Task 6
-/// the ONLY task allowed to touch `crates/protocol/src/` — so this task answers with the
-/// existing `-32005 ErrorData::Storage`, carrying a `detail` a human (or a later `grep`-shaped
-/// removal test, Constraint 20's own instruction) can recognize: every occurrence this task
-/// produces starts with the literal `"TurnInFlight: "`. Constraint 20 names this exact
-/// substitution as a wire-visible lie while it stands ("a coordinator who cuts a build in that
-/// window ships a lie on the wire") — stated here again so a reader of this function alone
-/// still sees the warning.
-fn turn_in_flight_stand_in(why: String) -> ErrorData {
-    ErrorData::Storage {
-        detail: format!(
-            "TurnInFlight: {why} (concurrent-turns-plan.md Phase A stand-in for -32010 \
-             ErrorData::TurnInFlight, resolved by Task 6)"
-        ),
-        io_kind: None,
-    }
+/// Like [`error_data`], but with an explicit `message` instead of `describe(&data)`'s generic
+/// one — for the one case concurrent-turns.md §4.2 itself calls out: `turn/submit` refused at
+/// `[concurrency] max_turns` names the bound IN THE MESSAGE (never in the typed `data`, which
+/// `ErrorData::TurnInFlight` keeps down to `session` alone, spec §4.3) — `RpcError::message` is
+/// documented "never machine-matched" for exactly this reason, so the two `TurnInFlight`
+/// refusals (busy session vs. full registry) can read differently on the wire while sharing
+/// one typed shape a client actually matches on.
+pub(crate) fn error_data_with_message(
+    id: Option<RequestId>,
+    data: ErrorData,
+    message: impl Into<String>,
+) -> ServerMessage {
+    ServerMessage::Response(JsonRpcResponse {
+        jsonrpc: JsonRpcVersion,
+        id,
+        outcome: Outcome::Error(RpcError::from_data(data, message)),
+    })
 }
 
 /// Builds a `ServerMessage::Response` from a `StoreError`, folding the store error's own
@@ -6996,6 +6993,11 @@ fn describe(data: &ErrorData) -> String {
         // returns either variant until the control inbox lands (Tasks 5–8).
         ErrorData::NoActiveTurn { session } => {
             format!("session {session:?}: no turn is running")
+        }
+        // concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §4.3: the real
+        // shape at last, replacing Phase A's own `-32005 Storage` stand-in (Constraint 20).
+        ErrorData::TurnInFlight { session } => {
+            format!("session {session:?} already has a turn running")
         }
         ErrorData::SteerRejected {
             requested,
@@ -7646,13 +7648,10 @@ mod tests {
             },
         ));
         match expect_error(&out) {
-            ErrorData::Storage { detail, .. } => {
-                assert!(
-                    detail.starts_with("TurnInFlight: "),
-                    "the Phase A stand-in's own marker must lead the detail string: {detail:?}"
-                );
+            ErrorData::TurnInFlight { session: busy } => {
+                assert_eq!(busy, session, "the refusal must name the busy session");
             }
-            other => panic!("expected the TurnInFlight stand-in (ErrorData::Storage), got {other:?}"),
+            other => panic!("expected TurnInFlight, got {other:?}"),
         }
         let after = server
             .store()
@@ -7687,15 +7686,22 @@ mod tests {
                 skills: vec![],
             },
         ));
+        // concurrent-turns-plan.md Task 6: the real `ErrorData::TurnInFlight` carries only
+        // `session` (concurrent-turns.md §4.3) — the bound moved from Phase A's own stand-in
+        // detail string (Constraint 20) onto `RpcError::message` instead
+        // (`error_data_with_message`, `dispatch_submit_turn`'s own doc), exactly as
+        // concurrent-turns.md §4.2's table requires ("carrying the *requested* session — with
+        // the bound named in the message").
         match expect_error(&out) {
-            ErrorData::Storage { detail, .. } => {
-                assert!(detail.starts_with("TurnInFlight: "), "{detail:?}");
-                assert!(
-                    detail.contains('0'),
-                    "the refusal must name the bound (0): {detail:?}"
-                );
-            }
-            other => panic!("expected the TurnInFlight stand-in, got {other:?}"),
+            ErrorData::TurnInFlight { .. } => {}
+            other => panic!("expected TurnInFlight, got {other:?}"),
+        }
+        match &only_response(&out).outcome {
+            Outcome::Error(e) => assert!(
+                e.message.contains('0'),
+                "the refusal must name the bound (0) in the message: {e:?}"
+            ),
+            other => panic!("expected an error, got {other:?}"),
         }
     }
 
@@ -7737,23 +7743,21 @@ mod tests {
         let out = server.handle(msg(
             3,
             Request::SubmitTurn {
-                session,
+                session: session.clone(),
                 content: vec![ContentBlock::text("hi")],
                 skills: vec![],
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(
-                    reason,
-                    TurnEndReason::Completed,
-                    "EchoProvider always ends a turn Completed — this assertion is about the \
-                     REAL outcome reaching the wire, not the stand-in's own coincidentally \
-                     identical value"
-                );
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed,
+            "EchoProvider always ends a turn Completed — read off the durable TurnEnded event \
+             now that Response::TurnSubmitted carries no reason of its own (Task 6's reshape)"
+        );
         assert!(
             server.turns_idle(),
             "the inline path must never insert a registry entry"
@@ -8046,10 +8050,11 @@ mod tests {
 
     /// Shared shape for H3's five `TurnInFlight` refusal tests (concurrent-turns.md §4.2/
     /// §4.2.1, `Server::turn_in_flight_for`): issues `request` against a session with a live
-    /// threaded turn already registered, asserts the Phase A `TurnInFlight` stand-in
-    /// (`turn_in_flight_stand_in`, resolved to the real `-32010` by Task 6) came back, and
-    /// asserts the session's own event log is BYTE-IDENTICAL before and after — the refusal
-    /// appended nothing, not even a partial write.
+    /// threaded turn already registered, asserts the REAL `-32010 ErrorData::TurnInFlight`
+    /// (concurrent-turns-plan.md Task 6 — Phase A's own `turn_in_flight_stand_in` mapped onto
+    /// `ErrorData::Storage` is gone) came back naming the busy session, and asserts the
+    /// session's own event log is BYTE-IDENTICAL before and after — the refusal appended
+    /// nothing, not even a partial write.
     fn assert_turn_in_flight_and_appends_nothing(server: &mut Server, session: &SessionId, id: u64, request: Request) {
         let before = server
             .store()
@@ -8057,13 +8062,10 @@ mod tests {
             .expect("session exists");
         let out = server.handle(msg(id, request));
         match expect_error(&out) {
-            ErrorData::Storage { detail, .. } => {
-                assert!(
-                    detail.contains("TurnInFlight"),
-                    "expected the Phase A TurnInFlight stand-in, got {detail:?}"
-                );
+            ErrorData::TurnInFlight { session: busy } => {
+                assert_eq!(&busy, session, "the refusal must name the busy session");
             }
-            other => panic!("expected the TurnInFlight stand-in, got {other:?}"),
+            other => panic!("expected TurnInFlight, got {other:?}"),
         }
         let after = server
             .store()
@@ -9433,11 +9435,13 @@ mod tests {
             },
         ));
         match expect_result(&first) {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(reason, TurnEndReason::Completed);
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let after_first = mcp_observed_events(&server, &session);
         assert_eq!(
@@ -9476,11 +9480,13 @@ mod tests {
             },
         ));
         match expect_result(&second) {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(reason, TurnEndReason::Completed);
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let after_second = mcp_observed_events(&server, &session);
         assert_eq!(
@@ -10089,9 +10095,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let events = skill_test_events(&mut server, 4, &session);
         assert!(
@@ -10189,9 +10199,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let events = skill_test_events(&mut server, 4, &session);
         let mut by_slot: Vec<&UserMessage> = events
@@ -10343,9 +10357,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let events = skill_test_events(&mut server, 5, &session);
         assert!(
@@ -11118,6 +11136,45 @@ mod tests {
             Outcome::Result(r) => r.clone(),
             Outcome::Error(e) => panic!("expected a result, got {e:?}"),
         }
+    }
+
+    /// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+    /// (concurrent-turns.md §2.2, §8.1) — the wire-visible substitute every test that used to
+    /// read `reason` off the response now reads instead, exactly as the response's own
+    /// docstring always said a client "that wants the detail" should: the durable `TurnEnded`
+    /// journal event the turn itself appended.
+    fn last_turn_ended_reason(server: &Server, session: &SessionId) -> TurnEndReason {
+        let log = server
+            .store
+            .as_ref()
+            .expect("store present")
+            .log(session)
+            .expect("session loaded");
+        log.events()
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                _ => None,
+            })
+            .expect("TurnEnded was appended durably")
+    }
+
+    /// Like [`last_turn_ended_reason`], but reads the reason off the `TurnEnded` notification
+    /// riding a frame batch directly, for a test that already has `frames: Vec<ServerMessage>`
+    /// in hand and no separate `Server`/`SessionId` pair to query the log with (or wants to
+    /// assert on the STREAM copy specifically, not the log).
+    fn turn_ended_reason_in(frames: &[ServerMessage]) -> Option<TurnEndReason> {
+        frames.iter().find_map(|f| match f {
+            ServerMessage::Notification(n) => match &n.notification {
+                Notification::Event { event, .. } => match &event.body {
+                    EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     fn expect_session_created(server: &mut Server, id: u64) -> SessionId {
@@ -13924,11 +13981,13 @@ mod tests {
             },
         ));
         match expect_result(&submit_out) {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(reason, TurnEndReason::Completed);
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let expected_b64 = base64::engine::general_purpose::STANDARD.encode(TEST_PNG_1X1);
         assert_eq!(
@@ -14423,17 +14482,16 @@ mod tests {
                 },
             ));
             match expect_result(&out) {
-                Response::TurnSubmitted {
-                    session: s,
-                    turn,
-                    reason,
-                } => {
+                Response::TurnSubmitted { session: s, turn } => {
                     assert_eq!(s, session);
                     assert_eq!(turn, TurnId(0));
-                    assert_eq!(reason, TurnEndReason::Completed);
                 }
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
+            assert_eq!(
+                last_turn_ended_reason(&server, &session),
+                TurnEndReason::Completed
+            );
             session
         };
 
@@ -14642,15 +14700,14 @@ mod tests {
             // The turn must COMPLETE — not hang, not panic, not abort — even though it hit an
             // Ask that gets denied. This is the "fail-safe, not fail-stuck" half of the claim.
             match expect_result(&out) {
-                Response::TurnSubmitted { reason, .. } => {
-                    assert_eq!(
-                        reason,
-                        TurnEndReason::Completed,
-                        "a denied-but-handled Ask must not abort the turn"
-                    );
-                }
+                Response::TurnSubmitted { .. } => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
+            assert_eq!(
+                last_turn_ended_reason(&server, &session),
+                TurnEndReason::Completed,
+                "a denied-but-handled Ask must not abort the turn"
+            );
             session
         };
 
@@ -14765,15 +14822,14 @@ mod tests {
         ));
 
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(
-                    reason,
-                    TurnEndReason::Aborted,
-                    "an all-empty-200 turn must abort, never Completed"
-                );
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Aborted,
+            "an all-empty-200 turn must abort, never Completed"
+        );
 
         let log = server
             .store
@@ -15260,14 +15316,7 @@ mod tests {
 
         // The turn closed Aborted, durably, with the declared bash call paired (the denied
         // synthetic result) — batch integrity survives the interrupt.
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Aborted));
+        assert_eq!(turn_ended_reason_in(&frames), Some(TurnEndReason::Aborted));
         let log = server
             .store
             .as_ref()
@@ -15354,14 +15403,16 @@ mod tests {
         ));
 
         // ...and the running turn was NOT aborted: both scripted steps ran to completion.
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        // Read off the durable `TurnEnded` journal event, not `turn_ended_reason_in(&frames)`
+        // — this test never subscribes LOCAL to the session's stream (unlike
+        // `mid_turn_interrupt_acks_aborts_and_defers` just above), so no `TurnEnded`
+        // notification reaches `frames` at all; the log is the one place the reason is
+        // guaranteed to be, exactly as `Response::TurnSubmitted`'s own docstring says a reader
+        // "that wants the detail" should look.
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
     }
 
     /// Task 7: a mid-turn `approval/respond` naming an unknown `ApprovalId` answers `-32007`
@@ -15399,7 +15450,7 @@ mod tests {
             msg(
                 4,
                 Request::SubmitTurn {
-                    session,
+                    session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     skills: vec![],
                 },
@@ -15424,14 +15475,14 @@ mod tests {
             })
             .expect("the respond was answered");
         assert_eq!(refusal, hephaestus_protocol::codes::APPROVAL);
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        // Read off the durable `TurnEnded` journal event, not `turn_ended_reason_in(&frames)`
+        // — this test never subscribes LOCAL to the session's stream, so no `TurnEnded`
+        // notification reaches `frames` at all; the log is the one place the reason is
+        // guaranteed to be (`Response::TurnSubmitted`'s own docstring).
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
     }
 
     /// Task 8, the mid-turn steering seam driven directly through `handle_emit`: two steers
@@ -15611,14 +15662,10 @@ mod tests {
         assert_eq!(steer_messages[0].step, StepId::new(0, 1));
         assert_eq!(validate(log), Ok(()));
 
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        assert_eq!(
+            turn_ended_reason_in(&frames),
+            Some(TurnEndReason::Completed)
+        );
     }
 
     /// Task 8 (spec §6.4.5b's drain ruling): a mid-turn steer whose `drain` differs from the
@@ -15703,14 +15750,14 @@ mod tests {
             )),
             "a rejected steer must not reach the queues"
         );
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        // Read off the durable `TurnEnded` journal event, not `turn_ended_reason_in(&frames)`
+        // — this test never subscribes LOCAL to the session's stream, so no `TurnEnded`
+        // notification reaches `frames` at all; the log is the one place the reason is
+        // guaranteed to be (`Response::TurnSubmitted`'s own docstring).
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
     }
 
     /// Task 8: a mid-turn steer naming a different session than the running turn's answers
@@ -15926,14 +15973,10 @@ mod tests {
             }
             other => panic!("expected a real ToolResult (the tool ran), got {other:?}"),
         }
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        assert_eq!(
+            turn_ended_reason_in(&frames),
+            Some(TurnEndReason::Completed)
+        );
     }
 
     /// Task 10: a `deny` decision — `ApprovalRecorded` ack, `ApprovalDecided { deny }`, a
@@ -15992,14 +16035,10 @@ mod tests {
             ),
             "an unanswered approval must fail closed: {outcome:?}"
         );
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Completed));
+        assert_eq!(
+            turn_ended_reason_in(&frames),
+            Some(TurnEndReason::Completed)
+        );
     }
 
     /// Task 10, spec §6.4.5a step 4: a respond naming the WRONG `ApprovalId` answers
@@ -16099,14 +16138,7 @@ mod tests {
             .expect("TurnEnded appended durably");
         // Global Constraint 9: an orderly live abort, NEVER the crash-recovery-only reason.
         assert_eq!(ended_reason, TurnEndReason::Aborted);
-        let turn_submitted = frames.iter().find_map(|m| match m {
-            ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        });
-        assert_eq!(turn_submitted, Some(TurnEndReason::Aborted));
+        assert_eq!(turn_ended_reason_in(&frames), Some(TurnEndReason::Aborted));
     }
 
     /// Task 10, spec §6.4.5a step 4: a steer arriving during the approval wait is buffered
@@ -16995,20 +17027,17 @@ mod tests {
                 &mut |frame| local_tx.send(frame).expect("collector alive"),
             );
 
-            let frames: Vec<ServerMessage> = local_rx.try_iter().collect();
-            match frames.iter().find_map(|f| match f {
-                ServerMessage::Response(r) => match &r.outcome {
-                    Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                    _ => None,
-                },
-                _ => None,
-            }) {
-                Some(TurnEndReason::Completed) => {}
-                other => panic!(
-                    "connection 2 leaving must not abort a turn LOCAL is still watching: \
-                     {other:?} ({frames:?})"
-                ),
-            }
+            let _frames: Vec<ServerMessage> = local_rx.try_iter().collect();
+            // Read off the durable `TurnEnded` journal event, not
+            // `turn_ended_reason_in(&frames)` — this half never subscribes LOCAL to the
+            // session's stream (unlike Half 2 just below), so no `TurnEnded` notification
+            // reaches `frames` at all; the log is the one place the reason is guaranteed to be
+            // (`Response::TurnSubmitted`'s own docstring).
+            assert_eq!(
+                last_turn_ended_reason(&server, &session),
+                TurnEndReason::Completed,
+                "connection 2 leaving must not abort a turn LOCAL is still watching"
+            );
         }
 
         // ---- Half 2: a fresh session; LOCAL is the only connection, and it disconnects
@@ -17050,13 +17079,7 @@ mod tests {
             let turn_ended = label_position(&labels, "event:turn_ended");
             let submitted = label_position(&labels, "resp:turn_submitted:4");
             assert!(turn_ended < submitted, "§6.2 holds even here: {labels:?}");
-            match frames.iter().find_map(|f| match f {
-                ServerMessage::Response(r) => match &r.outcome {
-                    Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-                    _ => None,
-                },
-                _ => None,
-            }) {
+            match turn_ended_reason_in(&frames) {
                 Some(TurnEndReason::Aborted) => {}
                 other => panic!("the last connection leaving must abort the turn: {other:?}"),
             }
@@ -18627,9 +18650,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let log = server.store.as_mut().unwrap().log(&session).unwrap();
         let call_id = hook_narrows_bash_call_id();
@@ -18709,9 +18736,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         let events = skill_test_events(&mut server, 4, &session);
         let mut by_slot: Vec<&UserMessage> = events
@@ -18784,9 +18815,13 @@ mod tests {
             },
         ));
         match expect_result(&out) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
 
         // Poll for the (near-instant) `allow` fixture children to actually exit, bounded —
         // mirrors `crates/hooks/src/runner.rs`'s own `reaper_drops_an_already_exited_child`.
@@ -19586,11 +19621,13 @@ mod tests {
                 },
             ));
             match expect_result(&out) {
-                Response::TurnSubmitted { reason, .. } => {
-                    assert_eq!(reason, TurnEndReason::Completed);
-                }
+                Response::TurnSubmitted { .. } => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
+            assert_eq!(
+                last_turn_ended_reason(&server, &session),
+                TurnEndReason::Completed
+            );
             session
         };
 

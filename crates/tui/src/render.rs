@@ -235,9 +235,12 @@ fn stop_reason_tag(reason: StopReason) -> &'static str {
     }
 }
 
-/// `TurnEndReason`'s wire tag. Public because `Response::TurnSubmitted { reason }` is
-/// destructured by the app layer (spec §5.2: a turn that ended by anything other than
-/// completion says so) and this is the one vocabulary for saying it.
+/// `TurnEndReason`'s wire tag. Public because this crate's own `chat.rs` renders the streamed
+/// `TurnEnded` journal event through it (spec §5 (v2): a turn that ended by anything other than
+/// completion says so) — `Response::TurnSubmitted` used to carry a `reason` field too and
+/// destructure through this same tag, but concurrent-turns-plan.md Task 6 dropped that field
+/// entirely (concurrent-turns.md §2.2, §8.1); the journal event is the one place left that
+/// needs this vocabulary.
 pub fn turn_end_reason_tag(reason: TurnEndReason) -> &'static str {
     match reason {
         TurnEndReason::Completed => "completed",
@@ -770,6 +773,15 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
         // 2026-08-22 — this client now sends all three control frames.
         ErrorData::NoActiveTurn { .. } => vec![
             header(error.code, "no_active_turn"),
+            detail(error.message.clone()),
+        ],
+        // concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3): the exact
+        // inverse of `NoActiveTurn` — the session exists and is BUSY. `message` carries the
+        // bound when the refusal was `[concurrency] max_turns`, not the typed data
+        // (`RpcError::message`'s own doc: never machine-matched), so it is rendered the same
+        // way `NoActiveTurn`'s is.
+        ErrorData::TurnInFlight { .. } => vec![
+            header(error.code, "turn_in_flight"),
             detail(error.message.clone()),
         ],
         // BOTH modes, from the typed data — never from the server's prose. §6.4.5b refuses
@@ -2542,6 +2554,12 @@ mod tests {
                     session: SessionId::new("s1"),
                     turn: TurnId(0),
                     reason: Box::new(hephaestus_protocol::NoSnapshotReason::NoSuchTurn),
+                },
+                "m",
+            ),
+            RpcError::from_data(
+                ErrorData::TurnInFlight {
+                    session: SessionId::new("s1"),
                 },
                 "m",
             ),

@@ -454,6 +454,21 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
     }
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every call site in this file that used to read it off
+/// the response now reads the durable `TurnEnded` journal event instead, exactly as the
+/// response's own docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
+}
+
 fn journal_events(events: &[Event]) -> Vec<&JournalEvent> {
     events
         .iter()
@@ -654,17 +669,16 @@ fn bash_command_validator_blocks_grep_via_a_wired_hooks_json() {
 
     let out = submit_turn(&mut server, 3, &session, "please grep for TODOs");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                *reason,
-                TurnEndReason::Completed,
-                "a hook-denied call must not stall the turn"
-            );
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        TurnEndReason::Completed,
+        "a hook-denied call must not stall the turn"
+    );
     let results = tool_results(&events);
     let denied = results
         .iter()
@@ -936,11 +950,12 @@ fn hook_to_ask_on_a_policy_deny_stays_deny() {
 
     let out = submit_turn(&mut server, 3, &session, "run date please");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     let results = tool_results(&events);
     let result = results
         .iter()
@@ -1042,11 +1057,12 @@ fn post_tool_use_context_lands_as_exactly_one_synthetic_user_message() {
     submit_turn(&mut server, 3, &session, "read the file");
     let out2 = submit_turn(&mut server, 4, &session, "go again");
     match expect_response(&out2) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     let synthetic: Vec<&hephaestus_events::UserMessage> = user_messages(&events)
         .into_iter()
         .filter(|u| u.origin == UserOrigin::Synthetic)
@@ -1121,15 +1137,16 @@ fn stop_block_reopens_the_same_turn_and_the_ninth_block_ends_it() {
 
     let out = submit_turn(&mut server, 3, &session, "go");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(
-            *reason,
-            TurnEndReason::Completed,
-            "the cap must end the turn, not stall it forever"
-        ),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        TurnEndReason::Completed,
+        "the cap must end the turn, not stall it forever"
+    );
     let journal = journal_events(&events);
 
     let stop_settled: Vec<HookDecision> = journal
@@ -1241,7 +1258,7 @@ fn every_hook_invoked_has_exactly_one_hook_settled_across_all_eleven_points() {
 
     let out = submit_turn(&mut server, 3, &session, "go");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(*reason, TurnEndReason::Completed),
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
@@ -1258,6 +1275,7 @@ fn every_hook_invoked_has_exactly_one_hook_settled_across_all_eleven_points() {
     }
 
     let events = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     let journal = journal_events(&events);
 
     // Ten of the eleven points fire (and pair) here. `post_compact` is proven separately, in

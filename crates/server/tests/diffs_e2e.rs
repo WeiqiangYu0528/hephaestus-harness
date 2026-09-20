@@ -374,6 +374,21 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
     }
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every call site in this file that used to read it off
+/// the response now reads the durable `TurnEnded` journal event instead, exactly as the
+/// response's own docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[Event]) -> hephaestus_events::TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
+}
+
 /// The typed error of the LAST frame in `out` — the mirror image of `expect_response`. Panics
 /// with the frame on anything else, including a successful result.
 fn expect_error(out: &[ServerMessage]) -> &ErrorData {
@@ -479,13 +494,15 @@ fn a_write_turn_appends_exactly_one_captured_snapshot_naming_that_path() {
 
     let out = submit_turn(&mut server, 3, &session, "write a file");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, hephaestus_events::TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Completed
+    );
     let snapshots = workspace_snapshots(&events);
     assert_eq!(
         snapshots.len(),
@@ -615,13 +632,15 @@ fn an_aborted_live_turn_still_gets_one_workspace_snapshot() {
         "start something that gets cut short",
     );
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, hephaestus_events::TurnEndReason::Aborted);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Aborted
+    );
     let snapshots = workspace_snapshots(&events);
     assert_eq!(
         snapshots.len(),
@@ -656,13 +675,15 @@ fn a_non_git_cwd_gets_no_repository_and_empty_files() {
 
     let out = submit_turn(&mut server, 3, &session, "nothing to write");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, hephaestus_events::TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Completed
+    );
     let snapshots = workspace_snapshots(&events);
     assert_eq!(snapshots.len(), 1, "got {snapshots:?}");
     match &snapshots[0].body {

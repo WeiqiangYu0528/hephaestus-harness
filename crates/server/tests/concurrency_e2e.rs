@@ -265,6 +265,23 @@ fn assert_seq_gap_free(events: &[hephaestus_events::Event]) {
     }
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — Phase A's own acceptance-time stand-in (Constraint 20,
+/// always `TurnEndReason::Completed` regardless of how the turn actually ended) is gone with
+/// the field. Every call site in this file that used to read the stand-in off the response now
+/// reads the durable `TurnEnded` journal event instead, exactly as the response's own
+/// docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[hephaestus_events::Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
+}
+
 /// A fresh, real, on-disk directory for one session's `cwd` — [`TimedQueueIngredients`] is
 /// keyed by `cwd` (the one per-session fact `AgentIngredients::build` actually receives, see
 /// its own doc), and `vcs` capture (`Baseline`/`Head`, twice per turn) needs a directory that
@@ -366,10 +383,11 @@ fn with_harness_ingredients<F: FnOnce(&mut Client, &std::path::Path)>(
 // assertions, and this file's own tests stay black-box over the wire, as every OTHER test here
 // already is.
 
-/// The core smoke test: a threaded turn actually runs, its acceptance response carries the
-/// Phase A `TurnEndReason::Completed` stand-in (Constraint 20 — corrected by Task 6), and its
-/// dispatch-side tail (`Head` capture, `WorkspaceSnapshotted`) lands on the log exactly once,
-/// the same way the inline path's tail always has.
+/// The core smoke test: a threaded turn actually runs, its acceptance response carries no
+/// `reason` at all (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md §2.2, §8.1
+/// — Phase A's own `TurnEndReason::Completed` stand-in, Constraint 20, is gone with the
+/// field), and its dispatch-side tail (`Head` capture, `WorkspaceSnapshotted`) lands on the log
+/// exactly once, the same way the inline path's tail always has.
 #[test]
 fn a_threaded_turn_completes_and_appends_workspace_snapshotted() {
     with_harness(None, |client, cwd| {
@@ -384,22 +402,11 @@ fn a_threaded_turn_completes_and_appends_workspace_snapshotted() {
             },
         );
         match client.read_response(3) {
-            Response::TurnSubmitted { reason, .. } => {
-                // Phase A's own stand-in (concurrent-turns-plan.md Constraint 20): the real
-                // outcome is not known at acceptance, so this is a lie the wire carries until
-                // Task 6 reshapes `Response::TurnSubmitted` to stop carrying a reason at all —
-                // asserted here so a reader of this test sees the stand-in's own shape, not
-                // just its existence.
-                assert_eq!(
-                    reason,
-                    TurnEndReason::Completed,
-                    "Phase A's stand-in always answers Completed, regardless of how the turn \
-                     actually ends"
-                );
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
         let events = client.wait_for_workspace_snapshotted(100, &session);
+        assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
         assert!(
             events
                 .iter()
@@ -492,7 +499,9 @@ fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
 
 /// concurrent-turns-plan.md Task 3's own test list (folded into Task 3 rather than deferred to
 /// 3b, since it needs only one session): `turn/submit` past `[concurrency] max_turns` is
-/// refused with the same Phase A stand-in, carrying the bound in the message.
+/// refused with the real `-32010 ErrorData::TurnInFlight` (concurrent-turns-plan.md Task 6),
+/// carrying the bound in the message (`error_data_with_message`, `dispatch_submit_turn`'s own
+/// doc) rather than in the typed data, which stays down to `session` alone.
 #[test]
 fn submitting_with_max_turns_already_at_zero_is_refused_immediately() {
     // `set_max_turns(0)` — the degenerate case that needs no second session to observe: the
@@ -604,9 +613,7 @@ fn inline_and_threaded_event_sequences_are_identical_for_one_echo_turn() {
         let out = server.handle(submit_turn_msg(3, session.clone()));
         match &out[0] {
             ServerMessage::Response(r) => match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                    assert_eq!(*reason, TurnEndReason::Completed);
-                }
+                Outcome::Result(Response::TurnSubmitted { .. }) => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             },
             other => panic!("expected a response, got {other:?}"),
@@ -615,6 +622,7 @@ fn inline_and_threaded_event_sequences_are_identical_for_one_echo_turn() {
         match &out[0] {
             ServerMessage::Response(r) => match &r.outcome {
                 Outcome::Result(Response::Events { events, .. }) => {
+                    assert_eq!(last_turn_ended_reason(events), TurnEndReason::Completed);
                     events.iter().map(hephaestus_events::Event::kind).collect()
                 }
                 other => panic!("expected Events, got {other:?}"),
@@ -630,13 +638,11 @@ fn inline_and_threaded_event_sequences_are_identical_for_one_echo_turn() {
             let session = client.create_session(2, &harness_cwd.to_string_lossy());
             client.send(3, submit_turn_msg(3, session.clone()).request);
             match client.read_response(3) {
-                Response::TurnSubmitted { reason, .. } => {
-                    // Phase A's own stand-in (Constraint 20) — always `Completed` regardless of
-                    // the turn's real outcome, unlike the inline run's REAL `TurnEndReason`
-                    // asserted above. Not compared to the inline run's reason for that exact
-                    // reason; only the two event-kind SEQUENCES are.
-                    let _ = reason;
-                }
+                // concurrent-turns-plan.md Task 6: no `reason` here any more at all
+                // (concurrent-turns.md §2.2, §8.1) — the real reason is not compared to the
+                // inline run's above for the same reason it never was: only the two
+                // event-kind SEQUENCES are.
+                Response::TurnSubmitted { .. } => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
             let events = client.wait_for_workspace_snapshotted(200, &session);
@@ -720,14 +726,12 @@ fn a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_sti
                      threaded; Server::enable_turn_threads must be called at serve's own entry"
                 )
             });
+        // concurrent-turns-plan.md Task 6: no `reason` to assert here any more at all
+        // (concurrent-turns.md §2.2, §8.1) — the acceptance response's mere ARRIVAL within the
+        // timeout, proven above, is this test's whole point: the turn thread's own provider is
+        // still gated and has not unblocked.
         match response {
-            Response::TurnSubmitted { reason, .. } => {
-                assert_eq!(
-                    reason,
-                    TurnEndReason::Completed,
-                    "Phase A's stand-in always answers Completed at acceptance"
-                );
-            }
+            Response::TurnSubmitted { .. } => {}
             other => panic!("expected TurnSubmitted, got {other:?}"),
         }
 

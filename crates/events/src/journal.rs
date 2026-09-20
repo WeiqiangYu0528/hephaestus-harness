@@ -449,6 +449,23 @@ pub enum JournalEvent {
         /// turn-start append that follows carries the same `to` with `pending: false` (§5.3).
         pending: bool,
     },
+
+    /// Records that a spawned child was DETACHED — the parent stopped waiting for it and its
+    /// result will arrive later as a follow-up (concurrent-turns.md §6.2). Appended to the
+    /// PARENT's log, between `ChildSpawned` and the `task` call's `ToolResult`. Never
+    /// model-visible.
+    ///
+    /// It earns its `SCHEMA_VERSION` bump on the recovery side, not the rendering side: with
+    /// it, `server::recovery` can tell a crashed BLOCKING child (`ChildSpawned`, no
+    /// `ChildDetached`, no `ChildSettled`) from a crashed BACKGROUND one (`ChildDetached`, no
+    /// `ChildSettled`) — subagents.md §13 Q10, decidable for the first time
+    /// (concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §8.2).
+    ChildDetached {
+        /// The detached session.
+        child: SessionId,
+        /// The tool call that spawned it.
+        call: ToolCallId,
+    },
 }
 
 impl JournalEvent {
@@ -479,7 +496,11 @@ impl JournalEvent {
     /// 36 -> 37 (permission-modes-plan.md Task 4, docs/design/permission-modes.md §6.3, §6.4 —
     /// a delta, never a literal, per Global Constraint 12): `PermissionModeChanged`. Not a
     /// sixth surface variant (permission-modes.md §8.1); `project()` continues to ignore it.
-    pub const VARIANTS: usize = 37;
+    ///
+    /// 37 -> 38 (concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §8.1, §8.2 —
+    /// a delta, never a literal, per Global Constraint 14 of that plan): `ChildDetached`. Not a
+    /// sixth surface variant (concurrent-turns.md §8.4); `project()` continues to ignore it.
+    pub const VARIANTS: usize = 38;
 
     /// The wire discriminant of every member, in declaration order — mirrors
     /// `SurfaceEvent::NAMES`. `JournalEvent` had `kind()` and a census
@@ -524,6 +545,7 @@ impl JournalEvent {
         "hook_invoked",
         "hook_settled",
         "permission_mode_changed",
+        "child_detached",
     ];
 
     /// Stable string for the SQLite `kind` column. Exhaustive match, no `_` arm.
@@ -566,6 +588,7 @@ impl JournalEvent {
             JournalEvent::HookInvoked { .. } => "hook_invoked",
             JournalEvent::HookSettled { .. } => "hook_settled",
             JournalEvent::PermissionModeChanged { .. } => "permission_mode_changed",
+            JournalEvent::ChildDetached { .. } => "child_detached",
         }
     }
 
@@ -1209,13 +1232,17 @@ mod tests {
                 to: PermissionMode::Plan,
                 pending: false,
             },
+            JournalEvent::ChildDetached {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("t1"),
+            },
         ]
     }
 
     #[test]
     fn every_journal_variant_round_trips() {
         let events = all_variants();
-        assert_eq!(events.len(), 37, "JournalEvent has 37 variants");
+        assert_eq!(events.len(), 38, "JournalEvent has 38 variants");
         let json = serde_json::to_string(&events).unwrap();
         let round_tripped: Vec<JournalEvent> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, events);
@@ -2118,6 +2145,77 @@ mod tests {
         );
         let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(round_tripped, event);
+    }
+
+    /// concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §8.2): the wire shape
+    /// is pinned field-by-field, not just proven self-consistent by the round-trip census —
+    /// `child` and `call` are the only two fields, exactly `ChildSpawned`'s own shape.
+    #[test]
+    fn child_detached_wire_shape_is_pinned() {
+        let event = JournalEvent::ChildDetached {
+            child: SessionId::new("child-1"),
+            call: ToolCallId::new("t1"),
+        };
+        assert_eq!(event.kind(), "child_detached");
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"child_detached","child":"child-1","call":"t1"}"#
+        );
+        let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_tripped, event);
+    }
+
+    /// docs/design/concurrent-turns.md §8.4's hard-constraint check, as a test (the same shape
+    /// as `project_ignores_mcp_server_observed`): `project()` ignores `ChildDetached`. A
+    /// `ModelContext` built over a log containing one is identical to one built without it —
+    /// `ChildDetached` is not a sixth surface variant.
+    #[test]
+    fn project_ignores_child_detached() {
+        let mut with_detach = EventLog::new(SessionId::new("s1"));
+        let mut without_detach = EventLog::new(SessionId::new("s1"));
+
+        for log in [&mut with_detach, &mut without_detach] {
+            log.append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::TurnStarted {
+                    turn: TurnId(1),
+                    trigger: TurnTrigger::UserInput,
+                }),
+            )
+            .unwrap();
+        }
+
+        with_detach
+            .append(
+                Timestamp(42),
+                crate::event::EventBody::Journal(JournalEvent::ChildDetached {
+                    child: SessionId::new("child-1"),
+                    call: ToolCallId::new("t1"),
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(project(&with_detach), project(&without_detach));
+    }
+
+    /// concurrent-turns-plan.md Task 6: `EventLog::append` accepts `ChildDetached` with no new
+    /// `AppendError` arm — same shape as `append_accepts_mcp_server_observed` — a journal
+    /// event carries no log-relative invariant beyond opening a call
+    /// (`EventLog::validate_journal`'s own doc), and this variant opens none.
+    #[test]
+    fn append_accepts_child_detached() {
+        let mut log = EventLog::new(SessionId::new("s1"));
+        let seq = log
+            .append(
+                Timestamp(0),
+                crate::event::EventBody::Journal(JournalEvent::ChildDetached {
+                    child: SessionId::new("child-1"),
+                    call: ToolCallId::new("t1"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(seq, Seq::ZERO);
     }
 
     // Task 10: `SyntheticReason::TruncatedBatch` also appears here — the other place

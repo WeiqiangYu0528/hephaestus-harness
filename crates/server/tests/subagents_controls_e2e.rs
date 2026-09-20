@@ -449,6 +449,23 @@ fn position(labels: &[String], needle: &str) -> usize {
         .unwrap_or_else(|| panic!("no {needle:?} frame in {labels:?}"))
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — the real outcome now comes off the `TurnEnded`
+/// notification riding the same frame batch, exactly as the response's own docstring always
+/// said a client "that wants the detail" should.
+fn turn_ended_reason_in(frames: &[ServerMessage]) -> Option<TurnEndReason> {
+    frames.iter().find_map(|f| match f {
+        ServerMessage::Notification(n) => match &n.notification {
+            Notification::Event { event, .. } => match &event.body {
+                EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
 /// The `child_spawned` journal event's own payload (subagents.md §7) is the only place a client
 /// ever learns a child's `SessionId` — pulled out of whatever frames were captured so far.
 fn find_child_spawned(frames: &[ServerMessage]) -> Option<SessionId> {
@@ -685,33 +702,11 @@ fn interrupt_during_a_child_ends_child_then_parent_in_pinned_order() {
         "exactly one ack for one turn/interrupt: {labels:?}"
     );
 
-    let reason = out.iter().find_map(|m| match m {
-        ServerMessage::Response(r) => match &r.outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-            _ => None,
-        },
-        _ => None,
-    });
-    assert_eq!(
-        reason,
-        Some(TurnEndReason::Completed),
-        "Phase A's own acceptance-time stand-in (Constraint 20) — the REAL reason is the \
-         durable TurnEnded event this test already found above, which is TurnEndReason::\
-         Aborted per subagents.md §9's table"
-    );
-    let real_reason = out.iter().find_map(|m| match m {
-        ServerMessage::Notification(n) => match &n.notification {
-            Notification::Event { event, .. } => match &event.body {
-                hephaestus_events::EventBody::Journal(JournalEvent::TurnEnded {
-                    reason,
-                    ..
-                }) => Some(*reason),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    });
+    // concurrent-turns-plan.md Task 6: the response itself carries no `reason` any more
+    // (concurrent-turns.md §2.2, §8.1) — Phase A's own acceptance-time stand-in this comment
+    // used to cite is gone; `real_reason` below, off the durable `TurnEnded` event this test
+    // already found via `read_until`, is now the only reason check, real from the start.
+    let real_reason = turn_ended_reason_in(&out);
     assert_eq!(
         real_reason,
         Some(TurnEndReason::Aborted),
@@ -841,15 +836,8 @@ fn steer_during_a_child_never_reaches_the_child_and_lands_on_the_parent() {
         "§4.3: acceptance precedes everything the turn itself produces: {labels:?}"
     );
 
-    let reason = out.iter().find_map(|m| match m {
-        ServerMessage::Response(r) => match &r.outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => Some(*reason),
-            _ => None,
-        },
-        _ => None,
-    });
     assert_eq!(
-        reason,
+        turn_ended_reason_in(&out),
         Some(TurnEndReason::Completed),
         "the steer must not abort anything — it is ordinary mid-turn input"
     );

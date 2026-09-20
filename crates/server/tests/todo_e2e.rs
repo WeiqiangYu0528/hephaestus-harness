@@ -26,8 +26,8 @@ use hephaestus_events::{
     AppendError, ContentBlock, Delta, DrainMode, Event, EventBody, EventLog, JournalEvent,
     NodeBody, Preamble, Seq, SessionId, Shadow, ShadowCause, ShadowOp, ShadowReplacement, StepId,
     StopReason, SurfaceEvent, SurfaceRange, SystemPrompt, TODO_REINJECTION_HEADER, Timestamp,
-    TodoItem, TodoStatus, ToolCallId, ToolCallRef, ToolOutcome, UserMessage, UserOrigin,
-    render_todo_list,
+    TodoItem, TodoStatus, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, UserMessage,
+    UserOrigin, render_todo_list,
 };
 use hephaestus_protocol::{
     ClientMessage, ContextView, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
@@ -599,6 +599,21 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
     }
 }
 
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every call site in this file that used to read it off
+/// the response now reads the durable `TurnEnded` journal event instead, exactly as the
+/// response's own docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
+}
+
 /// Reads the session's model-visible projection over the ordinary protocol (`log/context`) —
 /// Task 5's own wiring proof needs to show the re-injection survives PROJECTION, not merely
 /// that it is present somewhere in the raw log (todo.md §5.5).
@@ -681,13 +696,15 @@ fn a_todo_call_appends_adjacent_tool_result_and_todo_updated_with_the_same_list(
 
     let out = submit_turn(&mut server, 3, &session, "update the plan");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, hephaestus_events::TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Completed
+    );
 
     let tool_result_index = events
         .iter()
@@ -760,13 +777,15 @@ fn a_rejected_todo_call_yields_failed_with_no_mirror() {
 
     let out = submit_turn(&mut server, 3, &session, "update the plan");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, hephaestus_events::TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Completed
+    );
 
     let tool_result = events
         .iter()

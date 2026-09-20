@@ -108,4 +108,15 @@ pub use validate::*;
 /// v7 body still decodes fine under v8 types, but a pre-existing session's own header names
 /// schema 7 and is rejected outright on `session/resume` regardless — every local session
 /// becomes unresumable, the known, documented cost of this bump (permission-modes.md §6.4).
-pub const SCHEMA_VERSION: u32 = 8;
+///
+/// 8 -> 9: `JournalEvent::ChildDetached` (docs/design/concurrent-turns.md §8.1, §8.2;
+/// concurrent-turns-plan.md Task 6, Global Constraint 14 of that plan — alone at its position,
+/// not batched with anything; permission-modes-plan.md Task 4 landed first the same day, so
+/// this bump's own absolute is 8 -> 9, not the plan's own parenthesised `now:` figure, which
+/// was read off the tree BEFORE either same-day plan's events/protocol task — see
+/// concurrent-turns-plan.md's "Sequencing against permission-modes"). Purely additive (one new
+/// variant), so a v8 body still decodes fine under v9 types, but a pre-existing session's own
+/// header names schema 8 and is rejected outright on `session/resume` regardless — every local
+/// session becomes unresumable, the known, documented cost of this bump
+/// (concurrent-turns.md §8.1).
+pub const SCHEMA_VERSION: u32 = 9;

@@ -252,9 +252,10 @@ impl TraceStatsFold {
     }
 
     // -----------------------------------------------------------------------------------
-    // JournalEvent (thirty-seven variants, no wildcard — matching `trace.ts`'s own exhaustive
+    // JournalEvent (thirty-eight variants, no wildcard — matching `trace.ts`'s own exhaustive
     // switch so a new variant is a compile error here too, even though `JournalEvent` is not
-    // the closed surface CLAUDE.md's rule names).
+    // the closed surface CLAUDE.md's rule names). 37 -> 38 (concurrent-turns-plan.md Task 6):
+    // `ChildDetached`.
     // -----------------------------------------------------------------------------------
 
     fn apply_journal(&mut self, journal: &JournalEvent, at: Timestamp) {
@@ -373,6 +374,12 @@ impl TraceStatsFold {
             // may want a trace-row affordance for it; no such ruling exists yet, so this stays
             // a no-op rather than a guess.
             JournalEvent::PermissionModeChanged { .. } => {}
+            // concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §8.2): a
+            // background child's detach moment contributes to no `TraceStats` field — like
+            // `ChildSpawned`/`ChildSettled` just above, it carries no timing/latency/tool-count
+            // content of its own; a future roster/timeline pass may want a span for it, but no
+            // such ruling exists yet, so this stays a no-op rather than a guess.
+            JournalEvent::ChildDetached { .. } => {}
         }
     }
 

@@ -2677,10 +2677,11 @@ mod tests {
     ///
     /// 1. `TurnSubmitted` answers at ACCEPTANCE now (concurrent-turns.md §4.3, shipped by
     ///    Task 3, reachable here for the first time now that `serve` threads) — it is the
-    ///    FIRST frame in this round, not the last, and it carries Phase A's own
-    ///    `TurnEndReason::Completed` stand-in (Constraint 20) regardless of how the turn
-    ///    actually ends: the REAL reason (`Aborted`) is only ever knowable from the durable
-    ///    `TurnEnded` stream event, which this test still checks directly.
+    ///    FIRST frame in this round, not the last, and it carries no `reason` at all any more
+    ///    (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md §2.2, §8.1 — Phase
+    ///    A's own `TurnEndReason::Completed` stand-in, Constraint 20, is gone with the field):
+    ///    the REAL reason (`Aborted`) is only ever knowable from the durable `TurnEnded` stream
+    ///    event, which this test still checks directly.
     /// 2. The deferred `VecDeque` this test's own `list_sessions` line USED to wait behind is
     ///    gone for a threaded turn (nothing blocks dispatch, so there is nothing left TO defer
     ///    — concurrent-turns.md §4.4, and the ordinary "every other method — served
@@ -2688,7 +2689,7 @@ mod tests {
     ///    PIPE order, immediately after the interrupt's own ack, both well before the turn
     ///    thread's own boundary poll has even processed the interrupt.
     ///
-    /// So the wire now shows, in order: `TurnSubmitted { Completed }` (acceptance), the
+    /// So the wire now shows, in order: `TurnSubmitted` (acceptance, no `reason`), the
     /// `Response::Interrupted` ack (consumed at dispatch, `route`'s own `Request::Interrupt`
     /// arm — licensed by the SAME "an `Interrupt` `poll` returns WILL end the turn" contract
     /// the old seam relied on), the `Sessions` answer (ordinary, arrival-order), and only then
@@ -2824,14 +2825,12 @@ mod tests {
             )
         });
         let submitted_at = response_position(frames, 4);
+        // concurrent-turns-plan.md Task 6: no `reason` here any more at all
+        // (concurrent-turns.md §2.2, §8.1) — this test's own `turn_ended_at`, just below, is
+        // what proves the turn actually ended Aborted.
         match &response_of(&frames[submitted_at]).outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                // Phase A's own acceptance-time stand-in (Constraint 20), not the real reason
-                // — this test's own `turn_ended_at`, just below, is what proves the turn
-                // actually ended Aborted.
-                assert_eq!(*reason, TurnEndReason::Completed);
-            }
-            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
+            Outcome::Result(Response::TurnSubmitted { .. }) => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
         }
         let sessions_at = response_position(frames, 6);
         match &response_of(&frames[sessions_at]).outcome {
@@ -3454,15 +3453,13 @@ mod tests {
             )
         });
         let submitted_at = response_position(frames, 4);
+        // concurrent-turns-plan.md Task 6: no `reason` here any more at all
+        // (concurrent-turns.md §2.2, §8.1) — this response was written long before the turn
+        // actually reached its real end state anyway (see this test's own doc, below, for the
+        // timing).
         match &response_of(&frames[submitted_at]).outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                // Phase A's own acceptance-time stand-in (Constraint 20) — coincidentally the
-                // real end reason too, since this turn runs to ordinary completion with no
-                // interrupt, but this response was written long before the turn actually
-                // reached that state (see this test's own doc, below, for the timing).
-                assert_eq!(*reason, TurnEndReason::Completed);
-            }
-            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
+            Outcome::Result(Response::TurnSubmitted { .. }) => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
         }
 
         assert!(
@@ -3744,14 +3741,8 @@ mod tests {
         let messages = parse_output(&sink.contents());
         let last = messages.last().expect("at least the final response");
         match &response_of(last).outcome {
-            Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                assert_eq!(
-                    *reason,
-                    hephaestus_events::TurnEndReason::Completed,
-                    "a real, text-only turn must still run end to end"
-                );
-            }
-            other => panic!("expected TurnSubmitted{{Completed}}, got {other:?}"),
+            Outcome::Result(Response::TurnSubmitted { .. }) => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
         }
     }
 

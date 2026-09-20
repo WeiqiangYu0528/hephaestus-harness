@@ -1083,8 +1083,7 @@ mod tests {
         }
         let effects = app.update(frame_event(json!({
             "jsonrpc": "2.0", "id": 1,
-            "result": {"type": "turn_submitted", "session": "s1", "turn": 0,
-                       "reason": "completed"}
+            "result": {"type": "turn_submitted", "session": "s1", "turn": 0}
         })));
         assert!(effects.is_empty());
 

@@ -733,6 +733,13 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
         ErrorData::NoActiveTurn { .. } => {
             format!("{ERR}{} no_active_turn\n   {}\n", err.code, err.message)
         }
+        // concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3): the exact
+        // inverse of `no_active_turn` — the session exists and is BUSY. `message` carries the
+        // bound when the refusal was `[concurrency] max_turns` (`RpcError::message`'s own doc:
+        // never machine-matched), so it renders the same plain code + kind + message shape.
+        ErrorData::TurnInFlight { .. } => {
+            format!("{ERR}{} turn_in_flight\n   {}\n", err.code, err.message)
+        }
         ErrorData::SteerRejected { .. } => {
             format!("{ERR}{} steer_rejected\n   {}\n", err.code, err.message)
         }

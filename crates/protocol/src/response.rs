@@ -5,7 +5,7 @@ use ts_rs::TS;
 
 use hephaestus_events::{
     BlobHash, CompactionStrategy, Event, ObjectId, ParentLink, PermissionMode, Seq, SessionId,
-    SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnEndReason, TurnId,
+    SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities};
@@ -129,13 +129,19 @@ pub enum Response {
     /// before `core` landed — `TurnStarted`/`TurnEnded` are already on the log by the time this
     /// answers, so a client that wants the detail reads it back off the stream/log rather than
     /// this response carrying a second copy.
+    ///
+    /// **Reshaped, not added, by concurrent-turns-plan.md Task 6 (docs/design/
+    /// concurrent-turns.md §2.2, §8.1): `reason` is DROPPED.** Under concurrent turns this
+    /// response is emitted at ACCEPTANCE — when the turn-runner thread is spawned, not when it
+    /// finishes — so there is no outcome to report here even in principle; this docstring's own
+    /// claim ("a client that wants the detail reads it back off the stream/log") becomes true
+    /// for the first time rather than aspirational. `Response::VARIANTS` is unaffected — a
+    /// reshape, not a new variant.
     TurnSubmitted {
-        /// The session the turn ran against.
+        /// The session the turn is running against.
         session: SessionId,
-        /// The turn that ran.
+        /// The turn that was started.
         turn: TurnId,
-        /// How the turn ended.
-        reason: TurnEndReason,
     },
     /// Answers `turn/steer` (docs/design/server-crate.md §6.4.7). Deliberately thin — the
     /// durable evidence (`SteeringEnqueued`, then the drained `UserMessage`) travels on the
@@ -150,8 +156,11 @@ pub enum Response {
         channel: SteerChannel,
     },
     /// Answers `turn/interrupt` (docs/design/server-crate.md §6.4.7). Thin for the same
-    /// reason: the turn's actual close — `TurnEnded { reason: Aborted }` — is a stream event,
-    /// and `turn/submit`'s own response reports the aborted reason.
+    /// reason: the turn's actual close — `TurnEnded { reason: Aborted }` — is a stream event.
+    /// **Struck by concurrent-turns-plan.md Task 6:** this docstring used to add "and
+    /// `turn/submit`'s own response reports the aborted reason" — no longer true now that
+    /// `Response::TurnSubmitted` has dropped `reason` (concurrent-turns.md §2.2, §8.1); the
+    /// stream event is the only place the reason lives.
     Interrupted {
         /// The session whose running turn will abort at the next step boundary.
         session: SessionId,
@@ -699,7 +708,6 @@ mod tests {
             Response::TurnSubmitted {
                 session: SessionId::new("s1"),
                 turn: TurnId(0),
-                reason: TurnEndReason::Completed,
             },
             Response::Steered {
                 session: SessionId::new("s1"),

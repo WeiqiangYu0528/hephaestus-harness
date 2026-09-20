@@ -489,10 +489,11 @@ fn handshake_create_subscribe(harness: &mut Harness) -> SessionId {
 /// reshaping `crates/server/src/transport.rs`'s own `mid_turn_interrupt_end_to_end_over_pipes`
 /// and `mid_turn_steer_end_to_end_over_pipes` already absorbed for the unit-level pipe suite.
 /// Three consequences, fixed the identical way those two were: (1) `resp:turn_submitted:N`
-/// now lands FIRST in `pre`/`pre2`, carrying Phase A's own acceptance-time stand-in
-/// (`TurnEndReason::Completed`, Constraint 20) regardless of how the turn actually ends — the
-/// REAL reason is only ever knowable from the durable `TurnEnded` event, which this test
-/// already checks separately against the resumed log; (2) `post`'s own stopping condition
+/// now lands FIRST in `pre`/`pre2`, carrying no `reason` at all any more
+/// (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md §2.2, §8.1 — Phase A's own
+/// acceptance-time stand-in, Constraint 20, is gone with the field) — the REAL reason is only
+/// ever knowable from the durable `TurnEnded` event, which this test already checks separately
+/// against the resumed log; (2) `post`'s own stopping condition
 /// (`read_until` on response id 4) no longer fires — that id already answered inside `pre` —
 /// so it now stops on the durable `event:turn_ended` instead, which is what `post`'s own
 /// assertions actually need; (3) the SAME is true of `post2` (id 7 already answered inside
@@ -533,20 +534,15 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
     });
     let pre_labels: Vec<String> = pre.iter().map(label).collect();
     // Routing debug fix: `turn/submit`'s own response now answers at ACCEPTANCE
-    // (concurrent-turns.md §4.3) — FIRST, before any of the turn's own frames, carrying
-    // Phase A's own stand-in reason (Constraint 20). The §6.4.6 mid-turn prefix follows it,
-    // in order.
+    // (concurrent-turns.md §4.3) — FIRST, before any of the turn's own frames. Carries no
+    // `reason` at all any more (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md
+    // §2.2, §8.1) — Phase A's own stand-in (Constraint 20) is gone with the field. The §6.4.6
+    // mid-turn prefix follows it, in order.
     match &pre.first().expect("pre is non-empty") {
         ServerMessage::Response(r) => {
             assert_eq!(r.id, Some(RequestId::Number(4)), "{pre_labels:?}");
             match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                    assert_eq!(
-                        *reason,
-                        TurnEndReason::Completed,
-                        "the acceptance-time stand-in, not the real reason: {pre_labels:?}"
-                    );
-                }
+                Outcome::Result(Response::TurnSubmitted { .. }) => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
         }
@@ -690,12 +686,10 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         ServerMessage::Response(r) => {
             assert_eq!(r.id, Some(RequestId::Number(7)), "{pre2:?}");
             match &r.outcome {
-                Outcome::Result(Response::TurnSubmitted { reason, .. }) => {
-                    // Phase A's own acceptance-time stand-in (Constraint 20), not the real
-                    // reason — checked against the durable log at the end of this test, never
-                    // re-derivable from this response.
-                    assert_eq!(*reason, TurnEndReason::Completed, "the acceptance-time stand-in");
-                }
+                // concurrent-turns-plan.md Task 6: no `reason` here any more at all
+                // (concurrent-turns.md §2.2, §8.1) — the real reason is checked against the
+                // durable log at the end of this test, never re-derivable from this response.
+                Outcome::Result(Response::TurnSubmitted { .. }) => {}
                 other => panic!("expected TurnSubmitted, got {other:?}"),
             }
         }

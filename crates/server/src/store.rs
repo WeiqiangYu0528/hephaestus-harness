@@ -1370,7 +1370,9 @@ impl SessionStore {
     /// # concurrent-turns-plan.md Task 5: the unpaired-child rule
     /// Before `repair` runs, every `JournalEvent::ChildSpawned` this session's own log carries
     /// with no matching `ChildSettled` (`crate::recovery::unpaired_children`'s own doc — a
-    /// crashed blocking child, unambiguous before Task 8) gets a synthetic
+    /// crashed blocking OR background child, decidable via `crate::recovery::child_was_detached`
+    /// since Task 6 landed `JournalEvent::ChildDetached`, though this pass treats both
+    /// identically by spec's own ruling, concurrent-turns.md §8.2) gets a synthetic
     /// `ChildSettled { outcome: Aborted }` appended to THIS trial, in spawn order, BEFORE
     /// `repair`'s own passes — mirroring `core::dispatch::run_delegated`'s real append order
     /// (settle, then the call's own result) rather than the order these two passes happen to run

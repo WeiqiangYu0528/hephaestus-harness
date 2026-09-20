@@ -36,8 +36,8 @@ use hephaestus_core::{
     ShapingDiagnostics, Tool, Usage,
 };
 use hephaestus_events::{
-    ContentBlock, Delta, DrainMode, Event, EventBody, Seq, SessionId, StopReason, SurfaceEvent,
-    ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason,
+    ContentBlock, Delta, DrainMode, Event, EventBody, JournalEvent, Seq, SessionId, StopReason,
+    SurfaceEvent, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason,
 };
 use hephaestus_protocol::{
     ClientMessage, ContextView, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
@@ -139,6 +139,21 @@ fn all_events(server: &mut Server, id: u64, session: &hephaestus_events::Session
         Response::Events { events, .. } => events.clone(),
         other => panic!("expected Events, got {other:?}"),
     }
+}
+
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every call site in this file that used to read it off
+/// the response now reads the durable `TurnEnded` journal event instead, exactly as the
+/// response's own docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
 }
 
 /// The one `Preamble`'s system prompt text — panics if none was appended, since every
@@ -658,16 +673,15 @@ fn memory_add_write_reaches_disk_not_the_writing_sessions_frozen_context_but_the
     // 2. Submit a turn whose scripted provider issues one `memory { op: "add", … }` call.
     let out = submit_turn(&mut server, 3, &session_a, "please remember this");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                *reason,
-                TurnEndReason::Completed,
-                "the scripted turn must run to completion"
-            );
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let events_a = all_events(&mut server, 4, &session_a);
+    assert_eq!(
+        last_turn_ended_reason(&events_a),
+        TurnEndReason::Completed,
+        "the scripted turn must run to completion"
+    );
     // Sanity: the call actually succeeded (a failed call would still fail every assertion
     // below, but this pins the failure to the right cause if the tool's contract ever shifts).
     let rendered = expect_tool_ok(&events_a, "call-1");
@@ -772,12 +786,11 @@ fn non_git_cwd_produces_todays_prompt_shape_and_memory_add_still_writes_cwd_heph
     // ancestor anywhere.
     let out = submit_turn(&mut server, 4, &session, "please remember this");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let events_after = all_events(&mut server, 5, &session);
+    assert_eq!(last_turn_ended_reason(&events_after), TurnEndReason::Completed);
     expect_tool_ok(&events_after, "call-1");
 
     let memory_path = dir.join(".hephaestus").join("MEMORY.md");
@@ -829,12 +842,11 @@ fn a_second_memory_call_in_the_same_session_sees_the_first_calls_write_on_disk()
     let session = create_session_at(&mut server, 2, &repo);
     let out = submit_turn(&mut server, 3, &session, "remember, then correct it");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(*reason, TurnEndReason::Completed);
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(last_turn_ended_reason(&events), TurnEndReason::Completed);
     // Both calls must have succeeded — `call-2`'s success is only possible if it re-read
     // `call-1`'s write off disk, since no in-process cache carries it between `execute()`s.
     expect_tool_ok(&events, "call-1");

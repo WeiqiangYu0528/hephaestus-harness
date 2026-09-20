@@ -30,7 +30,7 @@ use hephaestus_protocol::{
 use crate::app_event::AppEvent;
 use crate::chat::{ChatItem, ChatLog};
 use crate::client::{Client, Connected, Pending, Routed};
-use crate::render::{TurnStatus, compaction_outcome_sentence, turn_end_reason_tag};
+use crate::render::{TurnStatus, compaction_outcome_sentence};
 use crate::screens;
 use crate::screens::approval::{PendingApproval, decision_label};
 use crate::screens::session::SessionState;
@@ -1548,14 +1548,15 @@ impl<W: Write> App<W> {
     /// alone — a new `Response` variant is a compile error here, not a silent gap.
     fn on_response(&mut self, response: Response) {
         match response {
-            Response::TurnSubmitted {
-                session,
-                turn,
-                reason,
-            } => {
-                // Destructured, all three fields (spec §5.2; plan Task 4 test 1): `turn`
-                // closes the running state for exactly that turn, `reason` is surfaced,
-                // `session` guards the summary mirror below.
+            Response::TurnSubmitted { session, turn } => {
+                // Destructured, both fields (spec §5.2, reshaped by concurrent-turns-plan.md
+                // Task 6 — concurrent-turns.md §2.2, §8.1): `turn` closes the running state for
+                // exactly that turn, `session` guards the summary mirror below. `reason` is
+                // GONE — the response now answers at turn-thread ACCEPTANCE, before the turn
+                // has even run, so there is no outcome to report here even in principle; a
+                // client that wants the detail reads it back off the stream/log instead
+                // (`Response::TurnSubmitted`'s own docstring), exactly as the not-subscribed
+                // branch below used to fake from this field and no longer can.
                 if let TurnState::Running { turn: expected, .. } = self.turn
                     && expected != turn
                 {
@@ -1574,17 +1575,13 @@ impl<W: Write> App<W> {
                     // fresh — still no next_turn counter (Constraint 3).
                     summary.last_turn = Some(turn);
                 }
-                if reason != TurnEndReason::Completed && !self.ui.subscribed {
-                    // A turn that ended by anything other than completion says so
-                    // (spec §5.2). When subscribed — the v2 normal state — the burst's own
-                    // `TurnEnded` journal event already projected the notice (spec §5
-                    // (v2)); repeating it here would double the line.
-                    self.push_notice(format!(
-                        "turn {} ended: {}",
-                        turn.0,
-                        turn_end_reason_tag(reason)
-                    ));
-                }
+                // The "ended by anything other than completion" notice this arm used to build
+                // from `reason` when not subscribed is deliberately NOT reconstructed here
+                // (hooks.md §7.3-style: no rendering where the spec gives nothing to render
+                // from) — when subscribed, the burst's own `TurnEnded` journal event already
+                // projects it (spec §5 (v2)); when not subscribed, this response no longer
+                // carries the detail, and fabricating one would be exactly the "reads it back
+                // off the stream/log" clause reduced to a lie.
             }
             Response::SessionCreated { summary } => {
                 self.set_session(summary);
@@ -2081,13 +2078,14 @@ mod tests {
         }))
     }
 
-    /// A canned `turn_submitted` reply for request id `id`.
-    fn turn_submitted(id: u64, turn: u32, reason: &str) -> AppEvent {
+    /// A canned `turn_submitted` reply for request id `id`. No `reason` field
+    /// (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md §2.2, §8.1) — the wire
+    /// shape carries only `session`/`turn` now.
+    fn turn_submitted(id: u64, turn: u32) -> AppEvent {
         frame(json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {"type": "turn_submitted", "session": "s1", "turn": turn,
-                       "reason": reason}
+            "result": {"type": "turn_submitted", "session": "s1", "turn": turn}
         }))
     }
 
@@ -2308,11 +2306,14 @@ mod tests {
         );
     }
 
-    // Plan Task 4 test (1): the submit effect moves state to Running, and the
-    // `TurnSubmitted { session, turn, reason }` response — destructured, all three fields —
-    // returns it to Idle for exactly that turn, surfacing `reason`.
+    // Plan Task 4 test (1), reshaped by concurrent-turns-plan.md Task 6 (concurrent-turns.md
+    // §2.2, §8.1): the submit effect moves state to Running, and the destructured
+    // `TurnSubmitted { session, turn }` reply — no `reason` any more — returns it to Idle for
+    // exactly that turn. No notice is fabricated from a field the wire no longer carries: a
+    // client that wants the detail reads it back off the stream/log instead (the response's
+    // own docstring), which this not-subscribed fixture has none of.
     #[test]
-    fn turn_submit_runs_and_the_destructured_reply_returns_idle_surfacing_reason() {
+    fn turn_submit_runs_and_the_destructured_reply_returns_idle_with_no_fabricated_notice() {
         let mut app = app();
         app.set_session(summary(Some(3)));
 
@@ -2329,17 +2330,14 @@ mod tests {
         );
         perform(&mut app, &effects);
 
-        // The server's answer for exactly that turn, ended by something other than
-        // completion — `reason` must surface (not subscribed here, so the response-side
-        // notice is the one honest line).
-        let effects = app.update(turn_submitted(1, 4, "aborted"));
+        let chat_len_before = app.chat().len();
+        let effects = app.update(turn_submitted(1, 4));
         assert!(effects.is_empty(), "nothing queued, nothing to send");
         assert_eq!(app.turn(), TurnState::Idle);
-        let notice = last_notice(&app);
-        assert!(notice.contains("turn 4"), "notice names the turn: {notice}");
-        assert!(
-            notice.contains("aborted"),
-            "notice surfaces reason: {notice}"
+        assert_eq!(
+            app.chat().len(),
+            chat_len_before,
+            "no notice is fabricated from a reason the response no longer carries"
         );
         // The summary mirrors the server-confirmed ordinal for the next derivation.
         assert_eq!(app.session().unwrap().last_turn, Some(TurnId(4)));
@@ -2400,7 +2398,7 @@ mod tests {
         assert_eq!(app.queued_submit(), Some("two"), "the queue is untouched");
 
         // The reply frees the slot: the queued line goes out, as the next turn.
-        let effects = app.update(turn_submitted(1, 0, "completed"));
+        let effects = app.update(turn_submitted(1, 0));
         assert_eq!(submitted_text(&effects), "two");
         assert_eq!(app.queued_submit(), None, "the slot is drained");
         assert_eq!(
@@ -2464,7 +2462,7 @@ mod tests {
             vec![("run the tests".to_string(), EchoState::Confirmed)],
             "one item, event-backed — never a duplicate"
         );
-        assert!(app.update(turn_submitted(1, 0, "completed")).is_empty());
+        assert!(app.update(turn_submitted(1, 0)).is_empty());
         assert_eq!(user_items(&app).len(), 1);
     }
 
@@ -2526,7 +2524,7 @@ mod tests {
         // Turn 0's burst confirms "one"; the reply frees the slot and dispatches "two"
         // WITHOUT a second echo.
         assert!(app.update(user_event(2, "one")).is_empty());
-        let effects = app.update(turn_submitted(1, 0, "completed"));
+        let effects = app.update(turn_submitted(1, 0));
         assert_eq!(submitted_text(&effects), "two");
         assert_eq!(
             user_items(&app),
@@ -2785,7 +2783,7 @@ mod tests {
             .iter()
             .filter(|i| matches!(i, ChatItem::TurnNote { .. }))
             .count();
-        app.update(turn_submitted(1, 0, "aborted"));
+        app.update(turn_submitted(1, 0));
         assert_eq!(app.turn(), TurnState::Idle);
         assert_eq!(
             app.chat()
@@ -3386,7 +3384,7 @@ mod tests {
         assert!(notice.contains("§3.1"), "{notice}");
 
         // The reply frees the slot: NO model-switch request follows.
-        let effects = app.update(turn_submitted(1, 0, "completed"));
+        let effects = app.update(turn_submitted(1, 0));
         assert!(effects.is_empty(), "no stashed chain fires: {effects:?}");
     }
 

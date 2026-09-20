@@ -58,7 +58,7 @@ use hephaestus_core::{
 };
 use hephaestus_events::{
     ContentBlock, DrainMode, Event, EventBody, JournalEvent, Seq, SessionId, StopReason,
-    SurfaceEvent, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, ToolResult,
+    SurfaceEvent, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, ToolResult, TurnEndReason,
 };
 use hephaestus_mcp::config::{ServerSpec, Transport};
 use hephaestus_protocol::{
@@ -302,6 +302,21 @@ fn all_events(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
         Response::Events { events, .. } => events.clone(),
         other => panic!("expected Events, got {other:?}"),
     }
+}
+
+/// concurrent-turns-plan.md Task 6: `Response::TurnSubmitted` no longer carries `reason`
+/// (concurrent-turns.md §2.2, §8.1) — every call site in this file that used to read it off
+/// the response now reads the durable `TurnEnded` journal event instead, exactly as the
+/// response's own docstring always said a client "that wants the detail" should.
+fn last_turn_ended_reason(events: &[Event]) -> TurnEndReason {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+            _ => None,
+        })
+        .expect("TurnEnded was appended durably")
 }
 
 /// Owned clones (`JournalEvent` is `Clone`), not borrows — every caller here filters this list
@@ -1005,17 +1020,16 @@ fn a_configured_but_dead_server_is_named_with_its_reason_and_the_turn_still_comp
 
     let out = submit_turn(&mut server, 3, &session, "search please");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                *reason,
-                hephaestus_events::TurnEndReason::Completed,
-                "a dead server must not stall or fail the turn"
-            );
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        TurnEndReason::Completed,
+        "a dead server must not stall or fail the turn"
+    );
     let results = tool_results(&events);
     let search_result = results
         .into_iter()
@@ -1212,19 +1226,18 @@ fn mcp_search_denied_by_policy_never_spawns_the_fixture_process() {
 
     let out = submit_turn(&mut server, 3, &session, "search please");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                *reason,
-                hephaestus_events::TurnEndReason::Completed,
-                "a denied call must not stall the turn"
-            );
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     // ---- Assertion 1: the gate genuinely ran — one Ask (unpinned "fixture"), decided Deny —
     // and the result is Synthetic, not Ok. ----
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        TurnEndReason::Completed,
+        "a denied call must not stall the turn"
+    );
     let journal = journal_events(&events);
     assert_eq!(
         approval_requested_calls(&journal).len(),
@@ -1313,19 +1326,18 @@ fn mcp_call_denied_by_policy_never_spawns_the_fixture_process() {
 
     let out = submit_turn(&mut server, 3, &session, "call please");
     match expect_response(&out) {
-        Response::TurnSubmitted { reason, .. } => {
-            assert_eq!(
-                *reason,
-                hephaestus_events::TurnEndReason::Completed,
-                "a denied call must not stall the turn"
-            );
-        }
+        Response::TurnSubmitted { .. } => {}
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
 
     // ---- Assertion 1: the gate genuinely ran — one Ask (unpinned "fixture"/"echo"), decided
     // Deny — and the result is Synthetic, not Ok. ----
     let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        TurnEndReason::Completed,
+        "a denied call must not stall the turn"
+    );
     let journal = journal_events(&events);
     assert_eq!(
         approval_requested_calls(&journal).len(),
