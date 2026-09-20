@@ -2194,7 +2194,15 @@ impl Server {
     /// own doc), and load-bearing again for `crates/server/tests/concurrency_e2e.rs`'s harness
     /// (which still opts in directly) and for every `serve`-driven daemon once Task 4 re-adds
     /// the call.
-    pub(crate) fn turns_idle(&self) -> bool {
+    ///
+    /// **`pub`, not `pub(crate)`, since concurrent-turns-plan.md Task 5** (concurrent-turns.md
+    /// §4.5's own ruling: "`Server::turns_idle()` ... joins the break condition in
+    /// `transport::dispatch_loop` AND the idle branch of `gateway::Listener::run`"). The first
+    /// half was already true (`transport.rs` is this same crate); the second needed this widened
+    /// visibility — `gateway` is a separate crate and cannot name a `pub(crate)` method here.
+    /// Nothing else about this predicate changes: still exactly `self.turns.is_empty()`, still
+    /// vacuously `true` wherever it always was.
+    pub fn turns_idle(&self) -> bool {
         self.turns.is_empty()
     }
 
@@ -2805,10 +2813,16 @@ impl Server {
     /// `CloseSession` arm — unchanged, just now sharing this helper). `None` on every idle
     /// session and on every bare `Server` (`self.turn_threads` is `false` there).
     ///
-    /// **`session/delete`'s "or live descendant turns" half is not checked here** — no
-    /// `LiveTurn` yet carries parent-link data (background children are a later task's own
-    /// scope, concurrent-turns.md §6), so today this is equivalent to "no live descendant can
-    /// exist" rather than a narrowed check.
+    /// **`session/delete`'s "or live descendant turns" half is not checked here** — this
+    /// function only answers for `session` ITSELF. concurrent-turns-plan.md Task 5 closes that
+    /// half at the two call sites that need it (`Request::CloseSession`, `Request::DeleteSession`
+    /// — §6.4's own table names `session/close` too, not only `session/delete`) via
+    /// [`Server::turn_in_flight_for_lineage`], which layers
+    /// [`Server::live_descendants_innermost_first`] on top of this check rather than widening it
+    /// here — `log/append`/`turn/compact`/`session/resume` deliberately keep the narrower,
+    /// self-only check (concurrent-turns.md §4.2.1's own table reasons about each session's OWN
+    /// live turn only for those three; a session's log is not concurrently written just because
+    /// one of its descendants is running).
     fn turn_in_flight_for(&self, session: &SessionId) -> Option<ErrorData> {
         if self.turn_threads && self.turns.contains_key(session) {
             Some(turn_in_flight_stand_in(format!(
@@ -2817,6 +2831,69 @@ impl Server {
         } else {
             None
         }
+    }
+
+    /// concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4's table: "`session/close` on a
+    /// parent with live descendants" is refused the identical way `session/delete`'s own row
+    /// already was). Widens [`Server::turn_in_flight_for`] with the "or live descendant turns"
+    /// half that function's own doc says it does not check — `session/close` and
+    /// `session/delete` are the two call sites concurrent-turns.md §4.2.1/§6.4 both name for
+    /// the descendant half; `log/append`/`turn/compact`/`session/resume` are not, and keep
+    /// calling `turn_in_flight_for` directly.
+    fn turn_in_flight_for_lineage(&self, session: &SessionId) -> Option<ErrorData> {
+        if let Some(refusal) = self.turn_in_flight_for(session) {
+            return Some(refusal);
+        }
+        if self.turn_threads && !self.live_descendants_innermost_first(session).is_empty() {
+            return Some(turn_in_flight_stand_in(format!(
+                "session {session:?} has a live descendant turn"
+            )));
+        }
+        None
+    }
+
+    /// concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4): every live turn descended
+    /// from `session`, deepest ("innermost") first — the order `turn/interrupt`'s cascade needs,
+    /// and the non-emptiness [`Server::turn_in_flight_for_lineage`] tests. Walks each OTHER live
+    /// turn's own ancestor chain (`SessionStore::session_summary(..).parent`, repeated) rather
+    /// than reading a `parent` field off `LiveTurn` itself — `LiveTurn`'s own doc explains why it
+    /// carries none: nothing before this task ever needed one, and a blocking child (the only
+    /// kind that exists before Task 8) never gets its own `self.turns` entry in the first place
+    /// (it runs nested, on the parent's own turn thread — `crate::delegate::ChannelTurnDelegate`'s
+    /// own doc), so the descendants this finds today are always sessions a client `session/
+    /// create { parent }`d directly and separately `turn/submit`ted — "an ordinary session with
+    /// an ordinary running turn and an ordinary id" (concurrent-turns.md §6.4's own words for the
+    /// detached-child case this generalizes). `self.turns` is bounded by `self.max_turns` (8 by
+    /// default), so this is at most a handful of `session_summary` reads, not a scan of the whole
+    /// store.
+    fn live_descendants_innermost_first(&self, session: &SessionId) -> Vec<SessionId> {
+        let mut by_depth: Vec<(SessionId, u32)> = Vec::new();
+        for candidate in self.turns.keys() {
+            if candidate == session {
+                continue;
+            }
+            let mut depth = 0u32;
+            let mut cursor = candidate.clone();
+            loop {
+                let Ok(summary) = self.store().session_summary(&cursor) else {
+                    break;
+                };
+                let Some(link) = summary.parent else {
+                    break;
+                };
+                depth += 1;
+                if &link.session == session {
+                    by_depth.push((candidate.clone(), depth));
+                    break;
+                }
+                cursor = link.session;
+            }
+        }
+        // Deepest first; `self.turns` is a `BTreeMap` (Global Constraint 7), so the scan above
+        // already visited candidates in a deterministic (session-id) order — this stable sort
+        // only reorders by depth, so two descendants at the same depth keep that order.
+        by_depth.sort_by_key(|(_, depth)| std::cmp::Reverse(*depth));
+        by_depth.into_iter().map(|(id, _)| id).collect()
     }
 
     fn route(
@@ -2967,7 +3044,13 @@ impl Server {
                 // still appending to is the hooks-plan defect with more threads. Checked before
                 // the summary read above touches anything: a busy-session `session/close`
                 // fires no `SessionEnd` hook either.
-                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                //
+                // concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4's table: "`session/
+                // close` on a parent with live descendants" is refused too, the same "interrupt
+                // first" answer `session/delete` already gives) — widened from `turn_in_flight_
+                // for` to `turn_in_flight_for_lineage` so a parent with no turn of its own but a
+                // live child cannot be closed out from under that child.
+                if let Some(refusal) = self.turn_in_flight_for_lineage(&session) {
                     return emit(error_data(Some(id), refusal));
                 }
                 let summary = self.store_mut().session_summary(&session);
@@ -2995,10 +3078,15 @@ impl Server {
             Request::DeleteSession { session } => {
                 // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1): `session/close`'s
                 // twin and the harder case — this removes rows a turn thread is still appending
-                // to. "Or live descendant turns" is not checked yet — `turn_in_flight_for`'s own
-                // doc explains why that half is vacuous until a later task's background children
-                // give a `LiveTurn` parent-link data to walk.
-                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                // to.
+                //
+                // concurrent-turns-plan.md Task 5: "or live descendant turns" is now checked —
+                // `turn_in_flight_for_lineage` walks `self.turns`' own lineage
+                // (`live_descendants_innermost_first`) rather than a `LiveTurn`-carried
+                // parent-link, closing the gap `turn_in_flight_for`'s own doc used to leave open
+                // here. concurrent-turns.md §6.3 step 5's "an orphan you can open, never a loss"
+                // property depends on this half holding, not only the target's own turn.
+                if let Some(refusal) = self.turn_in_flight_for_lineage(&session) {
                     return emit(error_data(Some(id), refusal));
                 }
                 match self.store_mut().hide_session(&session) {
@@ -3152,6 +3240,28 @@ impl Server {
                 if self.turn_threads
                     && let Some(live) = self.turns.get(&session)
                 {
+                    // concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4: "cascades to
+                    // every live descendant, innermost first, then aborts the parent" —
+                    // subagents.md §9's single-turn ruling generalised to a lineage). Sent
+                    // BEFORE the named session's own interrupt, deepest descendant first
+                    // (`live_descendants_innermost_first`'s own doc), so a grandchild is asked
+                    // to stop before the child whose tool call is waiting on it — each
+                    // descendant's own turn thread reaches `TurnEndReason::Aborted` in its own
+                    // log independently, through the exact same `RoutedControl::Interrupt` ->
+                    // `core`'s boundary-poll path `session` itself takes just below; nothing
+                    // here appends anything directly. "No follow-up is injected into a session
+                    // that is itself aborting" (§6.4's own words) needs no extra code either —
+                    // `core::dispatch::run_delegated`'s own step 4, the only place a
+                    // `ChildSettled` append could come from, does not run at all for a session
+                    // created directly via `session/create { parent }` rather than the `task`
+                    // tool, which is the only shape a live descendant can take before Task 8's
+                    // background detach lands (this function's own doc on
+                    // `live_descendants_innermost_first`).
+                    for descendant in self.live_descendants_innermost_first(&session) {
+                        if let Some(child_live) = self.turns.get(&descendant) {
+                            let _ = child_live.controls.send(RoutedControl::Interrupt);
+                        }
+                    }
                     let _ = live.controls.send(RoutedControl::Interrupt);
                     return emit(ok(Some(id), Response::Interrupted { session }));
                 }
@@ -7394,10 +7504,10 @@ mod tests {
     use hephaestus_core::{Dialect, PolicyDecision, ProviderProfile, Timeouts};
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, ContentBlock, DrainMode, ErrorClass, EventBody,
-        JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
-        SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason, SystemPrompt,
-        Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger,
-        UserMessage, UserOrigin, validate,
+        JournalEvent, Lane, LatencyPhase, MetricSample, ParentLink, Preamble, SessionEndReason,
+        SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, SurfaceKey, SyntheticReason,
+        SystemPrompt, Timestamp, ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason, TurnId,
+        TurnTrigger, UserMessage, UserOrigin, validate,
     };
     use hephaestus_protocol::{ApprovalId, Capability, RepairAction};
 
@@ -8126,6 +8236,201 @@ mod tests {
             Response::SessionClosed { .. } => {}
             other => panic!("expected the idle path to still succeed, got {other:?}"),
         }
+    }
+
+    /// concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4's table: "`session/close` on a
+    /// parent with live descendants" is refused too — `turn_in_flight_for_lineage`'s own doc).
+    /// The PARENT itself is idle (no entry of its own in `self.turns`) — only a live
+    /// DESCENDANT's turn is what must trigger the refusal here, proving the "or descendant"
+    /// half actually runs rather than degenerating to the self-only check
+    /// `session_close_against_a_live_threaded_turn_is_refused_turn_in_flight` (above) already
+    /// covers.
+    #[test]
+    fn session_close_against_a_session_with_a_live_descendant_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let parent = expect_session_created(&mut server, 2);
+        let (child, _) = server
+            .store_mut()
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: parent.clone(),
+                    at: Seq(0),
+                }),
+                None,
+            )
+            .unwrap();
+        server.turn_threads = true;
+        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &parent,
+            3,
+            Request::CloseSession {
+                session: parent.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        );
+
+        // Idle path unchanged: once the child's own turn ends, the parent closes normally.
+        server.turns.remove(&child);
+        let out = server.handle(msg(
+            4,
+            Request::CloseSession {
+                session: parent.clone(),
+                reason: SessionEndReason::Closed,
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionClosed { .. } => {}
+            other => panic!("expected the idle path to still succeed, got {other:?}"),
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 5: `session/delete`'s own twin of the test just above —
+    /// concurrent-turns.md §6.3 step 5's "an orphan you can open, never a loss" property depends
+    /// on BOTH `session/close` and `session/delete` refusing a live descendant, not only their
+    /// own target session's own turn.
+    #[test]
+    fn session_delete_against_a_session_with_a_live_descendant_turn_is_refused_turn_in_flight() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let parent = expect_session_created(&mut server, 2);
+        let (child, _) = server
+            .store_mut()
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: parent.clone(),
+                    at: Seq(0),
+                }),
+                None,
+            )
+            .unwrap();
+        server.turn_threads = true;
+        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_turn_in_flight_and_appends_nothing(
+            &mut server,
+            &parent,
+            3,
+            Request::DeleteSession {
+                session: parent.clone(),
+            },
+        );
+
+        server.turns.remove(&child);
+        let out = server.handle(msg(
+            4,
+            Request::DeleteSession {
+                session: parent.clone(),
+            },
+        ));
+        match expect_result(&out) {
+            Response::SessionDeleted { .. } => {}
+            other => panic!("expected the idle path to still succeed, got {other:?}"),
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4's own words: "innermost
+    /// first"). Three live turns registered directly (dispatch.rs's own hand-built-registry
+    /// style — `live_turn_for_test`, matching every other test in this module — rather than a
+    /// real running turn, since this is a pure test of the depth-ordering ARITHMETIC, not of
+    /// anything a thread does; `crates/server/tests/concurrency_e2e.rs`'s
+    /// `turn_interrupt_cascades_to_a_two_deep_lineage` is the real-thread, real-log twin).
+    #[test]
+    fn live_descendants_innermost_first_orders_deepest_first() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let root = expect_session_created(&mut server, 2);
+        let (child, _) = server
+            .store_mut()
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: root.clone(),
+                    at: Seq(0),
+                }),
+                None,
+            )
+            .unwrap();
+        let (grandchild, _) = server
+            .store_mut()
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: child.clone(),
+                    at: Seq(0),
+                }),
+                None,
+            )
+            .unwrap();
+        server.turn_threads = true;
+        server.turns.insert(root.clone(), live_turn_for_test(TurnId(0)).0);
+        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(grandchild.clone(), live_turn_for_test(TurnId(0)).0);
+
+        assert_eq!(
+            server.live_descendants_innermost_first(&root),
+            vec![grandchild, child],
+            "the grandchild (depth 2) must precede the child (depth 1)"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 5: `turn/interrupt` on a parent routes `RoutedControl::
+    /// Interrupt` to every live descendant's own channel as well as the named session's — the
+    /// cascade half of `live_descendants_innermost_first_orders_deepest_first`'s own ordering
+    /// proof.
+    #[test]
+    fn turn_interrupt_on_a_parent_sends_interrupt_to_every_live_descendant() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let root = expect_session_created(&mut server, 2);
+        let (child, _) = server
+            .store_mut()
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: root.clone(),
+                    at: Seq(0),
+                }),
+                None,
+            )
+            .unwrap();
+        server.turn_threads = true;
+        let (root_live, root_rx) = live_turn_for_test(TurnId(0));
+        let (child_live, child_rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(root.clone(), root_live);
+        server.turns.insert(child.clone(), child_live);
+
+        let out = server.handle(msg(
+            3,
+            Request::Interrupt {
+                session: root.clone(),
+            },
+        ));
+        match expect_result(&out) {
+            Response::Interrupted { session } => assert_eq!(session, root),
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+
+        assert!(
+            matches!(child_rx.try_recv(), Ok(RoutedControl::Interrupt)),
+            "the descendant's own turn thread must receive Interrupt too"
+        );
+        assert!(
+            matches!(root_rx.try_recv(), Ok(RoutedControl::Interrupt)),
+            "the named session's own turn thread must still receive Interrupt"
+        );
     }
 
     /// H3 item 2 (review-t4.md): a wrong `ApprovalId` still answers `-32007` — unchanged from

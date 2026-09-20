@@ -25,13 +25,13 @@ use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
-    AppendError, BlobBytes, BlobHash, BlobSource, Event, EventBody, EventLog, EventRow,
-    JournalEvent, LogViolation, ModelContext, ParentLink, Seq, SessionEndReason, SessionId, StepId,
-    SurfaceRange, SystemPrompt, Timestamp, TurnId,
+    AppendError, BlobBytes, BlobHash, BlobSource, ChildOutcome, Event, EventBody, EventLog,
+    EventRow, JournalEvent, LogViolation, ModelContext, ParentLink, Seq, SessionEndReason,
+    SessionId, StepId, SurfaceRange, SystemPrompt, Timestamp, TurnEndReason, TurnId,
 };
 use hephaestus_protocol::{EventDraft, HiddenFilter, RepairAction, SessionSummary};
 
-use crate::recovery::repair;
+use crate::recovery::{dangling_last_turn, repair, unpaired_children};
 use crate::schema;
 
 /// Injected so tests are deterministic; `events` never reads a clock and neither does any
@@ -1366,6 +1366,49 @@ impl SessionStore {
     /// cannot fix the actual problem. The honest signal is the typed residual violation list
     /// already carried in `StoreError::Recovery`, and `log`/`get_events` keep answering
     /// normally because the poison flag was never involved.
+    ///
+    /// # concurrent-turns-plan.md Task 5: the unpaired-child rule
+    /// Before `repair` runs, every `JournalEvent::ChildSpawned` this session's own log carries
+    /// with no matching `ChildSettled` (`crate::recovery::unpaired_children`'s own doc — a
+    /// crashed blocking child, unambiguous before Task 8) gets a synthetic
+    /// `ChildSettled { outcome: Aborted }` appended to THIS trial, in spawn order, BEFORE
+    /// `repair`'s own passes — mirroring `core::dispatch::run_delegated`'s real append order
+    /// (settle, then the call's own result) rather than the order these two passes happen to run
+    /// in. `EventLog::append` has no structural rule over `ChildSettled` to reject this on
+    /// (`recovery.rs`'s own doc), so this is best-effort the same way `repair`'s own case (c) is:
+    /// a rejection here is silently skipped rather than surfaced, since there is no
+    /// `LogViolation` for this pairing to residue into. **Not reported through the returned
+    /// `Vec<RepairAction>`** — that type is `hephaestus_protocol::RepairAction`, and Global
+    /// Constraint 13 (concurrent-turns-plan.md) reserves every change to `crates/protocol` for
+    /// Task 6 alone, so this pass cannot mint a variant for it. A named, deliberate gap rather
+    /// than a silent one: the synthesized `Seq` IS durably committed (it rides the same
+    /// contiguous `seqs` range every other repair in this call does, `commit_batch`'s own
+    /// argument below), so `log`/`get_events`/a later `context`/replay all see it correctly —
+    /// only a subscriber already watching THIS session at the exact instant of THIS `resume`
+    /// call could miss an immediate `stream/event` push for it, learning it on their next fetch
+    /// instead, the same way every client learns of every OTHER repair that happens to land while
+    /// they are not subscribed.
+    ///
+    /// The other half of §8.2's rule — the CHILD's own log getting `TurnEnded { Interrupted }` —
+    /// is NOT free, and an earlier draft of this doc claimed it was: `repair`'s own
+    /// `LogViolation::UnclosedTurn` pass deliberately EXCLUDES a log's own LAST turn
+    /// (`crates/events/src/validate.rs`'s own `Some(*turn) != last_turn` check), because an
+    /// ordinary caller cannot tell "still genuinely running" from "crashed mid-turn" by structure
+    /// alone — and a crashed blocking child's own log, reached only via an unpaired
+    /// `ChildSpawned`, has its dangling turn as exactly that last one. This function does two
+    /// things per unpaired child, recursively, best-effort, once THIS session's own commit has
+    /// succeeded: `resume`s the child (closing any OTHER, non-last violation its own log carries
+    /// through the ordinary `repair` path — a child that already closed cleanly before the crash,
+    /// only the PARENT's own `ChildSettled` append lost, answers `SessionClosed` here, silently
+    /// ignored, which is correct), then — the part `repair` structurally cannot do —
+    /// `crate::recovery::dangling_last_turn` finds that log's own still-open last turn and this
+    /// closes it directly, over the same generic [`SessionStore::append`] path the parent's own
+    /// `ChildSettled` used above (reusing `RepairAction::TurnInterrupted` to report it, since
+    /// this appends the byte-identical event `repair`'s own Pass 2 would for a NON-last unclosed
+    /// turn — no new vocabulary needed for the same fact). No cycle risk: session lineage is a
+    /// DAG by construction (a child's `parent` is fixed at creation, naming a session that
+    /// necessarily already existed), so this recursion is bounded by the crash's own real
+    /// lineage depth.
     pub fn resume(&mut self, session: &SessionId) -> Result<(Seq, Vec<RepairAction>), StoreError> {
         let closed_at: Option<i64> = self
             .conn
@@ -1392,11 +1435,27 @@ impl SessionStore {
         let seq_before = loaded.log.next_seq();
 
         let mut trial = loaded.log.clone();
+
+        // Task 5's unpaired-child pass — see this function's own doc above. Appended before
+        // `repair` so a synthesized `ToolResult` for the `task` call (if `repair`'s own Pass 1
+        // finds one) lands after the child it answers for has already settled.
+        let unpaired = unpaired_children(&trial);
+        for child in &unpaired {
+            let _ = trial.append(
+                Timestamp(now_ms),
+                EventBody::Journal(JournalEvent::ChildSettled {
+                    child: child.clone(),
+                    outcome: ChildOutcome::Aborted,
+                }),
+            );
+        }
+
         let actions = repair(&mut trial, Timestamp(now_ms)).map_err(StoreError::Recovery)?;
 
-        if actions.is_empty() {
-            // `repair` appended nothing, so `trial` is identical to `loaded.log` (already
-            // disk-accurate from `load` above) — nothing to persist.
+        if actions.is_empty() && unpaired.is_empty() {
+            // `repair` appended nothing and there was no unpaired child either, so `trial` is
+            // identical to `loaded.log` (already disk-accurate from `load` above) — nothing to
+            // persist.
             return Ok((seq_before, actions));
         }
 
@@ -1404,7 +1463,7 @@ impl SessionStore {
         let next_seq = trial.next_seq();
         loaded.log = trial;
 
-        match commit_batch(
+        let result = match commit_batch(
             &mut self.conn,
             &loaded.log,
             &seqs,
@@ -1426,7 +1485,38 @@ impl SessionStore {
                     cause: Box::new(e),
                 })
             }
+        };
+
+        // Task 5's own doc above: the other half of the unpaired-child rule, recursive and
+        // best-effort, ordered after THIS session's own commit has actually succeeded.
+        if result.is_ok() {
+            for child in &unpaired {
+                // Ordinary repair first — any OTHER, non-last violation the child's own log
+                // carries closes through the normal `repair` path recursion into `resume`
+                // already runs.
+                let _ = self.resume(child);
+                // The part `repair` structurally cannot do (this function's own doc):
+                // `dangling_last_turn` finds the child's own still-open LAST turn — `self.log`
+                // only succeeds if `resume` actually loaded it above (a closed or unknown child
+                // answers `Err` there, skipped).
+                if let Ok(log) = self.log(child)
+                    && let Some(turn) = dangling_last_turn(log)
+                {
+                    let _ = self.append(
+                        child,
+                        &[EventDraft {
+                            at: Timestamp(now_ms),
+                            body: EventBody::Journal(JournalEvent::TurnEnded {
+                                turn,
+                                reason: TurnEndReason::Interrupted,
+                            }),
+                        }],
+                    );
+                }
+            }
         }
+
+        result
     }
 
     /// The in-memory log this process is holding for `session`, if any.
@@ -1809,7 +1899,7 @@ mod tests {
     use hephaestus_events::{
         AssistantMessage, ContentBlock, Lane, LatencyPhase, MetricSample, Preamble, StepId,
         StopReason, SurfaceEvent, SurfaceKey, SystemPrompt, ToolCallId, ToolCallRef, ToolOutcome,
-        ToolResult, TurnId, TurnTrigger, UserMessage, UserOrigin,
+        ToolResult, TurnEndReason, TurnId, TurnTrigger, UserMessage, UserOrigin,
     };
 
     use super::*;
@@ -1847,6 +1937,31 @@ mod tests {
         EventDraft {
             at: Timestamp(at),
             body: EventBody::Journal(JournalEvent::StepStarted { step }),
+        }
+    }
+
+    fn turn_ended_draft(at: u64, turn: u32, reason: TurnEndReason) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::TurnEnded {
+                turn: TurnId(turn),
+                reason,
+            }),
+        }
+    }
+
+    // concurrent-turns-plan.md Task 5's own fixture: a `ChildSpawned` naming `child`, with no
+    // matching `ChildSettled` — `SessionStore::resume`'s doc has the full rationale for why this
+    // needs no `ToolCallDispatched`/`AssistantMessage` around it to be a legal append (`events`
+    // imposes no structural rule over this pair — `crate::recovery::unpaired_children`'s own
+    // doc).
+    fn child_spawned_draft(at: u64, child: &SessionId) -> EventDraft {
+        EventDraft {
+            at: Timestamp(at),
+            body: EventBody::Journal(JournalEvent::ChildSpawned {
+                child: child.clone(),
+                call: ToolCallId::new("task-1"),
+            }),
         }
     }
 
@@ -4372,6 +4487,134 @@ mod tests {
         assert!(
             store.get_events(&session, Seq(0), 100, None).is_ok(),
             "get_events must not report Poisoned after a Recovery error"
+        );
+    }
+
+    // concurrent-turns-plan.md Task 5 (concurrent-turns.md §8.2): `resume` on the PARENT
+    // synthesizes `ChildSettled { outcome: Aborted }` for a `ChildSpawned` with no matching
+    // settle, and recursively closes the CHILD's own dangling turn as `Interrupted` too — the
+    // two halves of the unpaired-child rule, `SessionStore::resume`'s own doc.
+    #[test]
+    fn resume_synthesizes_a_child_settled_and_recursively_closes_the_childs_own_turn() {
+        let mut store = open_memory_store(1_000);
+        let (parent, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let (child, _) = store
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: parent.clone(),
+                    at: Seq(1),
+                }),
+                None,
+            )
+            .unwrap();
+
+        // The parent's own turn closes normally — isolating this test to the unpaired-child
+        // pass alone, not `repair`'s own `UnclosedTurn` pass on the PARENT's side too.
+        store
+            .append(
+                &parent,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    child_spawned_draft(3, &child),
+                    turn_ended_draft(4, 0, TurnEndReason::Completed),
+                ],
+            )
+            .unwrap();
+        // The child's own turn never closes — the process died mid-child. A single turn, so
+        // `events::validate` alone would call this "possibly still running", not a violation —
+        // exactly the case `dangling_last_turn`'s own doc explains this caller may override.
+        store
+            .append(&child, &[preamble_draft(1), turn_started_draft(2, 0)])
+            .unwrap();
+
+        let (_, actions) = store.resume(&parent).unwrap();
+        assert!(
+            actions.is_empty(),
+            "the unpaired-child repairs are NOT reported through the PARENT's own \
+             RepairAction list (Global Constraint 13 — only Task 6 may touch crates/protocol \
+             with a new variant; the child's own TurnInterrupted, if a caller resumes the CHILD \
+             directly later, is reported normally through THAT call), got {actions:?}"
+        );
+
+        let parent_events = store.get_events(&parent, Seq(0), 100, None).unwrap();
+        let settled_outcome = parent_events.iter().find_map(|e| match &e.body {
+            EventBody::Journal(JournalEvent::ChildSettled { child: c, outcome })
+                if c == &child =>
+            {
+                Some(*outcome)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            settled_outcome,
+            Some(ChildOutcome::Aborted),
+            "expected a synthesized ChildSettled{{Aborted}} in the parent's log: {parent_events:?}"
+        );
+
+        // The recursive resume + `dangling_last_turn` close ran: the child's own log now has
+        // TurnEnded{Interrupted}.
+        let child_events = store.get_events(&child, Seq(0), 100, None).unwrap();
+        assert!(
+            child_events.iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::TurnEnded { reason, .. })
+                    if *reason == TurnEndReason::Interrupted
+            )),
+            "expected the child's own dangling turn to close as Interrupted: {child_events:?}"
+        );
+    }
+
+    // Idempotency: a second `resume` on the parent must not re-synthesize a second
+    // `ChildSettled` for the same child now that the first one paired it, and must not
+    // re-close the child's turn a second time either.
+    #[test]
+    fn resume_unpaired_child_pass_is_idempotent() {
+        let mut store = open_memory_store(1_000);
+        let (parent, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        let (child, _) = store
+            .create_session(
+                "/repo",
+                "claude",
+                Some(ParentLink {
+                    session: parent.clone(),
+                    at: Seq(1),
+                }),
+                None,
+            )
+            .unwrap();
+        store
+            .append(
+                &parent,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    child_spawned_draft(3, &child),
+                    turn_ended_draft(4, 0, TurnEndReason::Completed),
+                ],
+            )
+            .unwrap();
+        store
+            .append(&child, &[preamble_draft(1), turn_started_draft(2, 0)])
+            .unwrap();
+
+        store.resume(&parent).unwrap();
+        let parent_len_after_first = store.get_events(&parent, Seq(0), 100, None).unwrap().len();
+        let child_len_after_first = store.get_events(&child, Seq(0), 100, None).unwrap().len();
+
+        store.resume(&parent).unwrap();
+        let parent_len_after_second = store.get_events(&parent, Seq(0), 100, None).unwrap().len();
+        let child_len_after_second = store.get_events(&child, Seq(0), 100, None).unwrap().len();
+
+        assert_eq!(
+            parent_len_after_first, parent_len_after_second,
+            "a second resume must not append a second ChildSettled for the same child"
+        );
+        assert_eq!(
+            child_len_after_first, child_len_after_second,
+            "a second resume must not close the child's already-closed turn a second time"
         );
     }
 }

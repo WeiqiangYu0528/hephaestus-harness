@@ -899,6 +899,54 @@ asserted together); a session loaded with a `ChildSpawned` and no `ChildSettled`
 **Done:** `crates/gateway/src/`'s only change is the idle predicate — a single call, reported as a
 line count against a prediction of **≤5 lines**.
 
+**Addendum — landed 2026-09-20 (CODE-ONLY), one falsified prediction recorded rather than
+smoothed over, plus what this task confirmed rather than re-did.**
+
+1. **`session/close`/`session/delete`'s own-turn refusal was already Task 4's** (H3, five
+   `TurnInFlight` tests including `session_close_against_a_live_threaded_turn_is_refused_turn_in_
+   flight`). Not re-implemented. What THIS task added is the "or live descendant" half
+   `turn_in_flight_for`'s own doc left explicitly unchecked ("no `LiveTurn` yet carries
+   parent-link data") — a new `Server::turn_in_flight_for_lineage` (layered on
+   `turn_in_flight_for`, not folded into it, since `log/append`/`turn/compact`/`session/resume`
+   deliberately keep the narrower self-only check per §4.2.1's own table) plus
+   `Server::live_descendants_innermost_first`, both `dispatch.rs`. Interrupt cascade
+   (`Request::Interrupt`) reuses the same descendant walk.
+2. **The interrupt cascade's descendants are reached via `session/create { parent }` linkage,
+   not `ChildSpawned`.** Before Task 8's background detach, a blocking child never gets its own
+   `self.turns` entry (it runs nested on the parent's turn thread —
+   `crate::delegate::ChannelTurnDelegate`'s own doc), so the only way a "live descendant" exists
+   today is a session a client linked directly and separately `turn/submit`ted — exactly §6.4's
+   own words for the detached-child case, reached early. `live_descendants_innermost_first`
+   walks `SessionStore::session_summary(..).parent` per live turn rather than a `LiveTurn`-carried
+   parent field, for that reason.
+3. **Falsified: "the child's own log getting `TurnEnded { Interrupted }` costs no new code at
+   all."** This task's own first draft claimed `repair`'s existing `LogViolation::UnclosedTurn`
+   pass would close a crashed child's dangling turn for free, the moment the child is `resume`d.
+   False: `events::validate`'s own `UnclosedTurn` check EXCLUDES a log's last turn
+   (`Some(*turn) != last_turn`, `crates/events/src/validate.rs`) precisely because an ordinary
+   caller cannot tell "still running" from "crashed mid-turn" by structure alone — and a crashed
+   blocking child's dangling turn is always its log's last one. `events` cannot be touched here
+   (Constraint 13), so the fix is a NEW `server`-local function, `crate::recovery::
+   dangling_last_turn`, called only by `SessionStore::resume`'s own unpaired-child pass — the one
+   caller that DOES know the ambiguity does not apply, because it only reaches a child THROUGH an
+   unpaired `ChildSpawned` in the parent's own log. Reuses the existing `RepairAction::
+   TurnInterrupted` shape to describe it (truthfully — the appended event is byte-identical to
+   what `repair`'s own Pass 2 produces for a non-last unclosed turn), so no protocol change either.
+4. **Confirmed, not re-decided: `ControlInbox`'s three dead-in-production mechanisms stay.** Task
+   4's addendum item 7 already ruled Task 5 is not the task that deletes them and named Task 4b as
+   the owner, gated on Task 5/6 landing first. This task touches none of `controls.rs`'s deferred
+   `VecDeque` / seam-service / `Connected`-redelivery code — Task 4b still owns that deletion.
+5. **The parent's own synthesized `ChildSettled { Aborted }` is likewise not reported through
+   `Vec<RepairAction>`** — same Constraint 13 reason as item 3 — a named, deliberate gap: the
+   append is durably committed either way (it rides the same contiguous `Seq` range every other
+   repair in the same `resume` call does), only an already-subscribed watcher could miss an
+   immediate push for it, learning it on the next fetch like any other repair that lands while
+   unwatched.
+
+Files touched beyond the plan's own list: none. `crates/server/src/controls.rs` untouched (item 4
+above). No new deps, `tokio` still 0, no `_` arm added, no `HashMap`/`HashSet` reaching event
+order.
+
 ---
 
 # Phase B — events and protocol, alone

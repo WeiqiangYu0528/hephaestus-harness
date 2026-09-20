@@ -908,11 +908,23 @@ impl Listener {
                         let _ = probe.send(IdleClockEvent::Tick);
                     }
                     // Task 12's idle-shutdown predicate (spec §6.6): "no admitted connection
-                    // AND no running turn for IDLE_SHUTDOWN" — see this function's own doc for
-                    // why the "no running turn" half needs no separate signal here.
+                    // AND no running turn for IDLE_SHUTDOWN" — this function's own doc explains
+                    // why the "no running turn" half needed no separate signal HERE before this
+                    // task: `transport::dispatch_loop`'s own break condition (`&&
+                    // server.turns_idle()`, Task 3c) already keeps this thread parked inside
+                    // `dispatch_loop` for as long as any turn is live, so this arm could not
+                    // previously be REACHED with a live turn outstanding.
+                    //
+                    // concurrent-turns-plan.md Task 5 (concurrent-turns.md §4.5's own ruling):
+                    // `server.turns_idle()` joins the predicate here too, explicitly, rather than
+                    // resting on that transitive argument alone — the spec states BOTH sites by
+                    // name, and this is the one line that makes the "no running turn" half a
+                    // fact this function checks, not one it merely inherits from how its own
+                    // caller happens to be organized today. A daemon with a live detached turn
+                    // and no connections now stays up on this predicate's own terms.
                     if let Some(threshold) = ticks_to_shutdown {
                         consecutive_idle_ticks += 1;
-                        if consecutive_idle_ticks >= threshold {
+                        if consecutive_idle_ticks >= threshold && server.turns_idle() {
                             self.shutdown_idle();
                             return Ok(());
                         }
@@ -3301,6 +3313,139 @@ mod tests {
         assert!(
             result.is_ok(),
             "expected a clean idle shutdown, got {result:?}"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 5 (concurrent-turns.md §4.5, "the Task 4 + Task 5 pair
+    /// asserted together" — the plan's own "Tests first" paragraph names exactly this scenario).
+    /// `run_does_not_return_while_a_turn_submit_holds_the_connection_open` (just above) proves
+    /// idle shutdown waits out an ADMITTED connection; this proves the harder, newly-reachable
+    /// case Task 4 opened up — a turn that outlives every connection it was ever submitted
+    /// through. `GatedIngredients` (`hephaestus_server`, already this crate's own ordinary
+    /// dependency — no `DEV_ALLOWED["core"]` grant needed, unlike `ApprovalSeekingProvider`
+    /// below) holds the turn's own provider call open on a `TurnGate` the test releases by hand,
+    /// so "the turn is still running" is a fact this test enforces, not a race against real
+    /// provider latency.
+    #[test]
+    fn run_does_not_exit_while_a_turns_last_client_has_disconnected_and_exits_once_it_ends() {
+        let tick = Duration::from_millis(30);
+        let ticks_needed: u32 = 2;
+        let gate = hephaestus_server::TurnGate::new();
+        let gate_for_ingredients = std::sync::Arc::clone(&gate);
+
+        let daemon = spawn_daemon_with_server(
+            |config| config.idle_shutdown = Some(tick * ticks_needed),
+            |listener| listener.set_idle_tick_for_test(tick),
+            |store| {
+                Server::with_ingredients(
+                    store,
+                    Box::new(hephaestus_server::GatedIngredients(gate_for_ingredients)),
+                    Box::new(hephaestus_server::CoreSystemClock),
+                )
+            },
+        );
+
+        let secret = auth::Secret::from_registry_hex(&daemon.secret_hex)
+            .expect("the published secret must decode");
+        let endpoint = format!("ws://{}", daemon.addr);
+        let (mut r, mut w) =
+            client::connect(&endpoint, &secret).expect("client must connect and upgrade");
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                1,
+                hephaestus_protocol::Request::Initialize {
+                    protocol_version: PROTOCOL_VERSION,
+                    client: "task5-idle-fixture".to_string(),
+                },
+            ),
+        );
+        expect_initialized(&mut r);
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                2,
+                hephaestus_protocol::Request::CreateSession {
+                    // Must be a real, already-created directory, not the placeholder `"/test"`
+                    // some sibling fixtures get away with (see the `defect1-approval-proof`
+                    // test's own comment on this same tradeoff, elsewhere in this file):
+                    // `GatedIngredients` builds a real `core::Agent`, and `Agent::new`
+                    // unconditionally calls `SandboxedExec::new(&cfg.cwd)` -> `SandboxPolicy::
+                    // new` -> `std::fs::canonicalize(cwd)` before `run_turn` ever reaches
+                    // `GatedProvider::stream`'s own `TurnGate::wait()`. Against a nonexistent
+                    // `cwd` that canonicalize fails with `PolicyError::RootUnresolvable`,
+                    // `Agent::new` returns `Err`, and the turn thread sends `TurnOutcome::
+                    // ConstructFailed` within microseconds -- the turn was never actually live
+                    // for this test's own premise (concurrent-turns.md §4.5: `Server::
+                    // turns_idle()` is the truth here, and an immediately-failed construct
+                    // empties it almost instantly), so `daemon.done` legitimately fired well
+                    // inside the first `recv_timeout` window below for a reason that had
+                    // nothing to do with the idle predicate under test.
+                    cwd: daemon.cwd.to_string_lossy().into_owned(),
+                    model: "echo".to_string(),
+                    parent: None,
+                    forked_from: None,
+                },
+            ),
+        );
+        let session = expect_session_created(&mut r);
+
+        wire_send(
+            &mut w,
+            wire_msg(
+                3,
+                hephaestus_protocol::Request::SubmitTurn {
+                    session,
+                    content: vec![hephaestus_events::ContentBlock::text("hello")],
+                    skills: vec![],
+                },
+            ),
+        );
+        match wire_recv(&mut r) {
+            hephaestus_protocol::ServerMessage::Response(resp) => {
+                assert!(
+                    matches!(resp.id, Some(hephaestus_protocol::RequestId::Number(3))),
+                    "expected the turn/submit acceptance response (id 3), got {resp:?}"
+                );
+                match resp.outcome {
+                    hephaestus_protocol::Outcome::Result(
+                        hephaestus_protocol::Response::TurnSubmitted { .. },
+                    ) => {}
+                    other => panic!("expected TurnSubmitted, got {other:?}"),
+                }
+            }
+            other => panic!("expected a Response, got {other:?}"),
+        }
+
+        // `Response::TurnSubmitted` answers at ACCEPTANCE (concurrent-turns.md §4.3) — the
+        // registry entry already exists, and the turn's own `GatedProvider` call is parked on
+        // `gate`, regardless of the client. Dropping the only connection now is Task 4's own
+        // scenario (`disconnect_mid_turn_does_not_abort_the_turn`) driven over a REAL gateway
+        // daemon rather than a bare `Server`.
+        drop(r);
+        drop(w);
+
+        let outcome = daemon.done.recv_timeout(tick * (ticks_needed + 4));
+        assert!(
+            outcome.is_err(),
+            "run must not return while a turn is still live, even once every connection is \
+             gone, got {outcome:?}"
+        );
+
+        // Release the gate: the turn completes, `self.turns` empties, and the idle clock —
+        // which was never reset by anything the turn itself did, only by the ONE admission
+        // above — has already been counting since then, so it fires promptly from here.
+        gate.release();
+
+        let result = daemon
+            .done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run must return once the turn ends and the idle window elapses");
+        assert!(
+            result.is_ok(),
+            "expected a clean idle shutdown once the turn ended, got {result:?}"
         );
     }
 

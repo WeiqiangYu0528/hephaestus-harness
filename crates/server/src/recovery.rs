@@ -20,10 +20,24 @@
 //!       synthetic `ToolResult` answering it. Reported as `RepairAction::UndispatchedCall`
 //!       rather than `SyntheticResult` because the operator-visible difference is real: "the
 //!       tool ran and we lost the result" versus "the tool never started".
+//!
+//! concurrent-turns-plan.md Task 5 adds two more, deliberately separate repairs, neither folded
+//! into [`repair`] above and neither going through `LogViolation` at all — `events::validate`
+//! has no rule for either and cannot gain one here (Global Constraint 13: only Task 6 may touch
+//! `crates/events`):
+//!   - [`unpaired_children`] finds every `ChildSpawned` with no matching `ChildSettled` in the
+//!     same log — `SessionStore::resume` applies it as its own pass, before calling `repair`,
+//!     over the same trial log.
+//!   - [`dangling_last_turn`] finds a log's own LAST turn still open — something `repair`'s
+//!     `UnclosedTurn` pass deliberately never closes (`validate`'s own exclusion of the last
+//!     turn, that function's own doc). `SessionStore::resume` calls this only for a child session
+//!     it reaches THROUGH `unpaired_children` — see that function's own doc for why the
+//!     exclusion does not apply there.
 
 use hephaestus_events::{
-    EventBody, EventLog, JournalEvent, LogViolation, StepId, SurfaceEvent, SyntheticReason,
-    Timestamp, ToolCallId, ToolOutcome, ToolResult, TurnEndReason, validate,
+    EventBody, EventLog, JournalEvent, LogViolation, SessionId, StepId, SurfaceEvent,
+    SyntheticReason, Timestamp, ToolCallId, ToolOutcome, ToolResult, TurnEndReason, TurnId,
+    validate,
 };
 use hephaestus_protocol::RepairAction;
 
@@ -158,6 +172,72 @@ pub fn repair(log: &mut EventLog, now: Timestamp) -> Result<Vec<RepairAction>, V
     }
 }
 
+/// concurrent-turns-plan.md Task 5 (concurrent-turns.md §8.2, subagents.md §13 Q10 "now
+/// answerable"): every `JournalEvent::ChildSpawned` in `log` with no matching
+/// `JournalEvent::ChildSettled` anywhere else in the SAME log — the process died between
+/// `core::dispatch::run_delegated`'s own step 2 and step 4 appends (that function's own doc),
+/// while a blocking child's turn was still running on this same turn thread (before Task 8, a
+/// blocking child is the only kind there is, and it always runs nested on the PARENT's own turn
+/// thread — `crate::delegate::ChannelTurnDelegate`'s own doc — so an unpaired spawn here always
+/// means THIS session's own top-level turn was also unclosed at the same instant, which `repair`
+/// above already knows how to close via `LogViolation::UnclosedTurn`).
+///
+/// **Not a `LogViolation`, deliberately — `events::validate` has no ChildSpawned/ChildSettled
+/// pairing rule and cannot gain one here**: Global Constraint 13 (concurrent-turns-plan.md) —
+/// only Task 6 may touch `crates/events`. Written against `ChildSpawned`/`ChildSettled` only, as
+/// the plan's own Task 5 text says, and extended to `ChildDetached` by Task 8 once that variant
+/// exists (Task 6's own scope) — until then every hit here is unambiguously a crashed blocking
+/// child, never a legitimately-running background one, because nothing in this tree can detach
+/// a child from its parent's turn yet.
+///
+/// Order is the log's own spawn order (a plain forward scan), which is already deterministic —
+/// no `HashSet`/`HashMap` here reaches this return value's own order (Global Constraint 7); the
+/// `BTreeSet` below is a membership lookup only, never iterated.
+pub fn unpaired_children(log: &EventLog) -> Vec<SessionId> {
+    let mut spawned: Vec<SessionId> = Vec::new();
+    let mut settled: std::collections::BTreeSet<SessionId> = std::collections::BTreeSet::new();
+    for event in log.events() {
+        match &event.body {
+            EventBody::Journal(JournalEvent::ChildSpawned { child, .. }) => {
+                spawned.push(child.clone());
+            }
+            EventBody::Journal(JournalEvent::ChildSettled { child, .. }) => {
+                settled.insert(child.clone());
+            }
+            _ => {}
+        }
+    }
+    spawned.into_iter().filter(|c| !settled.contains(c)).collect()
+}
+
+/// concurrent-turns-plan.md Task 5: `log`'s own LAST turn, if it is still open — `None`
+/// otherwise (no turn ever started, or the last one already has its `TurnEnded`).
+///
+/// **Deliberately NOT `events::validate`'s `LogViolation::UnclosedTurn`, and cannot be built
+/// from it.** `validate`'s own check (`crates/events/src/validate.rs`) EXCLUDES the log's last
+/// turn on purpose: `Some(*turn) != last_turn` in that function's own loop, because an ORDINARY
+/// caller cannot tell "this turn is still genuinely running in a live process" from "the process
+/// that was running it crashed" by structure alone — and `events` cannot be changed here (Global
+/// Constraint 13). [`SessionStore::resume`](crate::store::SessionStore::resume)'s own
+/// unpaired-child pass is the one caller that DOES know the difference: a child session reached
+/// only because ITS OWN `ChildSpawned` in the PARENT's log was left unpaired
+/// ([`unpaired_children`], above) is, by construction, not live in this process — nothing else
+/// could still be running its turn — so treating its own dangling last turn as a crash, here,
+/// unconditionally, is sound in a way it would not be as a general rule.
+pub fn dangling_last_turn(log: &EventLog) -> Option<TurnId> {
+    let last_started = log.events().iter().rev().find_map(|e| match &e.body {
+        EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) => Some(*turn),
+        _ => None,
+    })?;
+    let already_ended = log.events().iter().any(|e| {
+        matches!(
+            &e.body,
+            EventBody::Journal(JournalEvent::TurnEnded { turn, .. }) if *turn == last_started
+        )
+    });
+    if already_ended { None } else { Some(last_started) }
+}
+
 /// The synthetic `ToolResult` body shared by both repair cases.
 fn synthetic_result_body(call: ToolCallId, step: StepId, slot: u16) -> EventBody {
     EventBody::Surface(SurfaceEvent::ToolResult(ToolResult {
@@ -211,8 +291,9 @@ fn declared_coordinate(log: &EventLog, call: &ToolCallId) -> Option<(StepId, u16
 mod tests {
     use super::*;
     use hephaestus_events::{
-        AppendError, AssistantMessage, ContentBlock, Lane, Preamble, Seq, SessionId, StopReason,
-        SurfaceKey, SystemPrompt, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
+        AppendError, AssistantMessage, ChildOutcome, ContentBlock, Lane, Preamble, Seq, SessionId,
+        StopReason, SurfaceKey, SystemPrompt, ToolCallRef, TurnId, TurnTrigger, UserMessage,
+        UserOrigin,
     };
     use hephaestus_protocol::EventDraft;
 
@@ -783,6 +864,102 @@ mod tests {
         );
 
         assert_eq!(validate(&log), Ok(()));
+    }
+
+    // concurrent-turns-plan.md Task 5 (concurrent-turns.md §8.2): `unpaired_children` finds a
+    // `ChildSpawned` with no matching `ChildSettled` in the same log — the shape a crashed
+    // blocking child leaves behind (`core::dispatch::run_delegated`'s own step 2/4 appends).
+    #[test]
+    fn unpaired_children_finds_a_spawn_with_no_matching_settle() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        // The process died here — no `ChildSettled`, no `TurnEnded`.
+
+        assert_eq!(
+            unpaired_children(&log),
+            vec![SessionId::new("child-1")],
+            "an unpaired ChildSpawned must be found"
+        );
+    }
+
+    // The paired twin of the test just above: a `ChildSettled` for the SAME child, anywhere
+    // later in the log, must exclude it — the ordinary, non-crashed case.
+    #[test]
+    fn unpaired_children_excludes_a_settled_child() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-1"),
+                call: ToolCallId::new("task-1"),
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(3),
+            EventBody::Journal(JournalEvent::ChildSettled {
+                child: SessionId::new("child-1"),
+                outcome: ChildOutcome::Completed,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            unpaired_children(&log),
+            Vec::<SessionId>::new(),
+            "a settled child must not be reported as unpaired"
+        );
+    }
+
+    // Two children spawned in one turn, only one settled — the order returned is spawn order,
+    // matching `unpaired_children`'s own doc ("a plain forward scan").
+    #[test]
+    fn unpaired_children_reports_only_the_unsettled_one_in_spawn_order() {
+        let mut log = log_with_preamble();
+        log.append(Timestamp(1), turn_started_body(0, TurnTrigger::UserInput))
+            .unwrap();
+        log.append(
+            Timestamp(2),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-a"),
+                call: ToolCallId::new("task-a"),
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(3),
+            EventBody::Journal(JournalEvent::ChildSettled {
+                child: SessionId::new("child-a"),
+                outcome: ChildOutcome::Completed,
+            }),
+        )
+        .unwrap();
+        log.append(
+            Timestamp(4),
+            EventBody::Journal(JournalEvent::ChildSpawned {
+                child: SessionId::new("child-b"),
+                call: ToolCallId::new("task-b"),
+            }),
+        )
+        .unwrap();
+        // `child-b` never settles — the process died on the second child.
+
+        assert_eq!(
+            unpaired_children(&log),
+            vec![SessionId::new("child-b")],
+            "only the unsettled child must be reported"
+        );
     }
 
     // Test 5 (brief): with both an unanswered call and an unclosed turn present, the

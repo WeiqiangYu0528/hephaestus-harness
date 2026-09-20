@@ -198,6 +198,36 @@ impl Client {
         panic!("expected journal event never appeared for {session:?} after 200 polls");
     }
 
+    /// concurrent-turns-plan.md Task 5: like [`Client::create_session`], but linked to `parent`
+    /// — the only way a live descendant exists before Task 8's background detach lands
+    /// (`Server::live_descendants_innermost_first`'s own doc, `crates/server/src/dispatch.rs`):
+    /// an ordinary session a client `session/create { parent }`-linked directly, not a `task`
+    /// tool child. `at` is unvalidated metadata (`store::create_session_records_lineage`'s own
+    /// test proves `create_session` never checks it against anything), so any `Seq` will do.
+    fn create_child_session(
+        &mut self,
+        id: u64,
+        cwd: &str,
+        parent: hephaestus_events::SessionId,
+    ) -> hephaestus_events::SessionId {
+        self.send(
+            id,
+            Request::CreateSession {
+                cwd: cwd.to_string(),
+                model: "echo".to_string(),
+                parent: Some(hephaestus_events::ParentLink {
+                    session: parent,
+                    at: Seq(0),
+                }),
+                forked_from: None,
+            },
+        );
+        match self.read_response(id) {
+            Response::SessionCreated { summary } => summary.id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
     /// `turn/submit` plus its acceptance-response assertion — every Task 3b test below submits
     /// several turns and wants only the shape (`TurnSubmitted`, Phase A's own stand-in) checked,
     /// not repeated inline.
@@ -326,11 +356,15 @@ fn with_harness_ingredients<F: FnOnce(&mut Client, &std::path::Path)>(
     });
 }
 
-// `turns_idle()` is `pub(crate)` and cannot be named from this file (a separate crate, like
-// every integration test under `tests/`) — see `Server::turns_idle`'s own doc and
+// `turns_idle()` was `pub(crate)` through Task 4 and could not be named from this file (a
+// separate crate, like every integration test under `tests/`) — see
 // `crates/server/src/dispatch.rs`'s `turns_idle_is_false_with_a_live_turn_and_no_connections`,
 // which proves the vacuous-idle and live-turn cases inline instead, by direct registry
-// manipulation, and names this file as the reason it has to.
+// manipulation. concurrent-turns-plan.md Task 5 widened it to `pub` so `gateway::Listener::run`
+// could call it too (`Server::turns_idle`'s own doc) — this file could now call it directly, but
+// still does not: the dispatch.rs unit tests above remain the right home for registry-shaped
+// assertions, and this file's own tests stay black-box over the wire, as every OTHER test here
+// already is.
 
 /// The core smoke test: a threaded turn actually runs, its acceptance response carries the
 /// Phase A `TurnEndReason::Completed` stand-in (Constraint 20 — corrected by Task 6), and its
@@ -1074,6 +1108,88 @@ fn an_approval_pending_in_one_session_does_not_block_another_sessions_turn() {
 
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+/// concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4: "cascades to every live
+/// descendant, innermost first, then aborts the parent" — subagents.md §9's single-turn ruling
+/// generalised to a lineage). Three sessions, each `session/create { parent }`-linked to the
+/// previous — the only shape a live descendant can take before Task 8's background detach lands
+/// — each parked on a REAL approval wait (`asking_turn`, so each turn thread is actively polling
+/// its own control channel rather than stuck inside a provider call it cannot hear anything
+/// over), all three interrupted by ONE `turn/interrupt` on the root. Asserted on the event
+/// streams of all three sessions, as the plan's own "Tests first" paragraph names.
+#[test]
+fn turn_interrupt_cascades_to_a_two_deep_lineage() {
+    let dir_root = unique_session_dir("t5-cascade-root");
+    let dir_child = unique_session_dir("t5-cascade-child");
+    let dir_grandchild = unique_session_dir("t5-cascade-grandchild");
+    let ingredients = TimedQueueIngredients::new(
+        std::time::Duration::from_millis(20),
+        vec![
+            (
+                dir_root.clone(),
+                vec![TimedQueueIngredients::asking_turn("t5-bash-root")],
+            ),
+            (
+                dir_child.clone(),
+                vec![TimedQueueIngredients::asking_turn("t5-bash-child")],
+            ),
+            (
+                dir_grandchild.clone(),
+                vec![TimedQueueIngredients::asking_turn("t5-bash-grandchild")],
+            ),
+        ],
+    );
+
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let root = client.create_session(2, &dir_root.to_string_lossy());
+        let child =
+            client.create_child_session(3, &dir_child.to_string_lossy(), root.clone());
+        let grandchild =
+            client.create_child_session(4, &dir_grandchild.to_string_lossy(), child.clone());
+
+        client.submit_turn_and_expect_accepted(5, &root, "go");
+        client.submit_turn_and_expect_accepted(6, &child, "go");
+        client.submit_turn_and_expect_accepted(7, &grandchild, "go");
+
+        // Confirm each of the three is genuinely parked on its own approval wait before
+        // interrupting — the same "confirmed pending" discipline
+        // `an_approval_pending_in_one_session_does_not_block_another_sessions_turn` (above)
+        // uses, run three times sequentially (one whole poll loop finishes before the next
+        // starts, so reusing the id range is safe — this file's own `Client` doc on id reuse).
+        for session in [&root, &child, &grandchild] {
+            client.wait_for_journal_event(100, session, |j| {
+                matches!(j, JournalEvent::ApprovalRequested { .. })
+            });
+        }
+
+        client.send(
+            1000,
+            Request::Interrupt {
+                session: root.clone(),
+            },
+        );
+        match client.read_response(1000) {
+            Response::Interrupted { .. } => {}
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+
+        // All three end Aborted — the cascade reached the grandchild and the child on their
+        // own, not only the session named on the wire.
+        for (label, session) in [("root", &root), ("child", &child), ("grandchild", &grandchild)]
+        {
+            let events = client.wait_for_workspace_snapshotted(2000, session);
+            assert!(
+                events.iter().any(|e| matches!(
+                    &e.body,
+                    EventBody::Journal(JournalEvent::TurnEnded { reason, .. })
+                        if *reason == TurnEndReason::Aborted
+                )),
+                "{label} must end Aborted from the interrupt cascade: {events:?}"
+            );
         }
     });
 }
