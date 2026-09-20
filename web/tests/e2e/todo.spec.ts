@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, readMethodLog, spawnDaemon, test } from "../harness";
+import { submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TODO_TURNS_PLAN = join(HERE, "..", "plans", "todo-turns.json");
@@ -46,12 +47,13 @@ function assertNoUnexpectedMethod(daemon: Parameters<typeof readMethodLog>[0]): 
   expect(offenders).toEqual([]);
 }
 
-async function submit(page: import("@playwright/test").Page, text: string): Promise<void> {
-  const composer = page.getByRole("textbox", { name: "message" });
-  await expect(composer).toBeVisible();
-  await composer.fill(text);
-  await composer.press("Enter");
-}
+// `submit` used to live here. Every one of this file's three submits now goes through the SHARED
+// `submitAndAwaitIdle` instead (`./helpers`, 2026-09-21): `turn/submit` answers at ACCEPTANCE
+// since concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §2.4), so `data-turn`
+// is genuinely "idle" for a stretch AFTER a submit and BEFORE the turn starts -- and a bare wait
+// for "idle" sailed straight through it. That is exactly how this file failed: turn 2's own
+// submit landed while turn 1 was still running, so the second `todo` call was never scripted at
+// all and `[data-tool-name="todo"]` never had a second element to find.
 
 test.describe("todo: the tool card, the panel, and the no-request wire proof (Task 8)", () => {
   test("three sequential todo calls populate, update, then auto-hide the panel, with no request ever made", async ({
@@ -64,7 +66,7 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       await expect(root).toHaveAttribute("data-conn", "connected");
 
       // --- Call 1: three pending items -----------------------------------------------------
-      await submit(page, "please make a plan");
+      await submitAndAwaitIdle(page, "please make a plan");
 
       // The tool card resolves -- a REAL `todo` call, not a stand-in.
       const firstCard = page.locator('[data-tool-name="todo"]').first();
@@ -85,7 +87,7 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       assertNoUnexpectedMethod(daemon);
 
       // --- Call 2: the first item marked completed ------------------------------------------
-      await submit(page, "mark the first item done");
+      await submitAndAwaitIdle(page, "mark the first item done");
 
       const secondCard = page.locator('[data-tool-name="todo"]').nth(1);
       await expect(secondCard).toHaveAttribute("data-tool-state", "ok");
@@ -101,7 +103,7 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       assertNoUnexpectedMethod(daemon);
 
       // --- Call 3: an empty list auto-hides the panel ----------------------------------------
-      await submit(page, "clear the plan");
+      await submitAndAwaitIdle(page, "clear the plan");
 
       const thirdCard = page.locator('[data-tool-name="todo"]').nth(2);
       await expect(thirdCard).toHaveAttribute("data-tool-state", "ok");

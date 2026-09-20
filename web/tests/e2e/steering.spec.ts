@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
+import { submit, submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const KEEP_POLLING_PLAN = join(HERE, "..", "plans", "keep-polling.json");
@@ -138,8 +139,10 @@ test.describe("flow: Steering unserved -- no Stop button, Esc never interrupts, 
       await expect(root).toHaveAttribute("data-conn", "connected");
 
       const composer = page.getByRole("textbox", { name: "message" });
-      await composer.fill("hello");
-      await composer.press("Enter");
+      // `submitAndAwaitIdle`, not a bare fill+Enter: this flow's own second submit below depends
+      // on the FIRST turn having actually ended (see that submit's own comment), and only the
+      // running->idle transition proves that now (`./helpers`'s own doc).
+      await submitAndAwaitIdle(page, "hello");
 
       // NO Stop button at any point -- a non-racy invariant (see this describe block's own
       // header doc): `canStopButton` is `false` unconditionally here, whether `turn` is
@@ -151,19 +154,28 @@ test.describe("flow: Steering unserved -- no Stop button, Esc never interrupts, 
       // the turn mid-flight.
       await composer.press("Escape");
 
-      await expect(root).toHaveAttribute("data-turn", "idle");
       await expect(page.locator('[data-chat-kind="assistant"]').first()).toContainText("done");
 
       // Still no Stop button, now that the turn has settled either way.
       await expect(page.getByRole("button", { name: /stop/i })).toHaveCount(0);
 
-      // A second message, sent after the first has certainly settled on THIS fast a daemon
-      // (the timing note above), completes as an ordinary submit -- confirmed exactly once,
-      // never duplicated, and the composer never became un-editable while a turn ran (spec
-      // §8.2: "typing is always allowed").
+      // A second message, sent once the first turn has genuinely ENDED, completes as an ordinary
+      // submit -- confirmed exactly once, never duplicated, and the composer never became
+      // un-editable while a turn ran (spec §8.2: "typing is always allowed").
+      //
+      // "Genuinely ended" is now a claim this flow has to establish rather than assume, which is
+      // why the bare `data-turn="idle"` wait above is no longer what this submit stands on.
+      // `turn/submit` answers at ACCEPTANCE since concurrent-turns-plan.md Task 6
+      // (docs/design/concurrent-turns.md §2.4), so `data-turn` reads "idle" both before the turn
+      // starts and after it ends -- and the assistant row and the terminal `turn_ended` are the
+      // two facts that actually separate those. The assistant "done" row above is the first;
+      // waiting for the running->idle transition through the shared `submitAndAwaitIdle` on the
+      // FIRST submit is the second, so by the time this one is typed there is provably no turn
+      // in flight for it to be queued behind. Without it this submit landed mid-turn, was
+      // queued rather than sent, and its echo sat `"pending"` forever -- the exact failure this
+      // file hit on 2026-09-21.
       await expect(composer).toBeEditable();
-      await composer.fill("second message");
-      await composer.press("Enter");
+      await submit(page, "second message");
       const secondRow = page.locator('[data-chat-kind="user"]', { hasText: "second message" });
       await expect(secondRow).toHaveCount(1);
       await expect(secondRow).toHaveAttribute("data-echo", "confirmed");

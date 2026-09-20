@@ -329,14 +329,14 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
       type: "rpc_reply",
       outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
-    // reducer.ts fix (2026-08-30, corrected): the slot frees on THIS reply, which is also where
-    // the sidebar's session/list refresh now triggers (moved off the `TurnEnded` stream event --
-    // see reducer.test.ts's "the sidebar's session/list refreshes once a turn ends" describe
-    // block for why). The ordinary slot is genuinely busy again until this drains, exactly like
-    // a real client -- drained here with the already-reached `session/list` method before the
-    // walk continues to switch_session.
-    expect(state.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
-    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: [created] } } });
+    // reducer.ts fix (2026-09-21): this reply is the ACCEPTANCE answer now
+    // (docs/design/concurrent-turns.md §2.4), and it frees the slot WITHOUT issuing anything of
+    // its own -- the background `session/list` refresh that used to fire here is gone, and the
+    // sidebar's row is derived from the event stream instead (`rosterRowFromEvent`; see
+    // reducer.test.ts's "the sidebar's row is derived from the event stream" describe block for
+    // the full account). So the walk continues straight to `switch_session` with the slot free;
+    // `session/list` is still reached, by the entry sequence above and by `close_session`'s own
+    // refresh below.
     expect(state.pendingIntent).toBeNull();
 
     // switch_session to a DIFFERENT session -- fires stream/unsubscribe first (already

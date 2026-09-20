@@ -16,6 +16,7 @@ import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ParsedCommand, Store } from "../runtime/store";
 import {
   activeTurnRunningSince,
+  approvalsForActiveSession,
   attemptsOf,
   BUILTIN_SLASH_VERBS,
   blobsServed,
@@ -189,7 +190,13 @@ export function dataAttributesFor(state: AppState, view: TraceView = "transcript
     // Playwright's auto-retrying assertions target, and this is the one place `dataAttributesFor`
     // lives -- the same shape as Task 9's `SupervisorDeps` widening). `"open"` once a request is
     // queued (front or merely behind another), the honest `"none"` otherwise.
-    [DATA_ATTRIBUTES.approval]: state.approvals.length > 0 ? "open" : "none",
+    // SCOPED TO THE ACTIVE SESSION since 2026-09-21 (`approvalsForActiveSession`'s own doc, and
+    // CLAUDE.md's concurrent-turns "what is owed" list): with N turns running, an approval raised
+    // by a session this tab is NOT looking at must not report `"open"` for the one it IS looking
+    // at -- `web/tests/e2e/concurrent-turns.spec.ts`'s second flow is the proof. `"open"` once a
+    // request for THIS session is queued (front or merely behind another), the honest `"none"`
+    // otherwise.
+    [DATA_ATTRIBUTES.approval]: approvalsForActiveSession(state).length > 0 ? "open" : "none",
     [DATA_ATTRIBUTES.seqHigh]: String(state.seqHigh ?? 0),
   };
 }
@@ -285,7 +292,14 @@ export function App({ store }: AppProps): ReactElement {
   const state = useStore(store);
   const entryNotice = entryNoticeFor(state.entry);
   const noComposerNotice = noComposerNoticeFor(state.connected, state.entry);
-  const pending = state.approvals[0];
+  // The takeover queue for the session ON SCREEN, never the flat global one
+  // (`approvalsForActiveSession`'s own doc): session A's pending approval used to hide session
+  // B's composer entirely the moment the human switched, because beside a takeover the composer
+  // is GONE rather than disabled (this file's own Task 13 ruling, at the render site below).
+  // A's request is still outstanding and still queued -- switching back brings its takeover
+  // straight up, unanswered, exactly as it was.
+  const activeApprovals = approvalsForActiveSession(state);
+  const pending = activeApprovals[0];
   const [activePanel, setActivePanel] = useState<Panel | null>(null);
   // observability.md §4.1, observability-plan.md Task 6: the middle column's own second view --
   // "a boolean in `ui/App.tsx` beside `activePanel`" is the spec's own words. Presentation state,
@@ -728,7 +742,7 @@ export function App({ store }: AppProps): ReactElement {
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted
                 // alongside `ApprovalTakeover`.
-                <ApprovalTakeover pending={pending} queuedCount={state.approvals.length - 1} onDecide={decide} />
+                <ApprovalTakeover pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} />
               ) : noComposerNotice !== null ? (
                 // Out of this ruling's scope (the maintainer's own fence): `TurnExecution`
                 // unserved still renders `EmptyState` INSTEAD of the composer, unchanged.

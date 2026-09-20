@@ -3,9 +3,15 @@
 // half of Phase A's "N turns can run concurrently" hypothesis, mirroring `session-delete.spec.ts`
 // and `subagent.spec.ts`'s own shape (small `submit` helper, `test.describe` per flow).
 //
-// WRITTEN BUT NOT RUN, per this batch's own CODE-ONLY instructions (this file's own header, the
-// same discipline `session-delete.spec.ts` states): the harness needs a built `scripted_daemon`
-// example and `npm --prefix web run build`, neither of which this batch's gate runs.
+// RUN FOR THE FIRST TIME 2026-09-21 (it was written code-only on 2026-09-20, per that batch's
+// own instructions). Both flows below failed on that first run, and BOTH failures were real
+// findings rather than spec drift -- one in `web/` and one in Rust, each fixed or named in
+// place: the sidebar's background `session/list` refresh was stealing the single ordinary slot
+// the instant `turn/submit` answered (see `runtime/reducer.ts`'s two `NO session/list REFRESH
+// FIRES HERE` comments), and `AppState.approvals` was not session-keyed, so session A's
+// takeover hid session B's composer entirely (`runtime/reducer.ts`'s
+// `approvalsForActiveSession`, which is exactly the gap CLAUDE.md's concurrent-turns "what is
+// owed" list already named). The switch-BACK half is now its own `test.fixme` on a Rust gap.
 //
 // Two fixtures, both new (`web/tests/plans/`), because `QueueIngredients::build` pops ONE
 // `TurnPlan` per `turn/submit` off a SHARED queue (`scripted_daemon.rs`'s own doc comment: "the
@@ -23,7 +29,7 @@
 // argument, `max_concurrent_children`) has NOT landed on this branch as of this task (`git log`:
 // the newest concurrent-turns commit here is Task 7's ts-rs regeneration). `scripted_daemon.rs`'s
 // `task` tool schema therefore does not accept `background` yet, and `web/tests/harness.ts`'s
-// `spawnDaemon` has no fixture that could detach a child even if it did. The THIRD `test.fixme`
+// `spawnDaemon` has no fixture that could detach a child even if it did. The LAST `test.fixme`
 // below writes the assertions Task 8/9 are supposed to make true, so they exist the day that
 // wire capability lands, rather than being invented at that point from a cold start -- see its
 // own comment for exactly what is missing and what would need to change.
@@ -31,6 +37,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
+import { submit } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TWO_SESSIONS_PLAN = join(HERE, "..", "plans", "concurrent-two-sessions.json");
@@ -41,12 +48,8 @@ const APPROVAL_ISOLATION_PLAN = join(HERE, "..", "plans", "concurrent-approval-i
 // context mention elsewhere in the suite could never accidentally end this turn early. This spec
 // never sends it: the turn is left running until this file's own teardown (`daemon.stop()`).
 
-async function submit(page: import("@playwright/test").Page, text: string): Promise<void> {
-  const composer = page.getByRole("textbox", { name: "message" });
-  await expect(composer).toBeVisible();
-  await composer.fill(text);
-  await composer.press("Enter");
-}
+// `submit` lives in `./helpers` since 2026-09-21 -- byte-identical to the private copy that
+// used to sit here, alongside the `submitAndAwaitIdle` the same triage found every spec needed.
 
 test.describe("concurrent turns: two sessions running at once, from one tab (concurrent-turns-plan.md Task 11)", () => {
   test("both sidebars light, both transcripts fill, and the second submit is not refused", async ({ page }) => {
@@ -106,10 +109,58 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
       // submit really did complete rather than sitting refused somewhere off screen.
       await expect(session2Row).not.toHaveAttribute("data-session-status", "approval");
 
+      // The switch BACK to session 1 -- whose own transcript has been filling server-side the
+      // whole time -- is the next test in this file, `test.fixme`d on a Rust gap rather than
+      // asserted here: see that test's own comment for the citation. Splitting it out keeps
+      // everything ABOVE this line (the whole of what this test's own name claims: both sidebars
+      // light, both transcripts fill, and the second submit is not refused) running for real.
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  // BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
+  // after concurrent-turns-plan.md Tasks 4-8 landed). Body intact, assertions unweakened.
+  //
+  // `Request::ResumeSession` refuses with `-32010 ErrorData::TurnInFlight` whenever the session
+  // named has a live turn (`crates/server/src/dispatch.rs:3109-3112`,
+  // `self.turn_in_flight_for(&session)`). The sidebar's own switch chain is
+  // `stream/unsubscribe -> session/resume -> stream/subscribe` (`runtime/reducer.ts`'s
+  // `switchSession`), so switching BACK to a session that is still running -- which is the whole
+  // point of this flow, and of `concurrent-two-sessions.json`'s `keep_polling` first entry --
+  // hits that refusal and the transcript never changes over.
+  //
+  // This is the same refusal that makes a mid-turn reconnect impossible
+  // (`web/tests/e2e/reconnect.spec.ts`'s flow 8, also fixme'd, same citation), and it reads as a
+  // direct contradiction of what this pipeline is for: concurrent-turns.md §9.1's roster exists
+  // so a human can watch N sessions work at once, which requires being able to OPEN one that is
+  // working. Whether resume should refuse, or attach to the live turn, is a Rust decision this
+  // batch may not make. See
+  // `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
+  test.fixme("switching back to a still-running session shows its own transcript filling", async ({ page }) => {
+    const daemon = await spawnDaemon({ plan: TWO_SESSIONS_PLAN });
+    try {
+      await page.goto(daemonUrl(daemon));
+      const root = page.locator("[data-conn]");
+      await expect(root).toHaveAttribute("data-conn", "connected");
+
+      const sidebar = page.getByTestId("sidebar");
+      await expect(sidebar.locator("li")).toHaveCount(1);
+      const session1Id = await sidebar.locator("li").first().getAttribute("data-session-row");
+
+      await submit(page, "poll forever, please");
+      await expect(root).toHaveAttribute("data-turn", "running");
+
+      await sidebar.getByRole("button", { name: "new session" }).click();
+      await expect(sidebar.locator("li")).toHaveCount(2);
+      await submit(page, "second session's own line");
+      await expect(page.locator('[data-chat-kind="assistant"]', { hasText: "Second session's own quick turn, done." })).toBeVisible();
+
       // --- back to session 1: its OWN transcript is filling too, server-side, the whole time --
-      // never paused merely because this tab was not looking at it. -----------------------------
+      // never paused merely because this tab was not looking at it. ---------------------------
+      const session1RowAfterSwitch = sidebar.locator(`li[data-session-row="${session1Id}"]`);
       await session1RowAfterSwitch.locator("button").first().click(); // the row's own switch button.
-      await expect(page.locator("[data-conn]")).toHaveAttribute("data-turn", "running");
+      await expect(root).toHaveAttribute("data-turn", "running");
       const pollRows = page.locator('[data-chat-kind="assistant"]', { hasText: "poll-" });
       await expect(pollRows.first()).toBeVisible();
     } finally {

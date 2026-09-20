@@ -1034,6 +1034,88 @@ function turnEndedEvent(seq: number, reason: TurnEndReason = "completed"): Event
   };
 }
 
+// concurrent-turns-plan.md Task 6 opened a window this client had never had before, and
+// `runtime/reducer.ts`'s `awaitingTurnStart` is what closes it. `turn/submit` answers at
+// ACCEPTANCE (docs/design/concurrent-turns.md §2.4), so the reply frees this client's own slot
+// a full round trip BEFORE the `turn_started` journal event arrives. Between the two, a turn is
+// genuinely starting and neither of `turnIsRunningFor`'s two ORIGINAL terms is true.
+describe("the acceptance gap: a turn that has been accepted but has not yet started still reads as running", () => {
+  it("stays running across the acceptance reply, and hands over to the journal at turn_started", () => {
+    const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
+    expect(turnIsRunning(afterSubmit)).toBe(true); // the optimistic slot.
+    expect(afterSubmit.awaitingTurnStart).toBe(sessionId("s1"));
+
+    // THE GAP: the reply lands at acceptance. The slot is genuinely free again -- and the turn
+    // has not started. Without `awaitingTurnStart` this read `false`.
+    const [afterReply] = update(afterSubmit, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
+    });
+    expect(afterReply.turn).toBe("idle");
+    expect(afterReply.turnBySession.get(sessionId("s1"))?.running).toBeUndefined();
+    expect(turnIsRunning(afterReply)).toBe(true);
+
+    // `turn_started` hands the fact over to the journal-derived term and the stand-in is dropped.
+    const [afterStart] = update(afterReply, { type: "stream_event", event: turnStartedEvent(1) });
+    expect(afterStart.awaitingTurnStart).toBeNull();
+    expect(turnIsRunning(afterStart)).toBe(true);
+
+    const [afterEnd] = update(afterStart, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(afterEnd.awaitingTurnStart).toBeNull();
+    expect(turnIsRunning(afterEnd)).toBe(false);
+  });
+
+  it("a turn short enough that turn_ended arrives without this client ever seeing turn_started still settles to idle", () => {
+    const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
+    const [afterReply] = update(afterSubmit, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
+    });
+    const [afterEnd] = update(afterReply, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(afterEnd.awaitingTurnStart).toBeNull();
+    expect(turnIsRunning(afterEnd)).toBe(false);
+  });
+
+  it("a FAILED turn/submit reply clears it outright -- nothing was accepted, so nothing is starting", () => {
+    const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
+    const [afterFailure] = update(afterSubmit, {
+      type: "rpc_reply",
+      outcome: { ok: false, error: { code: -32010, message: "turn already in flight", data: { kind: "turn_in_flight", session: sessionId("s1") } } },
+    });
+    expect(afterFailure.awaitingTurnStart).toBeNull();
+    expect(turnIsRunning(afterFailure)).toBe(false);
+  });
+
+  it("a second Enter inside the gap is NOT routed as a fresh ordinary submit (which the daemon would refuse -32010)", () => {
+    const steerable = { ...readyState(), connected: connectedWithControls() };
+    const [afterSubmit] = update(steerable, { type: "submit_turn", text: "first" });
+    const [inGap] = update(afterSubmit, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
+    });
+
+    const [, effects] = update(inGap, { type: "submit_turn", text: "second" });
+    // Steering is served here, so the honest route is `turn/steer` on the CONTROL path -- never a
+    // second `turn/submit` into a session the daemon knows is already busy.
+    expect(effects).toEqual([
+      {
+        type: "send_control",
+        body: {
+          method: "turn/steer",
+          params: { session: sessionId("s1"), channel: "steer", drain: "one_at_a_time", content: [{ type: "text", text: "second" }] },
+        },
+      },
+    ]);
+  });
+
+  it("a session switch drops it -- a submit outstanding on the session just left is not a turn starting on the new one", () => {
+    const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "hello" });
+    expect(afterSubmit.awaitingTurnStart).toBe(sessionId("s1"));
+    const [afterLoss] = update(afterSubmit, { type: "connection_status", status: { type: "offline" } });
+    expect(afterLoss.awaitingTurnStart).toBeNull();
+  });
+});
+
 describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, not slot occupancy)", () => {
   it("a bystander tab (its own slot idle) correctly reports running once TurnStarted streams in", () => {
     const bystander = readyState(); // turn: "idle" -- this tab sent nothing itself.
@@ -1143,163 +1225,149 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
   });
 });
 
-// Coordinator finding (live-Ollama drive, 2026-08-30), corrected 2026-08-30: the sidebar's turn
-// count never updated after a finished turn -- the active session's row still read a stale count
-// until a switch/close/new refetch. The FIRST fix keyed the refresh off `TurnEnded` itself,
-// gated on `!isOrdinarySlotBusy(state)`. The coordinator then drove the REAL app and proved that
-// guard never fires for this client's OWN turn: the real wire order is `turn/submit` sent ->
-// `TurnEnded` streams (slot still "running", genuinely busy) -> the `turn/submit` reply lands
-// (only THEN does the slot free). The old layer-1 test for this ("TurnEnded while idle... sends
-// exactly one session/list") set `turn: "idle"` and fired `TurnEnded` directly -- a state that
-// can never occur for this client's OWN turn ending (idle-at-TurnEnded only happens when this
-// client never submitted anything itself, i.e. the bystander/fan-out case) -- so it "passed" for
-// the wrong reason.
+// THE SIDEBAR'S ROW IS DERIVED FROM THE STREAM, NOT POLLED (rewritten 2026-09-21, the Playwright
+// triage after concurrent-turns-plan.md Tasks 4-8 landed).
 //
-// THE FIX now triggers where the slot actually frees: `rpc_reply`'s `turn === "running"` branch,
-// after the queued-submit drain gets first refusal of right-of-way (unchanged precedence -- a
-// queued line still wins outright). The `TurnEnded`-while-idle path stays, but ONLY for the
-// bystander case it can actually reach honestly: another client's turn ending on the session
-// this tab has open, while this tab's own slot was never touched. Both still reuse the exact
-// same `session/list` request and `awaiting_refresh_sessions` pendingIntent tracking
-// `advanceIntent`'s own `awaiting_close` arm already sends, so either reply lands through that
-// one already-tested path.
-describe("the sidebar's session/list refreshes once a turn ends (finding 1: stale turn count, corrected 2026-08-30)", () => {
-  describe("our OWN turn: the refresh must key off the turn/submit reply, not the TurnEnded stream event", () => {
-    it("the real sequence -- submit, then TurnEnded (slot still busy, no refresh yet), then the reply (exactly one session/list)", () => {
-      const [afterSubmit, submitEffects] = update(readyState(), { type: "submit_turn", text: "hello" });
-      expect(afterSubmit.turn).toBe("running");
-      expect(submitEffects).toEqual([
-        { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }] } } },
-      ]);
+// The claim this block pins is unchanged and is still the coordinator's own live-Ollama finding
+// (2026-08-30): **the active session's sidebar row must not go stale as a turn runs and ends.**
+// What changed is the MECHANISM, because the premise the old one rested on was deleted by Task 6.
+// The old fix issued a background `session/list` the instant `turn/submit` answered -- correct
+// only while that answer arrived at COMPLETION. It arrives at ACCEPTANCE now
+// (docs/design/concurrent-turns.md §2.4), so the poll fetched a roster that had not changed yet
+// AND held the single ordinary slot (Global Constraint 7) across the turn, refusing the human's
+// very next click or Enter; the `TurnEnded` arm, whose `!isOrdinarySlotBusy` gate used to exclude
+// our own turns for exactly that reason, then fired too, putting a SECOND `session/list` on the
+// wire per turn (`web/tests/e2e/subagent.spec.ts`'s `--method-log` diff caught the pair).
+//
+// So the row's three moving facts -- `updated_at`, `next_seq`, `last_turn` -- are folded out of
+// the events this client already receives (`runtime/reducer.ts`'s `rosterRowFromEvent`). No wire
+// traffic, nothing stashed in `pendingIntent`, and the row updates DURING a turn rather than only
+// after one. The tests below pin BOTH halves: the fact still lands, and nothing is sent to make
+// it land.
+describe("the sidebar's row is derived from the event stream once a turn runs and ends (finding 1: stale turn count, corrected 2026-08-30; mechanism replaced 2026-09-21)", () => {
+  /** `readyState()` with the active session actually PRESENT in the roster -- the base fixture's
+   * own `sessions` is `[]` (nothing to derive onto), which is the honest shape for every other
+   * test in this file and the wrong one for these. */
+  function readyStateWithRoster(): AppState {
+    return { ...readyState(), sessions: [summary({ id: sessionId("s1") })] };
+  }
 
-      // TurnEnded streams BEFORE the reply, exactly as the coordinator observed live -- the slot
-      // is still busy (`turn` is still "running"), so this must send NOTHING and stash no intent.
-      const [afterTurnEnded, turnEndedEffects] = update(afterSubmit, { type: "stream_event", event: turnEndedEvent(1) });
-      expect(afterTurnEnded.turn).toBe("running"); // the reply has not landed yet.
-      expect(turnEndedEffects).toEqual([]);
-      expect(afterTurnEnded.pendingIntent).toBeNull();
+  function row(state: AppState): SessionSummary {
+    const found = state.sessions.find((s) => s.id === sessionId("s1"));
+    if (found === undefined) {
+      throw new Error("the fixture's own session is missing from the roster");
+    }
+    return found;
+  }
 
-      // ONLY the reply frees the slot -- and THAT is where the refresh must fire, exactly once.
-      const [afterReply, replyEffects] = update(afterTurnEnded, {
-        type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
-      });
-      expect(afterReply.turn).toBe("idle");
-      expect(replyEffects).toEqual([
-        { type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } },
-      ]);
-      expect(afterReply.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
+  it("the real sequence -- submit, the acceptance-time reply, TurnStarted, TurnEnded -- puts NOTHING on the wire beyond the turn/submit itself", () => {
+    const [afterSubmit, submitEffects] = update(readyStateWithRoster(), { type: "submit_turn", text: "hello" });
+    expect(afterSubmit.turn).toBe("running");
+    expect(submitEffects).toEqual([
+      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }] } } },
+    ]);
 
-      // The reply lands through the SAME `advanceIntent` arm `close_session`'s own refresh uses
-      // -- no second reply-handling path invented for this one.
-      const rows = [summary({ id: sessionId("s1"), last_turn: 3 as never })];
-      const [afterList] = update(afterReply, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
-      expect(afterList.sessions).toEqual(rows);
-      expect(afterList.pendingIntent).toBeNull();
+    // concurrent-turns.md §2.4: the reply lands at ACCEPTANCE, before the turn has run. It frees
+    // the slot and must send nothing -- the old poll fired exactly here.
+    const [afterReply, replyEffects] = update(afterSubmit, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
+    expect(afterReply.turn).toBe("idle");
+    expect(replyEffects).toEqual([]);
+    expect(afterReply.pendingIntent).toBeNull();
 
-    // Pinned-from-live-observation 2026-08-30: the exact frame order the coordinator captured
-    // driving the real daemon over real Ollama (submit's own effect, then the `TurnEnded`
-    // journal frame arriving over the subscription, then -- only then -- the `turn/submit`
-    // reply). This is a REGRESSION PIN, not a unit test of one branch: it exists so a future
-    // change that moves the refresh trigger back onto the stream event (or drops it from the
-    // reply) breaks a test that replays reality end to end, not just a contrived intermediate
-    // state. Asserts the FINAL effect list only -- the one thing an operator watching the wire
-    // actually cares about.
-    it("pinned-from-live-observation 2026-08-30: submit effect -> TurnEnded stream event -> reply, end to end", () => {
-      let state = readyState();
-
-      [state] = update(state, { type: "submit_turn", text: "run date" });
-      [state] = update(state, { type: "stream_event", event: turnEndedEvent(1) });
-      const [finalState, effects] = update(state, {
-        type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
-      });
-      state = finalState;
-
-      expect(effects).toEqual([
-        { type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } },
-      ]);
-      expect(state.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
-      expect(state.turn).toBe("idle");
-    });
-
-    it("a queued line takes priority over the reply's own refresh -- the reply drains it and sends nothing else", () => {
-      const [afterSubmit] = update(readyState(), { type: "submit_turn", text: "first" });
-      const [afterQueued] = update(afterSubmit, { type: "submit_turn", text: "second" });
-      expect(afterQueued.queuedSubmit).toBe("second");
-
-      const [afterTurnEnded] = update(afterQueued, { type: "stream_event", event: turnEndedEvent(1) });
-      expect(afterTurnEnded.queuedSubmit).toBe("second"); // still queued -- slot was still busy.
-
-      const [afterReply, effects] = update(afterTurnEnded, {
-        type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
-      });
-      expect(afterReply.queuedSubmit).toBeNull();
-      expect(afterReply.turn).toBe("running"); // the drained line re-occupies the slot.
-      expect(effects).toEqual([
-        {
-          type: "send_request",
-          body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "second" }] } },
-        },
-      ]);
-      // No competing session/list request alongside the drain, and nothing stashed to chase one.
-      expect(afterReply.pendingIntent).toBeNull();
-    });
+    const [afterStart, startEffects] = update(afterReply, { type: "stream_event", event: turnStartedEvent(1) });
+    expect(startEffects).toEqual([]);
+    const [afterEnd, endEffects] = update(afterStart, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(endEffects).toEqual([]);
+    expect(afterEnd.pendingIntent).toBeNull();
   });
 
-  describe("a BYSTANDER's turn ending on our active session (fan-out: our own slot was never touched)", () => {
-    it("TurnEnded while idle with nothing queued sends exactly one session/list, tracked the same way close_session's own refresh is", () => {
-      const [next, effects] = update(readyState(), { type: "stream_event", event: turnEndedEvent(1) });
-      expect(effects).toEqual([
-        { type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } },
-      ]);
-      expect(next.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
+  it("the row itself is up to date by TurnEnded -- updated_at, next_seq and last_turn, all folded from the events", () => {
+    let state = readyStateWithRoster();
+    expect(row(state).last_turn).toBeNull();
 
-      const rows = [summary({ id: sessionId("s1"), last_turn: 3 as never })];
-      const [afterList] = update(next, { type: "rpc_reply", outcome: { ok: true, value: { type: "sessions", sessions: rows } } });
-      expect(afterList.sessions).toEqual(rows);
-      expect(afterList.pendingIntent).toBeNull();
+    [state] = update(state, { type: "stream_event", event: turnStartedEvent(1) });
+    // `turn_started` names the turn, so the sidebar's "1 turn" count is right MID-turn, which the
+    // poll it replaces could never be.
+    expect(row(state).last_turn).toBe(0);
+    expect(row(state).next_seq).toBe(2);
+    expect(row(state).updated_at).toBe(1000);
+
+    [state] = update(state, { type: "stream_event", event: turnEndedEvent(5) });
+    expect(row(state).next_seq).toBe(6);
+    expect(row(state).updated_at).toBe(2000);
+    expect(row(state).last_turn).toBe(0);
+  });
+
+  it("is monotonic: a replayed backlog after a reattach never walks the row backwards", () => {
+    const fresh = summary({ id: sessionId("s1"), next_seq: 40 as never, updated_at: 9000 as never, last_turn: 7 as never });
+    const state: AppState = { ...readyState(), sessions: [fresh] };
+
+    // An OLD event, replayed from `Seq(0)` the way `stream/subscribe` replays one.
+    const [afterReplay] = update(state, { type: "stream_event", event: turnStartedEvent(2, 10) });
+    expect(afterReplay.sessions[0]).toEqual(fresh);
+    // The identity check, not merely a deep-equality one: nothing moved, so nothing was copied.
+    expect(afterReplay.sessions).toBe(state.sessions);
+  });
+
+  it("a BYSTANDER's turn ending on our active session updates the row too, and still sends nothing", () => {
+    const [afterEnd, effects] = update(readyStateWithRoster(), { type: "stream_event", event: turnEndedEvent(1) });
+    expect(effects).toEqual([]);
+    expect(afterEnd.pendingIntent).toBeNull();
+    expect(row(afterEnd).next_seq).toBe(2);
+  });
+
+  it("an event for a session this client has no row for changes nothing and allocates nothing", () => {
+    const state = readyStateWithRoster();
+    const foreign: Event = { ...turnEndedEvent(1), session: sessionId("s2") };
+    const [next, effects] = update(state, { type: "stream_event", event: foreign });
+    expect(effects).toEqual([]);
+    expect(next.sessions).toBe(state.sessions);
+  });
+
+  it("a queued line still drains on TurnEnded, with no competing request alongside it", () => {
+    const bystander = readyStateWithRoster();
+    const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
+    const [queued] = update(running, { type: "submit_turn", text: "queued while bystander" });
+
+    const [drained, effects] = update(queued, { type: "stream_event", event: turnEndedEvent(2) });
+    expect(drained.queuedSubmit).toBeNull();
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] } },
+      },
+    ]);
+    expect(drained.pendingIntent).toBeNull();
+  });
+
+  it("a queued line still takes the reply's right of way -- the reply drains it and sends nothing else", () => {
+    const [afterSubmit] = update(readyStateWithRoster(), { type: "submit_turn", text: "first" });
+    const [afterQueued] = update(afterSubmit, { type: "submit_turn", text: "second" });
+    expect(afterQueued.queuedSubmit).toBe("second");
+
+    const [afterReply, effects] = update(afterQueued, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
+    expect(afterReply.queuedSubmit).toBeNull();
+    expect(afterReply.turn).toBe("running");
+    expect(effects).toEqual([
+      {
+        type: "send_request",
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "second" }] } },
+      },
+    ]);
+    expect(afterReply.pendingIntent).toBeNull();
+  });
 
-    it("a queued drain takes priority -- TurnEnded with a queued submit sends only the drain's turn/submit, never a list request too", () => {
-      const bystander = readyState();
-      const [running] = update(bystander, { type: "stream_event", event: turnStartedEvent(1) });
-      const [queued] = update(running, { type: "submit_turn", text: "queued while bystander" });
-
-      const [drained, effects] = update(queued, { type: "stream_event", event: turnEndedEvent(2) });
-      expect(drained.queuedSubmit).toBeNull();
-      expect(effects).toEqual([
-        {
-          type: "send_request",
-          body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] } },
-        },
-      ]);
-      // No competing session/list request alongside the drain, and nothing stashed to chase one.
-      expect(drained.pendingIntent).toBeNull();
-    });
-
-    it("TurnEnded for a session other than the one on screen (a stray fan-out frame) sends nothing", () => {
-      const foreign: Event = { ...turnEndedEvent(1), session: sessionId("s2") };
-      const [next, effects] = update(readyState(), { type: "stream_event", event: foreign });
-      expect(effects).toEqual([]);
-      expect(next.pendingIntent).toBeNull();
-    });
-
-    it("skips the refresh when the slot is already busy with an unrelated chain (pendingIntent set)", () => {
-      const busy: AppState = { ...readyState(), pendingIntent: { kind: "awaiting_close" } };
-      const [next, effects] = update(busy, { type: "stream_event", event: turnEndedEvent(1) });
-      expect(effects).toEqual([]);
-      expect(next.pendingIntent).toEqual({ kind: "awaiting_close" });
-    });
-
-    it("skips the TurnEnded-side refresh when OUR OWN slot is busy with an in-flight turn/submit -- the reply is what refreshes instead (see the real-sequence test above)", () => {
-      const running: AppState = { ...readyState(), turn: "running" };
-      const [next, effects] = update(running, { type: "stream_event", event: turnEndedEvent(1) });
-      expect(effects).toEqual([]);
-      expect(next.pendingIntent).toBeNull();
-    });
+  it("an unrelated chain in flight is left exactly as it was -- this path never touches pendingIntent at all", () => {
+    const busy: AppState = { ...readyStateWithRoster(), pendingIntent: { kind: "awaiting_close" } };
+    const [next, effects] = update(busy, { type: "stream_event", event: turnEndedEvent(1) });
+    expect(effects).toEqual([]);
+    expect(next.pendingIntent).toEqual({ kind: "awaiting_close" });
   });
 });
 

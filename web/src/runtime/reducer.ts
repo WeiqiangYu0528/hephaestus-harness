@@ -30,7 +30,7 @@ import {
   requestApproval,
   resolveApproval,
 } from "./approvals";
-import type { ApprovalQueue } from "./approvals";
+import type { ApprovalQueue, PendingApproval } from "./approvals";
 import { shouldSteer, steeringServed } from "./steering";
 import type { Outcome, RequestBody } from "./slot";
 import { resolveModel } from "./commands";
@@ -344,6 +344,12 @@ export interface AppState {
    * spec §8.2's own ruling, "the queue is visible or it does not exist," applied to this field
    * too: a `null` here must always agree with there being no `pending` echo still waiting on a
    * queued (as opposed to in-flight) submit. */
+  /** The session this client has put a `turn/submit` on the wire for and has not yet seen a
+   * `turn_started`/`turn_ended` for -- {@link turnIsRunningFor}'s third term, and the whole of
+   * what closes the acceptance gap concurrent-turns-plan.md Task 6 opened (see
+   * {@link awaitingTurnStartAfter}'s own doc for the mechanism and the three symptoms). `null`
+   * whenever no submit of this client's own is outstanding, which is the ordinary state. */
+  readonly awaitingTurnStart: SessionId | null;
   readonly queuedSubmit: string | null;
   /** UI fix-up (2026-09-03, items 1+2 of the same batch, one root cause): the ONE draft a
    * `submit_turn` arrived with before it was safe to act on it -- either `entry.kind` was not
@@ -586,9 +592,18 @@ export interface AppState {
  * it, including one started by another connected client, as of the last time this client was
  * subscribed to it). See {@link turnIsRunning} for the "the active session" convenience every
  * existing caller keeps using unchanged. */
-export function turnIsRunningFor(state: Pick<AppState, "turn" | "turnBySession" | "entry">, session: SessionId): boolean {
+export function turnIsRunningFor(
+  state: Pick<AppState, "turn" | "turnBySession" | "entry" | "awaitingTurnStart">,
+  session: SessionId,
+): boolean {
   const ownSlot = state.turn === "running" && state.entry.kind === "ready" && state.entry.summary.id === session;
-  return ownSlot || sessionTurnState(state.turnBySession, session).running;
+  // THE THIRD TERM (2026-09-21, {@link awaitingTurnStartAfter}'s own doc): the acceptance gap.
+  // `ownSlot` goes false when `turn/submit` ANSWERS, which is now before the turn has run;
+  // `turnBySession.running` goes true when `turn_started` ARRIVES, a round trip later. Without
+  // this term the union is false in between, and a turn that is genuinely starting reads as no
+  // turn at all.
+  const startingOwnTurn = state.awaitingTurnStart === session;
+  return ownSlot || startingOwnTurn || sessionTurnState(state.turnBySession, session).running;
 }
 
 /** {@link turnIsRunningFor} for the ACTIVE session -- every caller that used to read `turn`
@@ -599,7 +614,7 @@ export function turnIsRunningFor(state: Pick<AppState, "turn" | "turnBySession" 
  * session to look up in {@link AppState.turnBySession} at all, so this falls back to the slot
  * alone -- the honest answer during the entry sequence's own bootstrap, where `turnBySession` can
  * hold no entry for a session this client does not know about yet. */
-export function turnIsRunning(state: Pick<AppState, "turn" | "turnBySession" | "entry">): boolean {
+export function turnIsRunning(state: Pick<AppState, "turn" | "turnBySession" | "entry" | "awaitingTurnStart">): boolean {
   if (state.entry.kind !== "ready") {
     return state.turn === "running";
   }
@@ -889,7 +904,7 @@ export function blobsServed(connected: Connected | null): boolean {
  * file, so both halves of the AND are independently testable with no DOM at all. Uses
  * {@link turnIsRunning} (F9), not `state.turn` alone, so a bystander tab correctly offers Stop
  * for a turn another client started, provided Steering is still served. */
-export function canStopButton(state: Pick<AppState, "turn" | "turnBySession" | "entry" | "connected">): boolean {
+export function canStopButton(state: Pick<AppState, "turn" | "turnBySession" | "entry" | "connected" | "awaitingTurnStart">): boolean {
   return turnIsRunning(state) && steeringServed(state.connected);
 }
 
@@ -1002,6 +1017,7 @@ export function initialState(): AppState {
     connected: null,
     entry: initialEntryState(),
     turn: "idle",
+    awaitingTurnStart: null,
     chat: new ChatLog(),
     trace: new TraceLog(),
     seqHigh: null,
@@ -1089,6 +1105,46 @@ function upsertSession(sessions: readonly SessionSummary[], summary: SessionSumm
   return next;
 }
 
+/** THE ROSTER ROW, DERIVED RATHER THAN POLLED (2026-09-21, the Playwright triage after
+ * concurrent-turns-plan.md Tasks 4-8 landed -- see the two `NO session/list REFRESH FIRES HERE`
+ * comments in `stream_event`/`rpc_reply` for the full account of what this replaces and why).
+ *
+ * The sidebar row shows three facts a finished turn changes -- `updated_at` ("just now"),
+ * `next_seq` (`ui/Sidebar.tsx`'s `seqSpanFor`) and `last_turn` (its `turns` count) -- and this
+ * client already receives, in order, every event that produces them for the session it is
+ * subscribed to. So it folds them here instead of spending its one ordinary slot (Global
+ * Constraint 7) on a background `session/list` whose reply could only ever tell it what it had
+ * already been told. Strictly more honest than the poll it replaces: it reports exactly what
+ * arrived on the subscription, never a snapshot taken at whatever moment a refresh happened to
+ * be answered, and it updates DURING a turn rather than only after one.
+ *
+ * Deliberately monotonic in each field (`max`, never assignment): a replayed backlog after a
+ * reattach walks OLD seqs past a row `session/resume`'s own fresher summary already installed,
+ * and a row must never move backwards because of one. Returns `sessions` unchanged -- the same
+ * array, not a copy -- when the event names a session this client has no row for (a child
+ * session the roster is filtering out, say) or when nothing about the row would move, so the
+ * ordinary event has no allocation cost at all. */
+function rosterRowFromEvent(sessions: readonly SessionSummary[], event: Event): readonly SessionSummary[] {
+  const index = sessions.findIndex((s) => s.id === event.session);
+  const row = sessions[index];
+  if (row === undefined) {
+    return sessions;
+  }
+  const afterThisEvent = (event.seq + 1) as Seq;
+  const nextSeq = afterThisEvent > row.next_seq ? afterThisEvent : row.next_seq;
+  const updatedAt = event.at > row.updated_at ? event.at : row.updated_at;
+  const body = event.body;
+  const startedTurn = "journal" in body && body.journal.type === "turn_started" ? body.journal.turn : null;
+  const lastTurn =
+    startedTurn !== null && (row.last_turn === null || startedTurn > row.last_turn) ? startedTurn : row.last_turn;
+  if (nextSeq === row.next_seq && updatedAt === row.updated_at && lastTurn === row.last_turn) {
+    return sessions;
+  }
+  const next = [...sessions];
+  next[index] = { ...row, next_seq: nextSeq, updated_at: updatedAt, last_turn: lastTurn };
+  return next;
+}
+
 /** `crates/tui/src/screens/overlay.rs:53-59`'s `sort_sessions`, ported: open sessions
  * newest-first by `updated_at`, closed sessions after them (also newest-first), dimmed at the
  * bottom. A STABLE sort (`Array.prototype.toSorted`'s own contract) so same-timestamp rows keep
@@ -1140,6 +1196,10 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     ...state,
     entry: { kind: "ready", models, summary },
     turn: "idle",
+    // The acceptance gap belongs to the session it was opened for, exactly like `turn` above
+    // ({@link AppState.awaitingTurnStart}): a submit outstanding against the session just left
+    // must never read as a turn starting on the one just arrived at.
+    awaitingTurnStart: null,
     queuedSubmit: null,
     queuedBeforeReady: null,
     chat: new ChatLog(),
@@ -1848,10 +1908,37 @@ function pushRepairNotice(chat: ChatLog, count: number): void {
  * outranks lingering background liveness." Only ever computed for the ACTIVE session
  * ({@link SessionStatus}'s own doc has why); {@link sessionStatusFor} is the reduced,
  * any-session form Task 11's roster reads for every OTHER row. */
+/** THE APPROVAL QUEUE, SCOPED TO THE SESSION ON SCREEN (2026-09-21 -- CLAUDE.md's own
+ * concurrent-turns "what is owed" list names this exactly: "`AppState.approvals` is **not
+ * session-keyed**, a pre-existing web gap that N turns make reachable for the first time").
+ *
+ * {@link AppState.approvals} is a flat, front-first queue, and every `PendingApproval` has
+ * carried its own `session` since it was built (`runtime/approvals.ts`) -- nothing read it. With
+ * one turn at a time that was harmless: the only session that could raise an approval was the one
+ * on screen. With N turns it is a real defect, and `web/tests/e2e/concurrent-turns.spec.ts`'s own
+ * second flow is the proof: session A raises an approval, the human switches to session B
+ * (`installSessionForSwitch` deliberately keeps `approvals` -- A's request is still genuinely
+ * outstanding and must not be silently dropped), and B's screen came up with A's takeover on it
+ * and NO COMPOSER AT ALL (`ui/App.tsx`'s own ruling: beside a takeover the composer is gone, not
+ * disabled). A session the human is not looking at cannot be allowed to seize the session they
+ * ARE looking at.
+ *
+ * So the queue stays whole -- nothing is dropped, and A's takeover is waiting exactly as it was
+ * the moment the human switches back -- and the READERS filter. Empty before `entry.kind ===
+ * "ready"`: there is no session on screen to raise a takeover over, which is the same honest
+ * default `sessionStatus`'s own "none" and `data-approval`'s own "none" already carry. */
+export function approvalsForActiveSession(state: Pick<AppState, "approvals" | "entry">): readonly PendingApproval[] {
+  if (state.entry.kind !== "ready") {
+    return [];
+  }
+  const active = state.entry.summary.id;
+  return state.approvals.filter((pending) => pending.session === active);
+}
+
 export function sessionStatus(
-  state: Pick<AppState, "approvals" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed">,
+  state: Pick<AppState, "approvals" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed" | "awaitingTurnStart">,
 ): SessionStatus {
-  if (state.approvals.length > 0) {
+  if (approvalsForActiveSession(state).length > 0) {
     return "approval";
   }
   const running = turnIsRunning(state);
@@ -1886,7 +1973,7 @@ export function sessionStatus(
  * "subscribed, nothing live to report" -- both render nothing, which is the correct behaviour for
  * both). */
 export function sessionStatusFor(
-  state: Pick<AppState, "turn" | "turnBySession" | "entry">,
+  state: Pick<AppState, "turn" | "turnBySession" | "entry" | "awaitingTurnStart">,
   session: SessionId,
 ): "working" | "monitoring" | null {
   if (turnIsRunningFor(state, session)) {
@@ -2005,6 +2092,13 @@ function applyTransportLoss(state: AppState): AppState {
   return {
     ...state,
     turn: "idle",
+    // Cleared alongside `turn` for the identical reason ({@link AppState.awaitingTurnStart}):
+    // the `turn/submit` this was tracking resolved to the "connection dropped before
+    // turn/submit answered" warning pushed above, so nothing is starting any more as far as
+    // THIS client can honestly say. (Whether the turn is still running on the daemon is exactly
+    // what this client does not know -- which is why `turnBySession` is deliberately left
+    // FROZEN here, unchanged by this batch, and only the client's own optimism is dropped.)
+    awaitingTurnStart: null,
     queuedSubmit: null,
     queuedBeforeReady: null,
     approvals: [],
@@ -2014,7 +2108,56 @@ function applyTransportLoss(state: AppState): AppState {
   };
 }
 
+/** THE ACCEPTANCE GAP, CLOSED (2026-09-21). `turn/submit` answers at ACCEPTANCE now
+ * (docs/design/concurrent-turns.md §2.4), so this client's own slot (`AppState.turn`) returns to
+ * `"idle"` a round trip BEFORE the `turn_started` journal event that sets
+ * {@link SessionTurnState.running}. Between those two facts a turn is genuinely starting and
+ * neither of `turnIsRunningFor`'s two original terms is true -- a window this client would
+ * otherwise render, and ACT ON, as "no turn is running":
+ *
+ * - the Stop button vanishes and comes back (`canStopButton`);
+ * - `data-turn` reads `"idle"`, which is what made a Playwright wait for it pass before the turn
+ *   it was waiting for had even begun (`web/tests/e2e/helpers.ts`'s own doc);
+ * - worst, a second Enter in that window takes `submit_turn`'s Branch 4 (a FRESH ordinary
+ *   submit) instead of Branch 2/3 (steer, or queue) -- and the daemon refuses it
+ *   `-32010 ErrorData::TurnInFlight`, which is a real error row for what should have been an
+ *   ordinary steer.
+ *
+ * {@link AppState.awaitingTurnStart} is the third term: the session this client has dispatched a
+ * `turn/submit` for and not yet seen a `turn_started`/`turn_ended` for. It is set from the
+ * EFFECTS, in exactly one place ({@link update}'s own tail below), rather than at each of the six
+ * sites that optimistically set `turn: "running"` -- so a seventh submit path added later cannot
+ * forget to set it, and no site can set it without actually putting a `turn/submit` on the wire.
+ * Cleared by that session's own next `turn_started`/`turn_ended`, by a failed `turn/submit`
+ * reply, by a session switch and by transport loss -- every place the old optimistic `turn` flag
+ * is already cleared, and for the same reason. */
+function awaitingTurnStartAfter(after: AppState, effects: readonly Effect[]): SessionId | null {
+  const submitted = effects.some((effect) => effect.type === "send_request" && effect.body.method === "turn/submit");
+  if (submitted) {
+    // WHICH session, read off the state rather than off the effect's own `params`: `RequestBody`
+    // is `Omit<ClientMessage, ...>` over a ts-rs-INLINED union (`runtime/slot.ts`'s own doc), so
+    // `Omit` flattens it and `body.method === "turn/submit"` narrows nothing -- `params.session`
+    // is not reachable from here at the type level. It needs no reaching: every one of this
+    // file's five `turn/submit` sites addresses `state.entry.summary.id`, the ACTIVE session, and
+    // there is no other session this client could submit to (web-client.md §6.2: one subscription
+    // at a time). `null` when the entry is somehow not ready -- unreachable in practice (all five
+    // sites check it first) and honest rather than invented if it ever is.
+    return after.entry.kind === "ready" ? after.entry.summary.id : null;
+  }
+  // Nothing new was dispatched, so whatever the case arm already decided stands -- the arms that
+  // clear it (`stream_event`'s `turn_started`/`turn_ended`, the failed-reply path,
+  // `installSessionForSwitch`, `applyTransportLoss`) have all already run by the time this is
+  // called.
+  return after.awaitingTurnStart;
+}
+
 export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
+  const [next, effects] = updateInner(state, event);
+  const awaitingTurnStart = awaitingTurnStartAfter(next, effects);
+  return [awaitingTurnStart === next.awaitingTurnStart ? next : { ...next, awaitingTurnStart }, effects];
+}
+
+function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
   switch (event.type) {
     case "connection_status": {
       // Task 16 (spec §4.5): transport loss is diagnosed HERE, at the transition, not by
@@ -2122,32 +2265,46 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
           }
           state.chat.failOldestPendingEcho();
         }
-        const afterTurn = { ...applied, turn: "idle" as const, lastRequestFailed };
+        // `awaitingTurnStart` is cleared HERE only when the submit FAILED: a successful
+        // acceptance reply says the turn was accepted and IS about to start, which is the whole
+        // gap this field exists to cover ({@link awaitingTurnStartAfter}), so it must survive it
+        // and be cleared by `turn_started`/`turn_ended` instead. A failure means no turn was
+        // accepted at all and nothing is coming.
+        const afterTurn = {
+          ...applied,
+          turn: "idle" as const,
+          lastRequestFailed,
+          awaitingTurnStart: lastRequestFailed ? null : applied.awaitingTurnStart,
+        };
         const queued = state.queuedSubmit;
         if (queued === null) {
-          // Coordinator finding (live-Ollama drive, 2026-08-30), corrected 2026-08-30: the
-          // sidebar's turn count never updated after a finished turn. The FIRST fix tried to
-          // trigger this refresh off the `TurnEnded` journal event itself (`stream_event`'s own
-          // `turn_ended` arm, below) -- but the real event sequence streams `TurnEnded` BEFORE
-          // this very `turn/submit` reply, while `state.turn` is still `"running"`:
-          // `isOrdinarySlotBusy` (gated on that field) reads the slot as busy at that instant, so
-          // that guard skipped EVERY turn this client itself submitted -- only ever firing for a
-          // bystander's `TurnEnded` (this client's own slot genuinely idle), a real but narrower
-          // case, proven live by the coordinator driving the real app and kept below. The slot
-          // actually frees HERE, on this reply, so this is where the trigger belongs. Reuses the
-          // exact same `session/list` request and `awaiting_refresh_sessions` pendingIntent
-          // tracking `advanceIntent`'s own `awaiting_close` arm already sends, so the reply lands
-          // through that already-tested path rather than a second one. A queued line (checked
-          // above this comment, via `queued === null`) wins over this refresh -- the drain
-          // re-occupies the slot the instant it dispatches, and this refresh must not also try to
-          // use it. Skipped when there is no active session left to refresh (`entry.kind !==
-          // "ready"`, e.g. this reply landing after a session close raced it).
-          if (state.entry.kind === "ready") {
-            return [
-              { ...afterTurn, pendingIntent: { kind: "awaiting_refresh_sessions" } },
-              requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]),
-            ];
-          }
+          // NO `session/list` REFRESH FIRES HERE ANY MORE (2026-09-21, the Playwright triage
+          // after concurrent-turns-plan.md Tasks 4-8 landed). The original trigger -- a
+          // background `session/list` issued the instant `turn/submit` answered, so the
+          // sidebar's own turn count/seq span stopped going stale after a finished turn
+          // (coordinator finding, live-Ollama drive, 2026-08-30) -- rested on a premise Task 6
+          // deleted: that `turn/submit` answers at COMPLETION. It answers at ACCEPTANCE now
+          // (docs/design/concurrent-turns.md §2.4, "the response is emitted at acceptance, not
+          // at completion"), which broke the trigger twice over:
+          //
+          // 1. **It fetched a roster that had not changed yet.** At acceptance the turn has not
+          //    run; `last_turn`/`next_seq`/`updated_at` are exactly what the sidebar already
+          //    shows. The refresh could not observe the thing it existed to observe.
+          // 2. **It stole the human's one ordinary slot mid-turn** (Global Constraint 7).
+          //    `pendingIntent = awaiting_refresh_sessions` makes `isOrdinarySlotBusy` true, so a
+          //    sidebar/new/switch click landing in that window was REFUSED with "a request is
+          //    already in flight" (observed live in `concurrent-turns.spec.ts`'s and
+          //    `coverage.spec.ts`'s own failure DOM), and an ordinary submit landing there threw
+          //    `RequestInFlightError` out of `Slot.send` -- the line echoed locally and NEVER
+          //    reached the wire (`steering.spec.ts`/`todo.spec.ts`/`trace.spec.ts`'s stuck
+          //    `data-echo="pending"`). The `turn_ended` arm below ALSO fired now that the slot
+          //    is genuinely free at `TurnEnded`, so a single turn put TWO `session/list` frames
+          //    on the wire (proven in `subagent.spec.ts`'s own `--method-log` diff).
+          //
+          // The roster fact the trigger wanted is DERIVED instead, with no wire traffic at all:
+          // see {@link rosterRowFromEvent}, folded in `stream_event` from the very events this
+          // client already applies. Honest by construction (it reports what actually arrived,
+          // never a poll's snapshot) and it can never contend for the slot.
           return [afterTurn, []];
         }
         // THE DRAIN (`app.rs:1295-1330`, Task 14): dispatched DIRECTLY here, never by
@@ -2229,8 +2386,12 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let mode = state.mode;
       let modePendingTo = state.modePendingTo;
       let blobsRequested = state.blobsRequested;
-      let pendingIntent = state.pendingIntent;
-      let sessions = state.sessions;
+      // `const` since 2026-09-21: the ONE arm that used to reassign this -- `turn_ended`'s own
+      // background `session/list` refresh, which set `awaiting_refresh_sessions` -- is gone (see
+      // that arm's own comment). Nothing in this case occupies the ordinary slot any more, which
+      // is exactly the property that stopped a human's next click/Enter being refused.
+      const pendingIntent = state.pendingIntent;
+      let sessions: readonly SessionSummary[] = state.sessions;
       // gui.md §8 item 8's own fan-out arm: `SessionHidden` is a journal event
       // (`runtime/methods.ts`'s `session_hidden` stays "ignored"/"hidden" in `trace.ts`/
       // `chat.ts` -- no transcript row, this is a SIDEBAR fact, not a chat one), so a delete
@@ -2242,6 +2403,13 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // now -- resolved after the rest of this case's own bookkeeping below, alongside the
       // `withEvent` object every other branch already builds.
       let switchAwayFrom: SessionId | null = null;
+      // THE ROSTER ROW, DERIVED (2026-09-21) -- see {@link rosterRowFromEvent}'s own doc, and
+      // the two `NO session/list REFRESH FIRES HERE` comments, for what this replaces. Folded
+      // FIRST, ahead of `session_hidden`'s own `applySessionHidden` below, so a hidden row is
+      // removed from a list this event has already advanced rather than from a stale one --
+      // the order is free either way (`applySessionHidden` filters or marks by id, and this
+      // function never adds or removes a row) but a reader should not have to work that out.
+      sessions = rosterRowFromEvent(sessions, event.event);
       if ("journal" in body && body.journal.type === "session_hidden") {
         sessions = applySessionHidden(sessions, event.event.session, state.sessionListFilter);
         if (state.entry.kind === "ready" && state.entry.summary.id === event.event.session) {
@@ -2278,7 +2446,20 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // one session at a time (web-client.md §6.2), but writing it this way costs nothing and
       // means the map is keyed honestly rather than by an assumption a future multi-subscribe
       // change could silently violate.
+      // The acceptance gap closes the instant the journal can speak for this session
+      // ({@link AppState.awaitingTurnStart}): `turn_started` hands the fact over to
+      // `turnBySession.running`, and `turn_ended` says the turn this client was waiting to see
+      // start has already finished (a turn short enough that both events land in one batch, or a
+      // refusal the daemon logged instead). Either way this client's own optimism has been
+      // replaced by something it actually observed, which is the only thing it was standing in
+      // for. Keyed by the event's own session, like every other fold in this case.
+      let awaitingTurnStart = state.awaitingTurnStart;
       if ("journal" in body) {
+        if (body.journal.type === "turn_started" || body.journal.type === "turn_ended") {
+          if (awaitingTurnStart === event.event.session) {
+            awaitingTurnStart = null;
+          }
+        }
         if (body.journal.type === "turn_started") {
           const prev = sessionTurnState(turnBySession, event.event.session);
           turnBySession = new Map(turnBySession).set(event.event.session, { ...prev, running: true, since: event.event.at });
@@ -2307,40 +2488,19 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
                 { method: "turn/submit", params: { session: state.entry.summary.id, content: textContent(text) } },
               ]),
             );
-          } else if (
-            // Coordinator finding (live-Ollama drive, 2026-08-30), corrected 2026-08-30: the
-            // sidebar's turn count went stale after a finished turn -- `AppState.sessions` is
-            // only ever refreshed by a switch/close/new chain, never by a turn simply finishing.
-            // The FIRST fix put the trigger here, keyed on `!isOrdinarySlotBusy(state)`, meaning
-            // to cover every `TurnEnded` for the active session. Proven wrong by the coordinator
-            // driving the real app: for THIS client's OWN turn, `TurnEnded` streams BEFORE the
-            // `turn/submit` reply that frees the slot, so `state.turn` is still `"running"` right
-            // here and `isOrdinarySlotBusy` reads busy -- the guard below skips every real turn
-            // this client itself submitted. The own-turn trigger now lives in `rpc_reply`'s
-            // `turn === "running"` branch above (where the slot actually frees). What remains
-            // reachable HERE, and correctly so, is the BYSTANDER case: another client's turn
-            // ending on the session THIS tab has open, while this tab's own slot is genuinely
-            // idle (no submit of its own in flight) -- a real fan-out scenario this branch costs
-            // nothing to keep. Also gated to the ACTIVE session by `event.event.session`: a stray
-            // `TurnEnded` naming a session other than the one on screen must not spend this
-            // client's one ordinary slot refreshing a list nothing on screen needs yet.
-            //
-            // Reuses the EXACT SAME `session/list` request (and `awaiting_refresh_sessions`
-            // pendingIntent) `advanceIntent`'s own `awaiting_close` arm already sends -- no
-            // second refresh shape, no second reply-handling path: the reply lands through that
-            // same, already-tested `advanceIntent` case. Honesty over freshness: a skipped
-            // refresh here is caught by the next switch/close/new (or the next `TurnEnded` this
-            // session actually gets), never retried on a timer.
-            queuedSubmit === null &&
-            state.entry.kind === "ready" &&
-            event.event.session === state.entry.summary.id &&
-            !isOrdinarySlotBusy(state)
-          ) {
-            pendingIntent = { kind: "awaiting_refresh_sessions" };
-            drainEffects.push(
-              ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }]),
-            );
           }
+          // NO `session/list` REFRESH FIRES HERE ANY MORE EITHER (2026-09-21, the Playwright
+          // triage after concurrent-turns-plan.md Tasks 4-8 landed). This arm used to cover the
+          // BYSTANDER case (another client's turn ending on the session this tab has open),
+          // gated on `!isOrdinarySlotBusy(state)` -- a gate that, before Task 6, excluded this
+          // client's OWN turns because `TurnEnded` streamed while `turn/submit` was still
+          // outstanding. `turn/submit` answers at ACCEPTANCE now, so by `TurnEnded` the slot is
+          // free and this arm fired for EVERY turn: a second `session/list` on the wire
+          // (`subagent.spec.ts`'s `--method-log` diff proved the pair), issued at the exact
+          // instant `data-turn` flips to "idle" -- i.e. the instant a human is most likely to
+          // click "+ New session" or press Enter, both of which Global Constraint 7 then
+          // refuses. See the `rpc_reply` arm's own comment above for the full account; the
+          // roster fact both triggers wanted is derived by {@link rosterRowFromEvent} instead.
         } else if (body.journal.type === "child_detached") {
           // concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2): `ChildDetached`
           // is appended to the PARENT's own log (§8.2), so `event.event.session` here IS the
@@ -2480,6 +2640,7 @@ export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
         approvals,
         seqHigh,
         turn: flushed.turn,
+        awaitingTurnStart,
         turnBySession,
         queuedSubmit,
         queuedBeforeReady: flushed.queuedBeforeReady,

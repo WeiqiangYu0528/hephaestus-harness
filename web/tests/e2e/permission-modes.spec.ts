@@ -42,8 +42,8 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
-test.describe("permission modes: the chip toggles a real session/setMode round trip and survives reload", () => {
-  test("ask -> plan -> reload keeps plan -> plan -> ask, with a permission_mode_changed row each time", async ({
+test.describe("permission modes: the chip toggles a real session/setMode round trip and survives a fresh page load", () => {
+  test("ask -> plan -> a fresh load keeps plan -> plan -> ask, with a permission_mode_changed row each time", async ({
     page,
     daemon,
   }) => {
@@ -85,22 +85,33 @@ test.describe("permission modes: the chip toggles a real session/setMode round t
     await expect(firstRow).toHaveAttribute("data-pending", "false");
     await expect(firstRow).toHaveText("permission mode · ask → plan");
 
-    // ---- reload: a full document reload against the SAME URL (same secret -- no daemon
-    // restart happened, so `location.hash` is still valid; contrast `reconnect.spec.ts`'s own
-    // "about:blank then goto" dance, which exists only to force a fresh navigation past a
-    // STALE secret after a restart mints a new one -- not this flow's situation). The entry
-    // sequence re-runs from scratch (`initialize -> models/list -> session/list ->
-    // session/resume -> stream/subscribe`), and `pickResumeTarget` (`runtime/entry.ts`) picks
+    // ---- a FRESH LOAD of the URL `hephaestus gui` actually prints, not `page.reload()`.
+    //
+    // This used to be `await page.reload()`, and that could never have worked: `readSecret()`
+    // (`web/src/runtime/secret.ts`) reads `#k=<64 hex>` out of `location.hash` exactly once and
+    // then STRIPS it with `history.replaceState` -- Global Constraint 1, spec §2.3, so the
+    // secret never reaches the URL bar, a bookmark, browser history or a screen share. By the
+    // time this line runs the tab's own URL therefore carries no fragment at all, and reloading
+    // it lands on the honest "cannot connect: no session secret in the URL -- run `hephaestus
+    // gui`" screen (`main.tsx`), which is exactly what the 2026-09-21 run observed.
+    //
+    // The CLAIM is unchanged and is not weakened by the mechanism: a session's permission mode
+    // survives the client being torn down and rebuilt from nothing. `daemonUrl(daemon)` is the
+    // same URL, same daemon, same still-valid per-boot secret -- a full document load, the entry
+    // sequence re-running from scratch (`initialize -> models/list -> session/list ->
+    // session/resume -> stream/subscribe`), with `pickResumeTarget` (`runtime/entry.ts`) picking
     // the SAME session back (the only non-closed one, most-recently-updated by construction --
     // the `setMode` append above just moved its `updated_at`), so the mode comes back from
-    // `SessionSummary.mode` on the `session/resume` reply, not from a re-fold of the stream.
-    await page.reload();
+    // `SessionSummary.mode` on the `session/resume` reply rather than from a re-fold of the
+    // stream. `reconnect.spec.ts`'s own flow 8b reaches for the identical navigation for the
+    // identical structural reason (a tab cannot re-learn a secret it has already dropped).
+    await page.goto(daemonUrl(daemon));
     await expect(root).toHaveAttribute("data-conn", "connected");
     await expect(chip).toBeVisible();
     await expect(chip).toHaveAttribute("data-mode", "plan");
     await expect(chip).toHaveAttribute("data-mode-pending", "false");
 
-    // The row survives the reload too -- it is a real, logged `JournalEvent`, replayed from
+    // The row survives the fresh load too -- it is a real, logged `JournalEvent`, replayed from
     // `Seq(0)` by the same `stream/subscribe` the entry sequence always issues.
     await expect(page.locator('[data-chat-kind="permission_mode_changed"]')).toHaveCount(1);
 

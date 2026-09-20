@@ -21,6 +21,7 @@ export type { Connected } from "./connection";
 export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SessionTurnState, SkillsCatalog, TurnState } from "./reducer";
 export {
   activeTurnRunningSince,
+  approvalsForActiveSession,
   attemptsOf,
   bannerFor,
   blobsServed,

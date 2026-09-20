@@ -15,6 +15,39 @@ function stateWith(overrides: Partial<AppState>): AppState {
   return { ...initialState(), ...overrides };
 }
 
+/** A `ready` entry naming `session` -- the minimum `dataAttributesFor` needs to have a session
+ * ON SCREEN at all, which is what `approvalsForActiveSession` filters against. */
+function readyOn(session: SessionId): AppState["entry"] {
+  return {
+    kind: "ready",
+    models: [],
+    summary: {
+      id: session,
+      cwd: "/repo",
+      model: "m",
+      created_at: 0 as never,
+      updated_at: 0 as never,
+      next_seq: 0 as never,
+      closed: false,
+      parent: null,
+      forked_from: null,
+      last_turn: null,
+      last_step: null,
+      hidden: false,
+      context_window: null,
+      mode: null,
+    },
+  };
+}
+
+function approvalOn(session: SessionId): AppState["approvals"][number] {
+  return {
+    approval: 0 as never,
+    session,
+    prompt: { call: "toolu_1" as never, name: "bash", args: { command: "date" }, summary: "s", policy: "p" },
+  };
+}
+
 describe("dataAttributesFor", () => {
   it("reports the connection type and attempt count", () => {
     const attrs = dataAttributesFor(stateWith({ connection: { type: "reconnecting", attempt: 4, retryInSeconds: 2 } }));
@@ -88,17 +121,26 @@ describe("dataAttributesFor", () => {
     expect(dataAttributesFor(stateWith({}))[DATA_ATTRIBUTES.approval]).toBe("none");
   });
 
-  it("reports data-approval as open once a request is queued (Task 13's own small necessary widening of this file)", () => {
+  it("reports data-approval as open once a request is queued FOR THE SESSION ON SCREEN (Task 13's own small necessary widening of this file)", () => {
     const state = stateWith({
-      approvals: [
-        {
-          approval: 0 as never,
-          session: "s1" as never,
-          prompt: { call: "toolu_1" as never, name: "bash", args: { command: "date" }, summary: "s", policy: "p" },
-        },
-      ],
+      entry: readyOn("s1" as SessionId),
+      approvals: [approvalOn("s1" as SessionId)],
     });
     expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("open");
+  });
+
+  // 2026-09-21, `runtime/reducer.ts`'s `approvalsForActiveSession`: with N turns running
+  // (docs/design/concurrent-turns.md), a session the human is NOT looking at can raise an
+  // approval while they work in another. `AppState.approvals` is a flat queue and keeps that
+  // request -- it is genuinely outstanding -- but the screen must report the session it is
+  // actually showing. `web/tests/e2e/concurrent-turns.spec.ts`'s own second flow is the
+  // end-to-end proof; this is the same claim with no DOM.
+  it("reports data-approval as none when the only queued request belongs to ANOTHER session", () => {
+    const state = stateWith({
+      entry: readyOn("s2" as SessionId),
+      approvals: [approvalOn("s1" as SessionId)],
+    });
+    expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("none");
   });
 });
 

@@ -32,8 +32,36 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
+// BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
+// after concurrent-turns-plan.md Tasks 4-8 landed). Both flows below are `test.fixme`d with
+// their bodies intact and their assertions unweakened -- nothing here is wrong, and nothing here
+// can pass against a real daemon today:
+//
+// `crates/server/src/transport.rs:733` calls `server.enable_turn_threads()` unconditionally at
+// `serve`'s own entry, so EVERY serve-driven daemon -- `scripted_daemon` included -- runs its
+// turns on turn-runner threads. `Server::spawn_turn_thread` (`crates/server/src/dispatch.rs`)
+// then states the gap in its own doc: "`agent.set_mcp` is never called: `AgentIngredients::
+// mcp()`'s own `ObservingMcp` recorder borrows `&dyn McpOperations` for a single stack frame...
+// a threaded turn's `mcp_search`/`mcp_call` tools fail cleanly with 'MCP not configured' and
+// append no `McpServerObserved`." The `PinningPolicy` wrap that the inline path applies after
+// its mcp-pin match is skipped for the same reason. CLAUDE.md's own dispatch-thread IO list
+// records the same fact from the other side: entry 3 was STRUCK precisely because no real
+// daemon does MCP IO on `turn/submit` any more.
+//
+// The 2026-09-21 run is exactly that, on both flows: the first approval's policy line read "no
+// MCP approvals store is wired for this session (tool-policy)" (`crates/core/src/policy.rs:206`)
+// instead of the `PinStore::describe` server definition, and the dead-server flow's `mcp_search`
+// returned "No MCP servers are configured. See .mcp.json." -- naming neither "fixture" nor
+// "dead", against a daemon whose `--mcp` DID write a real `.mcp.json` with both of them.
+//
+// This is NOT a spec that drifted: `setup_mcp` still writes that file and still builds a real
+// `McpAdapter`/`PinStore` bundle into `QueueIngredients`
+// (`crates/gateway/examples/scripted_daemon.rs`) -- the turn thread simply never receives it.
+// Enabling these two tests needs a `Send`-safe MCP recorder for the threaded path, a Rust change
+// this batch may not make. See
+// `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
 test.describe("mcp: the worked example end to end, against a real daemon and a real fixture server (Task 16)", () => {
-  test("mcp_search then mcp_call: two approvals, two real results, the SERVER DEFINITION then the CALL", async ({
+  test.fixme("mcp_search then mcp_call: two approvals, two real results, the SERVER DEFINITION then the CALL", async ({
     page,
   }) => {
     // `workspace: "plain"` -- a fresh, disposable temp directory, never `REPO_ROOT` (this actual
@@ -109,7 +137,8 @@ test.describe("mcp: the worked example end to end, against a real daemon and a r
 });
 
 test.describe("mcp: a configured-but-dead server is named honestly, and the turn still completes", () => {
-  test("mcp_search's result names the dead server and its reason, alongside the live one", async ({ page }) => {
+  // Same Rust gap as flow 1 above -- see that test's own comment block.
+  test.fixme("mcp_search's result names the dead server and its reason, alongside the live one", async ({ page }) => {
     const daemon = await spawnDaemon({ plan: MCP_DEAD_SERVER_PLAN, mcp: true, workspace: "plain" });
     try {
       await page.goto(daemonUrl(daemon));

@@ -88,42 +88,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
+import { submit, submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TRACE_SESSION_PLAN = join(HERE, "..", "plans", "trace-session.json");
 
-async function submit(page: import("@playwright/test").Page, text: string): Promise<void> {
-  const composer = page.getByRole("textbox", { name: "message" });
-  await expect(composer).toBeVisible();
-  await composer.fill(text);
-  await composer.press("Enter");
-}
-
-/** `submit()` followed by a wait for the turn it starts to finish -- but NOT a bare
- * `expect(root).toHaveAttribute("data-turn", "idle")`, because "idle" is ALSO `data-turn`'s
- * value the instant before this call, so that assertion's own auto-retrying FIRST check can
- * pass on a DOM that has not yet painted this submit's own `turn: "running"` transition at
- * all -- a genuine race against React's own commit, wider under load, not a slow-daemon problem
- * (`runtime/reducer.ts`'s own `turnIsRunning` doc: `data-turn`'s source of truth is `state.turn
- * === "running" || state.turnRunning`, set the instant `turn/submit` is DISPATCHED, but the DOM
- * only reflects it once React actually renders). A false-early pass here is not cosmetic: the
- * NEXT composer submit reads `turnIsRunning` as still true (this turn's own `turn/submit` reply
- * has genuinely not landed yet) and routes as `turn/steer` instead of a fresh `turn/submit`
- * (`reducer.ts`'s `submit_turn`, Branch 2) -- silently folding what was meant to be the NEXT
- * turn's own text into THIS turn's transcript as inert steering content, on a scripted daemon
- * that pops one `TurnPlan` per `turn/submit` and ignores steered text entirely. That is exactly
- * how a later turn's own tool calls (and this fixture's one genuine approval) never get
- * scripted at all -- not merely late. Waiting for `"running"` FIRST closes the race: unlike
- * `"idle"`, `"running"` is never the value already sitting in the DOM before this submit, so
- * Playwright's own auto-retry cannot pass on stale content -- it has to observe the real
- * transition, the same condition-based-waiting discipline as every other wait in this file
- * (Constraint 23: no sleep, ever). */
-async function submitAndAwaitIdle(page: import("@playwright/test").Page, text: string): Promise<void> {
-  const root = page.locator("[data-conn]");
-  await submit(page, text);
-  await expect(root).toHaveAttribute("data-turn", "running", { timeout: 15_000 });
-  await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
-}
+// `submit`/`submitAndAwaitIdle` both lived HERE until 2026-09-21 -- `submitAndAwaitIdle` was
+// written for this file on 2026-09-04, and the Playwright triage after concurrent-turns-plan.md
+// Tasks 4-8 found every other spec in this directory needed it too. Hoisted to `./helpers`
+// unchanged; that module's own doc carries the full account of the race and what Task 6 did to
+// widen it.
 
 /** Parses `ui/toolStats.ts`'s own `formatDuration` output back into milliseconds -- the four
  * shapes that function can produce (`toolStats.ts:35-53`): `"123ms"`, `"12s"`, `"1m05s"`,
