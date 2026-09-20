@@ -161,6 +161,13 @@ function permissionModeChanged(from: PermissionMode, to: PermissionMode, pending
   return evt({ journal: { type: "permission_mode_changed", from, to, pending } }, seqNum, atMs);
 }
 
+// concurrent-turns-plan.md Task 7, trace.ts's `JOURNAL_ROLE` comment: a detach is a no-op in
+// this fold -- it gets a row in the TRANSCRIPT (chat.ts), not the trace pane, the identical
+// split `child_spawned`/`child_settled` above already have.
+function childDetached(callId: string, child: string, seqNum: number, atMs: number): Event {
+  return evt({ journal: { type: "child_detached", child: child as SessionId, call: callId as ToolCallId } }, seqNum, atMs);
+}
+
 function feed(log: TraceLog, events: readonly Event[]): void {
   for (const e of events) {
     log.pushEvent(e);
@@ -759,6 +766,48 @@ describe("permission_mode_changed is a no-op (permission-modes.md §5.3/§5.4)",
     expect(withModeChange.rows()).toEqual(withoutModeChange.rows());
     expect(withModeChange.spans("time")?.spans).toEqual(withoutModeChange.spans("time")?.spans);
     expect(withModeChange.stats()).toEqual(withoutModeChange.stats());
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3, trace.ts's
+// `JOURNAL_ROLE` comment): `child_detached` is a no-op in this fold -- it gets a row in the
+// TRANSCRIPT (chat.ts), not the trace pane, the identical split `child_spawned`/`child_settled`
+// and `permission_mode_changed` above already have.
+// ---------------------------------------------------------------------------------------
+
+describe("child_detached is a no-op (concurrent-turns.md §8.2, §9.1 item 3)", () => {
+  it("a detach around an ordinary turn yields no extra row, no extra span, and changes no stats figure", () => {
+    const s = step(1, 1);
+
+    // seq/at stamps are IDENTICAL to the detach-bearing feed below except `child_detached`
+    // itself is simply absent (seq 6 left as a gap) -- so any divergence in rows()/spans()/
+    // stats() below is caused by that one event, not by later events shifting to different seq
+    // numbers, mirroring the hook no-op test's own discipline above.
+    const withoutDetach = new TraceLog();
+    feed(withoutDetach, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      toolCallDispatched("c1", s, "task", { description: "d", prompt: "p" }, 5, 20),
+      toolResultOk("c1", s, "done", 7, 30),
+      stepEnded(s, 8, 40),
+      turnEnded(1, "completed", 9, 45),
+    ]);
+
+    const withDetach = new TraceLog();
+    feed(withDetach, [
+      turnStarted(1, 1, 0),
+      stepStarted(s, 2, 10),
+      toolCallDispatched("c1", s, "task", { description: "d", prompt: "p" }, 5, 20),
+      childDetached("c1", "s-child-1", 6, 25),
+      toolResultOk("c1", s, "done", 7, 30),
+      stepEnded(s, 8, 40),
+      turnEnded(1, "completed", 9, 45),
+    ]);
+
+    expect(withDetach.rows()).toEqual(withoutDetach.rows());
+    expect(withDetach.spans("time")?.spans).toEqual(withoutDetach.spans("time")?.spans);
+    expect(withDetach.stats()).toEqual(withoutDetach.stats());
   });
 });
 

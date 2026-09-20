@@ -515,4 +515,12 @@ to: PermissionMode,
  * A turn was open when this was requested, so `to` does NOT take effect here — the
  * turn-start append that follows carries the same `to` with `pending: false` (§5.3).
  */
-pending: boolean, };
+pending: boolean, } | { "type": "child_detached", 
+/**
+ * The detached session.
+ */
+child: SessionId, 
+/**
+ * The tool call that spawned it.
+ */
+call: ToolCallId, };

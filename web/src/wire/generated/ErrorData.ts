@@ -90,6 +90,10 @@ seqs: Array<Seq>, } | { "kind": "no_active_turn",
 /**
  * The session that has no running turn.
  */
+session: SessionId, } | { "kind": "turn_in_flight", 
+/**
+ * The session that is busy.
+ */
 session: SessionId, } | { "kind": "steer_rejected", 
 /**
  * The session the steer named.

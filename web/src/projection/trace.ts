@@ -307,6 +307,12 @@ const JOURNAL_ROLE: { readonly [K in JournalEvent["type"]]: JournalRole } = {
   // "logged in one place, rendered in the other" split `hook_settled` immediately above already
   // establishes.
   permission_mode_changed: "ignored",
+  // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): `web/` renders
+  // `child_detached` in the TRANSCRIPT only (chat.ts's own total record) -- no span, no
+  // step-list row, the identical "logged in one place, rendered in the other" split
+  // `child_spawned`/`child_settled` immediately above already establish for the same task tool
+  // card's own row.
+  child_detached: "ignored",
 };
 census(JOURNAL_ROLE, JOURNAL_KINDS, "trace.ts JOURNAL_ROLE");
 
@@ -932,10 +938,11 @@ export class TraceLog {
       case "hook_invoked":
       case "hook_settled":
       case "permission_mode_changed":
+      case "child_detached":
         return;
     }
     // No `default` arm: every case above returns, so `journal` narrows to `never` here; a
-    // thirty-eighth `JournalEvent` variant is a compile error at this call.
+    // thirty-ninth `JournalEvent` variant is a compile error at this call.
     assertNever(journal);
   }
 

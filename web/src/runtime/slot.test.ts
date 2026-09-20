@@ -122,7 +122,7 @@ describe("Slot", () => {
 
     // Then the turn's own answer, on the main slot, as always.
     const turnReply = slot.route(
-      replyFrame(1n, { type: "turn_submitted", session: sessionId("s1"), turn: turnId(0), reason: "completed" }),
+      replyFrame(1n, { type: "turn_submitted", session: sessionId("s1"), turn: turnId(0) }),
     );
     expect(turnReply.type).toBe("reply");
     if (turnReply.type !== "reply") {

@@ -505,6 +505,13 @@ function descriptionOf(args: unknown): string {
 // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4, review 1's ruling "event
 // shown in the web transcript"): `permission_mode_changed` is a FIFTEENTH non-hidden arm
 // (`JournalEvent::VARIANTS` 36 -> 37) -- 22 hidden (unchanged), 15 shown.
+//
+// concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): `child_detached` is a
+// SIXTEENTH non-hidden arm (`JournalEvent::VARIANTS` 37 -> 38) -- 22 hidden (unchanged),
+// 16 shown. Task 7's own scope is the census and one row only ("child <id> detached", the same
+// standalone-`notice` shape `child_spawned`'s degraded/unrecorded-call path already renders
+// below): the `task` tool card's own background state ("working" -> "running in background --
+// watch") is Task 11's, not landed here, so this event does not yet touch `ToolCard.child`.
 // ---------------------------------------------------------------------------------------
 
 const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" } = {
@@ -575,6 +582,10 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   // pending pair into one (see this table's own header comment, the paragraph starting
   // "permission-modes-plan.md Task 5/8", for the accounting).
   permission_mode_changed: "shown",
+  // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): one standalone
+  // `notice` row per detach -- see this table's own header comment (the paragraph starting
+  // "concurrent-turns-plan.md Task 7") for the accounting and the scope line.
+  child_detached: "shown",
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
@@ -1379,11 +1390,19 @@ export class ChatLog {
         this.itemsArr[pendingIndex] = { ...item, from: journal.from, to: journal.to, pending: false };
         return;
       }
+      // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3): a standalone
+      // `notice` row, the same degraded shape `child_spawned`'s own unrecorded-call branch above
+      // uses -- Task 7's scope is the census and this row only; the `task` tool card's own
+      // background state ("working" -> "running in background -- watch") is Task 11's, so this
+      // case does not touch `ToolCard.child` yet, unlike `child_spawned`/`child_settled` above.
+      case "child_detached":
+        this.push({ kind: "notice", text: `child ${journal.child} detached` });
+        return;
       // Every kind below is hidden from the chat view by ruling (`JOURNAL_TABLE` above is the
       // total record proving this list, plus `tool_call_dispatched`, `compaction_completed`,
       // `todo_updated`, `skill_indexed`, `skill_expanded` and `hook_invoked` above, is exactly
       // `HIDDEN_JOURNAL_COUNT` entries, and this switch names every one of them explicitly so a
-      // 38th variant is a compile error here too).
+      // 39th variant is a compile error here too).
       case "session_started":
       case "session_ended":
       case "session_hidden":

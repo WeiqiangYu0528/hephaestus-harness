@@ -133,6 +133,12 @@ function childSettled(child: string, outcome: ChildOutcome, seqNum = 0): Event {
   return evt({ journal: { type: "child_settled", child: child as SessionId, outcome } }, seqNum);
 }
 
+/** `JournalEvent::ChildDetached` (concurrent-turns-plan.md Task 6, concurrent-turns.md §8.2) --
+ * `child`/`call` are the wire's only two fields, the same shape `ChildSpawned` has. */
+function childDetached(callId: string, child: string, seqNum = 0): Event {
+  return evt({ journal: { type: "child_detached", child: child as SessionId, call: callId as ToolCallId } }, seqNum);
+}
+
 function shadow(seqNum = 0): Event {
   return evt(
     {
@@ -1213,10 +1219,13 @@ describe("test 8: the JournalEvent census", () => {
   // Task 5/8 (permission-modes.md §5.3, §5.4, review 1's ruling "event shown in the web
   // transcript") adds `permission_mode_changed` as a FIFTEENTH non-hidden arm
   // (`JournalEvent::VARIANTS` 36 -> 37) -- 22 hidden (unchanged), 15 shown.
-  it("JOURNAL_KINDS has 37 entries and this module's own table matches it exactly, 22 hidden", () => {
-    expect(JOURNAL_KINDS.length).toBe(37);
+  // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3) adds `child_detached`
+  // as a SIXTEENTH non-hidden arm (`JournalEvent::VARIANTS` 37 -> 38) -- 22 hidden (unchanged),
+  // 16 shown.
+  it("JOURNAL_KINDS has 38 entries and this module's own table matches it exactly, 22 hidden", () => {
+    expect(JOURNAL_KINDS.length).toBe(38);
     expect(HIDDEN_JOURNAL_COUNT).toBe(22);
-    expect(SHOWN_JOURNAL_COUNT).toBe(15);
+    expect(SHOWN_JOURNAL_COUNT).toBe(16);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });
@@ -1302,6 +1311,26 @@ describe("child_spawned / child_settled -- the task tool card's child row (subag
     log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { prompt: "p" })], "", 0));
     log.pushEvent(childSpawned("c1", "s-child-1", 1));
     expect(log.items()[0]).toMatchObject({ kind: "tool", card: { child: { description: "" } } });
+  });
+});
+
+describe("child_detached -- one standalone notice row (concurrent-turns-plan.md Task 7)", () => {
+  it("pushes a notice naming the detached child, regardless of whether a task card exists", () => {
+    const log = new ChatLog();
+    expect(() => log.pushEvent(childDetached("c1", "s-child-1"))).not.toThrow();
+    expect(bare(log)).toEqual([{ kind: "notice", text: "child s-child-1 detached" }]);
+  });
+
+  it("does not touch an existing task card's child row -- that is Task 11's, not this event's", () => {
+    const log = new ChatLog();
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "task", { description: "d", prompt: "p" })], "", 0));
+    log.pushEvent(childSpawned("c1", "s-child-1", 1));
+    const before = log.items()[0];
+
+    log.pushEvent(childDetached("c1", "s-child-1", 2));
+
+    expect(log.items()[0]).toEqual(before);
+    expect(log.items()[1]).toMatchObject({ kind: "notice", text: "child s-child-1 detached" });
   });
 });
 

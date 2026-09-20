@@ -51,6 +51,7 @@ export const JOURNAL_KINDS = [
   "hook_invoked",
   "hook_settled",
   "permission_mode_changed",
+  "child_detached",
 ] as const;
 
 /** Mirrors `Request::METHODS` (`crates/protocol/src/request.rs`) -- every method this
@@ -130,6 +131,7 @@ export const ERROR_DATA_KINDS = [
   "approval",
   "unknown_seq",
   "no_active_turn",
+  "turn_in_flight",
   "steer_rejected",
   "unknown_blob",
   "no_snapshot",
@@ -166,4 +168,4 @@ export const RESPONSE_KINDS = [
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 20;
+export const PROTOCOL_VERSION = 21;

@@ -407,7 +407,7 @@ describe("update", () => {
 
     const [okState] = update(running, {
       type: "rpc_reply",
-      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
     expect(okState.turn).toBe("idle");
     expect(okState.chat.items()).toEqual([{ kind: "user", text: "hello", echo: "pending", images: [] }]);
@@ -424,6 +424,29 @@ describe("update", () => {
     expect(failState.chat.items()).toEqual([
       { kind: "user", text: "hello", echo: "failed", images: [] },
       { kind: "error", error: { code: -1, message: "no active turn", data: null } },
+    ]);
+    expect(failState.lastRequestFailed).toBe(true);
+  });
+
+  // concurrent-turns-plan.md Task 6/7 (concurrent-turns.md §4.3): `ErrorData::TurnInFlight` is a
+  // brand-new `turn/submit` refusal (the busy-session case), and `web/` has no total record or
+  // guard over `ErrorData` (CLAUDE.md's own recorded observation, web-client.md §3.3's second
+  // finding) -- this test proves the new kind needs no special-casing here: it falls through the
+  // exact same "every OTHER RpcError keeps its typed rendering" branch the test immediately
+  // above already exercises for `no_active_turn`. The per-session queue-instead-of-fail behaviour
+  // spec §9.1 item 1 describes for THIS kind specifically is Task 10's (per-session turn state),
+  // not this task's.
+  it("a turn_in_flight failure keeps its typed rendering too, the same as any other RpcError", () => {
+    const failing = { ...readyState(), turn: "running" as const };
+    failing.chat.pushPendingEcho("hello");
+    const [failState] = update(failing, {
+      type: "rpc_reply",
+      outcome: { ok: false, error: { code: -32010, message: "turn already in flight", data: { kind: "turn_in_flight", session: sessionId("s1") } } },
+    });
+    expect(failState.turn).toBe("idle");
+    expect(failState.chat.items()).toEqual([
+      { kind: "user", text: "hello", echo: "failed", images: [] },
+      { kind: "error", error: { code: -32010, message: "turn already in flight", data: { kind: "turn_in_flight", session: sessionId("s1") } } },
     ]);
     expect(failState.lastRequestFailed).toBe(true);
   });
@@ -856,7 +879,7 @@ describe("App::submit_line's three-way branch, ported (Task 14)", () => {
 
     const [drained, effects] = update(queued, {
       type: "rpc_reply",
-      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
     expect(drained.queuedSubmit).toBeNull();
     expect(drained.turn).toBe("running"); // the drained line occupies the slot again.
@@ -1157,7 +1180,7 @@ describe("the sidebar's session/list refreshes once a turn ends (finding 1: stal
       // ONLY the reply frees the slot -- and THAT is where the refresh must fire, exactly once.
       const [afterReply, replyEffects] = update(afterTurnEnded, {
         type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
       });
       expect(afterReply.turn).toBe("idle");
       expect(replyEffects).toEqual([
@@ -1188,7 +1211,7 @@ describe("the sidebar's session/list refreshes once a turn ends (finding 1: stal
       [state] = update(state, { type: "stream_event", event: turnEndedEvent(1) });
       const [finalState, effects] = update(state, {
         type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
       });
       state = finalState;
 
@@ -1209,7 +1232,7 @@ describe("the sidebar's session/list refreshes once a turn ends (finding 1: stal
 
       const [afterReply, effects] = update(afterTurnEnded, {
         type: "rpc_reply",
-        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+        outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
       });
       expect(afterReply.queuedSubmit).toBeNull();
       expect(afterReply.turn).toBe("running"); // the drained line re-occupies the slot.

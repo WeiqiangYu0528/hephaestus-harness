@@ -327,7 +327,7 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     state = step(state, { type: "submit_turn", text: "hi" });
     state = step(state, {
       type: "rpc_reply",
-      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never, reason: "completed" as never } },
+      outcome: { ok: true, value: { type: "turn_submitted", session: sessionId("s1"), turn: 0 as never } },
     });
     // reducer.ts fix (2026-08-30, corrected): the slot frees on THIS reply, which is also where
     // the sidebar's session/list refresh now triggers (moved off the `TurnEnded` stream event --

@@ -18,7 +18,6 @@ import type { SkillSkippedView } from "./SkillSkippedView";
 import type { SkillView } from "./SkillView";
 import type { SteerChannel } from "./SteerChannel";
 import type { SteerItemId } from "./SteerItemId";
-import type { TurnEndReason } from "./TurnEndReason";
 import type { TurnId } from "./TurnId";
 
 /**
@@ -144,17 +143,13 @@ from_seq: Seq, } | { "type": "unsubscribed",
  */
 session: SessionId, } | { "type": "turn_submitted", 
 /**
- * The session the turn ran against.
+ * The session the turn is running against.
  */
 session: SessionId, 
 /**
- * The turn that ran.
+ * The turn that was started.
  */
-turn: TurnId, 
-/**
- * How the turn ended.
- */
-reason: TurnEndReason, } | { "type": "steered", 
+turn: TurnId, } | { "type": "steered", 
 /**
  * The session that was steered.
  */
