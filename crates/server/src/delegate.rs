@@ -20,9 +20,10 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use hephaestus_core::{Agent, Delegate, DelegateRefusal, DelegateRequest, DelegateResult};
+use hephaestus_core::{Agent, Delegate, DelegateRefusal, DelegateRequest, DelegateResult, EventSink};
 use hephaestus_events::{
     ChildOutcome, ContentBlock, ModelContext, NodeBody, ParentLink, SessionId, TurnEndReason,
     TurnId, TurnTrigger,
@@ -434,6 +435,362 @@ fn final_assistant_text(context: &ModelContext) -> String {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// The `Delegate` a THREADED turn's `Agent` gets (concurrent-turns-plan.md Task 3) — the
+/// channel-backed counterpart of [`TurnDelegate`] above, for a blocking `task` child spawned
+/// from a turn that itself now runs on its own thread (concurrent-turns.md §2.2). Holds no
+/// `Rc`/`RefCell` at all (every field is `Send`), so it can be constructed on the turn thread
+/// with nothing borrowed from dispatch — a blocking child still runs synchronously inside the
+/// parent's own tool call, on the parent's own turn thread, exactly as it always has; only HOW
+/// it reaches the store changed.
+///
+/// **A separate type from `TurnDelegate`, not a generalization of it — a deliberate choice, not
+/// laziness, and the reason is risk rather than plan-text literalism.** The plan's own Task 3
+/// text says `TurnDelegate` "is rebuilt over the channel"; this task instead builds a sibling
+/// type because `TurnDelegate` is exercised by dozens of existing tests (this module's own
+/// `mod tests`, plus `crates/server/tests/subagents_e2e.rs`) that construct it directly and
+/// assert on its `Rc<RefCell<_>>`-sharing behaviour, and this task runs with NO cargo/clippy
+/// available to verify a risky in-place refactor (the coordinator runs the gate afterward, from
+/// a message file this task writes — see the commit message). A sibling type satisfies the
+/// SAME operational requirement the plan names — a blocking child inside a threaded turn gets
+/// the SAME depth/budget/model-resolution rules, the SAME `StoreOp::BeginChild` round trip
+/// Task 2 built for exactly this caller (`StoreOp::BeginChild`'s own doc: "for a BLOCKING
+/// child... where there is no store to borrow once Task 3 lands turn-runner threads"), and the
+/// SAME `ChildOutcome` mapping `TurnDelegate::run` uses — without touching one line the inline
+/// path (and every test that exercises it) depends on. Recorded here as a dated deviation from
+/// the plan's own wording, per this plan's own Constraint 18 (predictions/plans that come out
+/// wrong, or diverge on implementation, are recorded, not smoothed over) — see also the commit
+/// message.
+///
+/// **The same gaps `Server::spawn_turn_thread`'s own doc names apply here too, for the
+/// identical reason**: no `agent.set_controls` (Task 4's own construction), no
+/// `agent.set_mcp` (the `ObservingMcp` recorder's borrow does not cross a thread), no
+/// `agent.set_compaction_hooks`/`agent.set_tool_hooks` (`ServerCompactionHooks`/
+/// `ServerToolHooks` hold `!Send` `Rc<RefCell<SessionStore>>` shares) — pinned by
+/// `channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
+/// below, a grep-shaped test in the same style `constraint_2_no_lock_over_session_store...`
+/// (`dispatch.rs`) already uses, so this stays a tracked gap rather than a claim nobody checks;
+/// Constraint 16 (background children use no mechanism a foreground turn does not) makes Task 8
+/// the one that must either wire all four or collapse this type into `TurnDelegate` outright.
+/// A child's own `Approver` stays `DenyingApprover`, wrapped in `NoAsk` — UNCHANGED from
+/// `TurnDelegate::run`, since a child could never ask a human either way (subagents.md §5.3).
+///
+/// **Carries no `home_dir` field, unlike its constructor's parameter list might suggest a
+/// sibling of `TurnDelegate` would.** concurrent-turns-plan.md Task 3c (a clippy `-D warnings`
+/// gate failure: `field home_dir is never read`) — `TurnDelegate::begin` threads `self.home_dir`
+/// into `crate::dispatch::build_system_prompt` itself because it authors the child's `Preamble`
+/// locally, over a borrowed `Rc<RefCell<SessionStore>>`. `ChannelTurnDelegate::begin` never
+/// authors a `Preamble` locally at all: `StoreOp::BeginChild` does BOTH `create_session` AND
+/// `author_preamble` on the DISPATCH side (`Server::handle_begin_child`, `dispatch.rs`), which
+/// already threads `self.home_dir` (the `Server`'s own field — the SAME value a copy on this
+/// type would have carried) into the identical `build_system_prompt` call. A second copy here
+/// would have been dead by construction, not merely by omission — keeping it "for symmetry"
+/// is exactly the "silent gap between defined and used" `turnsink.rs`'s own module doc warns
+/// against, so it is not carried at all instead of grown an `#[allow(dead_code)]`.
+pub(crate) struct ChannelTurnDelegate {
+    /// A clone of `Server::inbound_sender()` — the SAME channel the parent's own `TurnSink`
+    /// sends `StoreOp`s on, so a child's store traffic interleaves with the parent's at the
+    /// SAME rendezvous, in submission order, on the SAME dispatch thread (concurrent-turns.md
+    /// §3.1: "a session's `Seq` sequence is therefore totally ordered and gap-free by
+    /// construction").
+    ops: Sender<crate::controls::Inbound>,
+    /// A shared clone of `Server::clock` — the SAME clock the parent's own `Agent` reads
+    /// `now()` through.
+    clock: Arc<dyn hephaestus_core::Clock>,
+    /// A shared clone of `Server::ingredients` — this type's one route to `catalog()`,
+    /// `build()` and `subagents()`, exactly as `TurnDelegate` reaches them through a plain
+    /// reborrow.
+    ingredients: Arc<dyn AgentIngredients>,
+    /// The session that owns this turn — this type's own authoritative parent id, mirroring
+    /// `TurnDelegate::parent`'s own doc (`DelegateRequest::parent` is a `core`-side placeholder
+    /// this type deliberately never reads either).
+    parent: SessionId,
+    /// `[subagents]`'s limits for this build, read once via `AgentIngredients::subagents()` at
+    /// construction — mirrors `TurnDelegate::cfg`.
+    cfg: hephaestus_core::ingredients::SubagentConfig,
+    /// How many children THIS turn has already spawned — mirrors `TurnDelegate::spawned`.
+    spawned: u32,
+    /// Every child `begin` has created so far this turn, paired with its depth — mirrors
+    /// `TurnDelegate::child_depths`.
+    child_depths: Vec<(SessionId, u32)>,
+}
+
+impl ChannelTurnDelegate {
+    /// Built inside `Server::spawn_turn_thread`'s own closure, on the turn thread, AFTER the
+    /// thread starts running (concurrent-turns.md §2.3's second rule) — never before, and never
+    /// handed across from dispatch.
+    pub(crate) fn new(
+        ops: Sender<crate::controls::Inbound>,
+        clock: Arc<dyn hephaestus_core::Clock>,
+        ingredients: Arc<dyn AgentIngredients>,
+        parent: SessionId,
+    ) -> Self {
+        let cfg = ingredients.subagents();
+        ChannelTurnDelegate {
+            ops,
+            clock,
+            ingredients,
+            parent,
+            cfg,
+            spawned: 0,
+            child_depths: Vec::new(),
+        }
+    }
+
+    /// One `StoreOp::SessionSummary` round trip (`turnsink.rs`'s own doc on why this variant
+    /// exists — `TurnDelegate::ancestor_depth`'s depth walk and `parent_summary` read both need
+    /// repeated `session_summary` reads, which have no channel equivalent before this task).
+    /// Returns an already-rendered message on either failure shape (a `StoreError` the dispatch
+    /// side answered, or a dropped reply channel) — both of this type's two callers
+    /// (`begin`/`run`) only ever fold the result into a `String` anyway (`DelegateRefusal::
+    /// Storage.detail` or `DelegateResult.final_message`), so there is no reason to carry two
+    /// distinct error types through this one seam.
+    fn session_summary(
+        &self,
+        session: &SessionId,
+    ) -> Result<hephaestus_protocol::SessionSummary, String> {
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        let sent = self.ops.send(crate::controls::Inbound::Store(
+            crate::turnsink::StoreOp::SessionSummary {
+                session: session.clone(),
+            },
+            reply_tx,
+        ));
+        if sent.is_err() {
+            return Err(dispatch_gone_message("StoreOp::SessionSummary"));
+        }
+        match replies.recv() {
+            Ok(crate::turnsink::StoreReply::SessionSummary(result)) => {
+                result.map_err(|e| e.to_string())
+            }
+            Ok(
+                crate::turnsink::StoreReply::Appended(_)
+                | crate::turnsink::StoreReply::AppendedBatch(_)
+                | crate::turnsink::StoreReply::Context(_)
+                | crate::turnsink::StoreReply::SummaryContext(_)
+                | crate::turnsink::StoreReply::Blob(_)
+                | crate::turnsink::StoreReply::Approval(_)
+                | crate::turnsink::StoreReply::ChildBegun(_),
+            ) => unreachable!(
+                "dispatch answers StoreOp::SessionSummary with StoreReply::SessionSummary"
+            ),
+            Err(_) => Err(dispatch_gone_message("StoreOp::SessionSummary")),
+        }
+    }
+
+    /// The channel counterpart of `TurnDelegate::ancestor_depth` — identical algorithm, over
+    /// [`ChannelTurnDelegate::session_summary`] instead of a `Rc<RefCell<SessionStore>>`
+    /// borrow.
+    fn ancestor_depth(&self, session: &SessionId) -> Result<u32, String> {
+        let mut depth = 0u32;
+        let mut cursor = self.session_summary(session)?.parent;
+        while let Some(link) = cursor {
+            depth += 1;
+            cursor = self.session_summary(&link.session)?.parent;
+        }
+        Ok(depth)
+    }
+}
+
+/// The message every one of [`ChannelTurnDelegate`]'s own channel round trips uses when the
+/// dispatch thread is gone — a dropped `Sender::send` or a `Receiver::recv` error, the SAME
+/// "the append server's reply channel closed before answering" shape `crate::turnsink::
+/// dispatch_gone`'s own doc gives `SinkError`, restated as a `String` here since this type's
+/// two callers want one, not a `SinkError`.
+fn dispatch_gone_message(op: &str) -> String {
+    format!("the append server's reply channel closed before answering {op}")
+}
+
+impl Delegate for ChannelTurnDelegate {
+    /// The channel counterpart of `TurnDelegate::begin` — subagents.md §8.4(c)'s six steps,
+    /// identical in order and in every refusal condition; only steps 1 and 4-5 change HOW they
+    /// reach the store (a round trip, not a borrow).
+    fn begin(&mut self, req: &DelegateRequest) -> Result<SessionId, DelegateRefusal> {
+        let parent_summary = self
+            .session_summary(&self.parent)
+            .map_err(|detail| DelegateRefusal::Storage { detail })?;
+
+        // 1. Depth (subagents.md §6.1): the PARENT's own depth, walked fresh, plus one.
+        let parent_depth = self
+            .ancestor_depth(&self.parent)
+            .map_err(|detail| DelegateRefusal::Storage { detail })?;
+        let child_depth = parent_depth + 1;
+        if child_depth > self.cfg.max_depth {
+            return Err(DelegateRefusal::DepthExceeded {
+                depth: child_depth,
+                max: self.cfg.max_depth,
+            });
+        }
+
+        // 2. Budget (subagents.md §6.2): cumulative across this whole turn.
+        if self.spawned >= self.cfg.max_children_per_turn {
+            return Err(DelegateRefusal::BudgetExceeded {
+                spawned: self.spawned,
+                max: self.cfg.max_children_per_turn,
+            });
+        }
+
+        // 3. Resolve the model — `TurnDelegate::begin`'s own doc on why validating THROUGH
+        // `build()` is the shape this seam takes (the trait exposes no direct
+        // `resolve_profile` accessor).
+        let model = req
+            .model
+            .clone()
+            .unwrap_or_else(|| parent_summary.model.clone());
+        let cwd = PathBuf::from(&parent_summary.cwd);
+        if let Err(detail) = self.ingredients.build(&cwd, &model) {
+            return Err(DelegateRefusal::UnknownModel { detail });
+        }
+
+        // 4-5. `StoreOp::BeginChild` — create the child session, linked to the PARENT `Seq`
+        // that will hold `ChildSpawned`, and author its `Preamble` — a SINGLE round trip
+        // answering both of `TurnDelegate::begin`'s steps 4 and 5 at once (`StoreOp::
+        // BeginChild`'s own doc: `Server::handle_begin_child` runs both against
+        // `self.store_mut()` in one dispatch-side call).
+        let strip_task_tool = child_depth >= self.cfg.max_depth;
+        let (reply_tx, replies) = std::sync::mpsc::channel();
+        let sent = self.ops.send(crate::controls::Inbound::Store(
+            crate::turnsink::StoreOp::BeginChild {
+                parent: self.parent.clone(),
+                req: crate::turnsink::ChildSpec {
+                    cwd: parent_summary.cwd.clone(),
+                    model: model.clone(),
+                    parent_at: parent_summary.next_seq,
+                    strip_task_tool,
+                },
+            },
+            reply_tx,
+        ));
+        if sent.is_err() {
+            return Err(DelegateRefusal::Storage {
+                detail: dispatch_gone_message("StoreOp::BeginChild"),
+            });
+        }
+        let child = match replies.recv() {
+            Ok(crate::turnsink::StoreReply::ChildBegun(result)) => {
+                result.map_err(|e| DelegateRefusal::Storage {
+                    detail: e.to_string(),
+                })?
+            }
+            Ok(
+                crate::turnsink::StoreReply::Appended(_)
+                | crate::turnsink::StoreReply::AppendedBatch(_)
+                | crate::turnsink::StoreReply::Context(_)
+                | crate::turnsink::StoreReply::SummaryContext(_)
+                | crate::turnsink::StoreReply::Blob(_)
+                | crate::turnsink::StoreReply::Approval(_)
+                | crate::turnsink::StoreReply::SessionSummary(_),
+            ) => {
+                unreachable!("dispatch answers StoreOp::BeginChild with StoreReply::ChildBegun")
+            }
+            Err(_) => {
+                return Err(DelegateRefusal::Storage {
+                    detail: dispatch_gone_message("StoreOp::BeginChild"),
+                });
+            }
+        };
+
+        // 6.
+        self.spawned += 1;
+        self.child_depths.push((child.clone(), child_depth));
+        Ok(child)
+    }
+
+    /// The channel counterpart of `TurnDelegate::run` — identical shape (build the child's real
+    /// `Agent` parts fresh, run its one turn, map the outcome), over a [`crate::turnsink::
+    /// TurnSink`] bound to the CHILD's own session instead of a second `StoreSink` over shared
+    /// `Rc`s. TOTAL, per the trait's own contract, exactly like `TurnDelegate::run`.
+    fn run(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> DelegateResult {
+        let summary = match self.session_summary(child) {
+            Ok(summary) => summary,
+            Err(detail) => {
+                return DelegateResult {
+                    outcome: ChildOutcome::Failed,
+                    final_message: format!("could not load the child session: {detail}"),
+                };
+            }
+        };
+        let cwd = PathBuf::from(&summary.cwd);
+        let (providers, mut tools, policy, _approver, cfg) =
+            match self.ingredients.build(&cwd, &summary.model) {
+                Ok(parts) => parts,
+                Err(detail) => {
+                    return DelegateResult {
+                        outcome: ChildOutcome::Failed,
+                        final_message: format!("could not build the child's agent: {detail}"),
+                    };
+                }
+            };
+
+        let child_depth = self
+            .child_depths
+            .iter()
+            .find(|(id, _)| id == child)
+            .map(|(_, depth)| *depth)
+            .unwrap_or(0);
+        if child_depth >= self.cfg.max_depth {
+            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
+        }
+
+        // subagents.md §5.2/§12.1: unchanged from `TurnDelegate::run` — a child can never ask a
+        // human, threaded or not.
+        let policy: Box<dyn hephaestus_core::Policy> =
+            Box::new(hephaestus_core::policy::NoAsk::new(policy));
+
+        let mut sink = crate::turnsink::TurnSink::new(self.ops.clone(), child.clone());
+        let clock_ref: &dyn hephaestus_core::Clock = self.clock.as_ref();
+        let mut agent = match Agent::new(
+            &mut sink,
+            clock_ref,
+            providers,
+            tools,
+            policy,
+            Box::new(hephaestus_core::DenyingApprover),
+            cfg,
+        ) {
+            Ok(agent) => agent,
+            Err(policy_err) => {
+                return DelegateResult {
+                    outcome: ChildOutcome::Failed,
+                    final_message: format!("could not construct the child's agent: {policy_err}"),
+                };
+            }
+        };
+        // No `set_controls`/`set_mcp`/`set_compaction_hooks`/`set_tool_hooks` — see this
+        // type's own doc for why each is a named gap, not an oversight.
+        let turn_result = agent.run_turn(TurnId(0), TurnTrigger::UserInput, Vec::new(), brief);
+
+        let reason = match turn_result {
+            Ok(reason) => reason,
+            Err(turn_err) => {
+                return DelegateResult {
+                    outcome: ChildOutcome::Failed,
+                    final_message: format!("the child's turn failed to run: {turn_err}"),
+                };
+            }
+        };
+        // subagents.md §7.4's table, exhaustive — no `_` arm (Global Constraint 9), identical
+        // to `TurnDelegate::run`'s own mapping.
+        let outcome = match reason {
+            TurnEndReason::Completed => ChildOutcome::Completed,
+            TurnEndReason::Error | TurnEndReason::MaxSteps => ChildOutcome::Failed,
+            TurnEndReason::Aborted => ChildOutcome::Aborted,
+            TurnEndReason::Interrupted => ChildOutcome::Failed,
+        };
+        // `agent`'s own exclusive borrow of `sink` ends at its last use just above (NLL), so
+        // `sink.context()` — the `EventSink` trait method `TurnSink` implements over
+        // `StoreOp::Context`, the SAME round trip `StoreSink`'s own `context()` uses inline —
+        // can read the child's final context back without a second store share to borrow.
+        let final_message = sink
+            .context()
+            .map(|context| final_assistant_text(&context))
+            .unwrap_or_default();
+        DelegateResult {
+            outcome,
+            final_message,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -920,5 +1277,54 @@ mod tests {
             link.session, parent,
             "must be TurnDelegate's own parent, not the placeholder"
         );
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review section 3, MED): `ChannelTurnDelegate::run`
+    /// wires none of `set_controls`/`set_mcp`/`set_compaction_hooks`/`set_tool_hooks` on the
+    /// child's `Agent` — a real, tracked gap (`ChannelTurnDelegate`'s own struct doc), not an
+    /// oversight this test lets slide silently. Grep-shaped, the same idiom
+    /// `dispatch.rs`'s `constraint_2_no_lock_over_session_store_and_one_writer_connection`
+    /// already uses: scans the PRODUCTION half of this file's own source (everything before
+    /// `mod tests`, so this test's own string literals below never self-match) for the
+    /// `impl Delegate for ChannelTurnDelegate` block, and fails the moment any of the four
+    /// setters is actually CALLED there — the signal that Task 4 (controls/MCP) or Task 8
+    /// (compaction/tool hooks, Constraint 16's own "collapse or wire" instruction) has closed
+    /// this gap, at which point this test (and the doc comments it pins) should be updated, not
+    /// deleted.
+    ///
+    /// **Corrected by the coordinator's Task 3c gate (2026-09-19 23:29 run): this test's own
+    /// bare-name version was wrong and failed on an unmodified tree.** `run`'s own body names
+    /// all four setters by name inside its "No `set_controls`/`set_mcp`/`set_compaction_hooks`/
+    /// `set_tool_hooks` — see this type's own doc" comment (this file, just above `run`'s
+    /// `agent.run_turn` call) — that comment sits INSIDE the `impl Delegate for
+    /// ChannelTurnDelegate` block the scan reads, so a bare `impl_body.contains("set_controls")`
+    /// matches the comment that explains the gap, not a call that closes it, and the test failed
+    /// against code that has not wired anything. Scanning for the CALL SYNTAX instead —
+    /// `agent.set_controls(` etc., `agent` being `run`'s own local `Agent` binding — matches
+    /// only a real call (as `TurnDelegate::run`'s own `agent.set_controls(&mut *controls);`
+    /// proves the pattern finds a positive when one exists) and is silent on a comment that
+    /// merely names the method.
+    #[test]
+    fn channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap()
+     {
+        let src = include_str!("delegate.rs");
+        let production = src.split("\nmod tests").next().unwrap_or(src);
+        let impl_body = production
+            .split("impl Delegate for ChannelTurnDelegate")
+            .nth(1)
+            .expect("ChannelTurnDelegate's Delegate impl must exist in production code");
+        for missing_call in [
+            "agent.set_controls(",
+            "agent.set_mcp(",
+            "agent.set_compaction_hooks(",
+            "agent.set_tool_hooks(",
+        ] {
+            assert!(
+                !impl_body.contains(missing_call),
+                "{missing_call} is now called by ChannelTurnDelegate::run — update this test \
+                 (and Task 8's own Done line, concurrent-turns-plan.md Constraint 16) rather \
+                 than deleting it"
+            );
+        }
     }
 }

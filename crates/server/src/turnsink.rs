@@ -29,14 +29,17 @@
 //! correction to §3.2 row 6, not an interpretation of it — flagged for the plan/spec owner to
 //! reconcile; §3.1's safety ruling is honoured as written.
 //!
-//! **Nothing in this file is reached by production code yet.** `Server::handle_store_op`
-//! (`crates/server/src/dispatch.rs`) is the dispatch-side half of the rendezvous this file's
-//! `TurnSink`/`ChannelBlobs` are the turn-side half of, and it is wired into
-//! `Server::handle_inbound` so the type is real and testable — but no turn-runner thread exists
-//! before Task 3, so no production caller ever constructs a `TurnSink`. `#![allow(dead_code)]`
-//! below says so honestly (the same convention `crates/vcs/src/git.rs`,
-//! `crates/cli/src/session.rs` and others in this workspace already use for scaffolding a later
-//! task activates) rather than leaving a silent gap between "defined" and "used".
+//! **concurrent-turns-plan.md Task 3: `TurnSink` gets its first production caller.**
+//! `Server::handle_store_op` (`crates/server/src/dispatch.rs`) is the dispatch-side half of the
+//! rendezvous this file's `TurnSink`/`ChannelBlobs` are the turn-side half of; `dispatch_submit_
+//! turn`'s own turn-runner thread (Task 3, gated behind `Server::enable_turn_threads` — see its
+//! own doc for why this is an explicit, opt-in mode rather than a silent behaviour change to
+//! every existing bare-`Server` test) is the first thing that ever constructs one.
+//! `#![allow(dead_code)]` stays below anyway: `crate::turnsink::StoreOp::MintApproval` is still
+//! answered conservatively (`ApprovalReply::NoListener`, unconditionally — Task 4's own job to
+//! change) and `StoreOp::SessionSummary` (added by Task 3, below) is read by
+//! `crate::delegate::ChannelTurnDelegate` alone, so not every variant this module declares has
+//! a reachable production caller yet even now.
 #![allow(dead_code)]
 
 use std::sync::mpsc::Sender;
@@ -131,7 +134,21 @@ pub enum StoreOp {
         /// What the child session and its `Preamble` need.
         req: ChildSpec,
     },
-    // Tasks 3, 4 and 8 append to this enum; nothing else does.
+    /// concurrent-turns-plan.md Task 3's own addition — not in the plan's Task 2 sketch.
+    /// `crate::delegate::ChannelTurnDelegate::begin`'s depth walk (subagents.md §6.1's
+    /// `ancestor_depth`, which reads `session_summary` repeatedly up the `.parent` chain) and
+    /// its own `parent_summary` read both need this, on the turn thread, once `TurnDelegate` is
+    /// no longer sharing `Rc<RefCell<SessionStore>>` with dispatch. **Corrects a Task 2 doc
+    /// claim**: `StoreOp::BeginChild`'s own doc says the caller's depth/budget/model-resolution
+    /// steps "stay on the turn thread because none of them touches the store" — true of budget
+    /// (an in-memory counter) and model resolution (`AgentIngredients::build`, no store), but
+    /// NOT of depth, which walks `session_summary` — this variant is what makes that walk
+    /// possible without a second `SessionStore` connection.
+    SessionSummary {
+        /// The session to summarize.
+        session: SessionId,
+    },
+    // Tasks 4 and 8 append to this enum; nothing else does (Task 3 already has, above).
 }
 
 /// What [`StoreOp::BeginChild`] needs to run `TurnDelegate::begin`'s steps 4-5
@@ -176,6 +193,8 @@ pub enum StoreReply {
     Approval(ApprovalReply),
     /// Answers `StoreOp::BeginChild`.
     ChildBegun(Result<SessionId, SinkError>),
+    /// Answers `StoreOp::SessionSummary` (concurrent-turns-plan.md Task 3).
+    SessionSummary(Result<hephaestus_protocol::SessionSummary, StoreError>),
 }
 
 /// [`StoreOp::MintApproval`]'s own answer shape (concurrent-turns.md §3.2 row 6's own wording:
@@ -267,7 +286,8 @@ impl EventSink for TurnSink {
             | StoreReply::SummaryContext(_)
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
-            | StoreReply::ChildBegun(_) => {
+            | StoreReply::ChildBegun(_)
+            | StoreReply::SessionSummary(_) => {
                 unreachable!("dispatch answers StoreOp::Append with StoreReply::Appended")
             }
         }
@@ -286,7 +306,8 @@ impl EventSink for TurnSink {
             | StoreReply::SummaryContext(_)
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
-            | StoreReply::ChildBegun(_) => unreachable!(
+            | StoreReply::ChildBegun(_)
+            | StoreReply::SessionSummary(_) => unreachable!(
                 "dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch"
             ),
         }
@@ -304,7 +325,8 @@ impl EventSink for TurnSink {
             | StoreReply::SummaryContext(_)
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
-            | StoreReply::ChildBegun(_) => {
+            | StoreReply::ChildBegun(_)
+            | StoreReply::SessionSummary(_) => {
                 unreachable!("dispatch answers StoreOp::Context with StoreReply::Context")
             }
         }
@@ -328,7 +350,8 @@ impl EventSink for TurnSink {
             | StoreReply::Context(_)
             | StoreReply::Blob(_)
             | StoreReply::Approval(_)
-            | StoreReply::ChildBegun(_) => unreachable!(
+            | StoreReply::ChildBegun(_)
+            | StoreReply::SessionSummary(_) => unreachable!(
                 "dispatch answers StoreOp::SummaryContext with StoreReply::SummaryContext"
             ),
         }
@@ -385,7 +408,8 @@ impl BlobSource for ChannelBlobs {
                 | StoreReply::Context(_)
                 | StoreReply::SummaryContext(_)
                 | StoreReply::Approval(_)
-                | StoreReply::ChildBegun(_),
+                | StoreReply::ChildBegun(_)
+                | StoreReply::SessionSummary(_),
             ) => unreachable!("dispatch answers StoreOp::Blob with StoreReply::Blob"),
             Err(_) => None,
         }
@@ -427,6 +451,9 @@ mod tests {
                 | Inbound::Frame { .. }
                 | Inbound::Malformed { .. }
                 | Inbound::Disconnected { .. } => {
+                    panic!("expected Inbound::Store — the only thing this sink ever sends")
+                }
+                Inbound::TurnFinished { .. } => {
                     panic!("expected Inbound::Store — the only thing this sink ever sends")
                 }
             }

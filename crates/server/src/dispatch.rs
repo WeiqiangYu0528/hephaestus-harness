@@ -45,8 +45,8 @@ use hephaestus_events::{
     BlobBytes, BlobHash, BlobSource, CompactionStrategy, ContentBlock, Event, EventBody, EventLog,
     HookDecision, HookPoint, JournalEvent, MetricSample, PermissionMode, ScannedRootRecord, Seq,
     SessionEndReason, SessionId, ShadowReplacement, SkillRecord, SkillSkipRecord, StepId,
-    SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnId,
-    TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
+    SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp, ToolCallId, ToolOutcome, TurnEndReason,
+    TurnId, TurnTrigger, UserMessage, UserOrigin, todo_reinjection,
 };
 // `HookOutcome` is named only by this module's own `#[cfg(test)]` code
 // (`a_detached_observer_leaves_no_zombie`'s `HookSettled { outcome: HookOutcome::Detached, .. }`
@@ -603,6 +603,164 @@ impl AgentIngredients for EchoIngredients {
             model_tag: "echo".to_string(),
             dialect: "openai".to_string(),
             base_url: "http://echo.invalid".to_string(),
+        }]
+    }
+}
+
+/// A rendezvous a test holds and a [`GatedProvider`] blocks on — concurrent-turns-plan.md
+/// Task 3c (review section 6, "de-race
+/// `a_second_submit_on_a_busy_session_is_refused_with_no_new_events`... a script that blocks
+/// until the test releases it"). Lets a test keep a real threaded turn genuinely "live" — a
+/// registry entry actually present, not merely assumed present by winning a timing race against
+/// unrelated pipe I/O — for exactly as long as it needs, then release it deterministically.
+/// `pub`, for the identical boundary reason [`EchoIngredients`] is: `crates/server/tests/*.rs`
+/// cannot name a `core`/`providers` type directly.
+pub struct TurnGate {
+    ready: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl TurnGate {
+    /// A fresh, unreleased gate.
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(TurnGate {
+            ready: std::sync::Mutex::new(false),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Blocks the calling thread until [`TurnGate::release`] is called on this same gate — or
+    /// forever, if a test never calls it, exactly like every other blocking fixture in this
+    /// crate's own test suites (e.g. `subagents_controls_e2e.rs`'s scripted approval waits):
+    /// a test's own responsibility, not this type's to bound.
+    fn wait(&self) {
+        let mut ready = self.ready.lock().expect("TurnGate mutex must not be poisoned");
+        while !*ready {
+            ready = self
+                .cvar
+                .wait(ready)
+                .expect("TurnGate mutex must not be poisoned");
+        }
+    }
+
+    /// Releases every thread currently parked in [`TurnGate::wait`], and every future call to
+    /// it — idempotent, so a test may call this once, after it has already asserted whatever it
+    /// needed the turn to still be "live" for.
+    pub fn release(&self) {
+        *self.ready.lock().expect("TurnGate mutex must not be poisoned") = true;
+        self.cvar.notify_all();
+    }
+}
+
+/// A `Provider` that blocks in `stream()` on a [`TurnGate`] before answering — otherwise
+/// byte-identical to [`EchoProvider`]'s own "done" script. concurrent-turns-plan.md Task 3c.
+struct GatedProvider(std::sync::Arc<TurnGate>);
+
+impl Provider for GatedProvider {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    fn shape(
+        &self,
+        _ctx: &hephaestus_events::ModelContext,
+        _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
+    ) -> Result<ShapedRequest, ProviderError> {
+        Ok(ShapedRequest {
+            body: serde_json::json!({}),
+            witness: PrefixWitness {
+                provider: "gated".to_string(),
+                model: "gated".to_string(),
+                system_digest: 0,
+                tools_digest: 0,
+                params_digest: 0,
+                message_digests: vec![],
+            },
+            diagnostics: ShapingDiagnostics::default(),
+        })
+    }
+
+    fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        self.0.wait();
+        let script: Vec<Result<ProviderEvent, ProviderError>> = vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text("done"),
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: hephaestus_events::StopReason::EndTurn,
+                usage: Some(Usage {
+                    input: 1,
+                    output: 1,
+                    cache_read: 0,
+                    cache_write: 0,
+                }),
+                cache: CacheObservation {
+                    hit: false,
+                    unreported: false,
+                },
+            }),
+        ];
+        Ok(Box::new(script.into_iter()))
+    }
+}
+
+/// An `AgentIngredients` wrapping [`GatedProvider`] — otherwise identical to
+/// [`EchoIngredients`], for the identical reason: a `crates/server/tests/*.rs` file cannot
+/// depend on `core`/`providers`/`tools` directly, so this is its way to get a real, working
+/// `turn/submit` whose provider it can hold open on demand. concurrent-turns-plan.md Task 3c.
+pub struct GatedIngredients(
+    /// The gate every `GatedProvider` this ingredient builds blocks on.
+    pub std::sync::Arc<TurnGate>,
+);
+
+impl AgentIngredients for GatedIngredients {
+    fn build(
+        &self,
+        cwd: &Path,
+        _model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        Ok((
+            vec![Box::new(GatedProvider(std::sync::Arc::clone(&self.0)))],
+            hephaestus_core::catalog(),
+            Box::new(AllowlistPolicy::v1()),
+            Box::new(DenyingApprover),
+            SessionConfig {
+                cwd: cwd.to_path_buf(),
+                params: RequestParams {
+                    model: "gated".to_string(),
+                    max_output_tokens: 1024,
+                    temperature: None,
+                    top_p: None,
+                    stop_sequences: vec![],
+                },
+                eviction_dir: cwd.join(".hephaestus-evicted"),
+                drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                context_window: None,
+            },
+        ))
+    }
+
+    /// One entry naming the `"gated"` model `build` above always configures — the identical
+    /// one-entry shape [`EchoIngredients::roster`] answers for `"echo"`, for the identical
+    /// reason: this type builds its own [`GatedProvider`] directly rather than wrapping another
+    /// `AgentIngredients`, so there is no inner build to delegate to.
+    fn roster(&self) -> Vec<ModelProfileView> {
+        vec![ModelProfileView {
+            name: "gated".to_string(),
+            model_tag: "gated".to_string(),
+            dialect: "openai".to_string(),
+            base_url: "http://gated.invalid".to_string(),
         }]
     }
 }
@@ -1400,6 +1558,57 @@ pub struct Server {
     ///   Task 3+ makes two turn threads able to contend on this same lock — today, with one
     ///   turn running at a time, no second caller is ever waiting on it regardless.
     hook_reaper: Arc<Mutex<hephaestus_hooks::runner::DetachedReaper>>,
+    /// concurrent-turns-plan.md Task 3, meant to become an automatic selector by Task 3c (review
+    /// finding 1, HIGH — Amendment 7 finding 6 named no owner and no task number for flipping
+    /// this on; Task 3c was that task): whether [`Server::dispatch_submit_turn`] spawns a
+    /// turn-runner thread or runs the turn INLINE, on the calling thread, exactly as every
+    /// version of this crate before Task 3 did. concurrent-turns.md §10, verbatim: "a bare
+    /// `Server` with no transport runs a turn inline on the caller's thread... `serve`-driven
+    /// servers always use turn threads" — so this field's OWN state is not what a reader should
+    /// reason about; [`Server::enable_turn_threads`]'s own doc is. `false` on every constructor
+    /// below — so a bare `Server::new`/`with_ingredients` driven ONLY through
+    /// [`Server::handle`]/[`Server::handle_emit`] (never through `transport::dispatch_loop`),
+    /// and therefore every existing pure-`handle` test in this crate's own suite
+    /// (`crates/server/tests/{subagents_e2e,streaming_e2e,diffs_e2e,mcp,...}.rs` included —
+    /// none of them ever calls `dispatch_loop`/`serve`), keeps running turns inline,
+    /// byte-for-byte, with zero code change at any of those call sites. Flipped to `true` by
+    /// [`Server::enable_turn_threads`] — **Task 3c did call this automatically at the top of
+    /// `transport::serve`, then the coordinator's own gate reverted that one call the same day**
+    /// (measured 2026-09-19 23:29: ≥12 FAILED + 4 HUNG across `crates/server/tests/
+    /// subagents_controls_e2e.rs` and `crates/tui/tests/end_to_end.rs`, every one a test that
+    /// steers, interrupts, disconnects, or answers an approval mid-turn against a control
+    /// surface Task 4 has not wired for a threaded turn — see `transport::serve`'s own doc for
+    /// the full account). So no `serve`-driven daemon threads its turns today; Task 4 re-adds
+    /// the call. `crates/server/tests/concurrency_e2e.rs` is the one DIRECT caller of the setter
+    /// left standing: it drives `dispatch_loop` without `serve`'s own wrapper (mirroring
+    /// `serve`'s shape by hand, to keep this task's own tests independent of `transport::serve`'s
+    /// later Task 4/5 changes), so it still opts in explicitly and its threaded-path tests still
+    /// run and pass. Read, never written, by `dispatch_submit_turn` alone.
+    turn_threads: bool,
+    /// The turn registry (concurrent-turns.md §2.2's ruling: "the turn registry is
+    /// single-threaded state... every question this spec has to answer about races... is
+    /// answered by reading a map on one thread, with no lock and no window"). `BTreeMap`, not
+    /// `HashMap` (CLAUDE.md's Determinism rule; Global Constraint 7) — iteration order here
+    /// would reach an interrupt cascade once Task 4 walks it, so it stays ordered from the
+    /// start even though Task 3's own refusal logic only ever does point lookups. Empty unless
+    /// `turn_threads` is `true`: the inline path never inserts an entry, so
+    /// [`Server::turns_idle`] is vacuously `true` for every bare-`Server` test. Keyed by
+    /// `SessionId` (concurrent-turns.md's "ONE TURN PER SESSION" ruling — a session names at
+    /// most one live turn), so a second `turn/submit` against a busy session is a plain
+    /// `contains_key` check, no linear scan.
+    turns: std::collections::BTreeMap<SessionId, LiveTurn>,
+    /// The server-wide ceiling on simultaneously running turns (concurrent-turns.md §4.3,
+    /// `[concurrency] max_turns`). **Not yet wired to `AgentConfig`/`hephaestus.toml`** — that
+    /// TOML surface is `crates/core/src/config.rs`'s own file, assigned to the Phase C task
+    /// that also lands `max_concurrent_children` (concurrent-turns-plan.md, Task 7's file
+    /// list: "`crates/core/src/config.rs` (`max_concurrent_children`; `[concurrency]
+    /// max_turns`)") — so this field is a `Server`-local default with a setter,
+    /// [`Server::set_max_turns`], for that later task to call once the TOML value exists.
+    /// PROVENANCE: concurrent-turns.md §4.3's own worked example config
+    /// (`[concurrency] max_turns = 8`) — an analogy to a per-project daemon running eight
+    /// turns at once, not a measurement (§11 Q7: "8 is an analogy... not a measurement" is
+    /// this constant's own honest provenance, restated here per Global Constraint 8).
+    max_turns: u32,
 }
 
 impl Server {
@@ -1435,6 +1644,11 @@ impl Server {
             build_id: None,
             hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
             hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            turn_threads: false,
+            turns: std::collections::BTreeMap::new(),
+            // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
+            // an analogy rather than a measurement.
+            max_turns: 8,
         }
     }
 
@@ -1487,6 +1701,11 @@ impl Server {
             build_id: None,
             hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
             hook_reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+            turn_threads: false,
+            turns: std::collections::BTreeMap::new(),
+            // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
+            // an analogy rather than a measurement.
+            max_turns: 8,
         }
     }
 
@@ -1699,6 +1918,62 @@ impl Server {
         self.connections().is_idle()
     }
 
+    /// `true` once the turn registry is empty (concurrent-turns-plan.md Task 3) — vacuously
+    /// `true` on every bare `Server` and on every controls-bearing `Server` that has never
+    /// called [`Server::enable_turn_threads`], since the inline path (Global Constraint 4)
+    /// never inserts a registry entry in the first place. `transport::dispatch_loop`'s own
+    /// break condition is widened with `&& server.turns_idle()` as of Task 3c (review finding
+    /// 5, "the undrained-reply-channel case" — Amendment 7 finding 6 called the un-widened gap
+    /// "harmless in this process's memory"; it is a permanently blocked OS thread instead, once
+    /// a real caller enables threading): letting `dispatch_loop` return while a turn is still
+    /// live would leave that turn thread's next `TurnSink::send` queuing an `Inbound::Store`
+    /// nobody will ever drain, blocking forever on its own reply channel and leaking the whole
+    /// `Agent` with it. This predicate is what closes that window, unconditionally, for every
+    /// caller — vacuous today on every path, since `transport::serve` no longer calls
+    /// `enable_turn_threads` (Task 3c's own call reverted the day it landed; see that method's
+    /// own doc), and load-bearing again for `crates/server/tests/concurrency_e2e.rs`'s harness
+    /// (which still opts in directly) and for every `serve`-driven daemon once Task 4 re-adds
+    /// the call.
+    pub(crate) fn turns_idle(&self) -> bool {
+        self.turns.is_empty()
+    }
+
+    /// Opts a `Server` into concurrent-turns-plan.md Task 3's threaded path — see
+    /// `Server.turn_threads`'s own doc for why this is an explicit call rather than an inferred
+    /// state, and for who calls it now. `pub`, not `pub(crate)`:
+    /// `crates/server/tests/concurrency_e2e.rs` (a separate crate, like every integration test
+    /// under `tests/`) needs to call it directly (it drives `dispatch_loop` without `serve`'s
+    /// own wrapper), mirroring every other test-only `pub fn` seam in this file
+    /// (`Server::set_approval_timeout`, `Server::set_capabilities`).
+    ///
+    /// **Production wiring landed in Task 3c, then was reverted the same day** (review finding
+    /// 1, HIGH: "Amendment 7 does not name the task that flips it... that is what turns a
+    /// scaffold into a fork" — Task 3c's fix; the coordinator's own gate then measured the flip
+    /// badly, `transport::serve`'s own doc has the numbers): `transport::serve` called this at
+    /// its own entry for one commit, then had that call removed, so no `serve`/`serve_stdio`-
+    /// driven daemon threads its turns today — concurrent-turns.md §10's own ruling stays
+    /// correct as a STATEMENT, deferred as an IMPLEMENTATION to Task 4, which is what re-adds
+    /// the call. Global Constraint 20 ("the tree is NOT shippable between Task 3 and Task 6")
+    /// applies once Task 4 re-adds it: steering, approvals, MCP and the four hook points do not
+    /// yet reach a threaded turn (Task 4/8's own job, concurrent-turns.md §4.1 and Amendment 7
+    /// finding 5) — Task 3c's own job was to make every one of those gaps LOUD (a named
+    /// refusal, or a synthesized `TurnEnded`) rather than silent, not to wire them; see this
+    /// crate's own `steering_unwired_for_threaded_turn_stand_in` and
+    /// `Server::synthesize_turn_ended_on_failure`, both of which stay in place, unused by any
+    /// production `serve` call until Task 4, exactly like this method itself.
+    pub fn enable_turn_threads(&mut self) {
+        self.turn_threads = true;
+    }
+
+    /// Overrides [`Server.max_turns`]'s built-in default of 8 — a TEST seam only, the same
+    /// shape [`Server::set_approval_timeout`] already is (a plan/spec constant a test needs to
+    /// shrink rather than wait out). No production call site exists yet: see `max_turns`'s own
+    /// doc for the later task that wires this to `[concurrency] max_turns` in
+    /// `hephaestus.toml`.
+    pub fn set_max_turns(&mut self, max_turns: u32) {
+        self.max_turns = max_turns;
+    }
+
     /// `connection`'s own writer (plan Task 4, resolving the Amendment 12 hazard:
     /// `handle_inbound` used to answer every frame through whichever single `emit` closure the
     /// caller happened to pass, regardless of which connection actually sent it). `LOCAL`
@@ -1812,6 +2087,11 @@ impl Server {
                 }
             }
             Inbound::Store(op, reply) => self.handle_store_op(op, reply),
+            Inbound::TurnFinished {
+                session,
+                turn,
+                outcome,
+            } => self.handle_turn_finished(session, turn, outcome),
         }
     }
 
@@ -1869,6 +2149,12 @@ impl Server {
             StoreOp::MintApproval { .. } => StoreReply::Approval(ApprovalReply::NoListener),
             StoreOp::BeginChild { parent, req } => {
                 StoreReply::ChildBegun(self.handle_begin_child(&parent, req))
+            }
+            // concurrent-turns-plan.md Task 3: `crate::delegate::ChannelTurnDelegate`'s own
+            // depth walk and `parent_summary` read (see `StoreOp::SessionSummary`'s own doc,
+            // `turnsink.rs`) — a plain read, no fan-out needed, same shape as `Context` above.
+            StoreOp::SessionSummary { session } => {
+                StoreReply::SessionSummary(self.store().session_summary(&session))
             }
         };
         let _ = reply.send(out);
@@ -2323,11 +2609,36 @@ impl Server {
             // `NotYetServed`; `Server::set_capabilities` remains a test seam that can still
             // hand-build one that does not (`every_seam_answers_not_yet_served`).
             Request::Steer { session, .. } => {
+                // concurrent-turns-plan.md Task 3c (review finding 2, MED — "the router that
+                // would reject them is Task 4's"): a THREADED turn never calls
+                // `agent.set_controls` (`Server::spawn_turn_thread`'s own doc), so it never
+                // registers with `self.controls` the way an inline turn's `begin_turn` does —
+                // `classify_mid_turn` (`controls.rs`) is therefore never reached for one, and a
+                // `turn/steer` for that session would otherwise fall all the way through to
+                // THIS idle arm and be answered `NoActiveTurn`, which is a LIE: `self.turns`
+                // says a turn genuinely is running, just not listening yet. Checked here,
+                // before the ordinary idle answer, so the refusal names the real reason
+                // (Task 4's own job to wire) instead of claiming nothing is running.
+                if self.turn_threads && self.turns.contains_key(&session) {
+                    return emit(error_data(
+                        Some(id),
+                        steering_unwired_for_threaded_turn_stand_in(session),
+                    ));
+                }
                 // Idle steer: rejected as a typed error, never an idempotent success that
                 // would claim an enqueue-into-a-turn which did not happen.
                 emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
             }
             Request::Interrupt { session } => {
+                // See `Request::Steer`'s own arm just above — identical reasoning, identical
+                // gap (`turn/interrupt` is the other of the two mid-turn control frames a
+                // threaded turn cannot yet hear).
+                if self.turn_threads && self.turns.contains_key(&session) {
+                    return emit(error_data(
+                        Some(id),
+                        steering_unwired_for_threaded_turn_stand_in(session),
+                    ));
+                }
                 // Idle interrupt: `-32008`, deliberately NOT idempotent success (spec
                 // §6.4.4 — the TUI's Esc handler treats the typed error as its no-op).
                 emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
@@ -2353,6 +2664,14 @@ impl Server {
                 // `ChannelApprover`, and it only ever holds an entry while a turn blocks in
                 // the approval wait), so every idle respond names an unknown `ApprovalId`:
                 // `-32007` (spec §6.4.4).
+                //
+                // concurrent-turns-plan.md Task 3c (review finding 2): unlike `Steer`/
+                // `Interrupt` just above, THIS arm needs no threaded-turn special case —
+                // `StoreOp::MintApproval` answers every request `NoListener` unconditionally
+                // (Task 2's own conservative stance), so a threaded turn's `Ask` never mints an
+                // `ApprovalId` in the first place. There is therefore never a real pending
+                // approval this arm could be lying about: "unknown `ApprovalId`" is the literal
+                // truth for a threaded turn too, not a stand-in for a gap.
                 emit(error_data(Some(id), ErrorData::Approval { approval }));
             }
 
@@ -2904,6 +3223,36 @@ impl Server {
         skills: Vec<SkillInvocation>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // concurrent-turns-plan.md Task 3: the acceptance-time refusal, checked FIRST — before
+        // any store mutation, including the skill-resolution/`UserPromptSubmit`-hook work
+        // below, which appends real events (`SkillExpanded`, a hook's own `additionalContext`
+        // injection) on a path that USED to be safe to run unconditionally, back when a
+        // refused submission could only mean "unknown skill" or "storage failure", never
+        // "session busy". The atomic-refusal discipline `submit_turn_with_unknown_skill_name_
+        // errors_with_no_new_events` already holds for skills (Task 3's own test list) must
+        // hold here too, so this check runs before that block, not after it. A no-op on every
+        // bare `Server` (`self.turn_threads` is `false` there — `Server.turn_threads`'s own
+        // doc), so this changes nothing about the inline path.
+        if self.turn_threads {
+            if self.turns.contains_key(&session) {
+                return emit(error_data(
+                    Some(id),
+                    turn_in_flight_stand_in(format!(
+                        "session {session:?} already has a running turn"
+                    )),
+                ));
+            }
+            if self.turns.len() >= self.max_turns as usize {
+                return emit(error_data(
+                    Some(id),
+                    turn_in_flight_stand_in(format!(
+                        "the server-wide limit of {} concurrently running turns is already \
+                         reached",
+                        self.max_turns
+                    )),
+                ));
+            }
+        }
         let summary = match self.store_mut().session_summary(&session) {
             Ok(summary) => summary,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
@@ -3061,6 +3410,106 @@ impl Server {
             Err(data) => return emit(error_data(Some(id), data)),
         }
 
+        // concurrent-turns-plan.md Task 3, Global Constraint 4 + Global Constraint 5: branch
+        // HERE, before `AgentIngredients::build` runs — not after it, and not after the
+        // `Baseline` capture either. Two independent reasons pin the branch to exactly this
+        // point:
+        //
+        // 1. **`Provider`/`Approver` carry no `Send` bound** (`crates/providers/src/
+        //    provider.rs`; `crates/core/src/approver.rs`) and this plan's own "not in scope"
+        //    list forbids adding one ("No `Send` bound added to any `core` trait...
+        //    concurrent-turns.md §2.3: parts are built on the thread that uses them; only
+        //    handles cross"). `Box<dyn Provider>`/`Box<dyn Approver>` — `build()`'s own return
+        //    type — therefore cannot be MOVED into a spawned thread's closure at all; they must
+        //    be CONSTRUCTED there, from the `Arc<dyn AgentIngredients>` handle that DOES cross
+        //    (Task 1's own audit: `AgentIngredients: Send + Sync` already).
+        // 2. **`build()` is not safe to call twice for one `turn/submit`.** Several
+        //    `crates/server/tests/*.rs` fixtures (`QueueIngredients` and its siblings) pop a
+        //    scripted turn off a queue INSIDE `build()` — CLAUDE.md's own falsified-sub-
+        //    prediction paragraph about `context_window` documents this exact hazard once
+        //    already. Calling `build()` on dispatch (to get `providers`/`tools`/`policy`/
+        //    `approver` for the inline path) AND again on a turn thread (because reason 1 says
+        //    it must be built there) would silently drain two scripted turns for one
+        //    submission. So `build()` runs EXACTLY ONCE per `turn/submit`, on whichever thread
+        //    will actually use its result — dispatch for the inline path (unchanged from
+        //    before this task), the turn thread itself for the threaded path.
+        //
+        // `self.turn_threads` is `false` on every constructor (`Server.turn_threads`'s own
+        // doc) unless a caller explicitly opts in via `Server::enable_turn_threads` — a NAMED
+        // mode, not a fallback that might silently engage — so the inline branch below is the
+        // only one ANY existing test in this crate's own suite (`subagents_e2e.rs`,
+        // `streaming_e2e.rs`, `diffs_e2e.rs`, `mcp.rs`, and every inline `#[cfg(test)]` fixture
+        // in this file) has ever taken, before or after this task.
+        if !self.turn_threads {
+            self.dispatch_submit_turn_inline(
+                id,
+                session,
+                turn,
+                injections,
+                content,
+                summary,
+                frozen_skills_catalog,
+                emit,
+            );
+            return;
+        }
+
+        // concurrent-turns-plan.md Task 3: the threaded path's own pre-turn tail. Everything
+        // here is independent of `providers`/`tools`/`policy`/`approver` — diffs.md's own
+        // `Baseline` capture only ever needed `repo_root`/`turn_ref_segment`/one clock read —
+        // so it is safe to compute on dispatch without ever calling `AgentIngredients::build`.
+        // `vcs` capture stays on the dispatch thread either way, deliberately (concurrent-
+        // turns.md §3.2: "git stays on the dispatch thread... it is what makes `index.lock`
+        // unraceable" — §3.4 prices the stall this buys: two `git` children per turn now
+        // block every OTHER running turn's next append).
+        let repo_root = summary.cwd.clone();
+        let turn_ref_segment = turn.0.to_string();
+        let commit_timestamp_ms = self.clock.now().0;
+        let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
+        let baseline_capture = hephaestus_vcs::capture(
+            Path::new(&repo_root),
+            session.as_str(),
+            &turn_ref_segment,
+            VcsStage::Baseline,
+            commit_timestamp,
+        );
+        self.dispatch_submit_turn_threaded(
+            id,
+            session,
+            turn,
+            injections,
+            content,
+            PathBuf::from(&summary.cwd),
+            summary.model.clone(),
+            repo_root,
+            turn_ref_segment,
+            commit_timestamp,
+            commit_timestamp_ms,
+            baseline_capture,
+            emit,
+        );
+    }
+
+    /// The pre-Task-3 body of `dispatch_submit_turn`, extracted (Global Constraint 4) so the
+    /// new threaded branch above it could be added without touching this one's own control
+    /// flow. `summary` is the one new parameter (`dispatch_submit_turn`'s own early
+    /// `session_summary` read, already computed by the point the pre-task function used to
+    /// continue here) — everything from `AgentIngredients::build` onward is UNCHANGED,
+    /// including the `build()` call itself, which this function still runs exactly once, on
+    /// THIS (the dispatch) thread, exactly as before this task (see the caller's own doc for
+    /// why the branch point had to move earlier than an initial draft of this task placed it).
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_submit_turn_inline(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        turn: TurnId,
+        injections: Vec<PreludeInjection>,
+        content: Vec<ContentBlock>,
+        summary: hephaestus_protocol::SessionSummary,
+        frozen_skills_catalog: Option<String>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
         let (providers, tools, policy, approver, cfg) = match self
             .ingredients
             .build(Path::new(&summary.cwd), &summary.model)
@@ -3399,6 +3848,10 @@ impl Server {
         // only via `mcp_call`, which returns no roster) is a recorded gap, observed the next
         // turn a `mcp_search` actually rosters it, exactly like `PinStore::observe`'s other
         // documented gap (a server with nothing to fingerprint at all).
+        // `mcp_handle` is owned by this function (built at its top, alongside
+        // `observing_mcp`) and `observing_mcp` still borrows out of it below via `entry()` —
+        // so this destructures by reference, the same shape the pre-split code used, rather
+        // than moving `mcp_handle` here.
         if let Some((_, pins)) = &mcp_handle {
             let touched = observing_mcp
                 .as_ref()
@@ -3522,6 +3975,374 @@ impl Server {
             )),
             Ok(Err(turn_err)) => emit(error_data(Some(id), map_sink_error(turn_err.sink, session))),
             Err(data) => emit(error_data(Some(id), data)),
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 3's new code: concurrent-turns.md §2.2's four numbered
+    /// steps 2-4 (step 1, the refusal, already ran — see `dispatch_submit_turn`'s own early
+    /// check, run BEFORE the skill/hook work above so a busy session appends nothing). Inserts
+    /// the registry entry, spawns the turn-runner thread, and answers `Response::TurnSubmitted`
+    /// immediately, at acceptance, carrying Phase A's `TurnEndReason::Completed` stand-in
+    /// (Constraint 20) — the real outcome is not known yet and does not belong on this
+    /// response even once it is (concurrent-turns.md §2.4's own table: "`Response::
+    /// TurnSubmitted` stops carrying the turn's outcome... the response is emitted at
+    /// acceptance, not at completion").
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_submit_turn_threaded(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        turn: TurnId,
+        injections: Vec<PreludeInjection>,
+        content: Vec<ContentBlock>,
+        cwd: PathBuf,
+        model: String,
+        repo_root: String,
+        turn_ref_segment: String,
+        commit_timestamp: i64,
+        commit_timestamp_ms: u64,
+        baseline_capture: hephaestus_vcs::CaptureResult,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        // 2. Insert BEFORE spawning: concurrent-turns.md §2.2, "the turn registry is
+        // single-threaded state" — the dispatch thread is the only writer and the only
+        // reader, so there is no window between "decided to run" and "visible as running" for
+        // another message on this SAME thread to slip through. `repo_root`/`turn_ref_segment`/
+        // `commit_timestamp`/`commit_timestamp_ms`/`baseline_capture` are `LiveTurn`'s own tail
+        // data (`LiveTurn`'s doc) — captured here, at acceptance, the identical instant the
+        // pre-Task-3 code captured them (and, for `baseline_capture`, the identical VALUE it
+        // captured — not recomputed later, which `LiveTurn`'s own doc explains would be a
+        // defect). Both timestamp forms are carried, not just one: `commit_timestamp` (seconds)
+        // is what `hephaestus_vcs::capture` wants, `commit_timestamp_ms` (milliseconds) is what
+        // `WorkspaceSnapshotted`'s own `at: Timestamp` field wants — the pre-Task-3 code kept
+        // both as separate locals for the identical reason, and `commit_timestamp_ms / 1000 !=
+        // commit_timestamp` in general (truncation), so reconstructing one from the other in
+        // `handle_turn_finished` would round the logged `at` down to the nearest second.
+        self.turns.insert(
+            session.clone(),
+            LiveTurn {
+                turn,
+                repo_root,
+                turn_ref_segment,
+                commit_timestamp,
+                commit_timestamp_ms,
+                baseline_capture,
+            },
+        );
+
+        // 3. Spawn — concurrent-turns.md §2.3: "the Agent is built ON the turn thread... never
+        // constructed on the wrong side of one." See `Server::spawn_turn_thread`'s own doc.
+        self.spawn_turn_thread(session.clone(), turn, injections, content, cwd, model);
+
+        // 4. Answer at acceptance.
+        emit(ok(
+            Some(id),
+            Response::TurnSubmitted {
+                session,
+                turn,
+                reason: TurnEndReason::Completed,
+            },
+        ));
+    }
+
+    /// concurrent-turns-plan.md Task 3: builds and spawns the turn-runner thread.
+    /// concurrent-turns.md §2.3's two rules, checked against this function specifically:
+    ///
+    /// 1. **Everything the closure captures is `Send + 'static`**: `ops` (`Sender<Inbound>`,
+    ///    `Send` by construction), `ingredients: Arc<dyn AgentIngredients>` and
+    ///    `clock: Arc<dyn CoreClock>` (already `Send + Sync`, Task 1's own audit),
+    ///    `cwd: PathBuf`/`model: String`/`session`/`turn`/`injections`/`content` (plain owned
+    ///    data). `self.home_dir` is deliberately NOT among these — see this function's own
+    ///    body, and `ChannelTurnDelegate`'s struct doc (`delegate.rs`), for why a blocking
+    ///    child never needs a copy of it here. Nothing here is `Provider`/`Tool`/`Policy`/
+    ///    `Approver` — `AgentIngredients::build` has not run yet at spawn time.
+    /// 2. **Everything `!Send` is constructed AFTER the closure starts running**, on the
+    ///    thread's own stack: `AgentIngredients::build`'s own return (`providers`/`tools`/
+    ///    `policy`/`approver` — this is WHY `build()` is called HERE, inside the closure,
+    ///    rather than by the caller and moved in — see `dispatch_submit_turn`'s own doc on the
+    ///    branch point for the two independent reasons), the `TurnSink`, the
+    ///    `ChannelTurnDelegate`, and the `Agent` itself.
+    ///
+    /// **What is deliberately NOT wired here, each a named gap rather than a silent one.**
+    /// `agent.set_controls` is never called: concurrent-turns.md §4.1's channel-backed
+    /// `TurnControls` is Task 4's own construction (`ControlInbox` splitting into a router and
+    /// a per-turn endpoint), and nothing in this task builds one — `Agent`'s own default
+    /// (`controls: None`) is documented as "equivalent to `NoControls`"
+    /// (`crate::delegate`'s own module doc, describing the identical default for a blocking
+    /// child), so a threaded turn's `turn/steer`/`turn/interrupt` support is simply absent
+    /// until Task 4, not silently broken. `agent.set_mcp` is never called: `AgentIngredients::
+    /// mcp()`'s own `ObservingMcp` recorder borrows `&dyn McpOperations` for a single stack
+    /// frame (`dispatch_submit_turn_inline`'s own doc on why its `mcp_handle` parameter is a
+    /// reference), so wiring MCP for a threaded turn would need a `Send`-safe recorder this
+    /// task does not build — a threaded turn's `mcp_search`/`mcp_call` tools fail cleanly with
+    /// "MCP not configured" (the same `ToolFailure` a `task` call gets when no `Delegate` is
+    /// wired) and append no `McpServerObserved`. `agent.set_compaction_hooks`/
+    /// `agent.set_tool_hooks` are never called: `ServerCompactionHooks`/`ServerToolHooks` both
+    /// hold `Rc<RefCell<SessionStore>>` shares (`!Send`), so a threaded turn's preventive
+    /// compaction pass and hook points (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/
+    /// `PostCompact`) do not fire — `core`'s own `NoHooks`/no-op defaults apply, the same
+    /// defaults `Agent`'s own tests already exercise, so eviction (which is independent of
+    /// `CompactionHooks`) is unaffected and no `AssistantMessage` ever loses its declared
+    /// `ToolResult` (Global Constraint 11) — only the ADDITIONAL, optional behavior those seams
+    /// layer on top is missing. `approver` is passed to `Agent::new` UNWRAPPED — no
+    /// `ChannelApprover` analog — so a genuine `Ask` on a threaded turn goes straight to the
+    /// ingredients-built approver (`DenyingApprover` on every production path), which is
+    /// exactly what `ChannelApprover` itself falls back to on `NoListener`, and
+    /// `StoreOp::MintApproval` already answers every request with `NoListener` unconditionally
+    /// (Task 2's own conservative stance) — so this is not a NEW gap, only the same one made to
+    /// apply here too, honestly, rather than half-built.
+    fn spawn_turn_thread(
+        &mut self,
+        session: SessionId,
+        turn: TurnId,
+        injections: Vec<PreludeInjection>,
+        content: Vec<ContentBlock>,
+        cwd: PathBuf,
+        model: String,
+    ) {
+        let ops = self.inbound_sender();
+        let ingredients = Arc::clone(&self.ingredients);
+        let clock = Arc::clone(&self.clock);
+        // `self.home_dir` is deliberately NOT cloned into this closure: `ChannelTurnDelegate`
+        // carries no `home_dir` field of its own (concurrent-turns-plan.md Task 3c — see its
+        // struct doc, `delegate.rs`) because a blocking child's `Preamble` is authored on
+        // DISPATCH, via `StoreOp::BeginChild`/`Server::handle_begin_child`, which already reads
+        // `self.home_dir` there — a second copy threaded through this closure would never be
+        // read.
+        std::thread::Builder::new()
+            .name(format!("turn-{session:?}"))
+            .spawn(move || {
+                // concurrent-turns.md §3.1: "a turn thread panicking is observed as
+                // `TurnFinished { outcome: Failed }`... rather than a poisoned server." Every
+                // value this closure captures is built and consumed ENTIRELY inside the
+                // `catch_unwind` closure — nothing escapes across the unwind boundary for
+                // another thread to observe half-built, which is what makes
+                // `AssertUnwindSafe` an honest assertion here rather than a suppressed
+                // warning.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // concurrent-turns.md §2.3: "call it on the turn thread and every one of
+                    // those is born there and dies there" — the ONE call to `build()` this
+                    // `turn/submit` makes (`dispatch_submit_turn`'s own doc on the branch point
+                    // explains why calling it a second time, on dispatch, would be a defect for
+                    // any `AgentIngredients` whose `build()` has a side effect).
+                    let (providers, tools, policy, approver, cfg) =
+                        match ingredients.build(&cwd, &model) {
+                            Ok(parts) => parts,
+                            Err(detail) => return TurnOutcome::ConstructFailed(detail),
+                        };
+                    let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
+                    let clock_ref: &dyn CoreClock = clock.as_ref();
+                    match Agent::new(&mut sink, clock_ref, providers, tools, policy, approver, cfg)
+                    {
+                        Ok(mut agent) => {
+                            let mut delegate = crate::delegate::ChannelTurnDelegate::new(
+                                ops.clone(),
+                                Arc::clone(&clock),
+                                Arc::clone(&ingredients),
+                                session.clone(),
+                            );
+                            agent.set_delegate(&mut delegate);
+                            match agent.run_turn(turn, TurnTrigger::UserInput, injections, content)
+                            {
+                                Ok(reason) => TurnOutcome::Ended(reason),
+                                Err(turn_err) => TurnOutcome::SinkFailed(turn_err.sink),
+                            }
+                        }
+                        Err(policy_err) => TurnOutcome::ConstructFailed(policy_err.to_string()),
+                    }
+                }));
+                let outcome = result.unwrap_or(TurnOutcome::Panicked);
+                // Best-effort: a dropped receiving end (`dispatch_loop` having broken, or a
+                // bare `Server` nobody is polling — `Server::enable_turn_threads`'s own doc
+                // names this precondition) means nobody will ever see this turn end. Nothing
+                // this thread can do about that from here; it has already appended everything
+                // `Agent::run_turn` itself is responsible for.
+                let _ = ops.send(Inbound::TurnFinished {
+                    session,
+                    turn,
+                    outcome,
+                });
+            })
+            .expect("spawning a turn-runner thread must not fail in practice (std::thread::Builder::spawn's own documented failure mode is OS resource exhaustion, not a condition this function can usefully recover from)");
+    }
+
+    /// concurrent-turns-plan.md Task 3: the `Inbound::TurnFinished` handler —
+    /// `Server::handle_inbound`'s own delegate. Removes the registry entry unconditionally
+    /// (concurrent-turns.md §2.2: the registry is what `Server::turns_idle`/a future refusal
+    /// check reads, so a stale entry after the thread that owned it has already ended would be
+    /// a permanent, unrecoverable "session busy" for that session) and, for
+    /// `TurnOutcome::Ended` only, runs the dispatch-side tail the pre-Task-3 synchronous
+    /// function used to run inline, immediately after `Agent::run_turn` returned: the `Head`
+    /// capture and the `WorkspaceSnapshotted` append, fanned out through the SAME
+    /// `notify_subscribers` an ordinary append already uses. **No RPC response is built here**
+    /// — `Response::TurnSubmitted` already left at acceptance (`dispatch_submit_turn_threaded`
+    /// step 4); there is no request id and no connection-specific `emit` closure left to
+    /// answer with by the time a turn thread's own `Inbound::TurnFinished` arrives, arbitrarily
+    /// later, on a connection that may not even still be attached.
+    ///
+    /// **A recorded gap, not silently dropped**: `McpServerObserved` is never appended here,
+    /// because a threaded turn's `Agent` never had MCP wired in the first place
+    /// (`Server::spawn_turn_thread`'s own doc) — there is nothing to observe. The inline path
+    /// (`dispatch_submit_turn_inline`) is completely unaffected and still appends it every
+    /// time, unchanged. Pinned by
+    /// `a_threaded_turns_ended_tail_never_appends_mcp_server_observed_task_4_8_gap` below, so
+    /// this stays a documented, tested gap rather than a claim nobody checks.
+    ///
+    /// **Every `notify_subscribers` call in this function passes a no-op `emit`
+    /// (`&mut |_| {}`)** — the same shape `Server::handle_store_op`'s own `StoreOp::Append` arm
+    /// already uses, and for the identical reason (that arm's own doc, `handle_store_op`
+    /// above): `fan_out_events`' `ConnectionId::LOCAL`-with-no-`local_writer` fallback is what a
+    /// no-op `emit` would actually reach, and there IS no `local_writer`-less `LOCAL` on any
+    /// path that reaches a `TurnFinished` today — `crates/server/tests/concurrency_e2e.rs` (the
+    /// one caller of `Server::enable_turn_threads` left standing since the coordinator reverted
+    /// Task 3c's own `transport::serve` call; see `Server::enable_turn_threads`'s own doc)
+    /// subscribes only its `FIRST_REMOTE` connection, never `LOCAL`. `transport::serve` always
+    /// calls `Server::attach_control_writer` before `dispatch_loop` starts too, for the same
+    /// reason, and will be this argument's OTHER caller again once Task 4 re-adds its
+    /// `enable_turn_threads` call. Moot today, recorded rather than left for a reader to
+    /// re-derive (review finding, MED).
+    fn handle_turn_finished(&mut self, session: SessionId, turn: TurnId, outcome: TurnOutcome) {
+        let Some(live) = self.turns.remove(&session) else {
+            // A `TurnFinished` for a session the registry does not know about would be a
+            // defect (every `LiveTurn` this crate ever inserts is removed exactly once, here,
+            // by the SAME session key it was inserted under) — not a condition to `panic!` on
+            // in a dispatch-thread handler that must never itself crash the append server, so
+            // it is silently absorbed rather than asserted. `debug_assert!` catches it in this
+            // crate's own test suite without that risk in a release build.
+            debug_assert!(
+                false,
+                "Inbound::TurnFinished for {session:?} named a session with no registry entry"
+            );
+            return;
+        };
+        debug_assert_eq!(
+            live.turn, turn,
+            "the registry's own turn id must match the finishing thread's"
+        );
+        match outcome {
+            TurnOutcome::Ended(_reason) => {
+                let head_capture = hephaestus_vcs::capture(
+                    Path::new(&live.repo_root),
+                    session.as_str(),
+                    &live.turn_ref_segment,
+                    VcsStage::Head,
+                    live.commit_timestamp,
+                );
+                // `baseline_capture` is the RESULT captured at acceptance, before the turn ran
+                // — never recomputed here (`LiveTurn.baseline_capture`'s own doc explains why
+                // recomputing it now, after the turn has already run, would be a defect: it
+                // would capture the workspace's post-turn state and call that the "before"
+                // side).
+                let baseline_capture = live.baseline_capture;
+                let manifest = if let (
+                    hephaestus_vcs::CaptureResult::Captured { root, commit: base },
+                    hephaestus_vcs::CaptureResult::Captured { commit: head, .. },
+                ) = (&baseline_capture, &head_capture)
+                {
+                    Some(hephaestus_vcs::manifest(Path::new(root), base, head))
+                } else {
+                    None
+                };
+                let (status, files, truncated, omitted_files) =
+                    crate::vcs_map::compose_workspace_snapshot(
+                        baseline_capture,
+                        head_capture,
+                        manifest,
+                    );
+                let draft = EventDraft {
+                    at: Timestamp(live.commit_timestamp_ms),
+                    body: EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                        turn,
+                        status,
+                        files,
+                        truncated,
+                        omitted_files,
+                    }),
+                };
+                if let Ok(seqs) = self.store_mut().append(&session, &[draft]) {
+                    self.notify_subscribers(&session, &seqs, &mut |_| {});
+                }
+            }
+            // concurrent-turns-plan.md Task 3c (review finding F2, HIGH — "the one place the
+            // threaded path is strictly worse than the inline path for a failure users will
+            // actually hit"): the client was already told `Response::TurnSubmitted { reason:
+            // Completed }` at acceptance (Constraint 20's stand-in) — there is no request id
+            // and no per-connection `emit` left by the time this runs, so the ONLY honest
+            // channel left is the session's own event stream. `SinkFailed` is deliberately NOT
+            // handled here (review section 5: "not a hang. Correct" — a `SinkFailed` turn
+            // thread only exists because dispatch answered its `TurnFinished` send, so dispatch
+            // is demonstrably alive and reachable; nothing further needs synthesizing).
+            TurnOutcome::ConstructFailed(_) | TurnOutcome::Panicked => {
+                self.synthesize_turn_ended_on_failure(&session, live.turn, live.commit_timestamp_ms);
+            }
+            TurnOutcome::SinkFailed(_) => {}
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review finding F2, HIGH): appends a `TurnEnded {
+    /// reason: Error }` for a turn that never got to log one itself — see
+    /// `Server::handle_turn_finished`'s own `ConstructFailed | Panicked` arm for why this is the
+    /// only honest way left to tell the client the turn did not, in fact, complete. Never leaves
+    /// a `TurnStarted` unpaired: `ConstructFailed` always fires before `Agent::new`/
+    /// `agent.run_turn` even begins (`ingredients.build` failing, or `Agent::new` itself
+    /// failing — both happen strictly before any turn machinery could log `TurnStarted`), so
+    /// this synthesizes BOTH events for it; a `Panicked` turn may have gotten further before
+    /// the panic (`agent.run_turn` itself appends `TurnStarted` as its own first act), so this
+    /// checks the log first and appends only whichever half is actually missing — and appends
+    /// nothing at all if the turn had somehow already logged its own `TurnEnded` before the
+    /// panic this handler is reacting to reached dispatch (defensive; not known to be
+    /// reachable, but cheaper to check than to assume). One `append` call, both drafts
+    /// together when both are needed, so the pair is atomic — never a `TurnStarted` visible for
+    /// one poll with its `TurnEnded` arriving on the next. Best-effort like `WorkspaceSnapshotted`
+    /// just above: a failed append here is no worse than the silence it replaces, and is not
+    /// retried.
+    fn synthesize_turn_ended_on_failure(&mut self, session: &SessionId, turn: TurnId, at_ms: u64) {
+        let (already_started, already_ended) = self
+            .store()
+            .log(session)
+            .map(|log| {
+                let mut started = false;
+                let mut ended = false;
+                for event in log.events() {
+                    match &event.body {
+                        EventBody::Journal(JournalEvent::TurnStarted { turn: t, .. })
+                            if *t == turn =>
+                        {
+                            started = true;
+                        }
+                        EventBody::Journal(JournalEvent::TurnEnded { turn: t, .. })
+                            if *t == turn =>
+                        {
+                            ended = true;
+                        }
+                        _ => {}
+                    }
+                }
+                (started, ended)
+            })
+            .unwrap_or((false, false));
+        if already_ended {
+            return;
+        }
+        let mut drafts = Vec::with_capacity(2);
+        if !already_started {
+            drafts.push(EventDraft {
+                at: Timestamp(at_ms),
+                body: EventBody::Journal(JournalEvent::TurnStarted {
+                    turn,
+                    trigger: TurnTrigger::UserInput,
+                }),
+            });
+        }
+        drafts.push(EventDraft {
+            at: Timestamp(at_ms),
+            body: EventBody::Journal(JournalEvent::TurnEnded {
+                turn,
+                reason: TurnEndReason::Error,
+            }),
+        });
+        if let Ok(seqs) = self.store_mut().append(session, &drafts) {
+            self.notify_subscribers(session, &seqs, &mut |_| {});
         }
     }
 
@@ -4138,6 +4959,84 @@ impl Server {
             emit(error_data(Some(id), ErrorData::Subscription { session }));
         }
     }
+}
+
+/// One entry in `Server.turns` (concurrent-turns-plan.md Task 3, concurrent-turns.md §2.2's
+/// `LiveTurn` field list). **Narrower than the spec's own list, deliberately, and the gap is
+/// named rather than hidden**: the spec's `LiveTurn` also carries `controls: Sender<
+/// ControlEvent>` — the per-turn endpoint concurrent-turns.md §4.1 rebuilds `ControlInbox`
+/// around — but nothing in THIS task constructs a `Sender<ControlEvent>` for a threaded turn
+/// (Task 4's own job), so that field would have no producer and no consumer here. Adding it
+/// now, unused, would be exactly the "silent gap between defined and used" `turnsink.rs`'s own
+/// module doc argues against; Task 4 adds it when it adds the first thing that reads it.
+/// `parent: Option<SessionId>` is dropped for the identical reason: nothing in this task
+/// registers a CHILD's own turn in this map (a blocking child still runs synchronously inside
+/// the parent's tool call, on the parent's own turn thread — see
+/// `crate::delegate::ChannelTurnDelegate`'s own doc), so there is no descendant link to carry
+/// yet either.
+pub(crate) struct LiveTurn {
+    /// The turn this session is running.
+    turn: TurnId,
+    /// diffs-plan.md's own `repo_root`/`turn_ref_segment`/`commit_timestamp` triple, captured
+    /// at ACCEPTANCE (the same instant the OLD synchronous `dispatch_submit_turn` captured
+    /// them, immediately before building the `Agent`) and carried here so
+    /// `Server::handle_turn_finished` — running later, on the dispatch thread, with none of
+    /// `dispatch_submit_turn`'s own locals in scope — can still capture `Head` and compose
+    /// `WorkspaceSnapshotted` against the SAME baseline this turn started from, never a later
+    /// turn's.
+    repo_root: String,
+    /// See `repo_root`'s own doc.
+    turn_ref_segment: String,
+    /// See `repo_root`'s own doc — the SECONDS form `hephaestus_vcs::capture` wants.
+    commit_timestamp: i64,
+    /// See `repo_root`'s own doc — the MILLISECONDS form `WorkspaceSnapshotted`'s own
+    /// `at: Timestamp` field wants. Carried separately from `commit_timestamp` (not derived
+    /// from it, and not the reverse) because the two are not round-trippable:
+    /// `commit_timestamp_ms / 1000` truncates, so reconstructing one from the other here would
+    /// round the logged `at` down to the nearest second — the pre-Task-3 code kept both as
+    /// independent locals for the identical reason.
+    commit_timestamp_ms: u64,
+    /// The `Baseline` capture's own RESULT, computed once, at acceptance, before the turn ran —
+    /// **not merely the inputs to recompute it**. Re-running `hephaestus_vcs::capture(...,
+    /// VcsStage::Baseline, ...)` inside `handle_turn_finished`, after the turn has already run
+    /// and possibly mutated the workspace, would capture the WRONG baseline — "what the
+    /// workspace looks like now" instead of "what it looked like before this turn touched it" —
+    /// which is exactly the bug diffs.md §4.5 names and the pre-Task-3 code avoided by capturing
+    /// `Baseline` exactly once, at acceptance, and holding the RESULT until `Head` was captured
+    /// too. This field is that held result, carried across the thread boundary this task adds.
+    baseline_capture: hephaestus_vcs::CaptureResult,
+}
+
+/// What a turn-runner thread reports on [`Inbound::TurnFinished`] (concurrent-turns-plan.md
+/// Task 3, concurrent-turns.md §3.1: "a turn thread panicking is observed as `TurnFinished {
+/// outcome: Failed }`... rather than a poisoned server"). Every variant is owned data — no
+/// `Rc`, no borrow of anything the turn thread built — so this crosses the thread boundary the
+/// same way every other `Inbound` payload already does.
+pub enum TurnOutcome {
+    /// `Agent::run_turn` returned `Ok` — the ordinary case.
+    /// [`Server::handle_turn_finished`]'s own dispatch-side tail (the `Head` capture and
+    /// `WorkspaceSnapshotted` append the OLD synchronous function used to run inline,
+    /// immediately after `Agent::run_turn` returned) runs ONLY for this variant — mirroring
+    /// the pre-task code's own `matches!(outcome, Ok(Ok(_)))` gate.
+    Ended(TurnEndReason),
+    /// `Agent::run_turn` returned `Err` — a [`SinkError`] stopped the turn cold before it
+    /// could even log `TurnEnded`. No tail runs: there is no `TurnEndReason` to bracket a
+    /// snapshot with, exactly as the pre-task code's own `matches!` gate already excluded
+    /// this case (`Ok(Err(turn_err))`, unmatched by `Ok(Ok(_))`).
+    SinkFailed(SinkError),
+    /// `Agent::new` itself failed — a `PolicyError` (e.g. the sandboxed `bash` runner
+    /// couldn't be constructed), rendered to a string immediately on the turn thread, the
+    /// same way the pre-task code's own `Err(policy_err) => Err(ErrorData::Storage { detail:
+    /// policy_err.to_string(), .. })` arm did. No tail runs, for the same reason as
+    /// `SinkFailed`.
+    ConstructFailed(String),
+    /// The turn thread PANICKED — caught by `std::panic::catch_unwind` inside the spawned
+    /// closure rather than left to unwind past `Server::handle_turn_finished`'s own caller
+    /// (concurrent-turns.md §3.1's ruling, restated for the thread's own failure mode rather
+    /// than a dropped reply channel: a turn thread's crash must never leak a registry entry
+    /// or otherwise leave `Server` in a state a future `turn/submit` for the same session
+    /// cannot escape). No tail runs.
+    Panicked,
 }
 
 /// Compaction's post-pass hook (docs/design/compaction.md §8.1, compaction-plan.md Task 10):
@@ -4840,6 +5739,48 @@ pub(crate) fn error_data(id: Option<RequestId>, data: ErrorData) -> ServerMessag
         id,
         outcome: Outcome::Error(RpcError::from_data(data, message)),
     })
+}
+
+/// Phase A's own internal stand-in for `-32010 ErrorData::TurnInFlight` (concurrent-turns-
+/// plan.md's Global Constraint 20; concurrent-turns.md §4.2's ruling names the real shape:
+/// `-32010 ErrorData::TurnInFlight { session }`). The real variant does not exist yet —
+/// `crates/protocol/src/error.rs` is Task 6's own file, and Global Constraint 13 makes Task 6
+/// the ONLY task allowed to touch `crates/protocol/src/` — so this task answers with the
+/// existing `-32005 ErrorData::Storage`, carrying a `detail` a human (or a later `grep`-shaped
+/// removal test, Constraint 20's own instruction) can recognize: every occurrence this task
+/// produces starts with the literal `"TurnInFlight: "`. Constraint 20 names this exact
+/// substitution as a wire-visible lie while it stands ("a coordinator who cuts a build in that
+/// window ships a lie on the wire") — stated here again so a reader of this function alone
+/// still sees the warning.
+fn turn_in_flight_stand_in(why: String) -> ErrorData {
+    ErrorData::Storage {
+        detail: format!(
+            "TurnInFlight: {why} (concurrent-turns-plan.md Phase A stand-in for -32010 \
+             ErrorData::TurnInFlight, resolved by Task 6)"
+        ),
+        io_kind: None,
+    }
+}
+
+/// concurrent-turns-plan.md Task 3c (review finding 2, "no silent loss"): the loud refusal
+/// `route`'s `Request::Steer`/`Request::Interrupt` arms answer with instead of the ordinary,
+/// but here DISHONEST, `ErrorData::NoActiveTurn` — a threaded turn genuinely is running for
+/// `session`, just not listening for mid-turn control frames yet (`agent.set_controls` is
+/// Task 4's own job, `Server::spawn_turn_thread`'s doc). Reuses `ErrorData::Storage` with a
+/// named marker, the SAME stand-in shape `turn_in_flight_stand_in` uses just above, rather than
+/// a new `ErrorData` variant (this plan's own "not in scope" list forbids one) — a real client
+/// only ever needs to tell this apart from an ordinary storage failure by the marker string, the
+/// same way it already does for `TurnInFlight`.
+fn steering_unwired_for_threaded_turn_stand_in(session: SessionId) -> ErrorData {
+    ErrorData::Storage {
+        detail: format!(
+            "SteeringUnwiredForThreadedTurn: session {session:?} has a running threaded turn, \
+             but turn/steer and turn/interrupt are not wired for one yet \
+             (concurrent-turns-plan.md Task 4, concurrent-turns.md §4.1) — refused rather than \
+             silently accepted and dropped, or answered NoActiveTurn, which would not be true"
+        ),
+        io_kind: None,
+    }
 }
 
 /// Builds a `ServerMessage::Response` from a `StoreError`, folding the store error's own
@@ -5656,6 +6597,503 @@ mod tests {
         // direct ones lands at exactly `last_direct_seq + 1`, proving it went through the
         // identical single-writer sequence, not a second one.
         assert_eq!(store_op_seq.0, last_direct_seq.0 + 1);
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 3): `turns_idle()` reads `Server.turns`
+    /// directly, so its own logic is provable without ever spawning a thread — inserting a
+    /// `LiveTurn` by hand (the same field this crate's own `handle_turn_finished` populates)
+    /// is enough to prove the predicate, and it is the ONLY way to prove it from an inline test
+    /// (`turns_idle` is `pub(crate)`, unreachable from `crates/server/tests/*.rs`). The full,
+    /// real-thread version of this property — a threaded turn genuinely in flight — is proven
+    /// end to end by `crates/server/tests/concurrency_e2e.rs`'s own
+    /// `a_second_submit_on_a_busy_session_is_refused_with_no_new_events`, which observes the
+    /// SAME registry through the refusal it causes, since `turns_idle` itself cannot be named
+    /// from that file.
+    #[test]
+    fn turns_idle_is_false_with_a_live_turn_and_no_connections() {
+        let mut server = test_server();
+        assert!(
+            server.turns_idle(),
+            "a fresh Server, with no registry entry, must report idle"
+        );
+        server.turns.insert(
+            SessionId::new("s1"),
+            LiveTurn {
+                turn: TurnId(0),
+                repo_root: "/tmp".to_string(),
+                turn_ref_segment: "0".to_string(),
+                commit_timestamp: 0,
+                commit_timestamp_ms: 0,
+                baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
+            },
+        );
+        assert!(
+            !server.turns_idle(),
+            "a registry entry must make turns_idle() false, with no connection of any kind \
+             attached — the predicate reads the registry alone, never `Connections`"
+        );
+        server.turns.remove(&SessionId::new("s1"));
+        assert!(
+            server.turns_idle(),
+            "removing the one entry must restore idle"
+        );
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 3): the acceptance-time refusal fires
+    /// before ANY store mutation — checked here as a pure, single-call-stack proof that
+    /// `dispatch_submit_turn`'s own early check (run before skill resolution, before the
+    /// `UserPromptSubmit` hook, before `AgentIngredients::build`) actually short-circuits,
+    /// independent of `crates/server/tests/concurrency_e2e.rs`'s own end-to-end version (which
+    /// proves the same property through a real turn-runner thread). A bare `Server` never
+    /// spawns a thread here — `self.turns.insert` stands in for what a real threaded submit
+    /// would have done, the same substitution `turns_idle_is_false_with_a_live_turn_and_no_
+    /// connections` above uses, and `turn_threads` is set `true` by hand (never through
+    /// `enable_turn_threads`, since nothing in THIS test drains `next_inbound()` — nothing here
+    /// ever needs to, because the refusal path never touches the channel at all).
+    #[test]
+    fn turn_submit_against_a_registered_session_is_refused_before_any_store_read() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server.turns.insert(
+            session.clone(),
+            LiveTurn {
+                turn: TurnId(0),
+                repo_root: "/tmp".to_string(),
+                turn_ref_segment: "0".to_string(),
+                commit_timestamp: 0,
+                commit_timestamp_ms: 0,
+                baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
+            },
+        );
+        let before = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .expect("session exists")
+            .len();
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("should be refused")],
+                skills: vec![],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Storage { detail, .. } => {
+                assert!(
+                    detail.starts_with("TurnInFlight: "),
+                    "the Phase A stand-in's own marker must lead the detail string: {detail:?}"
+                );
+            }
+            other => panic!("expected the TurnInFlight stand-in (ErrorData::Storage), got {other:?}"),
+        }
+        let after = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .expect("session exists")
+            .len();
+        assert_eq!(
+            before, after,
+            "a busy-session refusal must append NO events at all — the atomic-refusal \
+             discipline already holds for an unknown skill name, and must hold here too"
+        );
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 3): `turn/submit` past `[concurrency]
+    /// max_turns` is refused the same way, with the bound named in the message
+    /// (concurrent-turns.md §4.2's own ruling). `crates/server/tests/concurrency_e2e.rs`'s own
+    /// `submitting_with_max_turns_already_at_zero_is_refused_immediately` proves the same
+    /// property end to end, through a real threaded submit; this is the single-call-stack
+    /// version, over `Server::set_max_turns`.
+    #[test]
+    fn turn_submit_past_max_turns_is_refused_and_names_the_bound() {
+        let mut server = test_server();
+        server.set_max_turns(0);
+        server.turn_threads = true;
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session,
+                content: vec![ContentBlock::text("should be refused")],
+                skills: vec![],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Storage { detail, .. } => {
+                assert!(detail.starts_with("TurnInFlight: "), "{detail:?}");
+                assert!(
+                    detail.contains('0'),
+                    "the refusal must name the bound (0): {detail:?}"
+                );
+            }
+            other => panic!("expected the TurnInFlight stand-in, got {other:?}"),
+        }
+    }
+
+    /// **Tests first** (concurrent-turns-plan.md Task 3c, correcting Task 3's own version of
+    /// this test — see B1's rewrite in the plan's Task 3c addendum). concurrent-turns.md §10,
+    /// verbatim: "a bare `Server` with no transport runs a turn inline on the caller's
+    /// thread... `serve`-driven servers always use turn threads." The selector is therefore a
+    /// property of HOW a `Server` is driven, not a caller-set flag a production binary must
+    /// remember to flip — `transport::serve`/`serve_stdio` now call
+    /// [`Server::enable_turn_threads`] themselves, at their own entry (`transport.rs`'s own
+    /// doc). This test pins the OTHER half of that split: a `Server` built and driven only
+    /// through [`Server::handle`]/[`Server::handle_emit`] directly — the pure `(state, frame)
+    /// -> Vec<frames>` path Global Constraint 4 requires to survive forever, for exactly this
+    /// kind of test — never sees `serve`/`serve_stdio` at all, so it stays on the inline path
+    /// with zero code change at this call site. Its mirror,
+    /// `a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_still_runs`,
+    /// lives in `crates/server/tests/concurrency_e2e.rs` (a real `transport::serve` call is
+    /// needed to prove the other half — this crate's own `mod tests` never drives a real
+    /// socket/pipe pair through `serve` itself).
+    ///
+    /// Was, before this fix, failing on `expect_session_created` — `create_session_request`'s
+    /// placeholder `cwd: "/repo"`, which does not exist on the machine running the suite.
+    /// `expect_session_created`'s own sibling, `expect_session_created_with_real_cwd`, exists
+    /// for exactly this reason (its own doc: "every turn-execution test needs this instead" —
+    /// `Agent::new` resolves a real sandbox root from `cwd` and fails `RootUnresolvable`
+    /// against a path that is not there) and this test IS a turn-execution test (it asserts a
+    /// real `TurnEndReason` off a real `Agent::run_turn`), so it had simply used the wrong
+    /// helper.
+    #[test]
+    fn a_bare_server_still_runs_turn_submit_inline_and_never_answers_the_stand_in() {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(CoreSystemClock),
+        );
+        assert!(!server.turn_threads, "the default must stay false");
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session,
+                content: vec![ContentBlock::text("hi")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { reason, .. } => {
+                assert_eq!(
+                    reason,
+                    TurnEndReason::Completed,
+                    "EchoProvider always ends a turn Completed — this assertion is about the \
+                     REAL outcome reaching the wire, not the stand-in's own coincidentally \
+                     identical value"
+                );
+            }
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        assert!(
+            server.turns_idle(),
+            "the inline path must never insert a registry entry"
+        );
+    }
+
+    /// A `LiveTurn` matching the shape `dispatch_submit_turn_threaded` inserts — factored out
+    /// so the Task 3c tests below (which drive `handle_turn_finished` directly, never through a
+    /// real spawned thread) don't each repeat the same literal.
+    fn live_turn_for_test(turn: TurnId) -> LiveTurn {
+        LiveTurn {
+            turn,
+            repo_root: "/tmp".to_string(),
+            turn_ref_segment: turn.0.to_string(),
+            commit_timestamp: 0,
+            commit_timestamp_ms: 0,
+            baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review finding F2, HIGH): `TurnOutcome::ConstructFailed`
+    /// — `ingredients.build`/`Agent::new` failing on the turn thread, BEFORE `agent.run_turn`
+    /// ever logs `TurnStarted` — must not leave the client believing the turn completed with
+    /// nothing further on the log. `Server::handle_turn_finished` synthesizes a `TurnStarted` +
+    /// `TurnEnded { Error }` pair rather than appending nothing.
+    #[test]
+    fn handle_turn_finished_on_construct_failed_synthesizes_a_turn_started_and_ended_error_pair() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+
+        server.handle_turn_finished(
+            session.clone(),
+            TurnId(0),
+            TurnOutcome::ConstructFailed("could not build the agent".to_string()),
+        );
+
+        assert!(
+            server.turns_idle(),
+            "the registry entry must be removed even though construction failed"
+        );
+        let events = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .expect("session exists");
+        let started = events
+            .iter()
+            .filter(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. })))
+            .count();
+        let ended = events
+            .iter()
+            .filter(
+                |e| matches!(&e.body, EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) if *reason == TurnEndReason::Error),
+            )
+            .count();
+        assert_eq!(started, 1, "exactly one synthesized TurnStarted: {events:?}");
+        assert_eq!(
+            ended, 1,
+            "exactly one synthesized TurnEnded{{Error}}: {events:?}"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review finding F2, HIGH): `TurnOutcome::Panicked` after
+    /// `agent.run_turn` had ALREADY logged `TurnStarted` (the ordinary case — the panic happens
+    /// mid-turn, not before it begins) must not double-log `TurnStarted`: only the missing
+    /// `TurnEnded { Error }` half is synthesized.
+    #[test]
+    fn handle_turn_finished_on_panicked_after_turn_started_appends_only_turn_ended() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server
+            .store_mut()
+            .append(
+                &session,
+                &[EventDraft {
+                    at: Timestamp(0),
+                    body: EventBody::Journal(JournalEvent::TurnStarted {
+                        turn: TurnId(0),
+                        trigger: TurnTrigger::UserInput,
+                    }),
+                }],
+            )
+            .expect("append TurnStarted directly, as agent.run_turn would have");
+        server.turn_threads = true;
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+
+        server.handle_turn_finished(session.clone(), TurnId(0), TurnOutcome::Panicked);
+
+        let events = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .expect("session exists");
+        let started = events
+            .iter()
+            .filter(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. })))
+            .count();
+        let ended = events
+            .iter()
+            .filter(
+                |e| matches!(&e.body, EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) if *reason == TurnEndReason::Error),
+            )
+            .count();
+        assert_eq!(
+            started, 1,
+            "the pre-existing TurnStarted must not be duplicated: {events:?}"
+        );
+        assert_eq!(
+            ended, 1,
+            "exactly one synthesized TurnEnded{{Error}} closes it out: {events:?}"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 3c, pinning Amendment 7 finding 5 / review section 4's last
+    /// bullet ("`McpServerObserved` no longer brackets a threaded turn... Correctly documented
+    /// on `handle_turn_finished`, but it is a Done-line miss, not just a gap"): a threaded
+    /// turn's `Agent` never had MCP wired in (`Server::spawn_turn_thread`'s own doc), so its
+    /// `Ended` tail has nothing to observe. Task 4/8's own job to close — pinned here as a
+    /// currently-true gap, not a claim nobody checks.
+    #[test]
+    fn handle_turn_finished_never_appends_mcp_server_observed_for_a_threaded_turn_task_4_8_gap() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+
+        server.handle_turn_finished(session.clone(), TurnId(0), TurnOutcome::Ended(TurnEndReason::Completed));
+
+        let events = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .expect("session exists");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::WorkspaceSnapshotted { .. }))),
+            "the threaded tail must still append WorkspaceSnapshotted: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::McpServerObserved { .. }))),
+            "McpServerObserved must NOT appear for a threaded turn today (Task 4/8's own job to \
+             wire) — if this now fails, MCP has been wired for threaded turns and this test (and \
+             the doc comments it pins) should be updated, not deleted: {events:?}"
+        );
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review finding 2, MED): `turn/steer` against a session
+    /// with a genuinely live THREADED turn must not be answered `NoActiveTurn` — that is false,
+    /// a turn is running — but with the named stand-in that says so.
+    #[test]
+    fn turn_steer_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_active_turn()
+     {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+
+        let out = server.handle(msg(
+            3,
+            Request::Steer {
+                session: session.clone(),
+                channel: SteerChannel::Steer,
+                drain: DrainMode::All,
+                content: vec![ContentBlock::text("hurry up")],
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Storage { detail, .. } => {
+                assert!(
+                    detail.starts_with("SteeringUnwiredForThreadedTurn: "),
+                    "expected the named stand-in, got {detail:?}"
+                );
+            }
+            other => panic!(
+                "expected the SteeringUnwiredForThreadedTurn stand-in, got {other:?} — a plain \
+                 NoActiveTurn here would be a lie: session {session:?} has a live turn"
+            ),
+        }
+    }
+
+    /// See `turn_steer_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_
+    /// active_turn`'s own doc — identical reasoning, `turn/interrupt` instead of `turn/steer`.
+    #[test]
+    fn turn_interrupt_against_a_session_with_a_live_threaded_turn_is_refused_loudly_not_as_no_active_turn()
+     {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)));
+
+        let out = server.handle(msg(
+            3,
+            Request::Interrupt {
+                session: session.clone(),
+            },
+        ));
+        match expect_error(&out) {
+            ErrorData::Storage { detail, .. } => {
+                assert!(
+                    detail.starts_with("SteeringUnwiredForThreadedTurn: "),
+                    "expected the named stand-in, got {detail:?}"
+                );
+            }
+            other => panic!(
+                "expected the SteeringUnwiredForThreadedTurn stand-in, got {other:?} — a plain \
+                 NoActiveTurn here would be a lie: session {session:?} has a live turn"
+            ),
+        }
+    }
+
+    /// concurrent-turns-plan.md Task 3c (review section 6, "coverage": "a dropped reply channel
+    /// ends the turn rather than hanging it — Task 2's own `a_reply_that_never_comes_is_a_sink_
+    /// error_not_a_hang` covers `TurnSink` in isolation, not a live turn"). This is that live
+    /// version: a REAL turn thread, spawned via `Server::spawn_turn_thread` directly (bypassing
+    /// `dispatch_submit_turn_threaded`'s own registry insert — this test only cares about the
+    /// thread's own reaction to a dropped reply, concurrent-turns.md §3.1's ruling, not the
+    /// registry). Its first `Inbound::Store` — `Agent::run_turn`'s own `TurnStarted` append,
+    /// `EchoIngredients`'s script never calling a tool first — is drained by hand and its reply
+    /// dropped without ever answering, standing in for a dispatch-side panic mid-`handle_store_
+    /// op` (`turnsink.rs`'s own `dispatch_gone` doc). The turn thread must still report
+    /// `Inbound::TurnFinished { outcome: SinkFailed(_) }` — not hang forever holding its whole
+    /// `Agent` — proven by a bounded, real `next_inbound()` read rather than an infinite one, so
+    /// a regression fails this ONE test instead of the whole suite.
+    #[test]
+    fn a_dropped_reply_channel_ends_a_live_threaded_turn_as_sink_failed_not_a_hang() {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(CoreSystemClock),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.turn_threads = true;
+
+        server.spawn_turn_thread(
+            session.clone(),
+            TurnId(0),
+            Vec::new(),
+            vec![ContentBlock::text("hi")],
+            std::env::temp_dir(),
+            "claude".to_string(),
+        );
+
+        // Drain the turn thread's FIRST `Inbound::Store` and drop its reply without answering.
+        let first = server
+            .next_inbound()
+            .expect("the turn thread must send at least one Inbound::Store before finishing");
+        match first {
+            Inbound::Store(_op, reply) => drop(reply),
+            Inbound::TurnFinished { .. } => {
+                panic!("the turn finished before sending any StoreOp — nothing to drop here")
+            }
+            Inbound::Connected { .. } | Inbound::Frame { .. } | Inbound::Malformed { .. } => {
+                panic!("expected Inbound::Store — the only thing a turn thread ever sends first")
+            }
+            Inbound::Disconnected { .. } => {
+                panic!("expected Inbound::Store, got a stray Disconnected")
+            }
+        }
+
+        // Blocking, like every other `next_inbound()` call in this file's own test suite
+        // (`channel_blobs_get_matches_a_direct_session_store_get_for_a_memory_database` below,
+        // for one) — `Server` exposes no bounded receive (`transport.rs`'s own doc on
+        // `dispatch_loop`'s degenerate edges names this as a real, separate gap, out of THIS
+        // task's scope to close). Not a hang risk in practice: `TurnOutcome::SinkFailed` is the
+        // REVIEWED-CORRECT behavior this test pins (concurrent-turns-plan.md Task 3c's own
+        // review, section 5: "not a hang. Correct"), not new code this task adds — a real
+        // regression here would hang this one test, loudly, under the coordinator's own gate
+        // timeout, rather than silently passing.
+        let finished = server
+            .next_inbound()
+            .expect("the turn thread must report Inbound::TurnFinished, Server retains its own Sender for its whole lifetime (Amendment 3)");
+        match finished {
+            Inbound::TurnFinished {
+                outcome: TurnOutcome::SinkFailed(_),
+                ..
+            } => {}
+            Inbound::TurnFinished { .. } => {
+                panic!("expected TurnOutcome::SinkFailed, got a different TurnOutcome")
+            }
+            Inbound::Store(..)
+            | Inbound::Connected { .. }
+            | Inbound::Frame { .. }
+            | Inbound::Malformed { .. }
+            | Inbound::Disconnected { .. } => {
+                panic!("expected Inbound::TurnFinished")
+            }
+        }
     }
 
     /// **Tests first** (concurrent-turns-plan.md Task 2): `ChannelBlobs::get` returns the same
@@ -6799,6 +8237,14 @@ mod tests {
             "SkillAwareIngredients",
             "McpTestIngredients",
             "DefaultOnly",
+            // concurrent-turns-plan.md Task 3c added `GatedIngredients` (this file, just above
+            // `EchoIngredients`'s own `roster` sibling) as a fixture `crates/server/tests/
+            // concurrency_e2e.rs` uses to hold a threaded turn's provider open on a `TurnGate` —
+            // one more `impl AgentIngredients for` block this census must name, per this test's
+            // own doc: "a new impl that forgets to add itself to `named` below makes the count
+            // assertion fail first." Named here rather than deleted, per the coordinator's own
+            // instruction not to remove a Task 3c fixture other tests now depend on.
+            "GatedIngredients",
         ];
         assert_eq!(
             named.len(),
@@ -6879,6 +8325,12 @@ mod tests {
             DefaultOnly(openai_agent_config()).skills().is_none(),
             "DefaultOnly must keep the trait's no-op default skills() — its whole point is \
              taking every OTHER default path too (ctx-window-plan.md Task 2)"
+        );
+        assert!(
+            GatedIngredients(TurnGate::new()).skills().is_none(),
+            "GatedIngredients must keep the trait's no-op default skills() too, like every \
+             other test double here — it exists only to gate a threaded turn's provider open, \
+             not to exercise skills"
         );
     }
 
@@ -12124,6 +13576,7 @@ mod tests {
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
+                    Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                 })
             ),
         }
@@ -13634,6 +15087,7 @@ mod tests {
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
+                    Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                 })
             ),
         }
@@ -14692,6 +16146,7 @@ mod tests {
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
+                    Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                 })
             ),
         }

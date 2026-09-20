@@ -1,0 +1,8 @@
+# concurrent-turns-plan.md Task 3c revert (measured 2026-09-19 23:29): the coordinator's gate
+# run — `cargo nextest run --no-fail-fast -p hephaestus-server -p hephaestus-gateway
+# -p hephaestus-tui` on the tree with B1's `transport::serve` selector flip landed — hung for 9
+# hours with 4 tests never finishing (steering/interrupt/approval waits with no timeout, against
+# a threaded turn whose control surface Task 4 has not wired yet). A slow test should fail loudly
+# instead of blocking a gate run indefinitely.
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 2 }

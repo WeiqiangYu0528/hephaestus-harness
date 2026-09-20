@@ -413,6 +413,126 @@ poisoned server.
 **Done:** every existing `server` e2e suite is green **with no edits to its assertions** — that,
 not a throughput number, is what proves the turn moved threads without changing what it does.
 
+**Amendment 7 — Task 3's own text corrected against the code, six findings, 2026-09-19 (the Task
+3 implementing agent, CODE-ONLY — no cargo/nextest/clippy available to this task; the coordinator
+runs the gate from the message file this task writes). Per Constraint 18 (predictions/plans that
+come out wrong are recorded, not smoothed over) and CLAUDE.md's own rule to amend the spec/plan in
+the same change.**
+
+1. **`AgentIngredients::build` moves BEFORE the inline/threaded branch point, not after it, and
+   the branch is NOT where an earlier draft of this task placed it (right before `Agent::new`,
+   after `Baseline` capture).** Two reasons, both load-bearing, neither stated as a hard
+   constraint anywhere the implementing agent could find before discovering them the hard way:
+   `Provider` (`crates/providers/src/provider.rs`) and `Approver` (`crates/core/src/
+   approver.rs`) carry NO `Send` bound — concurrent-turns.md §2.3's own table only claims
+   `Policy`/`Tool`/`McpOperations` are "already `Send + Sync`", and reading that table as
+   implying `Provider`/`Approver` are too (because they are `build()`'s other two return values)
+   is the trap: they are not, and this plan's own "not in scope" list forbids adding the bound
+   ("No `Send` bound added to any `core` trait"). So `Box<dyn Provider>`/`Box<dyn Approver>`
+   cannot be moved into a spawned thread's closure at all — `build()` must run ON the turn
+   thread, which concurrent-turns.md §2.3's prose already says ("call it on the turn thread and
+   every one of those is born there and dies there") but this plan's own Task 3 text never
+   states as an implementation requirement. Separately, and independently sufficient on its own:
+   several `crates/server/tests/*.rs` `QueueIngredients` fixtures pop a scripted turn off a
+   queue INSIDE `build()` (CLAUDE.md's own falsified-sub-prediction paragraph about
+   `context_window` documents this exact hazard once already, for a different call site) —
+   calling `build()` on dispatch (for the inline path's own use) AND again on a turn thread
+   would silently drain two scripted turns for one `turn/submit`. `dispatch_submit_turn`'s own
+   branch therefore sits right after the `UserPromptSubmit` hook dispatch and right before
+   `ingredients.build`, not after `Baseline` capture as an earlier draft had it; `Baseline`
+   capture itself is duplicated (cheaply — it is a `git` shell-out, not a store call) into the
+   threaded branch's own small pre-turn block, since it needs nothing `build()` returns.
+
+2. **`crates/server/src/delegate.rs`'s `TurnDelegate` is NOT rebuilt in place.** A NEW, sibling
+   type, `ChannelTurnDelegate`, implements `Delegate` over the channel instead — `TurnDelegate`
+   itself, and every line of its existing `Rc<RefCell<_>>`-sharing body, is untouched (diffed
+   against this task's own starting tree: zero lines changed in the `TurnDelegate` struct or its
+   `impl` block). This is the one deviation from the plan's own WORDING — "`TurnDelegate` is
+   rebuilt over the parent's `TurnSink`/channel" — done deliberately rather than by oversight:
+   `TurnDelegate` is exercised by dozens of existing tests (this file's own `mod tests`, plus
+   `crates/server/tests/subagents_e2e.rs`) that construct and assert on it directly, and this
+   task runs with NO compiler available to verify an in-place refactor before the coordinator's
+   gate — the risk of silently breaking that surface for a plan-text preference a sibling type
+   satisfies operationally (the same depth/budget/model-resolution rules, the same
+   `StoreOp::BeginChild` round trip, the same `ChildOutcome` mapping) was judged not worth
+   taking. **One coordination note this affects**: the "Sequencing against permission-modes"
+   table below names `crates/server/src/delegate.rs`'s `NoAsk::new(...)` constructor line as
+   something this plan's Task 3 rewrites, to be landed under by permission-modes' Task 7
+   afterward — that line (inside `TurnDelegate::run`) is UNTOUCHED by this task, so
+   permission-modes' one-line change lands on an unmodified target either way; the note's own
+   ordering advice is now moot rather than wrong.
+
+3. **`StoreOp` gains one variant this plan's own Task 2 sketch did not name: `SessionSummary`.**
+   `ChannelTurnDelegate::begin`'s depth walk (subagents.md §6.1's `ancestor_depth`, which reads
+   `session_summary` repeatedly up the `.parent` chain) and its own `parent_summary` read both
+   need it — there is no other way to reach `SessionStore::session_summary` from a turn thread.
+   This also corrects a Task 2 documentation claim: `StoreOp::BeginChild`'s own doc said the
+   caller's depth/budget/model-resolution steps "stay on the turn thread because none of them
+   touches the store" — true of budget (an in-memory counter) and model resolution
+   (`AgentIngredients::build`, no store), but NOT of depth, which walks `session_summary`. Fixed
+   in `turnsink.rs`'s own doc comment in this same commit.
+
+4. **`turnsink.rs`'s `Inbound::Store` doc comment still said "one channel per turn thread,
+   created once and reused" — the ORIGINAL, pre-fix design Task 2's own post-commit fix (in the
+   same task) replaced with a fresh, single-use channel per operation.** `turnsink.rs`'s own
+   module doc and `StoreOp`'s own doc were already corrected at that time; `controls.rs`'s
+   `Inbound::Store` variant doc was not, and is fixed in this commit — a second doc site Task 2's
+   own fix missed, not a new finding.
+
+5. **Steering, approvals, MCP, compaction hooks and tool hooks are NOT wired for a threaded
+   turn in this task — five named gaps, not silently dropped.** `agent.set_controls` is never
+   called (Task 4's own `ControlInbox` router/per-turn-endpoint split, concurrent-turns.md §4.1,
+   builds the `Send`-safe `TurnControls` this would need); `agent.set_mcp` is never called (the
+   `ObservingMcp` recorder's borrow does not cross a thread, and this task does not build a
+   `Send`-safe replacement); `agent.set_compaction_hooks`/`agent.set_tool_hooks` are never called
+   (`ServerCompactionHooks`/`ServerToolHooks` both hold `!Send` `Rc<RefCell<SessionStore>>`
+   shares). A threaded turn's `Approver` is the ingredients-built one, UNWRAPPED — no
+   `ChannelApprover` analog — so every `Ask` on a threaded turn goes straight to
+   `DenyingApprover` on every production path, which is exactly what `ChannelApprover` itself
+   already falls back to on `StoreOp::MintApproval`'s unconditional `NoListener` (Task 2's own
+   conservative stance) — not a new gap, the same one made to apply here too. Each is documented
+   at its own call site (`Server::spawn_turn_thread`'s doc, `ChannelTurnDelegate`'s own doc) with
+   its own trigger. Consistent with, and covered by, Constraint 20's own acknowledgment that the
+   tree is not shippable between Task 3 and Task 6.
+
+6. **`transport::dispatch_loop`'s break condition does NOT gain `&& server.turns_idle()` in this
+   task**, though Task 3's own text says "`dispatch_loop`'s break condition gains
+   `&& server.turns_idle()`." Deliberately not done: `Server::enable_turn_threads` (the new,
+   explicit, opt-in seam this task adds so no EXISTING test or production call site is affected —
+   Global Constraint 4's own "named mode, not a fallback that might silently engage") is never
+   called by any caller of `dispatch_loop` that ships in this task (not `transport::serve`, not
+   `crates/gateway`, not `crates/cli`) — the only caller that ever enables it is this task's own
+   `crates/server/tests/concurrency_e2e.rs`. Widening a shared, heavily-tested function's break
+   condition for a code path nothing production-shaped exercises yet was judged a worse risk than
+   leaving it unwidened and naming the gap: **a future task that wires `enable_turn_threads` into
+   a real daemon must widen this break condition in the same change**, or `dispatch_loop` can
+   return while a turn is still running, leaking that turn's own `Inbound::TurnFinished` into a
+   channel a later `dispatch_loop` call may or may not still be draining (harmless in this
+   process's memory — the registry entry is still cleared whenever SOME future call does drain
+   it — but a client waiting on that session's stream would see nothing until then). This task's
+   own tests never trigger the gap: every test drains the turn to completion (polling
+   `log/events` for `WorkspaceSnapshotted`) before disconnecting.
+
+`max_turns` (concurrent-turns.md §4.3) is a NEW `Server`-local `u32` field with a setter
+(`Server::set_max_turns`), defaulting to 8 with the doc's own provenance ("an analogy... not a
+measurement") — **not yet wired to `[concurrency] max_turns` in `AgentConfig`/`hephaestus.toml`**,
+since that TOML surface is `crates/core/src/config.rs`'s own file, assigned by this plan's own
+Task 7 file list (background children) to the task that also lands `max_concurrent_children`. Not
+a deviation — Task 3's own text names the refusal condition ("if the registry is at `[concurrency]
+max_turns`") without naming where the config value comes from, and no earlier task lands that
+file.
+
+`crates/server/src/dispatch.rs` +595, `delegate.rs` +346, `controls.rs` +29, `transport.rs` +9,
+`turnsink.rs` +52 (`git diff --numstat` against this task's own starting tree, non-test and test
+lines together — this task's own new test file, `crates/server/tests/concurrency_e2e.rs`, is
+separate and not counted in those five). **Flagged per Constraint 19's own instruction** ("a task
+that discovers it will [exceed the ~400 non-test-line budget] says so"): this overruns it, for the
+same reason Task 2's own commit message gave when it overran — the overrun's source is traceable
+(the inline/threaded split needed a real extraction, not a small diff; `ChannelTurnDelegate` is a
+genuinely new ~350-line type, not a generalization; every new mechanism needed the same
+provenance-comment density this codebase already carries elsewhere) rather than diffuse. The
+coordinator's call on whether this should have been two tasks.
+
 ---
 
 ## Task 3b: the concurrency fixture, the two-session suite, and the first throughput number
@@ -524,7 +644,13 @@ a live turn and each append nothing**, with the idle-session path for all four u
 `cargo clippy -p hephaestus-server --all-targets -- -D warnings`.
 
 **Done:** `classify_mid_turn` no longer names `initialize` or `stream/subscribe`; CLAUDE.md's IO
-list is three entries with entry 3 gone.
+list is three entries with entry 3 gone; `transport::serve` flips to threaded again
+(`server.enable_turn_threads()` re-added at its own entry, Task 3c's B1, reverted the same day
+it landed and deferred here — see Task 3c's own addendum for the measured reason) and the eight
+tests Task 3c's table names plus `concurrency_e2e.rs`'s
+`a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_still_runs` are
+un-ignored (or, per that table's third row, deleted rather than un-ignored, where the row says
+so).
 
 ---
 
@@ -1019,6 +1145,193 @@ its dispatch_submit_turn claim both need a second look before that task starts" 
 
 Do not invent a stand-in the plan does not name: no new mechanism replaces `dispatch_submit_turn`'s
 dance in this task, and none should until Task 3's threading makes one meaningful.
+
+**Amendment 7 — Task 3's own text corrected against the code, six findings, 2026-09-19 (the Task
+3 implementing agent, CODE-ONLY).** Full text lives in Task 3's own section, immediately after its
+"Done" line (the same placement Amendment 6 above would have used, had Task 2's own note not
+already been folded up here) — listed here, per Amendment 1's own rule, so a reader of this
+section alone sees the documentation debt. Headline: the inline/threaded branch point moved
+earlier than an initial draft placed it (`AgentIngredients::build` cannot run on dispatch AND on
+a turn thread for one submission — two independent reasons, both load-bearing); `TurnDelegate` is
+NOT rebuilt in place — a new sibling type, `ChannelTurnDelegate`, is built instead, for risk
+reasons stated there; `StoreOp` gains `SessionSummary`, not named in Task 2's own sketch;
+steering, approvals, MCP, compaction hooks and tool hooks are none of them wired for a threaded
+turn in this task (five named gaps); `dispatch_loop`'s break condition does NOT gain
+`&& server.turns_idle()` in this task, deliberately, with the trigger for whoever must add it
+named; and this task overran Constraint 19's ~400-line budget, flagged rather than smoothed over.
+
+---
+
+## Task 3c — the design review's own narrow follow-up, before Task 4 (2026-09-19, CODE-ONLY,
+landed in the same commit as Task 3, which had not yet been gated or committed on its own)
+
+**Scope, exactly as the review at the time (`review-t3.md`) ruled it**: name the flip owner
+Amendment 7 finding 6 left unnamed, close the three silent-loss holes the review's section 5
+found, and land the four tests the review's coverage table listed as missing. Explicitly NOT in
+scope: wiring steering/approvals (Task 4) or MCP/hooks (Task 4/8) into a threaded turn — Task
+3c's job was only to make the silence around those five gaps LOUD, not to close them.
+
+**What it did.**
+
+1. **The selector was made automatic, per concurrent-turns.md §10 read literally — then
+   DEFERRED to Task 4 the same day, by the coordinator's own gate.** `transport::serve` calling
+   `Server::enable_turn_threads()` at its own entry landed in this task's commit, then measured
+   badly: `cargo nextest run --no-fail-fast -p hephaestus-server -p hephaestus-gateway
+   -p hephaestus-tui` on the flipped tree (2026-09-19 23:29) put ≥12 tests FAILED and 4 never
+   finished (hung until killed, 9h wall clock) — every one a test that steers, interrupts,
+   disconnects, or answers an approval mid-turn against a threaded turn whose control surface
+   Task 4 has not wired yet. **B1 (the `enable_turn_threads()` call itself) is reverted; B2–B5
+   below stand.** `transport::serve` still runs every turn inline, exactly as every version of
+   this crate before Task 3 did, with the deferred call's own reasoning left in place at its
+   original site (`transport.rs`'s own doc on `serve`) for Task 4 to re-add as its own first
+   line. The public seam `Server::enable_turn_threads`, the turn registry, and
+   `transport::dispatch_loop`'s widened break condition (`&& server.turns_idle()`, Amendment 7
+   finding 6's own named trigger) all STAY — vacuously true/empty on the now-universally-inline
+   `serve` path, exactly as they already were on every bare-`Server` test, and load-bearing again
+   the moment Task 4 re-adds the call. `crates/server/tests/concurrency_e2e.rs`'s own harness
+   (which calls `Server::enable_turn_threads()` directly and drives `dispatch_loop` without
+   `serve`'s wrapper, per Constraint 21) is UNCHANGED and still proves the threaded path works —
+   only `a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_still_runs`,
+   which asserts `serve` itself threads, is now `#[ignore = "concurrent-turns-plan.md Task 4
+   flips the selector"]`. Global Constraint 4's inline path — a bare `Server` driven only through
+   `handle`/`handle_emit`, never through `dispatch_loop` — was never at risk either way.
+2. **Three silent-loss holes closed (review section 5 / finding F2).**
+   `TurnOutcome::ConstructFailed`/`Panicked` now synthesize a `TurnEnded { Error }` (and a
+   `TurnStarted` first, unless one is already logged) through a new
+   `Server::synthesize_turn_ended_on_failure` — the client, already told `TurnSubmitted {
+   Completed }` at acceptance, is no longer left hearing silence forever on a turn that never
+   actually completed. `route`'s `Request::Steer`/`Request::Interrupt` arms now check
+   `self.turns.contains_key(&session)` before answering the idle `NoActiveTurn` — for a session
+   with a genuinely live threaded turn that answer would be a lie, so a new, named stand-in
+   (`steering_unwired_for_threaded_turn_stand_in`) fires instead, refusing loudly rather than
+   silently misrepresenting the session as idle. `ApprovalResponse`'s idle arm needed no change,
+   documented why (a threaded turn never mints an `ApprovalId`, so "unknown `ApprovalId`" is
+   already the truth). No new `ErrorData` variant, per this plan's own "not in scope" list — both
+   stand-ins reuse `ErrorData::Storage` with a named marker, the same shape `turn_in_flight_
+   stand_in` already uses.
+3. **`ChannelTurnDelegate.home_dir` removed, not wired** (a clippy `-D warnings` gate failure):
+   its doc claim was false, not merely unused — a blocking child's `Preamble` is authored on
+   DISPATCH, via `StoreOp::BeginChild`/`Server::handle_begin_child`, which already threads
+   `Server.home_dir` (the identical value) into `build_system_prompt` there. A second copy on
+   this type was dead by construction; removed, with the struct doc explaining why rather than
+   an `#[allow(dead_code)]`.
+4. **`McpServerObserved`'s absence and the no-op LOCAL-subscriber `emit` both documented and
+   pinned**, neither changed in behavior: MCP genuinely cannot be observed for a threaded turn
+   without Task 4/8's own wiring (out of scope), now proven by a test rather than left as an
+   unchecked doc claim; the `&mut |_| {}` closure `handle_turn_finished`/`handle_store_op` pass
+   to `notify_subscribers` was already correct (review, MED) — documented at both call sites now,
+   matching `handle_store_op`'s own pre-existing rationale.
+5. **De-raced `a_second_submit_on_a_busy_session_is_refused_with_no_new_events`**
+   (`concurrency_e2e.rs`) — new `TurnGate`/`GatedProvider`/`GatedIngredients` (`dispatch.rs`,
+   `pub`, mirroring `EchoIngredients`' own crate-boundary reason) let the test hold the first
+   turn open until AFTER the busy refusal is asserted, synchronizing on real registry state
+   rather than on the relative timing of the first turn's own completion versus the second
+   submission's arrival (the review's own finding: registry REMOVAL, unlike insertion, is
+   async).
+6. **The four tests the review's coverage table named as missing, landed**: inline-vs-threaded
+   event-sequence identity (§10's own named test, `concurrency_e2e.rs`'s
+   `inline_and_threaded_event_sequences_are_identical_for_one_echo_turn`, comparing `Event::
+   kind()` sequences rather than full equality); a turn-thread panic → `TurnFinished`/`TurnEnded`
+   + a client-visible log entry (`dispatch.rs`'s two `handle_turn_finished_on_construct_failed_
+   ...`/`..._on_panicked_...` tests); a dropped reply channel ending a LIVE spawned turn thread
+   as `SinkFailed`, not a hang (`dispatch.rs`'s `a_dropped_reply_channel_ends_a_live_threaded_
+   turn_as_sink_failed_not_a_hang`); and a `ChannelTurnDelegate` coverage test — landed only
+   partially (a grep-shaped test pinning the review's MED finding 3 as a tracked gap;
+   `begin`/preamble-with-`home_dir` and a blocking child's summary through `StoreOp::
+   SessionSummary` still have no direct test, flagged below).
+
+**What it deliberately left to Tasks 4/8, unwired on purpose (unchanged from Amendment 7
+finding 5, restated here because Task 3c is where a reader would look for whether it changed)**:
+`agent.set_controls`, `agent.set_mcp`, `agent.set_compaction_hooks`, `agent.set_tool_hooks`,
+and a real `ChannelApprover` for a threaded turn's `Ask`. Task 4 (`ControlInbox` splitting into
+a router + a per-turn `TurnControls`, concurrent-turns.md §4.1) is the task that wires all five
+and is therefore also the task that must UN-ignore every test this task's own selector flip
+broke (below) — Task 3c's job was only to make each gap loud, never to close one.
+
+**Every test this task ignored, with its un-ignore trigger, because flipping `transport::serve`
+to always thread breaks any EXISTING test built around the old "dispatch blocks inside the
+turn, mid-turn control frames get intercepted by `classify_mid_turn`" model** — none deleted,
+each carried a named `#[ignore = "..."]` reason in its own source. **All eight are UN-IGNORED
+again as of the coordinator's revert above**: with B1 reverted, `serve` runs every turn inline
+again, so every test in this table is back to testing the model it was written against and
+passes unmodified — the `#[ignore]` attribute and its doc-comment reason were deleted from each
+site, not merely flipped to `false`, since the reason itself (in every row but one) named a
+FUTURE state ("under threading...") that is no longer true of this tree. This table is kept as a
+historical record of what Task 3c's flip broke, for Task 4 to consult when it re-flips the
+selector and needs to re-ignore (or, per the third row, delete) the same eight:
+
+| File | Test | Why it broke when `serve` threaded | Re-ignore trigger |
+|---|---|---|---|
+| `crates/server/src/transport.rs` | `turn_events_stream_mid_turn_before_the_response` | acceptance arrives before the turn's own events stream, inverting the ordering this test pins | Task 4 |
+| `crates/server/src/transport.rs` | `mid_turn_interrupt_end_to_end_over_pipes` | `turn/interrupt` never reaches `classify_mid_turn` for a threaded turn | Task 4 |
+| `crates/server/src/transport.rs` | `disconnect_mid_turn_closes_the_turn_durably` | tests the OLD §4.2.1 disconnect-aborts-a-turn mechanism, which Task 4 REPAIRS (removes) on purpose for a threaded server | Task 4 (likely deleted there, not re-ignored) |
+| `crates/server/src/transport.rs` | `mid_turn_steer_end_to_end_over_pipes` | same as `mid_turn_interrupt`, `turn/steer` instead | Task 4 |
+| `crates/server/src/transport.rs` | `a_panicking_dispatch_lets_serve_return_rather_than_hang` | `PanickingIngredients::build` would run on the TURN thread's own `catch_unwind`, never reaching dispatch — `serve` itself would no longer panic | needs a fresh dispatch-thread-panic trigger; not Task 4's |
+| `crates/gateway/src/lib.rs` | `a_controls_bearing_daemon_delivers_an_approval_request_for_a_real_tool_call` | `StoreOp::MintApproval` never mints an `ApprovalId` for a threaded turn | Task 4 |
+| `crates/gateway/tests/scripted_daemon.rs` | `a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_once` | same | Task 4 |
+| `crates/gateway/tests/scripted_daemon.rs` | `keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps` | `turn/interrupt` unwired | Task 4 |
+
+**The bare-server/serve-driven selector-test pair, corrected by the same revert**:
+`dispatch::tests::a_bare_server_still_runs_turn_submit_inline_and_never_answers_the_stand_in`
+already pinned the CURRENT truth (a bare `Server` never sees `serve`, stays inline regardless of
+B1) and needed no change. Its mirror,
+`concurrency_e2e.rs`'s `a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn
+_still_runs`, asserted the FUTURE truth this task's B1 made real for one day — it is now
+`#[ignore = "concurrent-turns-plan.md Task 4 flips the selector"]` rather than deleted, since
+Task 4 re-adding the `enable_turn_threads()` call is exactly what makes it true again.
+
+**Confirmed by the coordinator's own measurement, not merely flagged**: `crates/tui/tests/
+end_to_end.rs` (a DEV_ALLOWED test-only `server`+`core` edge, ~2600 lines, outside Task 3/3c's
+own file list) has its own `ServerUnder::Controls` suite driving real approval/steer/interrupt
+flows through a real `serve` call, and the coordinator's `cargo nextest run -p hephaestus-tui`
+against the flipped tree (2026-09-19 23:29) confirmed the breakage this section had only
+flagged by name-level grep: `approval_request_renders_and_allow_once_runs_the_tool_end_to_end`,
+`denying_the_approval_resolves_the_call_as_a_synthetic_denial` (FAILED),
+`esc_interrupts_a_running_turn_which_ends_aborted`,
+`enter_mid_turn_steers_the_running_turn_and_the_drain_reconciles_the_echo`,
+`turn_events_render_live_mid_turn_before_the_turn_submitted_response` (FAILED), plus four more
+that HUNG (approval/steer waits with no bounded timeout). None of these five-plus-four needed any
+edit for this revert: they carry no `#[ignore]` today and were never touched by Task 3c, so
+reverting B1 alone restores their old (inline) passing behavior with zero code change in
+`crates/tui/`. **Task 4's own follow-up, unchanged from this task's original instruction**: run
+`cargo nextest run -p hephaestus-tui` again once Task 4 re-flips the selector, and `#[ignore]`
+(or fix) whatever it finds, the same way this
+task did for `transport.rs`/`gateway`.
+
+**Global Constraint 19**: Task 3c overran the ~400-line budget too, on top of Task 3's own
+overrun — roughly 800 more lines (`dispatch.rs` +~430, `delegate.rs` +~45, `transport.rs` +~60,
+`concurrency_e2e.rs` +~230, `crates/gateway/{src/lib.rs,tests/scripted_daemon.rs}` +~35) —
+flagged per the constraint's own instruction rather than split after the fact: this task ran
+CODE-ONLY, discovering the budget only by writing the code, with no way to stop mid-task and
+ask the coordinator to re-plan around it. The coordinator's call on whether Task 3c should
+itself have been split.
+
+**Done**: `cargo clippy -p hephaestus-server --all-targets -- -D warnings` clean (the two named
+failures fixed with no `#[allow]`); `dispatch::tests::a_bare_server_still_runs_turn_submit_
+inline_and_never_answers_the_stand_in` passes; every test this task's own selector flip broke is
+either fixed (none needed fixing directly — every break traced to a Task-4-owned gap) or
+`#[ignore]`d with a named, provenanced reason; the four review-listed missing tests land, one
+(`ChannelTurnDelegate`'s own construction/execution) only partially.
+
+**Addendum — the coordinator's B1 revert (2026-09-19, same day, CODE-ONLY):** the gate run above
+measured badly (see point 1's rewrite above); `server.enable_turn_threads()` is removed from
+`transport::serve`'s body, the eight ignored tests this task's own table lists are un-ignored
+(they pass again once `serve` is inline), and the `concurrency_e2e.rs` serve-selector test is
+`#[ignore]`d instead. Two more unit tests, not caused by B1 but caught by the SAME gate run
+because they never compiled/passed on this tree before: `delegate::tests::
+channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
+scanned for the four setters' bare NAMES rather than their CALL syntax, so it self-matched the
+doc comment naming all four gaps (`delegate.rs`, just above `ChannelTurnDelegate::run`'s
+`agent.run_turn` call) and failed against unmodified, correct code — fixed to scan for
+`agent.set_controls(` etc. instead. `dispatch::tests::
+agent_ingredients_census_skills_default_survives_every_impl_but_two`'s `named` list was missing
+`GatedIngredients` (this task's own new fixture, item 5 above) — one more `impl AgentIngredients
+for` block than the census counted, so the length assertion failed; `GatedIngredients` is now
+named in the census with its provenance, plus the same `skills().is_none()` assertion every
+other test double gets, per the coordinator's own instruction not to delete a fixture other
+tests depend on. `.config/nextest.toml` is added at the worktree root (`slow-timeout = { period
+= "120s", terminate-after = 2 }`) so a future hang fails a gate run instead of blocking it for
+hours, the way this one did.
 
 ---
 

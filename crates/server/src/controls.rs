@@ -110,6 +110,21 @@ pub enum Inbound {
     /// real caller.
     #[allow(dead_code)]
     Store(crate::turnsink::StoreOp, Sender<crate::turnsink::StoreReply>),
+    /// A turn-runner thread ended (concurrent-turns-plan.md Task 3, concurrent-turns.md §2.2:
+    /// "the thread ends by sending `Inbound::TurnFinished`"). Rides the SAME channel every
+    /// other `Inbound` variant does, for the identical `std::sync::mpsc`-has-no-`select`
+    /// reason `Store` does. `Server::handle_turn_finished` removes the registry entry and, for
+    /// an ordinary `TurnOutcome::Ended`, runs the dispatch-side tail (`Head` capture,
+    /// `WorkspaceSnapshotted`) that used to run inline, synchronously, at the end of
+    /// `dispatch_submit_turn` itself.
+    TurnFinished {
+        /// The session whose turn ended.
+        session: SessionId,
+        /// The turn that ended.
+        turn: hephaestus_events::TurnId,
+        /// How it ended — see `crate::dispatch::TurnOutcome`'s own doc for each variant.
+        outcome: crate::dispatch::TurnOutcome,
+    },
 }
 
 /// A persistent `mpsc::channel::<Inbound>()`, plus the one `Sender` clone its owner retains so
@@ -643,6 +658,20 @@ impl ControlInbox {
                 // against — deferring a live turn's own store operation behind another turn's
                 // whole approval wait would starve it, which is exactly the split's job to fix.
                 self.deferred.push_back(Inbound::Store(op, reply));
+                return;
+            }
+            // concurrent-turns-plan.md Task 3: unreachable in practice today, for the same
+            // reason as `Store` immediately above but stronger — `self.turn` (this
+            // `TurnContext`) is only ever `Some` while an INLINE turn is polling THIS
+            // `ControlInbox` (`begin_turn`'s only caller), and `Server::turn_threads` is a
+            // process-wide switch (`Server::enable_turn_threads`'s own doc): once it is `true`
+            // every `turn/submit` takes the threaded path, so an inline turn's mid-turn poll
+            // and a threaded turn's `TurnFinished` can never coexist on one `Server`. Deferred
+            // anyway, exactly like `Store`, so a future `ControlInbox` split (Task 4's own
+            // router/per-turn-endpoint work) that DOES let the two coexist inherits a queue
+            // that already answers this honestly rather than a silent gap to rediscover.
+            finished @ Inbound::TurnFinished { .. } => {
+                self.deferred.push_back(finished);
                 return;
             }
         };

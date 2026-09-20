@@ -538,7 +538,20 @@ pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), S
     let mut disconnected_without_a_connect: std::collections::BTreeSet<ConnectionId> =
         std::collections::BTreeSet::new();
     loop {
-        if server.connections_idle() && pending.load(Ordering::Acquire) == 0 {
+        // concurrent-turns-plan.md Task 3c (review finding 5, "the undrained channel IS a
+        // hang" — Amendment 7 finding 6 had called the un-widened gap "harmless in this
+        // process's memory"; it is a permanently blocked OS thread instead, the moment a real
+        // caller threads its turns, which `transport::serve` now does unconditionally,
+        // `Server::enable_turn_threads`'s own doc). `server.turns_idle()` joins the existing
+        // two-conjunct check: returning while a turn thread is still live would leave that
+        // thread's NEXT `TurnSink::send` queuing an `Inbound::Store` nobody will ever drain —
+        // `reply_tx` stays alive inside the queued message, which `Server`'s own `Receiver`
+        // keeps alive, so `RecvError` never fires and the turn thread blocks forever, leaking
+        // its whole `Agent`. Vacuously `true` on every inline-only path (`self.turns` stays
+        // empty there — `Server.turn_threads`'s own doc), so this changes nothing for a caller
+        // that never threads.
+        if server.connections_idle() && server.turns_idle() && pending.load(Ordering::Acquire) == 0
+        {
             break;
         }
         let Some(inbound) = server.next_inbound() else {
@@ -574,8 +587,13 @@ pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), S
             }
             // concurrent-turns-plan.md Task 2: a `StoreOp` carries no admission-tracking
             // information `pending`/`disconnected_without_a_connect` care about — the same
-            // reason `Frame`/`Malformed` are a no-op here.
-            Inbound::Frame { .. } | Inbound::Malformed { .. } | Inbound::Store(..) => {}
+            // reason `Frame`/`Malformed` are a no-op here. concurrent-turns-plan.md Task 3:
+            // `TurnFinished` is the identical story one turn-runner-thread-lifecycle event
+            // later — it names no connection at all.
+            Inbound::Frame { .. }
+            | Inbound::Malformed { .. }
+            | Inbound::Store(..)
+            | Inbound::TurnFinished { .. } => {}
         }
         server.handle_inbound(inbound);
     }
@@ -666,6 +684,20 @@ impl Drop for TeardownOnDrop<'_> {
 /// `serve` tags its own connection with — or when that connection's handshake resets — is
 /// client-observable; a reconnecting client cannot tell THIS call apart from a genuinely new
 /// one, so it must not behave differently from one.
+///
+/// **concurrent-turns-plan.md Task 3c landed `server.enable_turn_threads()` here, then Task 3c's
+/// own coordinator gate reverted it the same day** (measured 2026-09-19 23:29, tree hung 9h):
+/// `cargo nextest run -p hephaestus-server -p hephaestus-gateway -p hephaestus-tui` on the
+/// flipped tree put ≥12 tests FAILED and 4 never finished — every one of them a test that
+/// steers, interrupts, disconnects, or answers an approval mid-turn, because B1 flipped the
+/// selector before Task 4 wires `ControlInbox` into a router + per-turn `TurnControls` for a
+/// threaded turn (concurrent-turns.md §4.1). So **this function still runs every turn inline**,
+/// exactly as every version of this crate before Task 3 did — concurrent-turns.md §10's "`serve`-
+/// driven servers always use turn threads" line is deferred to Task 4, which is the first task
+/// that also wires the control surface a threaded turn needs. `Server::enable_turn_threads`
+/// itself, the turn registry, and `turns_idle()` all stay (see that method's own doc) — they are
+/// dead weight on this path only until Task 4 calls this seam from here, not a mistake to
+/// unwind. `serve_stdio` inherits whatever this function does, being `serve` over stdio.
 pub fn serve<R: BufRead + Send, W: Write + Send>(
     server: &mut Server,
     input: R,
@@ -679,6 +711,21 @@ pub fn serve<R: BufRead + Send, W: Write + Send>(
     // necessary (without it, `handshaken(LOCAL)` is still `true` from a PRIOR `serve` call, and
     // this call's own `initialize` is refused instead of completing).
     server.reset_local_handshake();
+
+    // concurrent-turns-plan.md Task 3c (review finding 1, HIGH: "the selector is a fork as it
+    // stands, and one line of the spec says so outright") landed `server.enable_turn_threads()`
+    // HERE — making every `turn/submit` this call dispatches run on its own turn-runner thread,
+    // `Server::dispatch_submit_turn`'s threaded branch (`Server.turn_threads`'s doc). **That call
+    // is DEFERRED to Task 4, not deleted** (this comment survives at the site it would go back
+    // at): the coordinator's own gate run on the flipped tree (2026-09-19 23:29) measured ≥12
+    // FAILED + 4 HUNG across `crates/server/tests/subagents_controls_e2e.rs` and
+    // `crates/tui/tests/end_to_end.rs` — every one a test that steers, interrupts, disconnects,
+    // or answers an approval mid-turn, none of which `route`'s stand-ins (`Server::
+    // synthesize_turn_ended_on_failure`, the `SteeringUnwiredForThreadedTurn` refusal) turn into
+    // a passing outcome; they turn a silent gap into a LOUD one, which is not the same as a
+    // wired one. Task 4 (`ControlInbox` splitting into a router + a per-turn `TurnControls`,
+    // concurrent-turns.md §4.1) is what actually closes those gaps, and re-adding
+    // `server.enable_turn_threads()` at this exact point is that task's own first line.
 
     // One connection, so `pending` only ever holds 0 or 1 — see `spawn_connection`'s and
     // `dispatch_loop`'s own docs for why it still has to exist even in the N=1 case: it is what
