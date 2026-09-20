@@ -27,16 +27,16 @@ use std::time::{Duration, Instant};
 use hephaestus_core::{ApprovalDecision, ApprovalPrompt, Approver, ControlEvent, TurnControls};
 #[cfg(test)]
 use hephaestus_events::ToolCallId;
-use hephaestus_events::{DrainMode, SessionId, SteerChannel, SteerItemId};
+use hephaestus_events::{DrainMode, EventBody, SessionId, SteerChannel, SteerItemId};
 use hephaestus_protocol::{
     ApprovalId, ApprovalPrompt as WireApprovalPrompt, Capabilities, Capability, ClientMessage,
-    ErrorData, JsonRpcVersion, Notification, PROTOCOL_VERSION, Request, RequestId, Response,
-    RpcError, ServerMessage,
+    ErrorData, EventDraft, JsonRpcVersion, Notification, PROTOCOL_VERSION, Request, RequestId,
+    Response, RpcError, ServerMessage,
 };
 
 use crate::dispatch::{
-    Connections, content_has_image, error_data, image_blocks_refusal, initialize_at_seam,
-    notification, ok, subscribe_at_seam,
+    Connections, content_has_image, decide_set_mode, error_data, fan_out_appended,
+    image_blocks_refusal, initialize_at_seam, notification, ok, store_error, subscribe_at_seam,
 };
 use crate::store::SessionStore;
 use crate::subscriptions::{ConnectionId, Subscriptions};
@@ -780,6 +780,122 @@ impl ControlInbox {
                 self.send_to(
                     connection,
                     error_data(Some(id), ErrorData::Approval { approval }),
+                    shares,
+                );
+            }
+            // permission-modes-plan.md Task 6 item 4 (docs/design/permission-modes.md §7.1,
+            // Ruling P10): the ONE control frame this seam answers immediately, `pending:
+            // true`, rather than deferring to the idle `Server::dispatch_set_mode` path (that
+            // method's own doc explains why IT never sees a turn open once this arm exists).
+            // The decision itself — Ruling P9a's effective-target idempotence, the append, the
+            // fan-out — is the SAME `decide_set_mode`/`fan_out_appended` the off-turn path
+            // uses, off `shares.store`/`shares.subs`/`shares.connections` instead of `self`,
+            // so the two paths cannot drift apart (`crate::dispatch::decide_set_mode`'s own
+            // doc has the full account, including why the cancellation case in Ruling P9a
+            // needs no special branch here).
+            //
+            // A request naming any OTHER session has no turn running at THIS seam (only
+            // `ctx.session`'s turn is live here) — deferred exactly like every other
+            // non-control frame (spec §6.4.4's last bullet), answered once idle through the
+            // ordinary `dispatch_set_mode` path.
+            Request::SetMode { session, mode } => {
+                let ctx = self
+                    .turn
+                    .as_ref()
+                    .expect("poll_turn only runs while a turn context is captured");
+                if session != ctx.session {
+                    self.deferred.push_back(Inbound::Frame {
+                        connection,
+                        msg: ClientMessage {
+                            jsonrpc: JsonRpcVersion,
+                            id: Some(id),
+                            request: Request::SetMode { session, mode },
+                        },
+                    });
+                    return;
+                }
+                let decision = {
+                    let store = shares.store.borrow();
+                    store
+                        .log(&session)
+                        .map(|log| decide_set_mode(log.events(), mode, true))
+                };
+                let decision = match decision {
+                    Ok(decision) => decision,
+                    Err(e) => {
+                        self.send_to(
+                            connection,
+                            store_error(Some(id), e, Some(&session)),
+                            shares,
+                        );
+                        return;
+                    }
+                };
+                let Some(body) = decision.append else {
+                    // Ruling P9/P9a: idempotent — nothing appended, nothing fanned out.
+                    self.send_to(
+                        connection,
+                        ok(
+                            Some(id),
+                            Response::ModeSet {
+                                session,
+                                mode,
+                                pending: decision.pending,
+                            },
+                        ),
+                        shares,
+                    );
+                    return;
+                };
+                let append_result = {
+                    let mut store = shares.store.borrow_mut();
+                    let at = store.now();
+                    store.append(
+                        &session,
+                        &[EventDraft {
+                            at,
+                            body: EventBody::Journal(body),
+                        }],
+                    )
+                };
+                let seqs = match append_result {
+                    Ok(seqs) => seqs,
+                    Err(e) => {
+                        self.send_to(
+                            connection,
+                            store_error(Some(id), e, Some(&session)),
+                            shares,
+                        );
+                        return;
+                    }
+                };
+                {
+                    // Constraint 9's discipline: the three borrows are taken, used, and
+                    // dropped together, strictly before `send_to` below ever borrows
+                    // `shares.connections` again.
+                    let mut store = shares.store.borrow_mut();
+                    let mut subs = shares.subs.borrow_mut();
+                    let mut connections = shares.connections.borrow_mut();
+                    fan_out_appended(
+                        &mut store,
+                        &mut subs,
+                        &mut connections,
+                        self.writer.as_ref(),
+                        &session,
+                        &seqs,
+                        &mut |_| {},
+                    );
+                }
+                self.send_to(
+                    connection,
+                    ok(
+                        Some(id),
+                        Response::ModeSet {
+                            session,
+                            mode,
+                            pending: decision.pending,
+                        },
+                    ),
                     shares,
                 );
             }

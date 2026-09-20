@@ -1435,6 +1435,18 @@ impl SessionStore {
         Ok(&loaded.log)
     }
 
+    /// The store's own clock, exposed read-only (Global Constraint 15: `server` may read the
+    /// clock only at this seam). permission-modes-plan.md Task 6: `crate::controls::
+    /// ControlInbox::classify_mid_turn`'s mid-turn `session/setMode` accept needs to stamp the
+    /// `PermissionModeChanged` it appends directly through `shares.store`, with no `&Server`/
+    /// `self.clock` of its own to read — every other mid-turn control frame either appends
+    /// nothing (`turn/steer`/`turn/interrupt`) or goes through `core`'s own `TurnSink`, which
+    /// carries its own clock reference; this is the first mid-turn control frame that appends
+    /// directly against the store instead, so it is the first caller of this accessor.
+    pub(crate) fn now(&self) -> Timestamp {
+        Timestamp(self.clock.now_ms())
+    }
+
     /// Pages events, optionally filtered by `Event::kind()`, starting at `from` and in `Seq`
     /// order — a SQL query against the `events` table, not a scan of the in-memory log
     /// (Fix 1 / Q10 review). `events_kind` is `(session, kind, seq)`: a `kind`-filtered read

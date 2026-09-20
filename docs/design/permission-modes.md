@@ -723,6 +723,22 @@ Three arguments, in the order they bind.
    (`deepseek-harness/packages/plan/plan-mode/README.md:85`). A *whole-value* event, not a delta —
    §6.3 carries `from` and `to` both, and §6.3 argues the `from`.
 
+**Implementation note, amended by Task 4 and extended by Task 6 (2026-09-20):** the fold is
+implemented as a pure free function over `EventLog::events()` (`crate::dispatch::
+permission_mode_in_force`, and Task 6's siblings `permission_mode_outstanding`/
+`last_declared_mode` for §5.3's own two extensions), called fresh at each read site, rather than
+as a `LoadedSession` field populated once by `load`'s walk and cached thereafter. The two are
+observably identical — `SessionStore::open` already holds a resident session's ENTIRE log in
+memory as an `EventLog` (argument 2 above: *"the fold is free"*), so there is no lazy-cursor cost
+a cached field would save, and a function has no invalidation discipline to owe every append
+site (`dispatch_set_mode`, the turn-start capture, and now the mid-turn seam, §7.1). Task 4 made
+this call first, discovered while making `dispatch_set_mode` compile at all (that task's own
+completion note); Task 6 continues it rather than introducing a second shape for the two new
+folds it adds. `crates/server/src/store.rs`'s `LoadedSession` struct is therefore untouched by
+either task beyond Task 4's own `SessionSummary.mode: None` placeholder in `finish_summary` —
+this paragraph is that deviation's provenance, recorded per CLAUDE.md's "amend the spec in the
+same commit" discipline rather than left for a reader to notice the file list undershoots.
+
 ### 5.2 Why not a `sessions` column, and what it costs
 
 `hidden` is the near precedent and it cuts the other way: it is a `JournalEvent`

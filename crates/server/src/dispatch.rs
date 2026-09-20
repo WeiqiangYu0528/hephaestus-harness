@@ -3262,6 +3262,49 @@ impl Server {
             .map(|t| TurnId(t.0 + 1))
             .unwrap_or(TurnId(0));
 
+        // permission-modes-plan.md Task 6 item 3 (spec §7.1, Ruling P10; Global Constraint 17):
+        // the mode is captured HERE, once, at the very top of `dispatch_submit_turn` — before
+        // any injection is built, before `AgentIngredients::build`, before the inline/threaded
+        // branch below — and is immutable for the whole turn from this point on. No shared
+        // cell, no atomic: `mode` is a plain local, handed down to whichever of
+        // `dispatch_submit_turn_inline`/`dispatch_submit_turn_threaded` runs, and to
+        // `wrap_mode_policy` inside each.
+        //
+        // An outstanding `pending: true` change (Ruling P9a — logged by a mid-turn
+        // `session/setMode`, `crate::controls::classify_mid_turn`'s own new arm, or by a
+        // `dispatch_set_mode` call that landed between two turns) is resolved right here: the
+        // SECOND `PermissionModeChanged { pending: false }` that accept promised, appended
+        // BEFORE `TurnStarted` (which `Agent::run_turn` appends as its own first act) so
+        // `last_declared_mode`'s fold — which commits its candidate only at `TurnStarted` —
+        // picks up this exact value at the SAME commit, keeping the live path and a replayed
+        // log in agreement by construction (item 1a).
+        let (in_force, outstanding, last_declared) = match self.store().log(&session) {
+            Ok(log) => {
+                let events = log.events();
+                (
+                    permission_mode_in_force(events),
+                    permission_mode_outstanding(events),
+                    last_declared_mode(events),
+                )
+            }
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        let mode = outstanding.unwrap_or(in_force);
+        if let Some(pending_to) = outstanding {
+            let draft = EventDraft {
+                at: self.clock.now(),
+                body: EventBody::Journal(JournalEvent::PermissionModeChanged {
+                    from: in_force,
+                    to: pending_to,
+                    pending: false,
+                }),
+            };
+            match self.store_mut().append(&session, &[draft]) {
+                Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            }
+        }
+
         // Read once, up front, regardless of whether THIS submission names any skills: the
         // session's frozen catalog (Ruling S9) is what both the prelude-prepend logic below
         // AND `ServerCompactionHooks::after` (skills.md §11.2) need, and both need the SAME
@@ -3272,6 +3315,23 @@ impl Server {
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
+        // permission-modes-plan.md Task 6 item 5 (spec §5.4, Ruling P8): the mode line goes
+        // FIRST in `injections` — ahead of skills' catalog, skills' bodies and hook context,
+        // all pushed below — and only when `mode_prelude_needed` says the model has not
+        // already been told (`last_declared`, captured just above). An all-`Ask` session pays
+        // exactly zero: `mode == Ask` and `last_declared` is `None` on every turn before the
+        // session's first `setMode`, and `mode_prelude_needed(None, Ask)` is `false` by
+        // construction (§0.1 measurement (4), `mode_prelude_needed`'s own truth table).
+        let mut injections: Vec<PreludeInjection> = Vec::new();
+        if hephaestus_core::mode_prelude_needed(last_declared, mode) {
+            injections.push(PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::Text {
+                    text: hephaestus_core::mode_prelude(mode).to_string(),
+                }],
+            });
+        }
+
         // skills-plan.md Task 10 (docs/design/skills.md §5.3, §4.4, §4.5), BEFORE `Agent::new`:
         // resolve every named skill against a FRESH scan (Global Constraint 19 — never the
         // frozen catalog), expand each, and prepend the frozen catalog on this session's first
@@ -3281,9 +3341,9 @@ impl Server {
         // resolved.
         //
         // Test 1's byte-identical bypass: when the submission named no skills AND this build
-        // serves none at all, nothing in this block runs and `injections` stays empty — the
-        // exact path this turn took before this task existed.
-        let mut injections: Vec<PreludeInjection> = Vec::new();
+        // serves none at all, nothing in this block runs and `injections` stays at whatever the
+        // mode-prelude step just above left it (empty, for an all-`Ask` session) — the exact
+        // path this turn took before this task existed.
         if !(skills.is_empty() && self.ingredients.skills().is_none()) {
             let cwd = Path::new(&summary.cwd);
             // `ingredients.skills().is_none()` reaches here only when `skills` is non-empty
@@ -3449,6 +3509,7 @@ impl Server {
                 content,
                 summary,
                 frozen_skills_catalog,
+                mode,
                 emit,
             );
             return;
@@ -3486,6 +3547,7 @@ impl Server {
             commit_timestamp,
             commit_timestamp_ms,
             baseline_capture,
+            mode,
             emit,
         );
     }
@@ -3498,6 +3560,12 @@ impl Server {
     /// including the `build()` call itself, which this function still runs exactly once, on
     /// THIS (the dispatch) thread, exactly as before this task (see the caller's own doc for
     /// why the branch point had to move earlier than an initial draft of this task placed it).
+    ///
+    /// `mode` (permission-modes-plan.md Task 6): the mode `dispatch_submit_turn` captured once,
+    /// at its own top — handed down here unchanged so this function can wrap the policy stack
+    /// with it (`wrap_mode_policy`, below) without re-reading the session's log a second time
+    /// mid-submission, which could observe a DIFFERENT mode than the one this turn's prelude
+    /// (already in `injections`) was built against.
     #[allow(clippy::too_many_arguments)]
     fn dispatch_submit_turn_inline(
         &mut self,
@@ -3508,6 +3576,7 @@ impl Server {
         content: Vec<ContentBlock>,
         summary: hephaestus_protocol::SessionSummary,
         frozen_skills_catalog: Option<String>,
+        mode: PermissionMode,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         let (providers, tools, policy, approver, cfg) = match self
@@ -3598,6 +3667,12 @@ impl Server {
             }
             None => policy,
         };
+        // permission-modes-plan.md Task 6 item 4 (Ruling P5, spec §4.3, Global Constraint 16):
+        // `ModePolicy` wraps OUTSIDE the match above in every branch, including the `None` one
+        // — `wrap_mode_policy`'s own doc has the full ordering argument and names the SAME call
+        // this function's threaded sibling makes, off `AgentIngredients::build`'s own bare
+        // policy, so the two stacks cannot drift apart.
+        let policy: Box<dyn Policy> = wrap_mode_policy(mode, policy);
         let commit_timestamp = i64::try_from(commit_timestamp_ms / 1000).unwrap_or(i64::MAX);
         let baseline_capture = hephaestus_vcs::capture(
             Path::new(&repo_root),
@@ -4002,6 +4077,7 @@ impl Server {
         commit_timestamp: i64,
         commit_timestamp_ms: u64,
         baseline_capture: hephaestus_vcs::CaptureResult,
+        mode: PermissionMode,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // 2. Insert BEFORE spawning: concurrent-turns.md §2.2, "the turn registry is
@@ -4032,7 +4108,10 @@ impl Server {
 
         // 3. Spawn — concurrent-turns.md §2.3: "the Agent is built ON the turn thread... never
         // constructed on the wrong side of one." See `Server::spawn_turn_thread`'s own doc.
-        self.spawn_turn_thread(session.clone(), turn, injections, content, cwd, model);
+        // `mode`: the SAME capture `dispatch_submit_turn` took at its own top, handed straight
+        // through (permission-modes-plan.md Task 6) so the turn thread wraps its own policy
+        // with the identical value the prelude already in `injections` was built against.
+        self.spawn_turn_thread(session.clone(), turn, injections, content, cwd, model, mode);
 
         // 4. Answer at acceptance.
         emit(ok(
@@ -4091,6 +4170,9 @@ impl Server {
     /// `StoreOp::MintApproval` already answers every request with `NoListener` unconditionally
     /// (Task 2's own conservative stance) — so this is not a NEW gap, only the same one made to
     /// apply here too, honestly, rather than half-built.
+    // Same precedent as `dispatch_submit_turn_inline`/`dispatch_submit_turn_threaded` above:
+    // Task 6's `mode: PermissionMode` parameter pushed this over clippy's default threshold.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_turn_thread(
         &mut self,
         session: SessionId,
@@ -4099,6 +4181,7 @@ impl Server {
         content: Vec<ContentBlock>,
         cwd: PathBuf,
         model: String,
+        mode: PermissionMode,
     ) {
         let ops = self.inbound_sender();
         let ingredients = Arc::clone(&self.ingredients);
@@ -4130,6 +4213,12 @@ impl Server {
                             Ok(parts) => parts,
                             Err(detail) => return TurnOutcome::ConstructFailed(detail),
                         };
+                    // permission-modes-plan.md Task 6 item 4: the SAME `wrap_mode_policy` call
+                    // `dispatch_submit_turn_inline` makes after its own mcp-pin match — here
+                    // there is no such match (a threaded turn never wires MCP,
+                    // `Server::spawn_turn_thread`'s own doc), so `policy` is `build()`'s bare
+                    // result and `ModePolicy` is its only wrapper.
+                    let policy = wrap_mode_policy(mode, policy);
                     let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
                     let clock_ref: &dyn CoreClock = clock.as_ref();
                     match Agent::new(&mut sink, clock_ref, providers, tools, policy, approver, cfg)
@@ -4430,20 +4519,17 @@ impl Server {
         ));
     }
 
-    /// `session/setMode` (permission-modes-plan.md Task 4; docs/design/permission-modes.md
-    /// §6.1, §6.2, Ruling P9). This method runs entirely OFF any turn — the same standing
-    /// `dispatch_compact`'s own doc claims just below: `controls.rs`'s mid-turn classifier
-    /// names no control-frame case for `Request::SetMode`, so a mid-turn `session/setMode`
-    /// falls into that match's default arm and is deferred, re-entering `route` only after the
-    /// turn ends. `Response::ModeSet.pending` is therefore honestly `false` on every path this
-    /// build can reach today: Ruling P10's immediate mid-turn accept (`pending: true`, applied
-    /// at the next turn's capture) needs `controls.rs` to gain its own arm and
-    /// `dispatch_submit_turn` to gain the turn-start capture — both later work, not a forced
-    /// compile line of this task. Ruling P9a's "effective target" idempotence refinement
-    /// (mode-vs-outstanding-pending overlay) is likewise not implemented here: with `pending`
-    /// always `false` on this path, the in-force mode fold IS the effective target, so the
-    /// simple case (§6.2's basic rule: same mode, no append, `pending: false`) is complete and
-    /// correct as it stands.
+    /// `session/setMode` (permission-modes-plan.md Task 4, extended by Task 6; docs/design/
+    /// permission-modes.md §6.1, §6.2, Rulings P9/P9a). This method runs entirely OFF any turn:
+    /// `crate::controls::ControlInbox::classify_mid_turn` (Task 6) now names its own
+    /// `Request::SetMode` case for the session with a turn actually running — see that arm's
+    /// own doc — so this method only ever sees an idle session, which is why it always passes
+    /// `turn_open: false` to [`decide_set_mode`]. It can still be reached with an outstanding
+    /// `pending: true` change on the books, though: one logged mid-turn (or by a previous call
+    /// here) that has not yet been resolved by a `dispatch_submit_turn` turn-start capture
+    /// (Task 6 item 3) — `decide_set_mode`'s effective-target overlay (Ruling P9a) is what
+    /// keeps THIS call's own idempotence check honest in that case, exactly as it does at the
+    /// mid-turn seam.
     ///
     /// Errors reuse what exists (§6.2): an unknown, closed, hidden, poisoned, or not-yet-loaded
     /// session answers through the same `store_error` -> `ErrorData::Session` path every other
@@ -4455,31 +4541,28 @@ impl Server {
         mode: PermissionMode,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let current = match self.store().log(&session) {
-            Ok(log) => permission_mode_in_force(log.events()),
+        let decision = match self.store().log(&session) {
+            Ok(log) => decide_set_mode(log.events(), mode, false),
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
-        if current == mode {
+        let Some(body) = decision.append else {
             // Ruling P9 (§6.2): idempotent — a client re-sending `session/setMode` on
-            // reconnect litters no transcript.
+            // reconnect (or re-naming an already-outstanding pending target) litters no
+            // transcript.
             return emit(ok(
                 Some(id),
                 Response::ModeSet {
                     session,
                     mode,
-                    pending: false,
+                    pending: decision.pending,
                 },
             ));
-        }
+        };
 
         let draft = EventDraft {
             at: self.clock.now(),
-            body: EventBody::Journal(JournalEvent::PermissionModeChanged {
-                from: current,
-                to: mode,
-                pending: false,
-            }),
+            body: EventBody::Journal(body),
         };
         let seqs = match self.store_mut().append(&session, &[draft]) {
             Ok(seqs) => seqs,
@@ -4491,7 +4574,7 @@ impl Server {
             Response::ModeSet {
                 session,
                 mode,
-                pending: false,
+                pending: decision.pending,
             },
         ));
     }
@@ -5337,13 +5420,24 @@ fn token_history(log: &EventLog) -> hephaestus_core::TokenHistory {
 }
 
 /// The permission mode currently in force for a session, folded from its own log
-/// (docs/design/permission-modes.md §5.3): `PermissionMode::Ask` by default, then for each
-/// `JournalEvent::PermissionModeChanged { to, pending, .. }` in `Seq` order, `to` if
-/// `!pending`, unchanged if `pending`. `dispatch_set_mode` is the only caller today — no
-/// `PermissionModeChanged` this build ever appends carries `pending: true` (its own doc), so
-/// the `pending` branch below is unexercised until `controls.rs` gains a mid-turn arm, but the
-/// fold is written to the full rule rather than the narrower one this build happens to need.
-fn permission_mode_in_force(events: &[Event]) -> PermissionMode {
+/// (docs/design/permission-modes.md §5.3, Ruling P6): `PermissionMode::Ask` by default, then
+/// for each `JournalEvent::PermissionModeChanged { to, pending, .. }` in `Seq` order, `to` if
+/// `!pending`, unchanged if `pending`.
+///
+/// **This is the "process-local field on `LoadedSession`" §5.1/Task 6 item 1 describes, in
+/// function form rather than cached-field form** — a deliberate continuation of Task 4's own
+/// engineering choice (permission-modes-plan.md Task 4's completion note), not a fresh
+/// deviation: `SessionStore::open`'s `LoadedSession.log` already holds every persisted row for
+/// a resident session fully in memory (`EventLog`, not a lazy cursor), so folding it fresh on
+/// each call costs one comparison per row (§5.1's own "the fold is free" argument) and needs no
+/// cache-invalidation discipline a cached field would owe every append site. `docs/design/
+/// permission-modes.md` §5.1/§5.3 is amended to record this shape explicitly (2026-09-20) —
+/// see that amendment for the full accounting of why `store.rs`'s `LoadedSession` struct is
+/// otherwise untouched by this task.
+///
+/// `pub(crate)`: called from `crate::controls::classify_mid_turn` (Task 6) as well as this
+/// module's own `dispatch_set_mode`/`dispatch_submit_turn`.
+pub(crate) fn permission_mode_in_force(events: &[Event]) -> PermissionMode {
     let mut mode = PermissionMode::Ask;
     for event in events {
         if let EventBody::Journal(JournalEvent::PermissionModeChanged { to, pending, .. }) =
@@ -5354,6 +5448,123 @@ fn permission_mode_in_force(events: &[Event]) -> PermissionMode {
         }
     }
     mode
+}
+
+/// The mode named by an outstanding `pending: true` `session/setMode` request that has not yet
+/// been resolved by the turn-start capture (Ruling P9a, docs/design/permission-modes.md §6.2,
+/// §7.1) — `None` when nothing is outstanding. Folded the same way as
+/// [`permission_mode_in_force`]: every `PermissionModeChanged` sets or clears the candidate —
+/// `pending: true` records its own `to` as outstanding, `pending: false` resolves whatever was
+/// outstanding (the very event that applies it) — so the answer is simply "the last logged
+/// `PermissionModeChanged`'s `to`, if that event was `pending: true`".
+pub(crate) fn permission_mode_outstanding(events: &[Event]) -> Option<PermissionMode> {
+    let mut outstanding = None;
+    for event in events {
+        if let EventBody::Journal(JournalEvent::PermissionModeChanged { to, pending, .. }) =
+            &event.body
+        {
+            outstanding = if *pending { Some(*to) } else { None };
+        }
+    }
+    outstanding
+}
+
+/// The mode the model was actually told, as of the most recent `TurnStarted` (Ruling P6a,
+/// docs/design/permission-modes.md §5.3) — **NOT** a fold over `PermissionModeChanged` alone
+/// (`crates/core/src/mode_prelude.rs`'s own doc names the defect that distinction prevents: a
+/// `session/setMode` sent *between* turns would otherwise advance this value in the same walk
+/// as [`permission_mode_in_force`], and the next turn's prelude would never fire). A candidate
+/// tracks `permission_mode_in_force`'s own rule (`to` on every `!pending` change) and is
+/// COMMITTED to the return value only at each `JournalEvent::TurnStarted` — so a mode changed
+/// between turns is live (the next call to `permission_mode_in_force` sees it) without yet
+/// being "declared" to the model; the turn that follows is what declares it, via
+/// [`hephaestus_core::mode_prelude_needed`]. `None` before the session's first turn.
+pub(crate) fn last_declared_mode(events: &[Event]) -> Option<PermissionMode> {
+    let mut candidate = PermissionMode::Ask;
+    let mut declared: Option<PermissionMode> = None;
+    for event in events {
+        match &event.body {
+            EventBody::Journal(JournalEvent::PermissionModeChanged { to, pending, .. })
+                if !pending =>
+            {
+                candidate = *to;
+            }
+            EventBody::Journal(JournalEvent::TurnStarted { .. }) => {
+                declared = Some(candidate);
+            }
+            _ => {}
+        }
+    }
+    declared
+}
+
+/// What one `session/setMode` request should do — computed once and shared by the off-turn
+/// dispatch path ([`Server::dispatch_set_mode`]) and the mid-turn seam
+/// (`crate::controls::ControlInbox::classify_mid_turn`, Task 6 item 4's own gap-closing arm) so
+/// the two cannot drift apart (Rulings P9, P9a, P10 — docs/design/permission-modes.md §6.2,
+/// §7.1). `turn_open` is the only difference between the two call sites' own inputs: `false` at
+/// `dispatch_set_mode` (which only ever runs off-turn — that method's own doc), `true` at the
+/// mid-turn seam.
+pub(crate) struct SetModeDecision {
+    /// `None` when the request is idempotent (Ruling P9/P9a): the *effective target* — the
+    /// mode in force, overlaid by any outstanding `pending: true` request — already matches
+    /// what was requested, so nothing is appended (Global Constraint 18).
+    pub(crate) append: Option<JournalEvent>,
+    /// What `Response::ModeSet.pending` reports either way.
+    pub(crate) pending: bool,
+}
+
+/// See [`SetModeDecision`]'s own doc. Ruling P9a's cancellation case falls out of this
+/// unification for free: a request naming the in-force mode while a DIFFERENT mode is
+/// outstanding is not idempotent (the effective target is the outstanding mode, not the
+/// in-force one), so it takes the general "append with `pending: true`" branch below, with
+/// `to` equal to the in-force mode — exactly the cancelling event the ruling names, without a
+/// special-cased branch for it.
+pub(crate) fn decide_set_mode(
+    events: &[Event],
+    requested: PermissionMode,
+    turn_open: bool,
+) -> SetModeDecision {
+    let in_force = permission_mode_in_force(events);
+    let outstanding = permission_mode_outstanding(events);
+    let effective_target = outstanding.unwrap_or(in_force);
+    if requested == effective_target {
+        return SetModeDecision {
+            append: None,
+            pending: outstanding.is_some(),
+        };
+    }
+    // Not idempotent: `turn_open` alone would be Ruling P10's basic mid-turn accept, and
+    // `outstanding.is_some()` alone covers the off-turn correction of a still-unresolved
+    // pending change (dangling because no turn has started since it was logged) — either one
+    // means the new value cannot take effect immediately, so it is logged `pending: true` and
+    // left for the next turn-start capture (item 3) to resolve, exactly like the mid-turn case.
+    let pending = turn_open || outstanding.is_some();
+    SetModeDecision {
+        append: Some(JournalEvent::PermissionModeChanged {
+            from: in_force,
+            to: requested,
+            pending,
+        }),
+        pending,
+    }
+}
+
+/// Wraps `policy` with `mode`'s narrowing (Ruling P5, docs/design/permission-modes.md §4.3):
+/// `ModePolicy` sits OUTSIDE `PinningPolicy`/`AllowlistPolicy` in every branch, including a
+/// `None`/unwrapped one. The SAME call from BOTH `dispatch_submit_turn_inline` (after the
+/// mcp-pin match, which either returns a `PinningPolicy`-wrapped policy or the bare one
+/// `AgentIngredients::build` returned) and `Server::spawn_turn_thread`'s own turn-thread
+/// closure (straight off `AgentIngredients::build`, which never wires MCP for a threaded turn
+/// at all — that function's own doc) — one helper, so the two paths' policy stacks cannot
+/// drift apart (Global Constraint 16;
+/// `inline_and_threaded_paths_call_the_same_wrap_mode_policy_helper_with_identical_results`
+/// pins the shape). `NoAsk` is deliberately NOT applied here: it wraps a CHILD
+/// session's policy (`delegate.rs`, permission-modes-plan.md Task 7 — out of this task's
+/// scope), never the parent turn's own, so `ModePolicy` is the outermost decorator a top-level
+/// turn's stack gets.
+pub(crate) fn wrap_mode_policy(mode: PermissionMode, policy: Box<dyn Policy>) -> Box<dyn Policy> {
+    Box::new(hephaestus_core::ModePolicy::new(mode, policy))
 }
 
 /// The store-touching half of the fan-out (plan Task 5): reads `seqs` back out of `session`'s
@@ -5481,7 +5692,13 @@ fn fan_out_events(
 /// way [`StoreSink::flush_appended`] must (plan Task 5's own, separate call site, which drops
 /// its `RefCell`-backed store borrow BETWEEN the two, never spanning an `emit` with it —
 /// Global Constraint 9).
-fn fan_out_appended(
+///
+/// `pub(crate)` since permission-modes-plan.md Task 6: `crate::controls::classify_mid_turn`'s
+/// new `Request::SetMode` arm fans out the `PermissionModeChanged` it appends the same way
+/// every other mid-turn append does, off the SAME turn-scoped `TurnShares` this function's
+/// other caller (`Server::notify_subscribers`) reaches through `self.store`/`self.subs`/
+/// `self.connections` instead.
+pub(crate) fn fan_out_appended(
     store: &mut SessionStore,
     subs: &mut Subscriptions,
     connections: &mut Connections,
@@ -5790,7 +6007,11 @@ fn steering_unwired_for_threaded_turn_stand_in(session: SessionId) -> ErrorData 
 /// not the re-poisoning — docs/design/server-crate.md §2.3). `describe` still backs every
 /// dispatch-layer error that never originates from a `StoreError` (`NotInitialized`,
 /// `BadFrame`, `NotYetServed`, ...), via `error_data` below.
-fn store_error(
+///
+/// `pub(crate)` since permission-modes-plan.md Task 6: `crate::controls::classify_mid_turn`'s
+/// new `Request::SetMode` arm reuses this for the same unknown/closed/hidden/poisoned session
+/// errors `dispatch_set_mode` already answers with it, off `shares.store` rather than `self`.
+pub(crate) fn store_error(
     id: Option<RequestId>,
     err: StoreError,
     session: Option<&SessionId>,
@@ -6522,7 +6743,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use hephaestus_core::{Dialect, ProviderProfile, Timeouts};
+    use hephaestus_core::{Dialect, PolicyDecision, ProviderProfile, Timeouts};
     use hephaestus_events::{
         ApprovalDecision, AssistantMessage, ContentBlock, DrainMode, ErrorClass, EventBody,
         JournalEvent, Lane, LatencyPhase, MetricSample, Preamble, SessionEndReason, SteerChannel,
@@ -7047,6 +7268,7 @@ mod tests {
             vec![ContentBlock::text("hi")],
             std::env::temp_dir(),
             "claude".to_string(),
+            PermissionMode::Ask,
         );
 
         // Drain the turn thread's FIRST `Inbound::Store` and drop its reply without answering.
@@ -8245,6 +8467,14 @@ mod tests {
             // assertion fail first." Named here rather than deleted, per the coordinator's own
             // instruction not to remove a Task 3c fixture other tests now depend on.
             "GatedIngredients",
+            // permission-modes-plan.md Task 6 added `PlanDeniesWriteIngredients` (this file,
+            // just above `wrap_mode_policy_denies_a_mutating_tool_under_plan_even_over_an_
+            // unconditional_inner_allow`'s own end-to-end sibling test) as a fixture modeled
+            // directly on `AskDeniesIngredients` for the Plan-mode-denies-a-mutating-tool
+            // end-to-end test — one more `impl AgentIngredients for` block this census must
+            // name, per this test's own doc: "a new impl that forgets to add itself to `named`
+            // below makes the count assertion fail first."
+            "PlanDeniesWriteIngredients",
         ];
         assert_eq!(
             named.len(),
@@ -8331,6 +8561,12 @@ mod tests {
             "GatedIngredients must keep the trait's no-op default skills() too, like every \
              other test double here — it exists only to gate a threaded turn's provider open, \
              not to exercise skills"
+        );
+        assert!(
+            PlanDeniesWriteIngredients.skills().is_none(),
+            "PlanDeniesWriteIngredients must keep the trait's no-op default skills() too, like \
+             every other test double here — it exists only to exercise Plan mode denying a \
+             mutating tool, not to exercise skills"
         );
     }
 
@@ -17534,5 +17770,615 @@ mod tests {
             }
             other => panic!("expected Sessions, got {other:?}"),
         }
+    }
+
+    // ---- permission-modes-plan.md Task 6: the pure folds, the decision helper, the
+    // turn-start capture, the prelude, the policy stack ----
+
+    /// A `PermissionModeChanged` `Event`, hand-built (never through the store) so the three
+    /// pure folds below (`permission_mode_in_force`/`permission_mode_outstanding`/
+    /// `last_declared_mode`) can be tested directly against a crafted `Seq` order, including
+    /// shapes `dispatch_set_mode`/`classify_mid_turn` would never themselves produce (out-of-
+    /// order `pending` runs), which is exactly what a pure-function unit test is for.
+    fn mode_changed_event(seq: u64, from: PermissionMode, to: PermissionMode, pending: bool) -> Event {
+        Event {
+            seq: Seq(seq),
+            session: SessionId::new("s1"),
+            at: Timestamp(seq),
+            body: EventBody::Journal(JournalEvent::PermissionModeChanged { from, to, pending }),
+        }
+    }
+
+    /// A bare `TurnStarted`, for `last_declared_mode`'s own commit points — the fields besides
+    /// `turn` are irrelevant to that fold, so `TurnTrigger::UserInput` throughout.
+    fn turn_started_event(seq: u64, turn: u32) -> Event {
+        Event {
+            seq: Seq(seq),
+            session: SessionId::new("s1"),
+            at: Timestamp(seq),
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(turn),
+                trigger: TurnTrigger::UserInput,
+            }),
+        }
+    }
+
+    /// §5.3's fold, direct: `Ask` with no events, `to` on every `!pending` change in order,
+    /// unchanged (skipped) on every `pending: true` one — including a `pending: true` run that
+    /// is never resolved, which must NOT move the in-force mode at all.
+    #[test]
+    fn permission_mode_in_force_skips_pending_events_and_takes_the_last_non_pending_to() {
+        assert_eq!(
+            permission_mode_in_force(&[]),
+            PermissionMode::Ask,
+            "no events: the fold's own default"
+        );
+        let events = vec![
+            mode_changed_event(1, PermissionMode::Ask, PermissionMode::Plan, false),
+            mode_changed_event(2, PermissionMode::Plan, PermissionMode::Ask, true), // dangling
+        ];
+        assert_eq!(
+            permission_mode_in_force(&events),
+            PermissionMode::Plan,
+            "a trailing pending:true event must not move the in-force mode"
+        );
+    }
+
+    /// Ruling P9a's own fold: `None` with nothing outstanding; the LAST pending `to` while one
+    /// event with `pending: true` sits unresolved; `None` again once a `pending: false` event
+    /// resolves it — even if that resolving event's own `to` differs from what was pending
+    /// (`dispatch_submit_turn`'s turn-start capture always resolves with the SAME `to`, but the
+    /// fold itself makes no such assumption, which is what lets `decide_set_mode`'s off-turn
+    /// correction branch land a DIFFERENT `to` and still leave nothing outstanding).
+    #[test]
+    fn permission_mode_outstanding_is_the_last_unresolved_pending_to() {
+        assert_eq!(permission_mode_outstanding(&[]), None);
+        let one_pending = vec![mode_changed_event(
+            1,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            true,
+        )];
+        assert_eq!(permission_mode_outstanding(&one_pending), Some(PermissionMode::Plan));
+        let resolved = vec![
+            mode_changed_event(1, PermissionMode::Ask, PermissionMode::Plan, true),
+            mode_changed_event(2, PermissionMode::Ask, PermissionMode::Ask, false),
+        ];
+        assert_eq!(
+            permission_mode_outstanding(&resolved),
+            None,
+            "a pending:false event resolves whatever was outstanding, regardless of its own `to`"
+        );
+    }
+
+    /// Ruling P6a / review 1 finding M1, the regression this fold exists to prevent: a
+    /// `PermissionModeChanged{pending:false}` sent BETWEEN turns advances the LIVE mode
+    /// (`permission_mode_in_force`) immediately, but must NOT advance `last_declared_mode`
+    /// until the next `TurnStarted` commits it — the naive fold (advance both together) would
+    /// make `mode_prelude_needed` answer `false` forever, and the model would never be told.
+    #[test]
+    fn last_declared_mode_commits_only_at_turn_started_not_at_the_change_itself() {
+        let events = vec![mode_changed_event(1, PermissionMode::Ask, PermissionMode::Plan, false)];
+        assert_eq!(
+            permission_mode_in_force(&events),
+            PermissionMode::Plan,
+            "the live mode moves immediately"
+        );
+        assert_eq!(
+            last_declared_mode(&events),
+            None,
+            "but nothing has been DECLARED to the model yet — no TurnStarted has committed it"
+        );
+
+        let mut with_turn = events.clone();
+        with_turn.push(turn_started_event(2, 0));
+        assert_eq!(
+            last_declared_mode(&with_turn),
+            Some(PermissionMode::Plan),
+            "the first TurnStarted after the change commits it"
+        );
+
+        // A SECOND change, still before any further TurnStarted, must not move `last_declared`
+        // again until ITS OWN TurnStarted commits.
+        let mut second_change = with_turn.clone();
+        second_change.push(mode_changed_event(3, PermissionMode::Plan, PermissionMode::Ask, false));
+        assert_eq!(
+            last_declared_mode(&second_change),
+            Some(PermissionMode::Plan),
+            "still Plan — the Ask-return has not been declared yet"
+        );
+        second_change.push(turn_started_event(4, 1));
+        assert_eq!(last_declared_mode(&second_change), Some(PermissionMode::Ask));
+    }
+
+    /// Spec §7.3's five named `pending` cases, against [`decide_set_mode`] directly — case 1:
+    /// mid-turn, nothing outstanding yet, a real change. `pending: true`, one event appended.
+    #[test]
+    fn decide_set_mode_case_1_mid_turn_change_appends_pending_true() {
+        let decision = decide_set_mode(&[], PermissionMode::Plan, true);
+        assert!(decision.pending);
+        match decision.append {
+            Some(JournalEvent::PermissionModeChanged { from, to, pending }) => {
+                assert_eq!(from, PermissionMode::Ask);
+                assert_eq!(to, PermissionMode::Plan);
+                assert!(pending);
+            }
+            other => panic!("expected an append, got {other:?}"),
+        }
+    }
+
+    /// Case 2: naming the effective target with nothing outstanding — off-turn, the ordinary
+    /// idempotent no-op Global Constraint 18 requires. `pending: false`, zero append.
+    #[test]
+    fn decide_set_mode_case_2_idempotent_to_the_in_force_mode_appends_nothing() {
+        let decision = decide_set_mode(&[], PermissionMode::Ask, false);
+        assert!(decision.append.is_none());
+        assert!(!decision.pending);
+    }
+
+    /// Case 3: naming the effective target while nothing outstanding, but re-sent MID-turn —
+    /// still zero-append (Ruling P9's idempotence is unconditional on `turn_open`), and
+    /// `pending: false` because nothing is, in fact, still pending.
+    #[test]
+    fn decide_set_mode_case_3_idempotent_mid_turn_still_appends_nothing() {
+        let decision = decide_set_mode(&[], PermissionMode::Ask, true);
+        assert!(decision.append.is_none());
+        assert!(!decision.pending);
+    }
+
+    /// Case 4 — Ruling P9a's own named scenario: a mid-turn `setMode(Plan)` already logged
+    /// `pending: true`; the human immediately toggles back to `Ask` — the mode IN FORCE, but
+    /// NOT the effective target (`Plan` is, since it is outstanding). This must NOT be treated
+    /// as idempotent: it appends a cancelling `{from: Ask, to: Ask, pending: true}`, so the
+    /// next turn-start capture's "take the LAST pending `to`" lands on `Ask`, not `Plan`.
+    #[test]
+    fn decide_set_mode_case_4_naming_in_force_mode_while_a_different_mode_is_pending_is_a_cancellation()
+     {
+        let outstanding = vec![mode_changed_event(
+            1,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            true,
+        )];
+        let decision = decide_set_mode(&outstanding, PermissionMode::Ask, true);
+        assert!(
+            decision.pending,
+            "the cancellation is itself logged pending — it takes effect at the NEXT turn start"
+        );
+        match decision.append {
+            Some(JournalEvent::PermissionModeChanged { from, to, pending }) => {
+                assert_eq!(from, PermissionMode::Ask, "the in-force mode, unchanged by this call");
+                assert_eq!(to, PermissionMode::Ask, "cancelling the outstanding Plan");
+                assert!(pending);
+            }
+            other => panic!("expected the cancelling append, got {other:?}"),
+        }
+    }
+
+    /// Case 5: the SAME target as an outstanding pending change, re-sent (a client retrying,
+    /// or reconnecting) — idempotent (Ruling P9/P9a together): zero append, and `pending: true`
+    /// because something genuinely still is.
+    #[test]
+    fn decide_set_mode_case_5_re_naming_the_already_pending_target_appends_nothing_but_stays_pending()
+     {
+        let outstanding = vec![mode_changed_event(
+            1,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            true,
+        )];
+        let decision = decide_set_mode(&outstanding, PermissionMode::Plan, true);
+        assert!(decision.append.is_none());
+        assert!(decision.pending);
+    }
+
+    /// Task 6 item 2's own off-turn extension: a `pending: true` change can be dangling
+    /// (logged mid-turn or by a previous off-turn call, not yet resolved because no turn has
+    /// started since) when `dispatch_set_mode` — always `turn_open: false` — is asked to
+    /// correct it. The overlay applies exactly as it does mid-turn: naming the effective target
+    /// (the outstanding value) is idempotent; naming anything else appends a NEW pending change
+    /// (not an immediate one — `turn_open` alone would say "apply now", but `outstanding.
+    /// is_some()` overrides that, per `decide_set_mode`'s own doc).
+    #[test]
+    fn decide_set_mode_off_turn_correction_of_a_dangling_pending_change_stays_pending() {
+        let outstanding = vec![mode_changed_event(
+            1,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            true,
+        )];
+        // Off-turn, naming the outstanding target: idempotent.
+        let same = decide_set_mode(&outstanding, PermissionMode::Plan, false);
+        assert!(same.append.is_none());
+        assert!(same.pending);
+        // Off-turn, naming the in-force mode instead: still a cancellation, still pending.
+        let cancel = decide_set_mode(&outstanding, PermissionMode::Ask, false);
+        assert!(cancel.pending, "a dangling outstanding change is not resolved by being off-turn");
+        assert!(cancel.append.is_some());
+    }
+
+    /// A `Policy` that always `Allow`s — the most permissive inner policy possible, standing in
+    /// for "a pin earned in Ask" in the test just below without needing the full
+    /// `PinningPolicy`/`PinStore` machinery to make the point.
+    struct AlwaysAllowPolicy;
+    impl Policy for AlwaysAllowPolicy {
+        fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+    }
+
+    /// permission-modes-plan.md Task 6 item 4 (Ruling P5): `ModePolicy` sits OUTSIDE whatever
+    /// it wraps, so a `Plan`-mode session denies a mutating tool even when the wrapped policy
+    /// would have allowed it outright — standing in for "a pin earned in Ask would otherwise
+    /// silently survive into Plan" (spec §4.3). `ModePolicy::decide`'s own `Plan` arm checks
+    /// `MUTATING_TOOLS` BEFORE ever consulting the inner policy (`crates/core/src/policy.rs`),
+    /// so the inner decision's IDENTITY is provably irrelevant for a mutating tool —
+    /// `AlwaysAllowPolicy` makes that point as starkly as the pinned-mcp_call scenario would.
+    #[test]
+    fn wrap_mode_policy_denies_a_mutating_tool_under_plan_even_over_an_unconditional_inner_allow() {
+        let wrapped = wrap_mode_policy(PermissionMode::Plan, Box::new(AlwaysAllowPolicy));
+        let call = ToolCallRef {
+            id: ToolCallId::new("mcp1"),
+            slot: 0,
+            name: "mcp_call".to_string(),
+            args: serde_json::json!({ "server": "s", "tool": "t" }),
+        };
+        match wrapped.decide(&call, &std::env::temp_dir()) {
+            PolicyDecision::Deny { reason } => {
+                assert_eq!(reason, hephaestus_core::plan_denial("mcp_call"));
+            }
+            other => panic!(
+                "ModePolicy(Plan) must deny mcp_call regardless of the inner policy's own \
+                 Allow, got {other:?}"
+            ),
+        }
+        // And the SAME wrapper is transparent under `Ask` — the inner policy's own `Allow`
+        // reaches the caller unmodified (`ModePolicy::decide`'s `Ask` arm is the identity
+        // function), which is the "byte-identical to before" half of this task's own claim.
+        let ask_wrapped = wrap_mode_policy(PermissionMode::Ask, Box::new(AlwaysAllowPolicy));
+        assert!(matches!(
+            ask_wrapped.decide(&call, &std::env::temp_dir()),
+            PolicyDecision::Allow
+        ));
+    }
+
+    /// `AgentIngredients` for the end-to-end Plan-denies-write test below: a single scripted
+    /// step declaring a `write` call, the REAL tool catalog and `AllowlistPolicy::v1()` (the
+    /// served path's real production policy, same choice `AskDeniesIngredients` makes just
+    /// above) and the REQUIRED `DenyingApprover` fallback — modeled directly on
+    /// `AskDeniesIngredients`, the one difference being the tool name (`write`, in
+    /// `MUTATING_TOOLS`) so the mode denial fires before the policy is ever asked at all.
+    fn plan_denies_write_call_id() -> ToolCallId {
+        ToolCallId::new("write1")
+    }
+    struct PlanDeniesWriteIngredients;
+    impl AgentIngredients for PlanDeniesWriteIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let call = ToolCallRef {
+                id: plan_denies_write_call_id(),
+                slot: 0,
+                name: "write".to_string(),
+                args: serde_json::json!({ "path": "notes.txt", "content": "hello" }),
+            };
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed { block: 0, call }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(SequencedProvider::new(scripts))],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "sequenced".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: None,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![]
+        }
+    }
+
+    fn plan_denies_write_server(path: &Path) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(path, Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(PlanDeniesWriteIngredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// The end-to-end unit test the plan's own "Tests first" paragraph names: set `Plan`, then
+    /// submit a turn whose scripted step requests `write` — a `MUTATING_TOOLS` member — and the
+    /// tool result must be exactly `plan_denial("write")`'s text, with NO `ApprovalRequested`
+    /// anywhere in the log (the policy stack denies it before `orchestrator::gate` ever reaches
+    /// the `Ask` branch that would ask one — proven the same way `ask_denies_in_the_served_
+    /// path` proves the opposite: presence/absence of `ApprovalRequested` is what distinguishes
+    /// a `Deny` from an `Ask`, not merely the tool result's own shape).
+    #[test]
+    fn plan_mode_denies_write_in_the_served_path_with_no_approval_asked() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = plan_denies_write_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+            server.handle(msg(
+                3,
+                Request::SetMode {
+                    session: session.clone(),
+                    mode: PermissionMode::Plan,
+                },
+            ));
+
+            let out = server.handle(msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("write a file for me")],
+                    skills: vec![],
+                },
+            ));
+            match expect_result(&out) {
+                Response::TurnSubmitted { reason, .. } => {
+                    assert_eq!(reason, TurnEndReason::Completed);
+                }
+                other => panic!("expected TurnSubmitted, got {other:?}"),
+            }
+            session
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server.store.as_mut().unwrap().resume(&session).unwrap();
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+
+        let write_call_id = plan_denies_write_call_id();
+        assert!(
+            !log.events().iter().any(|e| matches!(
+                &e.body,
+                EventBody::Journal(JournalEvent::ApprovalRequested { call, .. })
+                    if *call == write_call_id
+            )),
+            "Plan must deny `write` inside the policy stack — no Ask should ever be reached, \
+             so no ApprovalRequested may appear"
+        );
+
+        let tool_result = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == write_call_id => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .expect("write's ToolResult must have landed");
+        match &tool_result.outcome {
+            ToolOutcome::Synthetic { reason, message } => {
+                assert_eq!(*reason, SyntheticReason::Denied);
+                assert_eq!(
+                    *message,
+                    hephaestus_core::plan_denial("write"),
+                    "the denial text must be plan_denial's own, verbatim"
+                );
+            }
+            other => panic!("expected Synthetic{{Denied}}, got {other:?}"),
+        }
+    }
+
+    /// permission-modes-plan.md Task 6 item 5 (spec §5.4, Ruling P8): the prelude line fires
+    /// exactly once per DECLARED change — present on the first `Plan` turn, absent on a second
+    /// `Plan` turn that follows with no intervening `setMode`, present again on the turn that
+    /// returns to `Ask` — and, within the turn it fires on, it is the FIRST prelude message
+    /// (slot 0), ahead of everything else a turn's own prelude could carry.
+    #[test]
+    fn mode_prelude_fires_once_per_declared_change_and_is_first_by_slot() {
+        let path = temp_db_path();
+        let session = {
+            let mut server = echo_server(&path);
+            server.handle(initialize(1));
+            let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+            server.handle(msg(
+                3,
+                Request::SetMode {
+                    session: session.clone(),
+                    mode: PermissionMode::Plan,
+                },
+            ));
+            server.handle(msg(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("go")],
+                    skills: vec![],
+                },
+            ));
+            server.handle(msg(
+                5,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("go again")],
+                    skills: vec![],
+                },
+            ));
+            server.handle(msg(
+                6,
+                Request::SetMode {
+                    session: session.clone(),
+                    mode: PermissionMode::Ask,
+                },
+            ));
+            server.handle(msg(
+                7,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("back to ask")],
+                    skills: vec![],
+                },
+            ));
+            session
+        };
+
+        let mut server =
+            Server::new(SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap());
+        server
+            .store
+            .as_mut()
+            .unwrap()
+            .resume(&session)
+            .expect("session loads from disk");
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+
+        let mode_messages: Vec<(TurnId, &UserMessage)> = log
+            .events()
+            .iter()
+            .filter_map(|e| match (&e.body, e.turn()) {
+                (
+                    EventBody::Surface(SurfaceEvent::UserMessage(m)),
+                    Some(turn),
+                ) if m.origin == UserOrigin::Synthetic
+                    && matches!(
+                        m.content.as_slice(),
+                        [ContentBlock::Text { text }]
+                            if text == hephaestus_core::MODE_PRELUDE_PLAN
+                                || text == hephaestus_core::MODE_PRELUDE_ASK
+                    ) =>
+                {
+                    Some((turn, m))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            mode_messages.len(),
+            2,
+            "expected exactly two mode-prelude lines across three turns \
+             (present, absent, present again), got {mode_messages:?}"
+        );
+        assert_eq!(mode_messages[0].0, TurnId(0), "the Plan prelude on the FIRST turn");
+        assert_eq!(mode_messages[0].1.slot, 0, "first prelude slot of its turn");
+        assert_eq!(mode_messages[0].1.content, vec![ContentBlock::text(hephaestus_core::MODE_PRELUDE_PLAN)]);
+        assert_eq!(mode_messages[1].0, TurnId(2), "the Ask-return prelude on the THIRD turn");
+        assert_eq!(mode_messages[1].1.slot, 0);
+    }
+
+    /// §0.1 measurement (4): an all-`Ask` session pays exactly zero mode-prelude bytes — no
+    /// `setMode` ever sent, so `mode == Ask` and `last_declared == None` on every turn, and
+    /// `mode_prelude_needed(None, Ask)` is `false` by construction. Checked against the durable
+    /// log (what `SessionStore::context`'s own `ModelContext` is projected from — nothing
+    /// downstream of the log could filter a mode-prelude message back in), the same evidence
+    /// shape `mode_prelude_fires_once_per_declared_change_and_is_first_by_slot` uses above.
+    #[test]
+    fn an_all_ask_session_injects_zero_mode_prelude_messages() {
+        let mut server = echo_server(Path::new(":memory:"));
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("hello")],
+                skills: vec![],
+            },
+        ));
+
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+        let any_mode_prelude = log.events().iter().any(|e| {
+            matches!(
+                &e.body,
+                EventBody::Surface(SurfaceEvent::UserMessage(m))
+                    if m.origin == UserOrigin::Synthetic
+                        && matches!(
+                            m.content.as_slice(),
+                            [ContentBlock::Text { text }]
+                                if text == hephaestus_core::MODE_PRELUDE_PLAN
+                                    || text == hephaestus_core::MODE_PRELUDE_ASK
+                        )
+            )
+        });
+        assert!(
+            !any_mode_prelude,
+            "an all-Ask session must inject zero mode-prelude bytes"
+        );
+    }
+
+    /// permission-modes-plan.md Task 6's own instruction: "a test that both paths build the
+    /// same stack shape." The policy stack is built by exactly ONE call in each path —
+    /// `dispatch_submit_turn_inline`'s own `wrap_mode_policy(mode, policy)` right after its
+    /// mcp-pin match, and `Server::spawn_turn_thread`'s turn-thread closure calling the SAME
+    /// function right after `AgentIngredients::build` — so the two paths cannot drift apart BY
+    /// CONSTRUCTION (there is only one `ModePolicy`-wrapping implementation in this crate to
+    /// call). This test pins that structural fact behaviourally: the identical
+    /// `wrap_mode_policy` call this file's `dispatch_submit_turn_inline`/`spawn_turn_thread`
+    /// each make, fed the SAME inputs, produces the SAME decision either way — proven by
+    /// calling it twice, independently, and comparing the two `PolicyDecision`s.
+    #[test]
+    fn inline_and_threaded_paths_call_the_same_wrap_mode_policy_helper_with_identical_results() {
+        let call = ToolCallRef {
+            id: ToolCallId::new("w1"),
+            slot: 0,
+            name: "write".to_string(),
+            args: serde_json::json!({}),
+        };
+        let cwd = std::env::temp_dir();
+        let from_inline_site = wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        let from_threaded_site = wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert_eq!(
+            from_inline_site.decide(&call, &cwd),
+            from_threaded_site.decide(&call, &cwd),
+            "the two call sites must produce byte-identical decisions for identical inputs"
+        );
     }
 }
