@@ -1069,6 +1069,42 @@ fn wait_for_approval_request(harness: &mut Harness) -> ApprovalId {
     }
 }
 
+/// Drains until the streamed `JournalEvent::WorkspaceSnapshotted` lands — the mid-turn tests'
+/// own completion gate, replacing what used to be `response_for(&mut harness, <the submit
+/// id>)`. Routing debug fix (2026-09-20, concurrent-turns.md §4.3): concurrent-turns-plan.md
+/// Task 4 moved `Response::TurnSubmitted` to answer at ACCEPTANCE, before the turn thread has
+/// even started — every test in this file that reads that response AFTER a mid-turn round trip
+/// (an approval wait, a `session/setMode`) has to synchronize on an observable turn event
+/// instead, exactly as `transport.rs`'s own rewritten mid-turn tests do
+/// (`turn_events_stream_mid_turn_after_the_acceptance_response`,
+/// `mid_turn_steer_end_to_end_over_pipes`) — reading the now-early response a second time, at
+/// the old completion-shaped call site, would find nothing there (already drained past by
+/// `wait_for_approval_request`'s own `drain_until`) and hang forever.
+///
+/// **Deliberately `WorkspaceSnapshotted`, not `TurnEnded`**: `Server::handle_turn_finished`
+/// (`crates/server/src/dispatch.rs`) removes the session's `LiveTurn` registry entry
+/// (`self.turns.remove`) as its own first act, THEN — for `TurnOutcome::Ended` — appends
+/// `WorkspaceSnapshotted` and fans it out; `TurnEnded` itself is appended earlier still, by
+/// `Agent::run_turn` on the turn thread, strictly BEFORE `Inbound::TurnFinished` is even sent.
+/// So `TurnEnded` reaching this client proves nothing about the registry: a test that
+/// `send`s the next `turn/submit` right after observing `TurnEnded` can race
+/// `handle_turn_finished`'s own registry removal and get back `ErrorData::TurnInFlight`
+/// (reproduced against this file's own fixtures) — `WorkspaceSnapshotted`, appended strictly
+/// after the removal on the SAME single dispatch thread, is the first observable event that
+/// actually postdates it.
+fn wait_for_turn_ended(harness: &mut Harness) {
+    drain_until(harness, |m| {
+        matches!(
+            m,
+            ServerMessage::Notification(n) if matches!(
+                &n.notification,
+                Notification::Event { event, .. }
+                    if matches!(&event.body, EventBody::Journal(JournalEvent::WorkspaceSnapshotted { .. }))
+            )
+        )
+    });
+}
+
 fn handshake_create_subscribe(harness: &mut Harness, cwd: &Path) -> SessionId {
     send(
         harness,
@@ -1165,6 +1201,17 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
             skills: vec![],
         },
     );
+    // Routing debug fix (2026-09-20, concurrent-turns.md §4.3): `Response::TurnSubmitted` now
+    // answers at ACCEPTANCE, before the turn thread has even started, so this response is read
+    // right here rather than after the mid-turn round trip below — see `wait_for_turn_ended`'s
+    // own doc for why the old completion-shaped call site would hang. `reason` is Phase A's
+    // acceptance-time stand-in (`TurnEndReason::Completed`, `dispatch_submit_turn_threaded`'s
+    // own doc), not the turn's real outcome — the real one is read off the stream below.
+    match response_for(&mut harness, 4) {
+        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
     let approval = wait_for_approval_request(&mut harness);
     assert_eq!(approval, ApprovalId(0));
 
@@ -1195,10 +1242,11 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
     );
     let _ = response_for(&mut harness, 6);
 
-    match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
-        other => panic!("expected TurnSubmitted, got {other:?}"),
-    }
+    // The ack above is fire-and-forget the instant dispatch routes the decision to the turn
+    // thread (`route`'s own `ApprovalResponse` arm) — it does not wait for the turn to actually
+    // finish running the tool. `get_events` right after it would race the turn's own remaining
+    // appends, so wait for the durable `TurnEnded` first.
+    wait_for_turn_ended(&mut harness);
 
     // The running turn's OWN decision (the sleep call, Ask'd under the CAPTURED Ask mode) is
     // unaffected by the pending Plan — it ran, exactly as it would with no setMode at all.
@@ -1226,6 +1274,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
         Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
+    wait_for_turn_ended(&mut harness);
 
     let events = get_events(&mut harness, 9, &session);
     let mode_changes: Vec<&JournalEvent> = journal_events(&events)
@@ -1298,6 +1347,12 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
                 skills: vec![],
             },
         );
+        // Routing debug fix (2026-09-20, concurrent-turns.md §4.3): read at acceptance, right
+        // after send — see `wait_for_turn_ended`'s own doc.
+        match response_for(&mut harness, 4) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
         let approval = wait_for_approval_request(&mut harness);
         send(
             &mut harness,
@@ -1308,10 +1363,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
             },
         );
         let _ = response_for(&mut harness, 5);
-        match response_for(&mut harness, 4) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
-            other => panic!("expected TurnSubmitted, got {other:?}"),
-        }
+        wait_for_turn_ended(&mut harness);
         let events = get_events(&mut harness, 6, &session);
         shutdown(harness);
         events
@@ -1334,6 +1386,10 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
                 skills: vec![],
             },
         );
+        match response_for(&mut harness, 4) {
+            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
         let approval = wait_for_approval_request(&mut harness);
         send(
             &mut harness,
@@ -1353,10 +1409,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
             },
         );
         let _ = response_for(&mut harness, 6);
-        match response_for(&mut harness, 4) {
-            Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
-            other => panic!("expected TurnSubmitted, got {other:?}"),
-        }
+        wait_for_turn_ended(&mut harness);
         let events = get_events(&mut harness, 7, &session);
         shutdown(harness);
         events
@@ -1409,6 +1462,10 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
             skills: vec![],
         },
     );
+    match response_for(&mut harness, 4) {
+        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
     let approval = wait_for_approval_request(&mut harness);
 
     send(
@@ -1455,10 +1512,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         },
     );
     let _ = response_for(&mut harness, 7);
-    match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
-        other => panic!("expected TurnSubmitted, got {other:?}"),
-    }
+    wait_for_turn_ended(&mut harness);
 
     send(
         &mut harness,
@@ -1473,6 +1527,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
+    wait_for_turn_ended(&mut harness);
 
     let events = get_events(&mut harness, 9, &session);
     let mode_changes: Vec<&JournalEvent> = journal_events(&events)
@@ -1555,6 +1610,10 @@ fn a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode(
             skills: vec![],
         },
     );
+    match response_for(&mut harness, 4) {
+        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
     let approval = wait_for_approval_request(&mut harness);
 
     // Mid-turn, BEFORE the `task` call's own step runs: the pending Plan must not reach the
@@ -1584,11 +1643,7 @@ fn a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode(
         },
     );
     let _ = response_for(&mut harness, 6);
-
-    match response_for(&mut harness, 4) {
-        Response::TurnSubmitted { reason, .. } => assert_eq!(reason, TurnEndReason::Completed),
-        other => panic!("expected TurnSubmitted, got {other:?}"),
-    }
+    wait_for_turn_ended(&mut harness);
 
     let parent_events = get_events(&mut harness, 7, &session);
     let (child, settled) = {

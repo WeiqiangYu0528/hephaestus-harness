@@ -4898,16 +4898,35 @@ impl Server {
     }
 
     /// `session/setMode` (permission-modes-plan.md Task 4, extended by Task 6; docs/design/
-    /// permission-modes.md §6.1, §6.2, Rulings P9/P9a). This method runs entirely OFF any turn:
-    /// `crate::controls::ControlInbox::classify_mid_turn` (Task 6) now names its own
-    /// `Request::SetMode` case for the session with a turn actually running — see that arm's
-    /// own doc — so this method only ever sees an idle session, which is why it always passes
-    /// `turn_open: false` to [`decide_set_mode`]. It can still be reached with an outstanding
-    /// `pending: true` change on the books, though: one logged mid-turn (or by a previous call
-    /// here) that has not yet been resolved by a `dispatch_submit_turn` turn-start capture
-    /// (Task 6 item 3) — `decide_set_mode`'s effective-target overlay (Ruling P9a) is what
-    /// keeps THIS call's own idempotence check honest in that case, exactly as it does at the
-    /// mid-turn seam.
+    /// permission-modes.md §6.1, §6.2, Rulings P9/P9a). This method's doc used to say it "runs
+    /// entirely OFF any turn" because `crate::controls::ControlInbox::classify_mid_turn`
+    /// intercepted `Request::SetMode` for the session with a turn actually running before
+    /// `route` was ever reached — true when Task 6 landed, on a `Server` whose only turn path
+    /// was inline. It stopped being true the moment concurrent-turns-plan.md Task 4
+    /// (`e672d93`) made `transport::serve`/`serve_stdio` thread every turn
+    /// (`Server::enable_turn_threads`, called unconditionally at `serve`'s own entry): a
+    /// threaded turn's mid-turn control frames never reach `ControlInbox::classify_mid_turn` at
+    /// all — that seam is dead in production (that commit's own message, "DEAD IN PRODUCTION —
+    /// no `serve`/`serve_stdio`-driven daemon reaches them any more, only bare-`Server` tests
+    /// do") — so for every real daemon, a mid-turn `session/setMode` lands HERE, same as an
+    /// idle one, and `self.turns` (`Server.turns: BTreeMap<SessionId, LiveTurn>`, the live turn
+    /// registry concurrent-turns.md §4.1 names) is the only thing that can still tell the two
+    /// apart. `turn_open` is computed against that registry — the SAME predicate
+    /// `turn_in_flight_for`, and `route`'s own `Steer`/`Interrupt`/`ApprovalResponse` arms, use
+    /// to ask "does this session have a turn running right now" — rather than the stale
+    /// "reached this method at all ⇒ idle" assumption Task 6's doc encoded. Unlike those three
+    /// methods this performs no round trip through the turn's own `RoutedControl` channel: a
+    /// mode change is not consumed until the NEXT turn's start capture (Task 6 item 3), so
+    /// there is nothing for the turn thread to do with it now, and appending directly here,
+    /// still on the single dispatch/writer thread, is both sufficient and race-free against
+    /// `dispatch_submit_turn`'s own capture (also dispatch-thread-only, before either the
+    /// inline or threaded branch).
+    ///
+    /// It can still be reached with an outstanding `pending: true` change on the books, though:
+    /// one logged mid-turn (or by a previous call here) that has not yet been resolved by a
+    /// `dispatch_submit_turn` turn-start capture (Task 6 item 3) — `decide_set_mode`'s
+    /// effective-target overlay (Ruling P9a) is what keeps THIS call's own idempotence check
+    /// honest in that case, exactly as it does at the (now test-only) inline mid-turn seam.
     ///
     /// Errors reuse what exists (§6.2): an unknown, closed, hidden, poisoned, or not-yet-loaded
     /// session answers through the same `store_error` -> `ErrorData::Session` path every other
@@ -4919,8 +4938,9 @@ impl Server {
         mode: PermissionMode,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        let turn_open = self.turn_threads && self.turns.contains_key(&session);
         let decision = match self.store().log(&session) {
-            Ok(log) => decide_set_mode(log.events(), mode, false),
+            Ok(log) => decide_set_mode(log.events(), mode, turn_open),
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
 
