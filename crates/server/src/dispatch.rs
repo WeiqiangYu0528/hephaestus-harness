@@ -765,6 +765,253 @@ impl AgentIngredients for GatedIngredients {
     }
 }
 
+/// One scripted step's provider events — the same shape every `QueueIngredients`-style fixture
+/// across `crates/server/tests/*.rs` already calls `StepScript`, duplicated here (a private
+/// alias in every one of those files, never a `pub` item) rather than depended on.
+type TimedStepScript = Vec<Result<ProviderEvent, ProviderError>>;
+
+/// One turn's script: its steps, in order.
+type TimedTurnScript = Vec<TimedStepScript>;
+
+/// A `Provider` that sleeps a fixed, injected duration before answering each scripted step —
+/// concurrent-turns-plan.md Task 3b's own throughput instrument (concurrent-turns.md §0.1's
+/// Measurement: "fixed per-step delay, five runs, median reported with the spread"). Otherwise
+/// the identical "pop the next scripted step" shape the `ScriptedProvider` fixtures across
+/// `crates/server/tests/*.rs` already use, duplicated here so it can live behind a `pub`
+/// `AgentIngredients` reachable from those integration-test crates, the same reason
+/// [`GatedProvider`]/[`GatedIngredients`] do.
+struct TimedProvider {
+    delay: std::time::Duration,
+    steps: Mutex<std::collections::VecDeque<TimedStepScript>>,
+}
+
+impl Provider for TimedProvider {
+    fn name(&self) -> &str {
+        "timed"
+    }
+
+    fn shape(
+        &self,
+        _ctx: &hephaestus_events::ModelContext,
+        _params: &RequestParams,
+        _blobs: &dyn hephaestus_events::BlobSource,
+    ) -> Result<ShapedRequest, ProviderError> {
+        Ok(ShapedRequest {
+            body: serde_json::json!({}),
+            witness: PrefixWitness {
+                provider: "timed".to_string(),
+                model: "timed".to_string(),
+                system_digest: 0,
+                tools_digest: 0,
+                params_digest: 0,
+                message_digests: vec![],
+            },
+            diagnostics: ShapingDiagnostics::default(),
+        })
+    }
+
+    fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
+        std::thread::sleep(self.delay);
+        let script = self
+            .steps
+            .lock()
+            .expect("TimedProvider mutex must not be poisoned")
+            .pop_front()
+            .expect("TimedProvider exhausted: the turn took more steps than scripted");
+        Ok(Box::new(script.into_iter()))
+    }
+}
+
+/// concurrent-turns-plan.md Task 3b (Constraint 21, concurrent-turns.md §0.1's throughput
+/// instrument): a per-SESSION keyed scripted `AgentIngredients`, with a controllable per-step
+/// delay so a caller can measure wall time. **`AgentIngredients::build` carries no `SessionId`**
+/// — only `cwd`/`model` (see [`AgentIngredients::build`]'s own doc) — so this fixture is keyed
+/// by `cwd`, the one per-session fact `build` actually receives: `session/create`'s own `cwd`
+/// argument is echoed straight back into every `build()` call for that session, so a test that
+/// wants two independent, non-interfering queues gives its two sessions two distinct `cwd`s.
+/// This is the identical footgun CLAUDE.md's `context_window` falsified-sub-prediction paragraph
+/// names — a side-effecting `build()` `pop_front` — biting a second time, here across SESSIONS
+/// rather than across repeated calls for the same one. `BTreeMap`, never `HashMap`
+/// (Global Constraint 7 — determinism: iteration order must never reach a log, and this map's
+/// own `PathBuf` keys make that free). Public for the identical boundary reason
+/// [`EchoIngredients`]/[`GatedIngredients`] are: `crates/server/tests/*.rs` cannot depend on
+/// `core`/`providers` directly.
+pub struct TimedQueueIngredients {
+    delay: std::time::Duration,
+    turns: Mutex<BTreeMap<PathBuf, std::collections::VecDeque<TimedTurnScript>>>,
+}
+
+impl TimedQueueIngredients {
+    /// `delay`: how long [`TimedProvider::stream`] sleeps before answering each scripted step —
+    /// the controllable per-turn duration the throughput measurement needs. `sessions`: one
+    /// entry per session this build will serve, keyed by the `cwd` the caller will create that
+    /// session with.
+    pub fn new(delay: std::time::Duration, sessions: Vec<(PathBuf, Vec<TimedTurnScript>)>) -> Self {
+        TimedQueueIngredients {
+            delay,
+            turns: Mutex::new(
+                sessions
+                    .into_iter()
+                    .map(|(cwd, turns)| (cwd, turns.into_iter().collect()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A trivial "answer with `text`, then end the turn" script — the common case a test needs
+    /// when the point is timing or session isolation rather than the script's own content.
+    pub fn plain_turn(text: &str) -> TimedTurnScript {
+        let usage = Some(Usage {
+            input: 1,
+            output: 1,
+            cache_read: 0,
+            cache_write: 0,
+        });
+        let cache = CacheObservation {
+            hit: false,
+            unreported: false,
+        };
+        vec![vec![
+            Ok(ProviderEvent::BlockFinished {
+                block: 0,
+                content: ContentBlock::text(text),
+            }),
+            Ok(ProviderEvent::Finished {
+                stop_reason: hephaestus_events::StopReason::EndTurn,
+                usage,
+                cache,
+            }),
+        ]]
+    }
+
+    /// A scripted turn that opens with an off-allowlist `bash` call — `AllowlistPolicy::v1`
+    /// `Ask`s rather than allowing or denying it (docs/design/concurrent-turns-plan.md Task 3b's
+    /// "an approval pending in session A does not affect session B's turn") — then, on a second
+    /// step, closes with `EndTurn` (reached only if that call is ever allowed; this crate's own
+    /// tests instead `turn/interrupt` the wait, exactly as `streaming_e2e.rs`'s own "turn
+    /// interrupted mid-wait" case does).
+    pub fn asking_turn(call_id: &str) -> TimedTurnScript {
+        let usage = Some(Usage {
+            input: 1,
+            output: 1,
+            cache_read: 0,
+            cache_write: 0,
+        });
+        let cache = CacheObservation {
+            hit: false,
+            unreported: false,
+        };
+        vec![
+            vec![
+                Ok(ProviderEvent::ToolCallParsed {
+                    block: 0,
+                    call: hephaestus_events::ToolCallRef {
+                        id: ToolCallId::new(call_id),
+                        slot: 0,
+                        name: "bash".to_string(),
+                        args: serde_json::json!({ "command": "date" }),
+                    },
+                }),
+                Ok(ProviderEvent::Finished {
+                    stop_reason: hephaestus_events::StopReason::ToolUse,
+                    usage,
+                    cache,
+                }),
+            ],
+            vec![
+                Ok(ProviderEvent::BlockFinished {
+                    block: 0,
+                    content: ContentBlock::text("done"),
+                }),
+                Ok(ProviderEvent::Finished {
+                    stop_reason: hephaestus_events::StopReason::EndTurn,
+                    usage,
+                    cache,
+                }),
+            ],
+        ]
+    }
+}
+
+impl AgentIngredients for TimedQueueIngredients {
+    fn build(
+        &self,
+        cwd: &Path,
+        _model: &str,
+    ) -> Result<
+        (
+            Vec<Box<dyn Provider>>,
+            Vec<Box<dyn Tool>>,
+            Box<dyn Policy>,
+            Box<dyn Approver>,
+            SessionConfig,
+        ),
+        String,
+    > {
+        let steps = {
+            let mut map = self
+                .turns
+                .lock()
+                .expect("TimedQueueIngredients mutex must not be poisoned");
+            map.get_mut(cwd)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "TimedQueueIngredients: no queue for session cwd {cwd:?} — every \
+                         session in a Task 3b test must be created with a cwd this fixture was \
+                         built for"
+                    )
+                })
+                .pop_front()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "TimedQueueIngredients exhausted for session cwd {cwd:?}: more turns \
+                         submitted than scripted"
+                    )
+                })
+        };
+        Ok((
+            vec![Box::new(TimedProvider {
+                delay: self.delay,
+                steps: Mutex::new(steps.into_iter().collect()),
+            })],
+            hephaestus_core::catalog(),
+            Box::new(AllowlistPolicy::v1()),
+            Box::new(DenyingApprover),
+            SessionConfig {
+                cwd: cwd.to_path_buf(),
+                params: RequestParams {
+                    model: "timed".to_string(),
+                    max_output_tokens: 1024,
+                    temperature: None,
+                    top_p: None,
+                    stop_sequences: vec![],
+                },
+                eviction_dir: cwd.join(".hephaestus-evicted"),
+                drain_mode: hephaestus_events::DrainMode::OneAtATime,
+                context_window: None,
+            },
+        ))
+    }
+
+    fn roster(&self) -> Vec<ModelProfileView> {
+        vec![ModelProfileView {
+            name: "timed".to_string(),
+            model_tag: "timed".to_string(),
+            dialect: "openai".to_string(),
+            base_url: "http://timed.invalid".to_string(),
+        }]
+    }
+
+    /// The identical footgun every `QueueIngredients`-shaped fixture in
+    /// `crates/server/tests/*.rs` already guards against (CLAUDE.md's falsified-sub-prediction
+    /// paragraph): the trait default reuses `build`, whose `pop_front` above is side-effecting.
+    /// Every scripted turn this type builds sets `context_window: None` anyway, so the override
+    /// is a static `None` rather than a call into `build`.
+    fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+        None
+    }
+}
+
 /// The injectable production [`SkillSource`] (skills.md §5.2's guard 4): every read runs
 /// through the same `&dyn FsOperations` seam production tools already use
 /// (`crates/tools/src/ops/mod.rs`), so the whole seam — `index` and `read_body` alike — is
@@ -9281,7 +9528,8 @@ mod tests {
     /// makes THOSE fail. Matched against a scan of this file's own source, the same
     /// self-reading discipline `core::config`'s provenance test and `core::skills::mod`'s
     /// `HashMap`-free test both use (`include_str!` of the file itself, never a fixture copy
-    /// that could drift).
+    /// that could drift). Every new `AgentIngredients` fixture must be added here — this test
+    /// has failed the first gate of three separate tasks today.
     #[test]
     fn agent_ingredients_census_skills_default_survives_every_impl_but_two() {
         // Line-prefix match, not a raw substring count: a substring count would also match
@@ -9324,6 +9572,13 @@ mod tests {
             // name, per this test's own doc: "a new impl that forgets to add itself to `named`
             // below makes the count assertion fail first."
             "PlanDeniesWriteIngredients",
+            // concurrent-turns-plan.md Task 3b added `TimedQueueIngredients` (this file, just
+            // above `LiveIngredients`) as the throughput fixture that hands each session its own
+            // scripted `TimedTurnScript` queue keyed by cwd, with a controllable per-step delay —
+            // one more `impl AgentIngredients for` block this census must name, per this test's
+            // own doc: "a new impl that forgets to add itself to `named` below makes the count
+            // assertion fail first."
+            "TimedQueueIngredients",
         ];
         assert_eq!(
             named.len(),
@@ -9416,6 +9671,14 @@ mod tests {
             "PlanDeniesWriteIngredients must keep the trait's no-op default skills() too, like \
              every other test double here — it exists only to exercise Plan mode denying a \
              mutating tool, not to exercise skills"
+        );
+        assert!(
+            TimedQueueIngredients::new(std::time::Duration::from_millis(0), Vec::new())
+                .skills()
+                .is_none(),
+            "TimedQueueIngredients must keep the trait's no-op default skills() too, like every \
+             other test double here — it exists only to script per-session timed turns for the \
+             concurrent-turns throughput fixture, not to exercise skills"
         );
     }
 

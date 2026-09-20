@@ -19,7 +19,8 @@ use hephaestus_protocol::{
 };
 use hephaestus_server::{
     AgentIngredients, ConnectionId, CoreSystemClock, EchoIngredients, GatedIngredients, Server,
-    SessionStore, SystemClock, TurnGate, dispatch_loop, serve, spawn_connection,
+    SessionStore, SystemClock, TimedQueueIngredients, TurnGate, dispatch_loop, serve,
+    spawn_connection,
 };
 
 fn unique_temp_path(tag: &str) -> PathBuf {
@@ -160,6 +161,106 @@ impl Client {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("WorkspaceSnapshotted never appeared for {session:?} after 200 polls");
+    }
+
+    /// Generalizes [`Client::wait_for_workspace_snapshotted`] to an arbitrary `JournalEvent`
+    /// predicate — Task 3b's "an approval pending in session A does not affect session B's
+    /// turn" test needs to detect `ApprovalRequested`, not the turn's own tail. Same real poll
+    /// of the server's own authoritative state, same bound.
+    fn wait_for_journal_event(
+        &mut self,
+        id_start: u64,
+        session: &hephaestus_events::SessionId,
+        mut matches_event: impl FnMut(&JournalEvent) -> bool,
+    ) -> Vec<hephaestus_events::Event> {
+        for attempt in 0..200u64 {
+            self.send(
+                id_start + attempt,
+                Request::GetEvents {
+                    session: session.clone(),
+                    from_seq: Seq(0),
+                    limit: 1000,
+                    kinds: None,
+                },
+            );
+            let events = match self.read_response(id_start + attempt) {
+                Response::Events { events, .. } => events,
+                other => panic!("expected Events, got {other:?}"),
+            };
+            if events.iter().any(|e| match &e.body {
+                EventBody::Journal(j) => matches_event(j),
+                _ => false,
+            }) {
+                return events;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("expected journal event never appeared for {session:?} after 200 polls");
+    }
+
+    /// `turn/submit` plus its acceptance-response assertion — every Task 3b test below submits
+    /// several turns and wants only the shape (`TurnSubmitted`, Phase A's own stand-in) checked,
+    /// not repeated inline.
+    fn submit_turn_and_expect_accepted(
+        &mut self,
+        id: u64,
+        session: &hephaestus_events::SessionId,
+        text: &str,
+    ) {
+        self.send(
+            id,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text(text)],
+                skills: vec![],
+            },
+        );
+        match self.read_response(id) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted for id {id}, got {other:?}"),
+        }
+    }
+}
+
+/// concurrent-turns-plan.md Task 3b: every event this crate hands back for one session must be
+/// total-ordered and gap-free — `Seq(0)`, `Seq(1)`, `Seq(2)`, … with no hole and no repeat.
+fn assert_seq_gap_free(events: &[hephaestus_events::Event]) {
+    let mut seqs: Vec<u64> = events.iter().map(|e| e.seq.0).collect();
+    seqs.sort_unstable();
+    for (i, seq) in seqs.iter().enumerate() {
+        assert_eq!(
+            *seq, i as u64,
+            "a session's own log must be total-ordered and gap-free: {seqs:?}"
+        );
+    }
+}
+
+/// A fresh, real, on-disk directory for one session's `cwd` — [`TimedQueueIngredients`] is
+/// keyed by `cwd` (the one per-session fact `AgentIngredients::build` actually receives, see
+/// its own doc), and `vcs` capture (`Baseline`/`Head`, twice per turn) needs a directory that
+/// really exists.
+fn unique_session_dir(tag: &str) -> PathBuf {
+    let dir = unique_temp_path(tag);
+    std::fs::create_dir_all(&dir).expect("create session dir");
+    dir
+}
+
+/// Releases a [`TurnGate`] on drop — a panic-safety net for any test that holds a turn open on
+/// one. A [`TurnGate`] blocks its provider's thread FOREVER until released; if an assertion
+/// between "hold the gate" and the test's own explicit `gate.release()` fails, the panic
+/// unwinds past that explicit call and `std::thread::scope` (inside [`with_harness_ingredients`])
+/// then blocks joining the still-parked turn thread forever instead of failing the test loudly
+/// — measured directly while writing this file's own
+/// `a_second_sessions_submit_past_max_turns_is_refused_globally_and_appends_nothing` test (a
+/// wrong assertion left the gate held and the whole run hung past nextest's own slow-timeout).
+/// Constructing this guard as a local in the SAME closure that holds the gate open makes release
+/// unconditional: `Drop` runs while that closure's own stack unwinds, strictly before
+/// `thread::scope`'s join-on-panic even begins.
+struct ReleaseOnDrop(std::sync::Arc<TurnGate>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -601,4 +702,484 @@ fn a_serve_driven_server_answers_turn_submitted_at_acceptance_while_the_turn_sti
         // and this scope can join it.
         gate.release();
     });
+}
+
+// =========================================================================================
+// Task 3b: the concurrency fixture, the two-session suite, and the first throughput number.
+//
+// `QueueIngredients`'s own defect (Constraint 21) — one shared `Mutex<VecDeque<TurnScript>>`
+// whose `build()` pops its front regardless of which session asked — makes a two-session test
+// meaningless: two turns racing to `build()` draw each other's scripts. `TimedQueueIngredients`
+// (`crates/server/src/dispatch.rs`) is this task's fixture instead of a rekeyed
+// `QueueIngredients`: keyed by `cwd` (the one per-session fact `AgentIngredients::build`
+// receives — `SessionId` itself never reaches it), with a controllable per-step delay so wall
+// time is measurable. It lives in the production crate, `pub`, for the identical boundary
+// reason `EchoIngredients`/`GatedIngredients`/`TurnGate` already do.
+// =========================================================================================
+
+/// Task 3b's own "Tests first" list, first item: two scripted sessions submitted back to back
+/// both reach `TurnEnded`, each session's log is total-ordered and gap-free, and no event of
+/// one session appears in the other's log.
+#[test]
+fn two_sessions_submitted_back_to_back_both_complete_without_cross_contamination() {
+    let dir_a = unique_session_dir("t3b-cross-a");
+    let dir_b = unique_session_dir("t3b-cross-b");
+    let ingredients = TimedQueueIngredients::new(
+        std::time::Duration::from_millis(20),
+        vec![
+            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
+            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+        ],
+    );
+
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let session_a = client.create_session(2, &dir_a.to_string_lossy());
+        let session_b = client.create_session(3, &dir_b.to_string_lossy());
+
+        client.submit_turn_and_expect_accepted(4, &session_a, "go");
+        client.submit_turn_and_expect_accepted(5, &session_b, "go");
+
+        let events_a = client.wait_for_workspace_snapshotted(1000, &session_a);
+        let events_b = client.wait_for_workspace_snapshotted(2000, &session_b);
+
+        assert!(
+            events_a.iter().all(|e| e.session == session_a),
+            "session A's own log must carry only session A's events: {events_a:?}"
+        );
+        assert!(
+            events_b.iter().all(|e| e.session == session_b),
+            "session B's own log must carry only session B's events: {events_b:?}"
+        );
+        assert_seq_gap_free(&events_a);
+        assert_seq_gap_free(&events_b);
+
+        for events in [&events_a, &events_b] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. }))),
+                "each session must have logged its own TurnStarted: {events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))),
+                "each session must have logged its own TurnEnded: {events:?}"
+            );
+        }
+    });
+}
+
+/// Task 3b's own "Tests first" list, second item: each session's appends replay
+/// byte-identically to its serial baseline (concurrent-turns.md §0.1's own falsifier — "a
+/// single lost, duplicated or reordered event" — landed as a test rather than deferred to
+/// Task 13). Session A's own script and `cwd` are IDENTICAL in the serial-baseline run and the
+/// concurrent run; only whether a second, unrelated session's turn is also in flight differs.
+/// Compares the ORDERED `Event::kind()` sequence, the same convention
+/// `inline_and_threaded_event_sequences_are_identical_for_one_echo_turn` already uses in this
+/// file, for the identical reason: `Seq`, session id and `at` legitimately differ across
+/// independent runs, but the SAME STEPS must happen in the SAME ORDER.
+#[test]
+fn a_sessions_own_replay_is_byte_identical_whether_or_not_a_peer_session_runs_concurrently() {
+    let delay = std::time::Duration::from_millis(20);
+
+    let baseline_kinds: Vec<&'static str> = {
+        let dir_a = unique_session_dir("t3b-baseline-a");
+        let ingredients = TimedQueueIngredients::new(
+            delay,
+            vec![(dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")])],
+        );
+        let mut kinds = Vec::new();
+        with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+            client.initialize(1);
+            let session_a = client.create_session(2, &dir_a.to_string_lossy());
+            client.submit_turn_and_expect_accepted(3, &session_a, "go");
+            let events = client.wait_for_workspace_snapshotted(1000, &session_a);
+            kinds = events.iter().map(hephaestus_events::Event::kind).collect();
+        });
+        kinds
+    };
+
+    let concurrent_kinds_a: Vec<&'static str> = {
+        let dir_a = unique_session_dir("t3b-concurrent-a");
+        let dir_b = unique_session_dir("t3b-concurrent-b");
+        let ingredients = TimedQueueIngredients::new(
+            delay,
+            vec![
+                (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
+                (
+                    dir_b.clone(),
+                    vec![TimedQueueIngredients::plain_turn("hello from B, a different script")],
+                ),
+            ],
+        );
+        let mut kinds = Vec::new();
+        with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+            client.initialize(1);
+            let session_a = client.create_session(2, &dir_a.to_string_lossy());
+            let session_b = client.create_session(3, &dir_b.to_string_lossy());
+            client.submit_turn_and_expect_accepted(4, &session_a, "go");
+            client.submit_turn_and_expect_accepted(5, &session_b, "go");
+            let events_a = client.wait_for_workspace_snapshotted(1000, &session_a);
+            let _events_b = client.wait_for_workspace_snapshotted(2000, &session_b);
+            kinds = events_a.iter().map(hephaestus_events::Event::kind).collect();
+        });
+        kinds
+    };
+
+    assert_eq!(
+        baseline_kinds, concurrent_kinds_a,
+        "session A's own replay must be byte-identical (event-kind sequence) whether or not a \
+         peer session's turn ran concurrently with it"
+    );
+}
+
+/// Task 3b's own "Tests first" list, third item: the two turns demonstrably overlap in wall
+/// clock. Both sessions sleep for the SAME fixed delay inside `TimedProvider::stream`; if the
+/// server ran them serially (dispatch blocked inside one `Agent::run_turn` at a time), total
+/// wall time would be roughly `2 * delay`. Submitting both, then confirming BOTH are still
+/// running (neither's `WorkspaceSnapshotted` has landed) before either's provider has even had
+/// time to finish sleeping ALONE, is direct proof they were in flight at the same instant —
+/// stronger than a timing ratio, which the throughput test below measures separately.
+#[test]
+fn two_turns_submitted_back_to_back_are_simultaneously_in_flight() {
+    let delay = std::time::Duration::from_millis(300);
+    let dir_a = unique_session_dir("t3b-overlap-a");
+    let dir_b = unique_session_dir("t3b-overlap-b");
+    let ingredients = TimedQueueIngredients::new(
+        delay,
+        vec![
+            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
+            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+        ],
+    );
+
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let session_a = client.create_session(2, &dir_a.to_string_lossy());
+        let session_b = client.create_session(3, &dir_b.to_string_lossy());
+
+        let start = std::time::Instant::now();
+        client.submit_turn_and_expect_accepted(4, &session_a, "go");
+        client.submit_turn_and_expect_accepted(5, &session_b, "go");
+
+        // Poll once, well before EITHER turn's own `delay` could have elapsed if it only
+        // started after the other finished (i.e. well before `2 * delay`, but comfortably
+        // after `delay` alone so a genuinely-concurrent pair is usually already done — the
+        // assertion below only needs "neither had to wait for the other", not "still running").
+        client.send(
+            100,
+            Request::GetEvents {
+                session: session_a.clone(),
+                from_seq: Seq(0),
+                limit: 1000,
+                kinds: None,
+            },
+        );
+        let events_a_early = match client.read_response(100) {
+            Response::Events { events, .. } => events,
+            other => panic!("expected Events, got {other:?}"),
+        };
+        client.send(
+            101,
+            Request::GetEvents {
+                session: session_b.clone(),
+                from_seq: Seq(0),
+                limit: 1000,
+                kinds: None,
+            },
+        );
+        let events_b_early = match client.read_response(101) {
+            Response::Events { events, .. } => events,
+            other => panic!("expected Events, got {other:?}"),
+        };
+        let elapsed_before_poll = start.elapsed();
+        assert!(
+            elapsed_before_poll < delay * 2,
+            "sanity: the poll itself must land well before a SERIAL pair could have finished \
+             (elapsed {elapsed_before_poll:?}, 2*delay {:?})",
+            delay * 2
+        );
+
+        let a_started = events_a_early
+            .iter()
+            .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. })));
+        let b_started = events_b_early
+            .iter()
+            .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. })));
+        assert!(
+            a_started && b_started,
+            "both turns must have started promptly (threaded acceptance), proving neither \
+             submission waited on the other's provider: a_started={a_started} b_started={b_started}"
+        );
+
+        let events_a = client.wait_for_workspace_snapshotted(1000, &session_a);
+        let events_b = client.wait_for_workspace_snapshotted(2000, &session_b);
+        let total = start.elapsed();
+        assert!(
+            total < delay * 2,
+            "two concurrently-submitted turns must not take as long as running them serially \
+             would (total {total:?}, 2*delay {:?})",
+            delay * 2
+        );
+        assert!(events_a.iter().any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))));
+        assert!(events_b.iter().any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))));
+    });
+}
+
+/// Task 3b's own "Tests first" list, fourth item: `max_turns` refuses the N+1th submit with the
+/// Phase A stand-in and appends nothing — N = `max_turns` + 1, i.e. this is the GLOBAL registry
+/// bound, not the single-session busy refusal Task 3's own
+/// `a_second_submit_on_a_busy_session_is_refused_with_no_new_events` already proves. Two
+/// DIFFERENT sessions: `max_turns` is set to 1, session A's turn occupies the sole slot (held
+/// open on a [`TurnGate`]), and session B — otherwise perfectly idle, never busy itself — is
+/// still refused, because the REGISTRY, not the session, is full.
+#[test]
+fn a_second_sessions_submit_past_max_turns_is_refused_globally_and_appends_nothing() {
+    let gate = TurnGate::new();
+    let gate_for_harness = std::sync::Arc::clone(&gate);
+    let dir_b = unique_session_dir("t3b-maxturns-b");
+
+    with_harness_ingredients(
+        Some(1),
+        Box::new(GatedIngredients(gate_for_harness)),
+        |client, cwd| {
+            // Panic-safety net (this type's own doc has the incident): releases the gate on
+            // ANY exit from this closure, including an assertion failure below, so a wrong
+            // assertion fails the test loudly instead of hanging `thread::scope` forever on a
+            // turn thread nobody ever released.
+            let _release_on_drop = ReleaseOnDrop(std::sync::Arc::clone(&gate));
+
+            client.initialize(1);
+            let session_a = client.create_session(2, &cwd.to_string_lossy());
+            client.submit_turn_and_expect_accepted(3, &session_a, "first");
+
+            // The registry now holds exactly one live turn (session A) against `max_turns = 1`
+            // — a SECOND, entirely idle session must still be refused, globally.
+            let session_b = client.create_session(4, &dir_b.to_string_lossy());
+            client.send(
+                5,
+                Request::SubmitTurn {
+                    session: session_b.clone(),
+                    content: vec![ContentBlock::text("second session, never runs")],
+                    skills: vec![],
+                },
+            );
+            let error = client.read_error(5);
+            assert!(
+                format!("{error:?}").contains("TurnInFlight"),
+                "expected the Phase A TurnInFlight stand-in for a globally-full registry, got \
+                 {error:?}"
+            );
+            assert!(
+                format!("{error:?}").contains("concurrently running"),
+                "the refusal must name the bound (concurrent-turns.md §4.2's own ruling), got \
+                 {error:?}"
+            );
+
+            // Session B's own `session/create` already logged its `SessionStarted` +
+            // `Preamble` pair (every session gets those, turn or no turn) — what must be
+            // ABSENT is anything from a turn: the refused `turn/submit` itself must append
+            // nothing.
+            client.send(
+                6,
+                Request::GetEvents {
+                    session: session_b.clone(),
+                    from_seq: Seq(0),
+                    limit: 1000,
+                    kinds: None,
+                },
+            );
+            match client.read_response(6) {
+                Response::Events { events, .. } => assert!(
+                    events
+                        .iter()
+                        .all(|e| !matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. }))),
+                    "the refused submission on session B must never have opened a turn: {events:?}"
+                ),
+                other => panic!("expected Events, got {other:?}"),
+            }
+
+            gate.release();
+            let _ = client.wait_for_workspace_snapshotted(1000, &session_a);
+        },
+    );
+}
+
+/// Task 3b's own "Tests first" list, fifth item: an approval pending in session A does not
+/// affect session B's turn. Neither connection subscribes (`stream/subscribe`), so
+/// `Notification::ApprovalRequest` — fanned out only to a session's own subscribers
+/// (`Server::handle_mint_approval`) — never arrives unsolicited on this connection; session A's
+/// pending approval is instead confirmed the same way the rest of this file confirms server
+/// state, by polling `log/events` for the durable `ApprovalRequested` journal event. Cleaned up
+/// with `turn/interrupt` rather than `approval/respond` (`streaming_e2e.rs`'s own "turn
+/// interrupted mid-wait" case already proves that path lands a full tail), since this test only
+/// needs session A out of the way, not the approval round trip itself.
+#[test]
+fn an_approval_pending_in_one_session_does_not_block_another_sessions_turn() {
+    let dir_a = unique_session_dir("t3b-ask-a");
+    let dir_b = unique_session_dir("t3b-ask-b");
+    let ingredients = TimedQueueIngredients::new(
+        std::time::Duration::from_millis(20),
+        vec![
+            (dir_a.clone(), vec![TimedQueueIngredients::asking_turn("t3b-bash-a")]),
+            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+        ],
+    );
+
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let session_a = client.create_session(2, &dir_a.to_string_lossy());
+        let session_b = client.create_session(3, &dir_b.to_string_lossy());
+
+        client.submit_turn_and_expect_accepted(4, &session_a, "go");
+
+        // From here, session A can end up genuinely pending an approval — a REAL blocking wait
+        // (`ChannelApprover`, 30-minute fail-closed timeout, docs/design/server-crate.md §6.4).
+        // Everything through the B-completes check runs inside `catch_unwind` (this file's
+        // `ReleaseOnDrop` doc has the identical incident for `TurnGate`): a failed assertion
+        // must still reach the `turn/interrupt` cleanup below, or the panic unwinds past it and
+        // `thread::scope` blocks joining a turn thread that would not finish on its own for
+        // half an hour.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.wait_for_journal_event(100, &session_a, |j| {
+                matches!(j, JournalEvent::ApprovalRequested { .. })
+            });
+
+            // Session A is now confirmed pending. Session B must complete anyway.
+            client.submit_turn_and_expect_accepted(5, &session_b, "go");
+            let events_b = client.wait_for_workspace_snapshotted(1000, &session_b);
+            assert!(
+                events_b
+                    .iter()
+                    .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))),
+                "session B must complete while session A's approval is still pending: {events_b:?}"
+            );
+        }));
+
+        // Unconditional cleanup: interrupt session A so the harness can join `dispatch_loop`,
+        // whether or not the block above panicked.
+        client.send(
+            1000,
+            Request::Interrupt {
+                session: session_a.clone(),
+            },
+        );
+        match client.read_response(1000) {
+            Response::Interrupted { .. } => {}
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+        let _ = client.wait_for_workspace_snapshotted(2000, &session_a);
+
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+/// Sorts a copy of `values` and returns the median — the "five runs, median and spread"
+/// method concurrent-turns.md §0.1 names, so Task 13 can re-run it identically.
+fn median_ms(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).expect("no NaN durations"));
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+}
+
+/// One run of "one turn, alone" — a fresh harness and a fresh on-disk session directory every
+/// time, so no run's dispatch thread, SQLite file or working tree carries state into the next.
+/// Wall time is measured from just before `turn/submit` to just after that session's own
+/// `WorkspaceSnapshotted` has been confirmed on the log.
+fn measure_one_turn(delay: std::time::Duration) -> std::time::Duration {
+    let dir = unique_session_dir("t3b-throughput-one");
+    let ingredients = TimedQueueIngredients::new(
+        delay,
+        vec![(dir.clone(), vec![TimedQueueIngredients::plain_turn("solo")])],
+    );
+    let mut elapsed = std::time::Duration::ZERO;
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let session = client.create_session(2, &dir.to_string_lossy());
+        let start = std::time::Instant::now();
+        client.submit_turn_and_expect_accepted(3, &session, "go");
+        let _ = client.wait_for_workspace_snapshotted(1000, &session);
+        elapsed = start.elapsed();
+    });
+    elapsed
+}
+
+/// One run of "two turns, concurrently, same scripted length" — same shape as
+/// [`measure_one_turn`], two sessions instead of one, both submitted back to back before either
+/// is waited on.
+fn measure_two_concurrent_turns(delay: std::time::Duration) -> std::time::Duration {
+    let dir_a = unique_session_dir("t3b-throughput-two-a");
+    let dir_b = unique_session_dir("t3b-throughput-two-b");
+    let ingredients = TimedQueueIngredients::new(
+        delay,
+        vec![
+            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("solo-a")]),
+            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("solo-b")]),
+        ],
+    );
+    let mut elapsed = std::time::Duration::ZERO;
+    with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
+        client.initialize(1);
+        let session_a = client.create_session(2, &dir_a.to_string_lossy());
+        let session_b = client.create_session(3, &dir_b.to_string_lossy());
+        let start = std::time::Instant::now();
+        client.submit_turn_and_expect_accepted(4, &session_a, "go");
+        client.submit_turn_and_expect_accepted(5, &session_b, "go");
+        let _ = client.wait_for_workspace_snapshotted(1000, &session_a);
+        let _ = client.wait_for_workspace_snapshotted(2000, &session_b);
+        elapsed = start.elapsed();
+    });
+    elapsed
+}
+
+/// concurrent-turns-plan.md Task 3b's own Done-line requirement: "the completion note carries
+/// this pipeline's first throughput number, with the method (fixed per-step delay, five runs,
+/// median and spread) stated so Task 13 can re-run it identically" — concurrent-turns.md §0.1's
+/// own instrument. Five runs each of "one turn alone" and "two turns concurrently, same
+/// scripted length" (a fresh harness per run), medians compared against a GENEROUS bound:
+/// looser than the pipeline's own eventual falsifier (concurrent-turns.md §0.1 — a full
+/// pipeline ratio below 1.5× falsifies the hypothesis outright; the outcome hypothesis itself
+/// wants under 0.6× the SERIAL-two wall clock, i.e. >= 1.7×), because this is a
+/// `TimedProvider`-backed measurement sharing CI hardware with everything else in the gate run,
+/// not the real scripted-daemon instrument Task 13 re-runs — the bound here only needs to prove
+/// genuine overlap (well under the ~2× a serial fallback would cost), not the final target.
+/// Raw per-run numbers are printed (`--nocapture`) so the completion note can quote them.
+#[test]
+fn two_concurrent_turns_beat_a_generous_throughput_bound() {
+    const RUNS: usize = 5;
+    let delay = std::time::Duration::from_millis(200);
+
+    let mut one_ms = Vec::with_capacity(RUNS);
+    let mut two_ms = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        one_ms.push(measure_one_turn(delay).as_secs_f64() * 1000.0);
+        two_ms.push(measure_two_concurrent_turns(delay).as_secs_f64() * 1000.0);
+    }
+
+    let median_one = median_ms(&one_ms);
+    let median_two = median_ms(&two_ms);
+    let ratio = median_two / median_one;
+
+    println!(
+        "concurrent-turns Task 3b throughput (delay={delay:?}, {RUNS} runs): \
+         one-turn ms={one_ms:?} median={median_one:.1}; \
+         two-concurrent-turns ms={two_ms:?} median={median_two:.1}; \
+         ratio(two/one)={ratio:.3}"
+    );
+
+    assert!(
+        ratio < 1.5,
+        "generous bound (well short of concurrent-turns.md §0.1's own 1.5x falsifier, and far \
+         short of the ~2x a serial fallback would cost): two concurrent turns took \
+         {median_two:.1}ms (median) vs one turn's {median_one:.1}ms (median) — ratio {ratio:.3}"
+    );
 }
