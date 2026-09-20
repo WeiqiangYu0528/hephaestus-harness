@@ -10,18 +10,23 @@
 // fixture (`--plan plans/echo.json`, no turn needed) exactly the way `session-delete.spec.ts`'s
 // own daemon does for `session/delete`.
 //
-// Two things this flow does NOT assert, and why:
+// One thing the first flow below does NOT assert, and why:
 //
 // - **No popover.** The plan's own original text ("click -> popover -> pick `plan`") predates
 //   Task 9's actual shape: `ui/ModeChip.tsx`'s own header doc explains that a two-arm enum needs
 //   no roster to pick FROM, so the chip is a plain toggle button -- a click (or Enter/Space)
 //   asks the reducer's `set_mode` case for the OTHER arm directly.
-// - **No denial.** Task 6 -- the server-side `ModePolicy` composed into `dispatch_submit_turn`
-//   -- has not landed on this tree. Asserting a `Plan`-mode write is denied right now would
-//   either pass for the wrong reason (nothing yet narrows the decision) or fail until Task 6
-//   lands. That case is `test.fixme`d below, body written against the real
-//   `web/tests/plans/write-file.json` fixture (`diff.spec.ts`'s own plan, reused rather than
-//   duplicated) so flipping `test.fixme` to `test` once Task 6/11 land is the only edit needed.
+//
+// The denial case IS asserted, in the second flow below: Task 6 (the server-side `ModePolicy`
+// composed into BOTH `dispatch_submit_turn` paths), Task 7 (child inheritance) and Task 11 (the
+// server e2e suite, including the claude-code plan-mode bash regression table) have all now
+// landed on this tree, so a `Plan`-mode `write` call is denied for the real reason -- `ModePolicy`
+// narrowing the decision -- rather than failing for lack of one. That test was `test.fixme`d
+// with its body already written against the real `web/tests/plans/write-file.json` fixture
+// (`diff.spec.ts`'s own plan, reused rather than duplicated); it is enabled now (flipped to
+// `test`), with its assertions corrected against the shipped `plan_denial` wording and the
+// concurrent-turns-plan.md Tasks 4-8 acceptance-time `turn/submit` response (see that test's own
+// synchronization note).
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -114,37 +119,87 @@ test.describe("permission modes: the chip toggles a real session/setMode round t
   });
 });
 
-// Deferred, per this file's own header doc: `Plan` mode does not yet deny anything on this tree
-// -- `ModePolicy` (permission-modes-plan.md Task 6) is not composed into `dispatch_submit_turn`.
-// Flip `test.fixme` to `test` once Task 6/11 land; the body below is the real assertion, not a
-// placeholder, so no further edit should be needed at that point. Spawns its OWN daemon (the
-// shared `daemon` fixture runs `plans/echo.json`, `{"turns": []}`, which has no `write` call to
-// score) against `write-file.json` (`diff.spec.ts`'s own fixture, reused rather than duplicated).
-test.fixme(
-  "a bash/write call is denied once the session is in Plan mode (enabled by Task 6/11)",
-  async ({ page }) => {
-    const daemon = await spawnDaemon({ plan: WRITE_FILE_PLAN });
-    try {
-      await page.goto(daemonUrl(daemon));
-      const root = page.locator("[data-conn]");
-      await expect(root).toHaveAttribute("data-conn", "connected");
+// Enabled (permission-modes-plan.md Task 6/7/11 all landed on this tree): `ModePolicy` is
+// composed into BOTH `dispatch_submit_turn` paths (`crates/core/src/policy.rs`), so a `write`
+// call submitted in `Plan` mode is denied structurally, before any tool executes -- never an
+// `Ask` reaching an `Approver` (`ModePolicy::decide`'s `Plan` arm returns `PolicyDecision::Deny
+// { reason: plan_denial(&call.name) }` directly for anything in `MUTATING_TOOLS`, `write`
+// included; `plan_denial`'s own text, asserted below verbatim rather than by substring only,
+// names the mode and says the HUMAN leaves plan mode, not the model). The scripted daemon
+// (`crates/gateway/examples/scripted_daemon.rs`) runs the real policy stack -- no daemon-side
+// stub -- so this is a REAL end-to-end proof, not a UI-only assertion. Spawns its OWN daemon
+// (the shared `daemon` fixture runs `plans/echo.json`, `{"turns": []}`, which has no `write`
+// call to score) against `write-file.json` (`diff.spec.ts`'s own fixture, reused rather than
+// duplicated).
+//
+// Synchronization note (concurrent-turns-plan.md Tasks 4-8): every serve-driven daemon now
+// threads its turns and answers `Response::TurnSubmitted` at ACCEPTANCE, before the turn has
+// run -- `submit()` below never awaits that response itself (it only fills the composer and
+// presses Enter), and every assertion after it polls DOM/journal-derived state
+// (`data-tool-state`, `data-turn`, the transcript row list) via Playwright's auto-retrying
+// `expect`, exactly the discipline `concurrent-turns.spec.ts`'s own `submit` helper and
+// `session-delete.spec.ts`'s "off session/delete's own reply, no manual refresh needed" comment
+// both follow -- never a raw wait on the `turn/submit` response object.
+test("a write call is denied once the session is in Plan mode, with no approval prompt and the mode-change row ahead of it", async ({
+  page,
+}) => {
+  const daemon = await spawnDaemon({ plan: WRITE_FILE_PLAN });
+  try {
+    await page.goto(daemonUrl(daemon));
+    const root = page.locator("[data-conn]");
+    await expect(root).toHaveAttribute("data-conn", "connected");
 
-      const chip = page.locator("[data-mode-chip]");
-      await expect(chip).toHaveAttribute("data-mode", "ask");
-      await chip.click();
-      await expect(chip).toHaveAttribute("data-mode", "plan");
+    const chip = page.locator("[data-mode-chip]");
+    await expect(chip).toHaveAttribute("data-mode", "ask");
+    await chip.click();
+    await expect(chip).toHaveAttribute("data-mode", "plan");
+    await expect(chip).toHaveAttribute("data-mode-pending", "false");
 
-      // Once `ModePolicy` denies mutating tools in `Plan` mode, this should resolve
-      // skipped/denied, mirroring `hooks.spec.ts`'s own denied-call assertions.
-      await submit(page, "write the file");
+    // The journal row lands from the real `session/setMode` round trip, same as the first test
+    // in this file -- present before the turn is ever submitted.
+    const modeRow = page.locator('[data-chat-kind="permission_mode_changed"]');
+    await expect(modeRow).toHaveCount(1);
+    await expect(modeRow).toHaveText("permission mode · ask → plan");
 
-      const card = page.locator('[data-tool-name="write"]');
-      await expect(card).toBeVisible();
-      await expect(card).toHaveAttribute("data-tool-state", "skipped");
-      await expect(card).toContainText("denied");
-      await expect(root).toHaveAttribute("data-turn", "idle");
-    } finally {
-      await daemon.stop();
-    }
-  },
-);
+    await submit(page, "write the file");
+
+    // `ModePolicy` denies the call structurally -- the card resolves straight to `skipped`,
+    // carrying `SyntheticReason::Denied` (`projection/chat.ts`'s `"denied"`) and `plan_denial`'s
+    // own message verbatim (`crates/core/src/policy.rs`), never an `ok`/`failed` outcome.
+    const card = page.locator('[data-tool-name="write"]');
+    await expect(card).toBeVisible();
+    await expect(card).toHaveAttribute("data-tool-state", "skipped");
+    await expect(card).toContainText("denied");
+    await expect(card).toContainText(
+      '"write" is refused: this session is in plan mode, which may not change the world. The human leaves plan mode, not the model.',
+    );
+
+    // No approval prompt: `ModePolicy`'s `Plan` arm returns `Deny` directly (never `Ask`), so no
+    // `ChannelApprover` wait, no `ApprovalTakeover` mount, and `data-approval` never leaves
+    // `"none"` -- the same root attribute `concurrent-turns.spec.ts`'s own approval-isolation
+    // flow asserts.
+    await expect(root).toHaveAttribute("data-approval", "none");
+    await expect(page.getByRole("dialog", { name: "approval required" })).toHaveCount(0);
+
+    // Ordering: the `permission_mode_changed` row precedes the tool card in the transcript --
+    // asserted on DOM order the same way `skills.spec.ts`'s own slot-ordering check reads it
+    // (`[data-chat-kind]`'s match order, not a shared-parent child index), since both elements
+    // carry `data-chat-kind` directly (`ui/Transcript.tsx`'s `permission_mode_changed` case on
+    // its own row div, `ui/ToolCard.tsx`'s `data-chat-kind="tool"` on the card itself even
+    // though `Transcript.tsx` wraps it in an unmarked `role="listitem"` div).
+    const rows = page.locator("[data-chat-kind]");
+    const rowMeta = await rows.evaluateAll((nodes) =>
+      nodes.map((n) => ({ kind: n.getAttribute("data-chat-kind"), name: n.getAttribute("data-tool-name") })),
+    );
+    const modeChangedIndex = rowMeta.findIndex((m) => m.kind === "permission_mode_changed");
+    const toolIndex = rowMeta.findIndex((m) => m.kind === "tool" && m.name === "write");
+    expect(modeChangedIndex).toBeGreaterThanOrEqual(0);
+    expect(toolIndex).toBeGreaterThan(modeChangedIndex);
+
+    // The scripted turn still runs to completion around the denial (`write-file.json`'s own
+    // second step is unconditional) -- genuinely idle, not merely "no queue".
+    await expect(root).toHaveAttribute("data-turn", "idle");
+  } finally {
+    await daemon.stop();
+  }
+});
