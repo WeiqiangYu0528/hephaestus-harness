@@ -38,7 +38,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
-import { submit } from "./helpers";
+import { submit, submitAndAwaitAccepted } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TWO_SESSIONS_PLAN = join(HERE, "..", "plans", "concurrent-two-sessions.json");
@@ -68,7 +68,13 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
 
       // --- session 1: the keep_polling turn -- still running by construction (this file's own
       // header doc), so `data-turn` stays "running" for as long as this spec needs it to. -------
-      await submit(page, "poll forever, please");
+      // `submitAndAwaitAccepted`, not a bare `submit` (2026-09-21, run 2's triage -- that
+      // helper's own doc has the full account): this flow's NEXT act is a "+ New session" click,
+      // an ordinary request, and `data-turn="running"` alone is true precisely while the ordinary
+      // slot is still held by `turn/submit` itself, so clicking on that signal is clicking into a
+      // guaranteed refusal. Waiting for the echo's own `UserMessage` to come back proves the
+      // submit was accepted AND that `TurnStarted` (appended ahead of it) has already landed.
+      await submitAndAwaitAccepted(page, "poll forever, please");
       await expect(root).toHaveAttribute("data-turn", "running");
       await expect(root).toHaveAttribute("data-session-status", "working");
       // The active row's own status agrees with the header pill (`ui/StatusBar.tsx`'s pill and
@@ -145,7 +151,9 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
       await expect(sidebar.locator("li")).toHaveCount(1);
       const session1Id = await sidebar.locator("li").first().getAttribute("data-session-row");
 
-      await submit(page, "poll forever, please");
+      // Same `submitAndAwaitAccepted` precondition as the flow above, for the same reason (that
+      // helper's own doc): the very next act is an ordinary "+ New session" request.
+      await submitAndAwaitAccepted(page, "poll forever, please");
       await expect(root).toHaveAttribute("data-turn", "running");
 
       await sidebar.getByRole("button", { name: "new session" }).click();
@@ -158,8 +166,17 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
       const session1RowAfterSwitch = sidebar.locator(`li[data-session-row="${session1Id}"]`);
       await session1RowAfterSwitch.locator("button").first().click(); // the row's own switch button.
       await expect(root).toHaveAttribute("data-turn", "running");
-      const pollRows = page.locator('[data-chat-kind="assistant"]', { hasText: "poll-" });
+      // THE POLL TEXT, corrected 2026-09-21 (run 2's triage): `scripted_daemon.rs`'s `poll_step`
+      // spends its `poll-<n>` string on the `ToolCallId` -- an identifier this client renders
+      // nowhere -- and the assistant text it actually emits is the literal below. The old
+      // `hasText: "poll-"` matched nothing this daemon has ever produced, so it could only ever
+      // fail; it was written while this test was `test.fixme`d and never ran against the fixture.
+      // Strengthened rather than merely repaired: the switch-back must show session 1's OWN
+      // transcript, so session 2's only line must be GONE from the screen as well.
+      const pollRows = page.locator('[data-chat-kind="assistant"]', { hasText: "still working" });
       await expect(pollRows.first()).toBeVisible();
+      await expect(page.locator('[data-chat-kind="user"]', { hasText: "poll forever, please" })).toBeVisible();
+      await expect(page.locator('[data-chat-kind="assistant"]', { hasText: "Second session's own quick turn, done." })).toHaveCount(0);
     } finally {
       await daemon.stop();
     }

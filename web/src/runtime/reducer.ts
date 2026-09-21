@@ -710,6 +710,31 @@ export type AppEvent =
    * (never queued) while the ordinary slot is busy, the same stance every other sidebar action in
    * this file takes. */
   | { readonly type: "toggle_hidden_sessions" }
+  /** The sidebar's "show children" toggle, turning ON (subagents.md §10.1 item 4; 2026-09-21,
+   * the Playwright triage of run 2): re-issues `session/list` with the CURRENT
+   * {@link AppState.sessionListFilter}, reusing the same `awaiting_refresh_sessions` reply step
+   * `close_session`/`toggle_hidden_sessions` already use.
+   *
+   * WHY THIS EXISTS AT ALL, since `ui/Sidebar.tsx`'s own `visibleSessions` doc names "a
+   * `session/list` request with a different filter" as a REJECTED alternative: that rejection's
+   * stated reason was "this reads data already in `sessions`", and that reason stopped being
+   * true on 2026-09-21. A child session is CREATED mid-turn, by `task`, in a session this client
+   * is already subscribed to -- so it appears in no `session/list` this client has ever made, and
+   * {@link rosterRowFromEvent} cannot invent it (Constraint 10: rows render only what a real
+   * `SessionSummary` states, and `ChildSpawned` carries no summary). Until that morning the
+   * background roster refresh at `TurnEnded` happened to supply it; deleting that refresh (see
+   * the two `NO session/list REFRESH FIRES HERE` comments) left the toggle rendering an empty
+   * children list for a session that genuinely has children -- observed in
+   * `web/tests/e2e/subagent.spec.ts`'s own failure DOM, where "hide children" was pressed over a
+   * one-row list.
+   *
+   * This is NOT the deleted background poll returning: it fires only on a HUMAN's own click, on
+   * the human's own ordinary slot, at a moment they chose -- never on a timer and never at the
+   * instant a turn ends. Refused (never queued) while the slot is busy, the same stance every
+   * other sidebar action takes; the local `showChildren` flag still flips, so the human sees the
+   * list they asked for, just possibly the stale one, with the refusal notice saying why. Only
+   * the ON direction dispatches: hiding children needs no data this client lacks. */
+  | { readonly type: "reveal_child_sessions" }
   /** `/model <name>` (spec §6.4, Constraint 4): resolved against the roster HERE (not by the
    * caller) so `commands.test.ts`'s `resolveModel` and this reducer's own "no such model" notice
    * share one lookup. A session's model is fixed at creation, so this is a NEW session in the
@@ -3176,6 +3201,27 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       }
       const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: nextFilter } }]);
       return [{ ...applied, sessionListFilter: nextFilter, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
+    }
+
+    // The sidebar's "show children" toggle, turning ON ({@link AppEvent}'s own
+    // `reveal_child_sessions` doc has the full account of why a re-list is the honest answer
+    // here and why this is not the deleted background poll returning). Byte-for-byte
+    // `toggle_hidden_sessions` above minus the filter flip: a child row is absent from
+    // `state.sessions` because it was CREATED after the last list, not because a filter hid it,
+    // so `sessionListFilter` is carried through unchanged rather than toggled.
+    case "reveal_child_sessions": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (isOrdinarySlotBusy(applied)) {
+        state.chat.push({
+          kind: "notice",
+          text: "a request is already in flight — try again once it finishes (one request at a time, v1)",
+        });
+        return [applied, []];
+      }
+      const effects = requestEffects([
+        { method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } },
+      ]);
+      return [{ ...applied, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
     }
 
     case "switch_model": {

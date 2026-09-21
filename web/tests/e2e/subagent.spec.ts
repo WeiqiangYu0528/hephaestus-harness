@@ -132,9 +132,22 @@ test.describe("subagents: the `task` tool end to end, against a real daemon and 
       await expect(taskCard).toContainText(CHILD_ANSWER);
 
       // --- item 6 (checked before item 5's navigation, while the parent is still the active
-      // session, so "the sidebar shows one" is unambiguous): session/list already carries both
-      // sessions -- proven through the sidebar's own toggle, which renders directly off that
-      // response with no request of its own (`ui/Sidebar.tsx`'s `visibleSessions`). -----------
+      // session, so "the sidebar shows one" is unambiguous): session/list carries both sessions
+      // -- proven through the sidebar's own toggle, which ASKS for that list and then renders
+      // directly off the reply (`ui/Sidebar.tsx`'s `visibleSessions` over the refreshed
+      // `state.sessions`).
+      //
+      // The toggle's ON direction re-lists as of 2026-09-21 (run 2's triage). It used to render
+      // off a roster a background `session/list` had refreshed at `TurnEnded`; that refresh was
+      // deleted on 2026-09-21 (it was stealing the human's one ordinary slot at the exact instant
+      // a turn ends -- see `runtime/reducer.ts`'s two `NO session/list REFRESH FIRES HERE`
+      // comments), and with it went the only thing that ever put a CHILD session in this
+      // client's roster: a child is created mid-turn, so it appears in no list made before, and
+      // `rosterRowFromEvent` can only advance rows that already exist (Constraint 10 -- a row
+      // renders what a real `SessionSummary` states, and `ChildSpawned` carries none). This test
+      // caught that regression as "hide children" pressed over a one-row list. The re-list fires
+      // on the HUMAN's click, on their own slot, at a moment they chose -- which is why item 2's
+      // wire assertion above, taken before any toggle, is untouched by it. ---------------------
       const rows = page.locator("[data-session-row]");
       await expect(rows).toHaveCount(1);
       const toggle = page.locator("[data-sidebar-show-children]");

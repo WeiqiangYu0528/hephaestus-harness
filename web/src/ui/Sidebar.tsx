@@ -154,8 +154,8 @@ export function isChildSession(summary: SessionSummary): boolean {
 
 /** The sidebar's own default-list filter (subagents.md §10.1 item 4): children hidden unless
  * `showChildren`. The two REJECTED alternatives, named so a future edit does not reintroduce
- * them: no `session/list` request with a different filter (this reads data already in
- * `sessions`), and no `HiddenFilter`/`SessionHidden` reuse (`hidden` on `SessionSummary` means
+ * them: no `session/list` request with a DIFFERENT FILTER (the wire already carries child rows;
+ * nothing here needs a second filter), and no `HiddenFilter`/`SessionHidden` reuse (`hidden` on `SessionSummary` means
  * "the operator removed this via `session/delete`" -- a child session the operator never touched
  * would be a lie wearing that flag). A plain array filter, composed with
  * {@link sortSessionsForDisplay} at the call site rather than folded into it, so either can
@@ -452,6 +452,15 @@ export interface SidebarProps {
    * it has to live in the store, read here and flipped via {@link onToggleHidden}. */
   readonly hiddenShown: boolean;
   readonly onToggleHidden: () => void;
+  /** Called when {@link showChildren} is turned ON, and only then (2026-09-21, the Playwright
+   * triage of run 2) -- `runtime/reducer.ts`'s `reveal_child_sessions`, whose own doc carries the
+   * full account. `showChildren` itself stays local component state and the filter below stays a
+   * pure filter; what changed is that `sessions` can no longer be ASSUMED to already contain the
+   * children, because a `task` call creates a child session mid-turn and no `session/list` this
+   * client has made mentions it. So the human's own click asks for the roster it is about to
+   * render, on their own ordinary slot. Hiding children dispatches nothing: that direction needs
+   * no data this client lacks. */
+  readonly onRevealChildren: () => void;
 }
 
 export function Sidebar({
@@ -465,6 +474,7 @@ export function Sidebar({
   onDelete,
   hiddenShown,
   onToggleHidden,
+  onRevealChildren,
 }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   // subagents.md §10.1 item 4: local to this component -- not `AppState`, not a `runtime/`
@@ -519,7 +529,15 @@ export function Sidebar({
           type="button"
           aria-pressed={showChildren}
           data-sidebar-show-children={showChildren ? "true" : "false"}
-          onClick={() => setShowChildren((v) => !v)}
+          onClick={() => {
+            // Turning ON asks for the roster first ({@link SidebarProps.onRevealChildren}); the
+            // local flag flips either way, so the list the human asked for appears immediately
+            // and the fresher rows land when the reply does.
+            if (!showChildren) {
+              onRevealChildren();
+            }
+            setShowChildren((v) => !v);
+          }}
           className="rounded-chip font-label text-[10px] tracking-[0.05em] text-steel underline-offset-2 uppercase hover:underline"
         >
           {showChildren ? "hide children" : "show children"}
@@ -570,12 +588,15 @@ export function Sidebar({
  * {@link Sidebar} needs, so `App.tsx` itself stays a thin composition -- kept here rather than
  * inlined at the one call site purely so `Sidebar.test.ts` can assert the dispatched shapes
  * directly against a fake `Store`, with no component render at all. */
-export function sidebarHandlers(store: Store): Pick<SidebarProps, "onSwitch" | "onNew" | "onClose" | "onDelete" | "onToggleHidden"> {
+export function sidebarHandlers(
+  store: Store,
+): Pick<SidebarProps, "onSwitch" | "onNew" | "onClose" | "onDelete" | "onToggleHidden" | "onRevealChildren"> {
   return {
     onSwitch: (target) => store.dispatch({ type: "switch_session", target }),
     onNew: () => store.dispatch({ type: "new_session" }),
     onClose: (target) => store.dispatch({ type: "close_session", target }),
     onDelete: (target) => store.dispatch({ type: "delete_session", target }),
     onToggleHidden: () => store.dispatch({ type: "toggle_hidden_sessions" }),
+    onRevealChildren: () => store.dispatch({ type: "reveal_child_sessions" }),
   };
 }

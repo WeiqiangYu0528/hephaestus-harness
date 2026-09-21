@@ -54,3 +54,33 @@ export async function submitAndAwaitIdle(page: import("@playwright/test").Page, 
   await expect(root).toHaveAttribute("data-turn", "running", { timeout: 15_000 });
   await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
 }
+
+/** {@link submit} followed by a wait for the submission to have been ACCEPTED by the daemon --
+ * the precondition for any spec that drives a second ordinary request (a sidebar click, "+ New
+ * session", `/model`, a close) while the turn it just started is still running.
+ *
+ * Added 2026-09-21, the Playwright triage of run 2, where `concurrent-turns.spec.ts`'s two
+ * running flows both failed on it. `data-turn="running"` is NOT that precondition and cannot be:
+ * it goes true the instant `turn/submit` is DISPATCHED (`runtime/reducer.ts` sets
+ * `turn: "running"` optimistically, and `awaitingTurnStart` keeps it true afterwards), which is
+ * exactly the window in which `isOrdinarySlotBusy` is also true -- so a spec that waits for
+ * `"running"` and then clicks is waiting for the one signal that guarantees the click will be
+ * REFUSED ("a request is already in flight — try again once it finishes"). That window is not
+ * theoretical and not short: `Server::dispatch_submit_turn` runs `hephaestus_vcs::capture` on the
+ * dispatch thread BEFORE it spawns the turn thread and answers, and `web/tests/harness.ts` points
+ * a daemon's cwd at `REPO_ROOT` by default, so acceptance waits on a real `git` snapshot of this
+ * whole repository.
+ *
+ * The honest observable is the echo's own reconciliation. `turn/submit`'s reply is emitted at
+ * acceptance, immediately after the turn thread is spawned
+ * (`dispatch_submit_turn_threaded` step 4), and `UserMessage` is appended BY that turn thread --
+ * so it can only reach this client AFTER the reply did, on the one ordered socket both travel.
+ * `data-echo="confirmed"` therefore proves the ordinary slot is free again, without this spec
+ * ever reading client-internal state. `TurnStarted` is `Agent::run_turn`'s own first act, ahead
+ * of `UserMessage`, so it proves the turn is genuinely RUNNING too -- not merely accepted.
+ * Condition-based throughout; no sleep, ever (Constraint 23). */
+export async function submitAndAwaitAccepted(page: import("@playwright/test").Page, text: string): Promise<void> {
+  await submit(page, text);
+  const echoRow = page.locator('[data-chat-kind="user"]', { hasText: text }).last();
+  await expect(echoRow).toHaveAttribute("data-echo", "confirmed", { timeout: 15_000 });
+}

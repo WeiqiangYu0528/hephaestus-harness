@@ -234,7 +234,7 @@ describe("isChildSession / visibleSessions (subagents.md §10.1 item 4)", () => 
 });
 
 describe("sidebarHandlers", () => {
-  it("wires switch/new/close/delete/toggle-hidden to the store's dispatch API with the right AppEvent shapes", () => {
+  it("wires switch/new/close/delete/toggle-hidden/reveal-children to the store's dispatch API with the right AppEvent shapes", () => {
     const dispatched: unknown[] = [];
     const store = { getSnapshot: () => { throw new Error("unused"); }, subscribe: () => () => {}, dispatch: (e: unknown) => dispatched.push(e) };
     const handlers = sidebarHandlers(store);
@@ -244,12 +244,17 @@ describe("sidebarHandlers", () => {
     // gui.md §8 item 8's UI half (landed 2026-09-19): the two new handlers this task adds.
     handlers.onDelete("s4" as SessionId);
     handlers.onToggleHidden();
+    // 2026-09-21 (the Playwright triage of run 2): the "show children" toggle's ON direction now
+    // asks for the roster it is about to render -- `runtime/reducer.ts`'s `reveal_child_sessions`
+    // (a child session is created mid-turn and appears in no `session/list` this client has made).
+    handlers.onRevealChildren();
     expect(dispatched).toEqual([
       { type: "switch_session", target: "s2" },
       { type: "new_session" },
       { type: "close_session", target: "s3" },
       { type: "delete_session", target: "s4" },
       { type: "toggle_hidden_sessions" },
+      { type: "reveal_child_sessions" },
     ]);
   });
 });

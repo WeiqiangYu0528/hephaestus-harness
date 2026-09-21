@@ -18,9 +18,13 @@
 // rather than left to be discovered, per the task's own "state which your fixture produces and
 // why". `scripted_daemon`'s tier 2 discriminator (that file's own header doc) answers the
 // summarization request from a fixed, non-consuming script that sleeps briefly first
-// (`SUMMARIZE_DELAY`), which is what makes the transient `data-chat-kind="compacting"` state
-// (compaction.md §9.1 item 3) reliably observable here rather than a race `chat.spec.ts`'s own
-// header doc already documents losing.
+// (`SUMMARIZE_DELAY`), which is what gives the transient `data-chat-kind="compacting"` state
+// (compaction.md §9.1 item 3) a window wide enough to observe at all rather than a race
+// `chat.spec.ts`'s own header doc already documents losing. "Wide enough to observe" is not
+// "wide enough to SAMPLE", and run 2 of this suite (2026-09-21) proved the difference: 400 ms
+// fits inside one of Playwright's own `expect` backoff gaps, so the flow below watches that
+// state with a `MutationObserver` armed before the submit instead of polling for it. See the
+// assertion's own comment.
 //
 // THE WIRE-SIDE ASSERTION -- the one this flow exists to prove -- is that no `turn/compact`
 // frame ever crosses the wire for a pass the SERVER decided and ran on its own: read back via
@@ -79,13 +83,45 @@ test.describe("compaction: the automatic pass (Task 14)", () => {
       const root = page.locator("[data-conn]");
       await expect(root).toHaveAttribute("data-conn", "connected");
 
+      // THE TRANSIENT STATE IS WATCHED, NOT SAMPLED (2026-09-21, the Playwright triage of run
+      // 2). The observer is armed BEFORE the submit, and records the `compacting` row the first
+      // time it enters the live DOM together with the box it occupied at that instant -- so the
+      // assertion below is about whether the row was ever on screen, not about whether a poll
+      // happened to land while it was.
+      //
+      // Why the old `await expect(compacting.first()).toBeVisible()` could not stay: the row
+      // exists for exactly the length of tier 2's own provider round trip -- `SUMMARIZE_DELAY`,
+      // 400 ms in `scripted_daemon.rs` -- and Playwright's auto-retrying `expect` backs OFF as it
+      // retries (~100 ms, then 250, 500, 1000...), so a 400 ms window sits comfortably inside a
+      // single gap. It passed in run 1 and failed in run 2 against the SAME daemon behaviour,
+      // which is the signature of a sampling race rather than a regression -- and the run-2
+      // failure DOM proves the state really did occur: the pass's nine `Pruning` shadows are
+      // folded into ONE `compacted` row there, and `projection/chat.ts` only folds while a
+      // `compaction_started` bracket it received is open. Raising the timeout would not have
+      // helped; only continuous observation can catch a state that ends on its own.
+      await page.evaluate(() => {
+        const w = window as unknown as { __compactingSeen?: { visible: boolean } };
+        const look = (): void => {
+          const el = document.querySelector('[data-chat-kind="compacting"]');
+          if (el === null || w.__compactingSeen !== undefined) {
+            return;
+          }
+          const box = el.getBoundingClientRect();
+          w.__compactingSeen = { visible: box.width > 0 && box.height > 0 };
+        };
+        new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true });
+        look();
+      });
+
       await submit(page, "read the files");
 
       // The honest in-progress state (compaction.md §9.1 item 3): a `CompactionStarted` with
-      // no terminator yet. `SUMMARIZE_DELAY` in `scripted_daemon.rs` is what keeps this
-      // observable rather than a race.
-      const compacting = page.locator('[data-chat-kind="compacting"]');
-      await expect(compacting.first()).toBeVisible();
+      // no terminator yet -- and VISIBLE while it stood, the same claim the old assertion made.
+      await expect
+        .poll(() => page.evaluate(() => (window as unknown as { __compactingSeen?: { visible: boolean } }).__compactingSeen ?? null), {
+          timeout: 15_000,
+        })
+        .toEqual({ visible: true });
 
       // The turn finishes.
       await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });

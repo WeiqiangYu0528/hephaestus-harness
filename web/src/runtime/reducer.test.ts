@@ -1892,6 +1892,46 @@ describe("toggle_hidden_sessions (gui.md §8 item 8's UI half: the sidebar foote
   });
 });
 
+// 2026-09-21, the Playwright triage of run 2 (`web/tests/e2e/subagent.spec.ts:82`): a `task` call
+// creates a child session MID-TURN, so it appears in no `session/list` this client has ever made
+// and `rosterRowFromEvent` cannot invent it (it only advances rows that already exist). The
+// background refresh that used to supply it was deleted the same morning; this human-driven
+// re-list is what replaces it. See the `reveal_child_sessions` `AppEvent` doc for the argument.
+describe("reveal_child_sessions (the sidebar's \"show children\" toggle, turning ON)", () => {
+  it("re-issues session/list with the CURRENT filter -- never flipping it -- and takes the awaiting_refresh_sessions reply step", () => {
+    const state = readyState();
+    expect(state.sessionListFilter).toBe("exclude");
+    const [after, effects] = update(state, { type: "reveal_child_sessions" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "exclude" } } }]);
+    // The filter is UNTOUCHED: a child row is missing because it was created after the last
+    // list, not because `hidden` filtered it out.
+    expect(after.sessionListFilter).toBe("exclude");
+    expect(after.pendingIntent).toEqual({ kind: "awaiting_refresh_sessions" });
+
+    const child = summary({ id: sessionId("c1"), parent: { session: sessionId("s1"), at: 0 as never } });
+    const [afterList] = update(after, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "sessions", sessions: [summary({ id: sessionId("s1") }), child] } },
+    });
+    expect(afterList.sessions.map((s) => s.id)).toContain(sessionId("c1"));
+    expect(afterList.pendingIntent).toBeNull();
+  });
+
+  it("carries a toggled hidden filter forward rather than resetting it to exclude", () => {
+    const state: AppState = { ...readyState(), sessionListFilter: "include" };
+    const [, effects] = update(state, { type: "reveal_child_sessions" });
+    expect(effects).toEqual([{ type: "send_request", body: { method: "session/list", params: { limit: 50, cwd: null, hidden: "include" } } }]);
+  });
+
+  it("is refused with a notice while the ordinary slot is busy, never queued (Global Constraint 7)", () => {
+    const state: AppState = { ...readyState(), turn: "running" };
+    const [after, effects] = update(state, { type: "reveal_child_sessions" });
+    expect(effects).toEqual([]);
+    expect(after.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+});
+
 describe("stream_event session_hidden (gui.md §8 item 8's UI half: the fan-out arm for a delete this client did not itself issue)", () => {
   function sessionHiddenEvent(session: SessionId, seq: number): Event {
     return { seq: seq as never, session, at: 0 as never, body: { journal: { type: "session_hidden" } } };
