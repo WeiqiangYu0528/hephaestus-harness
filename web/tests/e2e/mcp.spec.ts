@@ -32,36 +32,28 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
-// BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
-// after concurrent-turns-plan.md Tasks 4-8 landed). Both flows below are `test.fixme`d with
-// their bodies intact and their assertions unweakened -- nothing here is wrong, and nothing here
-// can pass against a real daemon today:
+// UNBLOCKED 2026-09-21 by concurrent-turns-plan.md Task 4c. Both flows below ran as
+// `test.fixme` for exactly one day, from the Playwright triage that measured them to the Rust
+// change that fixed them; their bodies and assertions are unchanged across that whole window.
 //
-// `crates/server/src/transport.rs:733` calls `server.enable_turn_threads()` unconditionally at
-// `serve`'s own entry, so EVERY serve-driven daemon -- `scripted_daemon` included -- runs its
-// turns on turn-runner threads. `Server::spawn_turn_thread` (`crates/server/src/dispatch.rs`)
-// then states the gap in its own doc: "`agent.set_mcp` is never called: `AgentIngredients::
-// mcp()`'s own `ObservingMcp` recorder borrows `&dyn McpOperations` for a single stack frame...
-// a threaded turn's `mcp_search`/`mcp_call` tools fail cleanly with 'MCP not configured' and
-// append no `McpServerObserved`." The `PinningPolicy` wrap that the inline path applies after
-// its mcp-pin match is skipped for the same reason. CLAUDE.md's own dispatch-thread IO list
-// records the same fact from the other side: entry 3 was STRUCK precisely because no real
-// daemon does MCP IO on `turn/submit` any more.
-//
-// The 2026-09-21 run is exactly that, on both flows: the first approval's policy line read "no
-// MCP approvals store is wired for this session (tool-policy)" (`crates/core/src/policy.rs:206`)
+// What was wrong: `crates/server/src/transport.rs` calls `server.enable_turn_threads()` at
+// `serve`'s own entry, so every serve-driven daemon threads its turns, and
+// `Server::spawn_turn_thread` never called `agent.set_mcp` -- nor applied the `PinningPolicy`
+// wrap the inline path applies. On 2026-09-21 that showed as the first approval's policy line
+// reading "no MCP approvals store is wired for this session" (`crates/core/src/policy.rs`)
 // instead of the `PinStore::describe` server definition, and the dead-server flow's `mcp_search`
-// returned "No MCP servers are configured. See .mcp.json." -- naming neither "fixture" nor
-// "dead", against a daemon whose `--mcp` DID write a real `.mcp.json` with both of them.
+// answering "No MCP servers are configured. See .mcp.json." against a daemon whose `--mcp` had
+// written a real `.mcp.json` with both servers.
 //
-// This is NOT a spec that drifted: `setup_mcp` still writes that file and still builds a real
-// `McpAdapter`/`PinStore` bundle into `QueueIngredients`
-// (`crates/gateway/examples/scripted_daemon.rs`) -- the turn thread simply never receives it.
-// Enabling these two tests needs a `Send`-safe MCP recorder for the threaded path, a Rust change
-// this batch may not make. See
-// `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
+// The recorded reason -- "`ObservingMcp`'s recorder borrows `&dyn McpOperations` for a single
+// stack frame, so wiring MCP for a threaded turn would need a `Send`-safe recorder" -- had the
+// boundary in the wrong place: the `Arc<dyn McpOperations>` crosses the thread, and the recorder
+// is built on the far side from it, where its borrow never leaves the turn thread's own stack.
+// Task 4c does exactly that, and the pin wrap is now one shared `wrap_mcp_policy` call both
+// paths make (`crates/server/src/dispatch.rs`).
+// `a_threaded_turn_observes_its_mcp_servers_like_an_inline_one` is the Rust-side twin.
 test.describe("mcp: the worked example end to end, against a real daemon and a real fixture server (Task 16)", () => {
-  test.fixme("mcp_search then mcp_call: two approvals, two real results, the SERVER DEFINITION then the CALL", async ({
+  test("mcp_search then mcp_call: two approvals, two real results, the SERVER DEFINITION then the CALL", async ({
     page,
   }) => {
     // `workspace: "plain"` -- a fresh, disposable temp directory, never `REPO_ROOT` (this actual
@@ -137,8 +129,8 @@ test.describe("mcp: the worked example end to end, against a real daemon and a r
 });
 
 test.describe("mcp: a configured-but-dead server is named honestly, and the turn still completes", () => {
-  // Same Rust gap as flow 1 above -- see that test's own comment block.
-  test.fixme("mcp_search's result names the dead server and its reason, alongside the live one", async ({ page }) => {
+  // Same Rust fix as flow 1 above -- see that test's own comment block.
+  test("mcp_search's result names the dead server and its reason, alongside the live one", async ({ page }) => {
     const daemon = await spawnDaemon({ plan: MCP_DEAD_SERVER_PLAN, mcp: true, workspace: "plain" });
     try {
       await page.goto(daemonUrl(daemon));

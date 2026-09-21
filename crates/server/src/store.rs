@@ -1339,14 +1339,78 @@ impl SessionStore {
         Ok(&self.open.get(session).expect("just inserted").log)
     }
 
-    /// `load` + `repair`, persisting any repairs through the normal `append` path so they are
-    /// themselves invariant-checked (Task 5).
+    /// `load`, after refusing a closed or unknown session — **the READ half of
+    /// [`resume`](SessionStore::resume), with no recovery ladder at all**
+    /// (concurrent-turns-plan.md Task 4c, 2026-09-21, amending concurrent-turns.md §4.2.1): the
+    /// same closed/unknown-session checks `resume` makes, the same `load` (which is what makes
+    /// the session resident and its log replayable), the same `next_seq` — and none of the
+    /// repair.
     ///
     /// Refuses a closed session with `StoreError::SessionClosed`, checked against the
     /// durable `closed_at` column before any other work — like every other mutation path.
     /// Appending past a `SessionEnded` is indefensible, and `close_session` never calls
     /// `validate`, so a closed-but-structurally-invalid session is a real state this guard
     /// must catch, not a theoretical one.
+    ///
+    /// **Why this exists.** §4.2.1 ruled `session/resume` refused `-32010 TurnInFlight` against
+    /// a session with a live turn, on the stated ground that *"the log is still growing
+    /// underneath it"*. That ground is true of the REPAIR and false of the READ, and the spec's
+    /// own §4.5 (reconnect mid-turn, "no gap, no duplicate") plus §9.1's roster (watch N
+    /// sessions work at once) both require the read against exactly such a session — a client
+    /// re-running its entry sequence, or switching to a session that is working, does nothing
+    /// but read and subscribe. Concretely, two of `repair`'s own passes are genuinely unsafe
+    /// mid-turn and neither is reached from here: the unpaired-`ChildSpawned` pass would settle
+    /// a child that is still running as `Aborted`, and Pass 1 would synthesize a `ToolResult`
+    /// for a `task` call that has not returned yet. (`LogViolation::UnclosedTurn` is NOT among
+    /// them: `crates/events/src/validate.rs` already excludes a log's own last turn, precisely
+    /// because structure cannot tell "still running" from "crashed", so the live turn itself was
+    /// never at risk.)
+    ///
+    /// A session with a live turn is BY CONSTRUCTION not a crashed one — this process is running
+    /// its turn on a thread it owns — so skipping recovery for it is not a weakening of the
+    /// ladder; it is declining to run crash recovery over a session that has not crashed.
+    /// `Server::route`'s `Request::ResumeSession` arm is the one caller that chooses between the
+    /// two, on `Server::turns`, the registry that answers that question by name — call this
+    /// directly for a live turn; call [`resume`](SessionStore::resume) for a session that may
+    /// have crashed.
+    pub fn attach(&mut self, session: &SessionId) -> Result<Seq, StoreError> {
+        let closed_at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT closed_at FROM sessions WHERE id = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
+                other => StoreError::Sqlite(other),
+            })?;
+        if closed_at.is_some() {
+            return Err(StoreError::SessionClosed(session.clone()));
+        }
+
+        self.load(session)?;
+
+        Ok(self
+            .open
+            .get(session)
+            .expect("`load` above just inserted this session")
+            .log
+            .next_seq())
+    }
+
+    /// [`attach`](SessionStore::attach), then the repair ladder: persists any repairs through
+    /// the normal `append` path so they are themselves invariant-checked (Task 5). The
+    /// closed/unknown-session checks and the `load` are `attach`'s body now — called here
+    /// rather than copied (concurrent-turns-plan.md Task 4c), so the two entry points cannot
+    /// answer a closed or unknown session differently.
+    ///
+    /// **Call `attach` instead of this when the session has a live turn** — a client
+    /// reconnecting mid-turn (concurrent-turns.md §4.5, "no gap, no duplicate") or switching to
+    /// a session that is currently working (§9.1's roster). This function's repair ladder is
+    /// only safe over a session that actually crashed; `attach`'s own doc has the reasoning
+    /// (§4.2.1, amended 2026-09-21) and names the two `repair` passes that would misfire over a
+    /// live turn.
     ///
     /// Runs `repair` against a scratch clone of the freshly loaded log — the same
     /// trial-then-swap shape `append` uses for a multi-draft batch — so a residual-violation
@@ -1412,29 +1476,13 @@ impl SessionStore {
     /// necessarily already existed), so this recursion is bounded by the crash's own real
     /// lineage depth.
     pub fn resume(&mut self, session: &SessionId) -> Result<(Seq, Vec<RepairAction>), StoreError> {
-        let closed_at: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT closed_at FROM sessions WHERE id = ?1",
-                params![session.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(session.clone()),
-                other => StoreError::Sqlite(other),
-            })?;
-        if closed_at.is_some() {
-            return Err(StoreError::SessionClosed(session.clone()));
-        }
-
-        self.load(session)?;
+        let seq_before = self.attach(session)?;
 
         let now_ms = self.clock.now_ms();
         let loaded = self
             .open
             .get_mut(session)
-            .expect("`load` above just inserted this session");
-        let seq_before = loaded.log.next_seq();
+            .expect("`attach` above just loaded this session");
 
         let mut trial = loaded.log.clone();
 

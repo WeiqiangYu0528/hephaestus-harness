@@ -91,7 +91,20 @@ pub struct PinRecord {
 /// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
 /// McpServerObserved` needs beyond the server's own name, which the caller (`crate::dispatch`)
 /// already has (mcp-plan.md Task 14, docs/design/mcp.md §8).
-pub(crate) struct ObservedServer {
+///
+/// `Debug` since concurrent-turns-plan.md Task 4c: a THREADED turn's own observations ride
+/// [`crate::turnsink::StoreOp::ObserveMcp`] back to the dispatch thread, and `StoreOp` derives
+/// `Debug` for every variant. Every field is already `Debug` (`McpStatus`/`McpFingerprint`/
+/// `McpToolDigest`, `crates/events/src/mcp.rs`) and none of them carries a secret — unlike
+/// `PinStore` itself, whose hand-written `Debug` just below exists precisely because `ServerSpec`
+/// does.
+#[derive(Debug)]
+// `pub`, not `pub(crate)`: `StoreOp::ObserveMcp`'s `observed` field names this type, and
+// `StoreOp` itself is `pub` (Task 2's fix for the identical "more private than" lint, applied to
+// `StoreOp` itself — `crates/server/src/turnsink.rs`, commit b14a74a). `mod mcp_pins` stays
+// private, so this widening opens no path from outside the crate; the fields below stay
+// `pub(crate)` since nothing outside the crate reads them.
+pub struct ObservedServer {
     /// The server's current `McpStatus`, straight off the live roster.
     pub(crate) status: McpStatus,
     /// The server-level definition fingerprint observed just now.

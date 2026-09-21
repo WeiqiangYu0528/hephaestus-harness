@@ -776,7 +776,7 @@ Three consequences worth naming individually:
 | `log/append` on a session with a live turn | **`-32010 TurnInFlight`** | §4.2.1 |
 | `turn/compact` on a session with a live turn | **`-32010 TurnInFlight`** | §4.2.1 |
 | `session/delete` on a session with a live turn, or with live descendant turns | **`-32010 TurnInFlight`** | §4.2.1 — `session/close`'s twin, and a harder case: it removes rows a turn thread is still appending to |
-| `session/resume` on a session with a live turn | **`-32010 TurnInFlight`** | §4.2.1 — resume re-runs recovery over a log that is still growing |
+| `session/resume` on a session with a live turn | **Served: the read is performed, the recovery ladder is skipped** (amended 2026-09-21, concurrent-turns-plan.md Task 4c) | §4.2.1's own amendment — a mid-turn reconnect (§4.5) and opening a working session from the roster (§9.1) are both a resume, and neither is a repair |
 | every remaining method — `initialize`, `session/create`, `session/list`, `log/events`, `log/eventsBySeq`, `log/context`, `models/list`, `turn/diff`, `blob/put`, `blob/get`, `skill/list`, `approval/respond`, `turn/steer`, `turn/interrupt` | **Served immediately, in arrival order. The deferred `VecDeque` is DELETED** | §4.4, and §4.2.1 for why the catch-all is an enumeration now |
 
 ### 4.2.1 The catch-all is an enumeration, because deleting the deferred queue re-rules every method
@@ -793,13 +793,48 @@ a later reader can tell the ruling from an oversight.
 | `log/append` | `dispatch_append` appends arbitrary `EventDraft`s to any session, with no turn-liveness guard | A client-supplied `UserMessage` landing between an `AssistantMessage` and its declared `ToolResult`s breaks the invariant CLAUDE.md calls a defect rather than a degraded case. The log is not a place a second writer may interleave *semantically*, even though it is a place one may interleave *structurally* |
 | `turn/compact` | `dispatch_compact` builds providers and runs a **provider summarization request** inline on the dispatch thread, then applies `Shadow::Replace` | Two separate problems. Against the *target* session it rewrites a context the turn thread is mid-step on, which is the cache-prefix invariant broken from outside. Against *every other* session it holds the append server for a model round trip (§3.4) |
 | `session/delete` | Removes the session's rows | A turn thread is still appending to them |
-| `session/resume` | Re-runs the recovery ladder over the persisted log | The log is still growing underneath it |
+| `session/resume` | Re-runs the recovery ladder over the persisted log | The log is still growing underneath it — **amended 2026-09-21, see below: true of the ladder, false of the read** |
 
 > **Ruling: all four answer `-32010 TurnInFlight` against a session with a live turn (or, for
 > `session/delete`, live descendant turns), exactly as `turn/submit` and `session/close` do. One
 > typed refusal, one category, one client-side handler.** A `turn/compact` against an *idle* session
 > is unchanged and still served immediately — it is an ordinary request, it is simply no longer
 > true that "a turn boundary" and "now" are the same moment.
+
+> **AMENDED 2026-09-21 (concurrent-turns-plan.md Task 4c): `session/resume` leaves the list. Four
+> methods refuse, not five.** The ruling above was made before this pipeline had ever been run
+> end to end against a browser. The first full Playwright run (2026-09-21) measured what the
+> fifth entry costs: a **mid-turn reconnect is structurally impossible**, because a reconnecting
+> client re-runs its whole entry sequence (`initialize → models/list → session/list →
+> session/resume → stream/subscribe`) and hits this refusal on the session it was already
+> watching; and **opening a working session from §9.1's roster is structurally impossible**,
+> because the sidebar's switch chain is `stream/unsubscribe → session/resume → stream/subscribe`.
+> §4.5 requires the first and §9.1 exists for the second, so this section contradicted two others
+> in the same document.
+>
+> The reason given — *"the log is still growing underneath it"* — is **true of the recovery
+> ladder and false of the read**, and `session/resume` is both. Two of `repair`'s passes would
+> genuinely mis-fire against a live turn: the unpaired-`ChildSpawned` pass would settle a child
+> that is still running as `Aborted`, and its synthetic-`ToolResult` pass would answer a `task`
+> call that has not returned. (`LogViolation::UnclosedTurn` was never among them —
+> `crates/events/src/validate.rs` already excludes a log's own last turn, precisely because
+> structure cannot tell "still running" from "crashed mid-turn".) **So the ladder is what a live
+> turn skips, and the read is served**: the closed/unknown-session checks, the load, and the
+> `next_seq` — nothing else. A session with a live turn is by construction not a crashed one;
+> running crash recovery over it was never the honest thing to do.
+>
+> Two consequences worth stating, because they are what make this safe rather than merely
+> convenient. (a) The response shape does not change: `repaired` is empty on that path, and a
+> client cannot — and need not — tell "resumed, nothing to repair" from "attached to a running
+> turn", since what it does next is `stream/subscribe`, which replays from its own cursor either
+> way. (b) **`SessionStart` does not fire for such a resume.** hooks.md §3.1 fires it on
+> `session/resume`, but dispatching it APPENDS (`HookInvoked`/`HookSettled`) from the dispatch
+> thread — which is exactly what this section refuses `log/append` for. Skipping it preserves the
+> property this whole pipeline rests on: **dispatch appends nothing to a session a turn thread
+> owns**. A reader arriving is not a session starting.
+>
+> `log/append`, `turn/compact`, `session/delete` and `session/close` are unchanged, still refuse,
+> and still have their own tests.
 
 **Rejected: deferring these four to the target turn's next step boundary** — i.e. keeping a much
 smaller `VecDeque`, keyed by session. It preserves today's behaviour exactly and it is the reason
@@ -1553,6 +1588,23 @@ and the trace tab were, with the TUI's lack of them as §11 Q5.
 > rather than full equality, since two independent sessions' `Seq`/`at` legitimately differ.
 > `AGENTS.md` gained no rule, as written.
 
+> **Corrected 2026-09-21 (concurrent-turns-plan.md Task 4c), and it is the sharpest thing this
+> section now says.** The bullet above promises *"a test asserts the two paths produce identical
+> event sequences for one turn"*, and that test exists
+> (`inline_and_threaded_event_sequences_are_identical_for_one_echo_turn`). It passed the whole
+> time the two paths were **not** equivalent: from Task 3c's selector flip until this date, a
+> threaded turn ran with **no tool hooks, no MCP and no compaction hooks**, because Task 4's
+> addendum named those three as gaps and no later task closed them. An echo turn calls no tool,
+> configures no MCP server and compacts nothing, so its event sequence is identical either way —
+> the test was true and the claim it was standing in for was false.
+>
+> **The lesson, stated so it is not re-learned: "the inline path is kept as a named mode" is only
+> honest while the two paths are the same code.** They are now: one `TurnSeamInputs` read, one
+> `install_turn_seams` call and one `wrap_mcp_policy` call serve both, with a grep-shaped test
+> (`inline_and_threaded_turns_install_the_same_three_seams`) failing the moment either path
+> installs a seam the other does not. Equivalence asserted over a *fixture* is weaker than
+> equivalence asserted over the *code*, and this section had only the former.
+
 ---
 
 ## 11. Open questions
@@ -1620,8 +1672,11 @@ limited on ordinary use?) has not been taken, and because a shared limiter would
 of cross-turn coordination in a design whose whole argument is that there is none. Trigger: a
 measured 429 attributable to concurrency rather than to volume.
 
-**Q11 — Should `log/append`, `turn/compact`, `session/delete` and `session/resume` be REFUSED
-against a live turn, or DEFERRED to that turn's next step boundary?** §4.2.1 rules refusal and
+**Q11 — Should `log/append`, `turn/compact` and `session/delete` be REFUSED against a live turn,
+or DEFERRED to that turn's next step boundary?** (`session/resume` was the fourth until
+2026-09-21; §4.2.1's own amendment removes it from the question entirely — it is neither refused
+nor deferred, it is served, because it was never a mutation. Q11 is one method narrower, and its
+answer for the remaining three is unchanged.) §4.2.1 rules refusal and
 records deferral as the rejected alternative. Deferral preserves today's behaviour exactly and
 costs a small per-session queue; refusal costs a client-visible error for a case that used to
 block invisibly. The refusal is chosen because a deferred response is a mechanism this protocol

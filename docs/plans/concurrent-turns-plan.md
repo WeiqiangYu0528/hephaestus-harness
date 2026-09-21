@@ -1396,6 +1396,7 @@ is the index, not a second account.
 | 12 — TUI | `6521282` | ✅ | `TurnState` re-anchored off `TurnStarted`/`TurnEnded`; `TurnInFlight` no longer tears down a running turn; the per-active-session ledger marker; the three `#[ignore]`d e2e tests un-ignored. **A "traced, not run" claim in its own note was wrong and a real run caught it** — the tests also pinned `Client::in_flight` staying occupied for the approval's whole wait, which acceptance-time responses deliberately removed |
 | merge fix — permission-modes × concurrent-turns | `11b3cd1` | ✅ | `dispatch_set_mode` never learned about the live turn registry, so a mid-turn `session/setMode` against a real threaded daemon applied immediately instead of pending; and `permission_modes_e2e.rs`'s four `serve()` tests still read `TurnSubmitted` **after** their mid-turn round trip. **Two plans' assumptions, each correct alone, neither re-checked against the other** |
 | 13 — documentation closure | *this commit* | ✅ | DOCS-ONLY. The twelve amendments, §0.2's result block, the experiment record, and this table |
+| **4c — the three unwired seams + `session/resume` mid-turn** | *post-closure* | ✅ | 2026-09-21, after the first full Playwright run. Tool hooks, MCP and compaction hooks reach a threaded turn at last — **unwired on every real daemon from Task 3c's selector flip to this date**, since the threaded path is the only one a daemon takes. Two of the three recorded reasons were **false of the tree** and are corrected in that section. `session/resume` stops refusing a live turn (§4.2.1 amended): resume is a read plus a ladder, and only the ladder was unsafe. Six Playwright tests un-`fixme`d, bodies unchanged |
 | **4b — delete §4.4's dead mechanisms** | — | ❌ **NOT DONE** | Named by Task 4's addendum item 7, gated on Tasks 5/6 (both landed). Owns the deferred `VecDeque`, `classify_mid_turn`'s seam service, the `Inbound::Connected` redelivery dance, L1's ack-but-not-applied approval repair, M3's coverage-illusion sentence, and `subagents_controls_e2e.rs`'s missing disconnect twin |
 
 **Follow-ups this plan is closing WITH, named so a reader can tell a deferral from an oversight.**
@@ -1709,6 +1710,143 @@ other test double gets, per the coordinator's own instruction not to delete a fi
 tests depend on. `.config/nextest.toml` is added at the worktree root (`slow-timeout = { period
 = "120s", terminate-after = 2 }`) so a future hang fails a gate run instead of blocking it for
 hours, the way this one did.
+
+---
+
+## Task 4c — the three seams Task 4 named and nobody wired, plus `session/resume` mid-turn (2026-09-21, CODE-ONLY, post-closure)
+
+**Files:** `crates/server/src/dispatch.rs`, `crates/server/src/turnsink.rs`,
+`crates/server/src/controls.rs`, `crates/server/src/store.rs`,
+`crates/server/src/mcp_pins.rs`, `crates/server/src/delegate.rs` (one doc comment),
+`docs/design/concurrent-turns.md` (§4.2.1 and §10 amendments), this section,
+`web/tests/e2e/{hooks,mcp,reconnect,concurrent-turns}.spec.ts` (un-`fixme`, bodies untouched).
+
+**What forced it.** The first full Playwright run this pipeline has ever had
+(2026-09-21, 42 passed / 13 failed / 1 skipped, against a real `scripted_daemon` built from
+`gui-design` HEAD) — the gate this plan's own closure record lists as **PENDING**, run at last.
+Nine failures were `web/` defects and are fixed in that batch; four were blocked on Rust and were
+`test.fixme`d with their bodies intact. This task is those four, plus the spec question they
+raised.
+
+### The defect, stated as the plan's own prediction failing
+
+Task 4's addendum item 5 named five things unwired for a threaded turn — steering, approvals,
+MCP, compaction hooks, tool hooks — and Task 4 wired the first two. The other three were left to
+"Task 8's own scope"; Task 8 wired `background: true` and did not touch them; Task 13 closed the
+plan without noticing. **Between Task 3c's selector flip and 2026-09-21, therefore, hooks and MCP
+did not work on any real daemon at all** — not "in a named mode", not "pending a later task": the
+threaded path is the only path `serve`/`serve_stdio`/`Listener::run` take (§0.2's own measured
+correction), so "a named gap in the new path" and "the feature is off in production" had become
+the same sentence and nothing said so.
+
+**Two of the three recorded reasons were also false of the tree, not merely stale** — recorded
+here rather than smoothed over, because a wrong reason is what kept them unwired through two
+tasks and a closure:
+
+1. *"`ServerCompactionHooks`/`ServerToolHooks` both hold `!Send` `Rc<RefCell<SessionStore>>`
+   shares."* True of the first, **false of the second**: `crate::hooks::ServerToolHooks` is an
+   `Arc<HookConfig>`, a `SessionId`, a `String` and an `Arc<Mutex<DetachedReaper>>`, and its own
+   struct doc argues — correctly — that every field must be `Send` because `Server` is moved
+   between threads. It could have been constructed on a turn thread the day it was written.
+2. *"`AgentIngredients::mcp()`'s own `ObservingMcp` recorder borrows `&dyn McpOperations` for a
+   single stack frame, so wiring MCP would need a `Send`-safe recorder."* The boundary was drawn
+   in the wrong place: the `Arc<dyn McpOperations>` crosses the thread (the trait is already
+   `Send + Sync`), and the recorder is built **on the far side from it**, where its borrow never
+   leaves the turn thread's own stack — the same "only handles cross, never parts" rule §2.3
+   states for `Provider`/`Tool`/`Policy`/`Approver`.
+
+Only `ServerCompactionHooks` was genuinely `!Send`, and only because of one field.
+
+### Done
+
+1. **One reader, one installer, so the two paths cannot drift again.**
+   `Server::turn_seam_inputs` is the ONE read site for `self.hooks`, `self.hook_reaper` and
+   `self.ingredients.mcp()`, returning a `Send` `TurnSeamInputs` that the inline path uses in
+   place and the threaded path MOVES into its closure. `install_turn_seams` is the ONE call that
+   puts MCP, compaction hooks and tool hooks on an `Agent`; `wrap_mcp_policy` is the ONE call
+   that applies the pin stack (the threaded path had none at all, which is why a real daemon's
+   first MCP approval read *"no MCP approvals store is wired for this session"* instead of
+   `PinStore::describe`'s server definition). `set_controls`/`set_delegate` stay at their own
+   sites: both are genuinely path-shaped.
+2. **`CompactionLogReader` unpicks the one real `!Send`.** `ServerCompactionHooks`'s store share
+   becomes an enum: `Shared(Rc<RefCell<SessionStore>>)` for the inline turn, `Routed(Sender<
+   Inbound>)` for the threaded one, over a new `StoreOp::TodoReinjection` — `todo_reinjection`
+   folds on the dispatch thread, only the owned `Option<Vec<ContentBlock>>` crosses back. The
+   struct stays `!Send` (the `Shared` arm), and is built ON the turn thread, exactly as §2.3
+   requires. `TurnSink::send`'s body is lifted to a free `crate::turnsink::round_trip` so this
+   second turn-side caller reuses the rendezvous rather than open-coding one.
+3. **A threaded turn appends `McpServerObserved` again.** `collect_mcp_observations` runs on the
+   turn thread after `run_turn` returns (no live round trip — `PinStore::observe` reads the entry
+   the turn's own gated `mcp_search` captured), and `StoreOp::ObserveMcp` carries the result to
+   `Server::append_mcp_observations`, the SAME function the inline tail calls, so §6.3's dedupe
+   has one implementation. `Server::handle_turn_finished`'s "recorded gap" doc is corrected: it
+   still appends nothing there, and now because the turn thread already did.
+4. **`session/resume` is allowed during a live turn — a spec amendment, not a local exception.**
+   §4.2.1 ruled it refused with the four other methods, on the ground that *"the log is still
+   growing underneath it"*. That is true of resume's RECOVERY LADDER and false of the READ that
+   resume also is, and the spec's own §4.5 (reconnect mid-turn) and §9.1 (watch N sessions work)
+   both require the read against exactly such a session. `SessionStore::attach` is the read half
+   — the same closed/unknown checks, the same `load`, no repair — and `resume` now calls it for
+   its own first three steps, so the two cannot answer a closed session differently. Concretely,
+   two repair passes would have mis-fired mid-turn and neither is reached: the
+   unpaired-`ChildSpawned` pass would settle a still-running child `Aborted`, and Pass 1 would
+   synthesize a `ToolResult` for a `task` call that has not returned. (`LogViolation::
+   UnclosedTurn` was never a risk: `events::validate` already excludes a log's own last turn.)
+   The `SessionStart` hook does NOT fire on such a resume — it would make dispatch append to a
+   session a turn thread owns, which is the very thing §4.2.1 refuses `log/append` for.
+   **The other four refusals are unchanged and still tested.**
+5. **Ruling A6 reaches a reattaching client.** `LiveTurn.pending_approval` gains the wire prompt,
+   and `Server::replay_threaded_pending_approval` sends a subscribing connection the pending
+   approval — same `ApprovalId`, same prompt — and adds it to `sent_to`, so `approval/resolved`
+   reaches it too. Before this, Ruling A6 fired only from the inline path's
+   `ControlInbox::classify_mid_turn`, which no real daemon reaches, so the tab that dropped
+   mid-approval reattached to a screen with nothing on it.
+
+### Tests
+
+- `inline_and_threaded_turns_install_the_same_three_seams` — grep-shaped over this file's own
+  production half: both functions call `install_turn_seams`, neither calls `agent.set_mcp(`/
+  `agent.set_compaction_hooks(`/`agent.set_tool_hooks(` directly.
+- `a_threaded_turn_fires_its_pre_tool_use_hook_like_an_inline_one` — the twin of
+  `pre_tool_use_hook_via_real_hooks_json_narrows_a_real_gate_decision`, same real `hooks.json`
+  and same real `crates/hooks/examples/block` binary, with turn threads on.
+- `a_threaded_turn_observes_its_mcp_servers_like_an_inline_one` — the twin of
+  `mcp_search_against_two_servers_appends_two_events_then_none_on_repeat`, same real
+  `fixture_server` and same real `PinStore`.
+- `a_threaded_compaction_hook_reads_the_same_todo_reinjection_as_an_inline_one` — both
+  `CompactionLogReader` arms over the SAME `SessionStore`, asserting byte-identical appends.
+- `session_resume_against_a_live_threaded_turn_attaches_instead_of_refusing_task_4c` — replaces
+  H3's method 4 of 5 **in place**, keeping its "appends nothing" assertion and reversing its
+  claim; the other four refusal tests are untouched.
+- `a_subscribe_during_a_threaded_turn_replays_its_pending_approval`.
+- `handle_turn_finished_never_appends_mcp_server_observed_for_a_threaded_turn_task_4_8_gap` —
+  **updated, not deleted**, exactly as its own failure message asked: same assertion, new reason.
+- Playwright: `hooks.spec.ts` (2), `mcp.spec.ts` (2), `reconnect.spec.ts` (1) and
+  `concurrent-turns.spec.ts`'s switch-back are `test`s again, bodies and assertions unchanged
+  across the one day they were `test.fixme`. The background-child `test.fixme` stays: it is
+  blocked on a missing fixture, not on this.
+
+### What this task does NOT do, named rather than silent
+
+- **A blocking child inside a threaded turn still gets none of the three seams.**
+  `ChannelTurnDelegate::run` (`delegate.rs`) wires `set_controls` and nothing else; closing it
+  means giving that type a `TurnSeamInputs` of its own (a child's cwd, a child's session id, a
+  child's catalog). That is Constraint 16's "wire all four or collapse this type into
+  `TurnDelegate`" instruction, and it is still Task 8's. Its own grep-shaped test is unchanged
+  and still passes; its doc now says the gap is its own rather than shared.
+- **`hephaestus_mcp::pool::Pool::call`'s TOCTOU race becomes reachable for the first time.** Task
+  1's audit #1 named this exact trigger — "the first time two turn-runner threads can each call
+  `mcp_call` against the same configured MCP server" — and assigned the fix to the `mcp` crate,
+  which this task does not open. Recorded at `spawn_turn_thread`'s own doc, where the reachability
+  now lives.
+- **`SessionSummary` still carries no running-turn field**, so a resumed-mid-turn client learns
+  the turn is live from the replayed `turn_started` with no matching `turn_ended`, exactly as
+  Task 10's own recorded gap says. Adding one is a `crates/protocol` change (Constraint 13) and
+  web-client.md §13 Q4's open question, not this task's.
+- **Task 4b is still not done.** Nothing here deletes §4.4's dead mechanisms; this task
+  *narrows* what "dead in production" means for one of them, since `subscribe_at_seam`'s own
+  Ruling-A6 replay now has a threaded twin that a real daemon does reach.
+
 
 ---
 

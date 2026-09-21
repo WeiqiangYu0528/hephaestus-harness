@@ -24,34 +24,32 @@ import { fileURLToPath } from "node:url";
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const KEEP_POLLING_PLAN = join(HERE, "..", "plans", "keep-polling.json");
 
-// BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
-// after concurrent-turns-plan.md Tasks 4-8 landed). The flow below is `test.fixme`d with its
-// body intact and its assertions unweakened: reconnecting mid-turn cannot work against a real
-// daemon today, and that is a server-side refusal, not a client bug.
+// UNBLOCKED 2026-09-21 by concurrent-turns-plan.md Task 4c. The flow below ran as `test.fixme`
+// for exactly one day, from the triage that measured it to the Rust change that fixed it; its
+// body and assertions are unchanged across that window.
 //
-// `Request::ResumeSession` refuses with `-32010 ErrorData::TurnInFlight` whenever the session
-// named has a live turn (`crates/server/src/dispatch.rs:3109-3112`,
-// `self.turn_in_flight_for(&session)`). A reconnecting tab re-runs the whole entry sequence
-// (`web/src/runtime/entry.ts`: `initialize -> models/list -> session/list -> session/resume ->
-// stream/subscribe`), so reattaching to the session it was already watching goes through
-// exactly that refusal -- and `keep-polling.json`'s turn is still running by construction, which
-// is the entire point of this flow. The 2026-09-21 run shows it verbatim in the transcript:
-// `✕ session SessionId("1789942853482-000000") already has a turn running`, after which no
-// `stream/subscribe` is ever sent, no replay arrives, and `data-seq-high` stays frozen at its
-// pre-drop value -- which is the assertion that failed (`toBeGreaterThan(seqHighBefore)`).
+// What was wrong: `Request::ResumeSession` answered `-32010 ErrorData::TurnInFlight` whenever
+// the session named had a live turn -- concurrent-turns.md §4.2.1's own ruling, on the ground
+// that "the log is still growing underneath it". A reconnecting tab re-runs the whole entry
+// sequence (`web/src/runtime/entry.ts`: `initialize -> models/list -> session/list ->
+// session/resume -> stream/subscribe`), so reattaching to the session it was already watching
+// went straight through that refusal; the failure transcript carried it verbatim, no
+// `stream/subscribe` followed, and `data-seq-high` stayed frozen at its pre-drop value.
 //
-// The claim this flow makes is spec §4.5's own, and it is the one worth keeping intact: a
-// reconnect mid-turn reattaches with no gap and no duplicate. It is also precisely what
-// docs/design/concurrent-turns.md's whole pipeline is supposed to make ordinary -- N turns
-// running while clients come and go. A `session/resume` that refuses a RUNNING session makes a
-// mid-turn reattach structurally impossible, and it blocks a second, unrelated flow for the
-// same reason: switching BACK to a still-running session from the sidebar
-// (`web/tests/e2e/concurrent-turns.spec.ts`'s own switch-back, also fixme'd, same citation).
-// Deciding whether resume should refuse, or should attach to the live turn, is a Rust change
-// this batch may not make. See
-// `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
+// The fix, and why it is not a weakening: resume is a READ plus a recovery ladder, and only the
+// ladder was ever unsafe over a growing log. A session with a live turn has not crashed -- this
+// process is running its turn on a thread it owns -- so Task 4c gives that case the read alone
+// (`SessionStore::attach`, whose doc names the two repair passes that would otherwise settle a
+// still-running child as `Aborted`), and §4.2.1 carries a dated amendment saying so. The other
+// four methods it rules -- `log/append`, `turn/compact`, `session/delete`, `session/close` --
+// still refuse, and still have their own tests.
+//
+// The same change unblocks switching BACK to a still-running session from the sidebar
+// (`web/tests/e2e/concurrent-turns.spec.ts`), and a pending approval now reaches a reattaching
+// client on `stream/subscribe` (Ruling A6 for a threaded turn,
+// `Server::replay_threaded_pending_approval`).
 test.describe("flow 8: reconnect mid-turn -- no gap, no duplicate", () => {
-  test.fixme("the banner, the composer text intact, the in-flight turn resolved honestly, nothing queued, and a clean reattach", async ({
+  test("the banner, the composer text intact, the in-flight turn resolved honestly, nothing queued, and a clean reattach", async ({
     page,
     context,
   }) => {

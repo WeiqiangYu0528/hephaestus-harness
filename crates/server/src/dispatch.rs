@@ -2309,9 +2309,11 @@ impl Server {
     /// this doc is wired now: steering and approvals reach a threaded turn for real
     /// (`crate::controls::ThreadedControls`/`ThreadedApprover`, `route`'s own
     /// `Request::Steer`/`Request::Interrupt`/`Request::ApprovalResponse` arms,
-    /// `Server::handle_store_op`'s `MintApproval`/`ResolveApproval`/`SteerAcked` arms). MCP and
-    /// the four hook points stay unwired for a threaded turn — `Server::spawn_turn_thread`'s own
-    /// doc has the named gaps — Task 8's own scope.
+    /// `Server::handle_store_op`'s `MintApproval`/`ResolveApproval`/`SteerAcked` arms). MCP,
+    /// the tool hooks and the compaction hooks were left unwired by Task 4 and stayed that way
+    /// through Task 13 — **closed by concurrent-turns-plan.md Task 4c (2026-09-21)**, which is
+    /// when this flag stopped meaning "turns run on threads, minus three seams" and started
+    /// meaning simply "turns run on threads" (`Server::spawn_turn_thread`'s own doc).
     pub fn enable_turn_threads(&mut self) {
         self.turn_threads = true;
     }
@@ -2543,6 +2545,32 @@ impl Server {
             StoreOp::SessionSummary { session } => {
                 StoreReply::SessionSummary(self.store().session_summary(&session))
             }
+            // concurrent-turns-plan.md Task 4c: `ServerCompactionHooks::after`'s own log read
+            // for a THREADED turn (`CompactionLogReader::Routed`). `todo_reinjection` is a pure
+            // fold over events already in memory — no IO beyond the `SessionStore::log` read
+            // every other arm here already performs — and only the owned answer crosses back.
+            StoreOp::TodoReinjection { session } => StoreReply::TodoReinjection(
+                self.store().log(&session).map(todo_reinjection),
+            ),
+            // concurrent-turns-plan.md Task 4c: a threaded turn's own post-turn MCP
+            // observations, appended through the SAME function the inline path calls
+            // (`Server::append_mcp_observations` — its own doc has the dedupe rule). No fan-out
+            // `emit`: like `Append`/`AppendBatch` above, no control connection is naturally "the
+            // one that asked" for a channel-borne op, and `notify_subscribers` reaches every
+            // real subscriber regardless.
+            StoreOp::ObserveMcp {
+                session,
+                at,
+                observed,
+            } => {
+                // Best-effort, exactly like every other append reached from this handler: the
+                // turn thread is already on its way to `Inbound::TurnFinished` and has no
+                // request id to be answered with an error. A failure here loses an OBSERVATION,
+                // never a turn's own events — and `PinStore::observe`'s own doc already treats
+                // an unobserved server as a recorded gap the next `mcp_search` closes.
+                let _ = self.append_mcp_observations(&session, at, observed, &mut |_| {});
+                StoreReply::Ack
+            }
             // concurrent-turns-plan.md Task 4: the ONE point every approval-wait exit path
             // converges on (`StoreOp::ResolveApproval`'s own doc) — mirrors `ControlInbox::
             // request_approval`'s identical "every exit clears the registry, then resolved
@@ -2702,7 +2730,16 @@ impl Server {
         }
         self.turn_approvals.insert(approval, session.clone());
         if let Some(live) = self.turns.get_mut(&session) {
-            live.pending_approval = Some(PendingApprovalRouting { approval, sent_to });
+            live.pending_approval = Some(PendingApprovalRouting {
+                approval,
+                sent_to,
+                // concurrent-turns-plan.md Task 4c: the SAME wire prompt just broadcast, kept
+                // so a connection that subscribes after this mint (a mid-turn reconnect, a
+                // roster switch onto a working session) can be sent the identical request —
+                // Ruling A6, spec §1.6. `wire_prompt` is cloned per recipient above and once
+                // more here; it is a small struct of already-owned data.
+                prompt: wire_prompt,
+            });
         }
         ApprovalReply::Minted(approval)
     }
@@ -3107,10 +3144,35 @@ impl Server {
             },
 
             Request::ResumeSession { session } => {
-                if let Some(refusal) = self.turn_in_flight_for(&session) {
-                    return emit(error_data(Some(id), refusal));
-                }
-                match self.store_mut().resume(&session) {
+                // concurrent-turns-plan.md Task 4c (2026-09-21), amending concurrent-turns.md
+                // §4.2.1: `session/resume` is **no longer refused** against a session with a
+                // live turn. The refusal Task 4 added made two flows this whole pipeline exists
+                // to make ordinary structurally impossible — a mid-turn reconnect (§4.5's "no
+                // gap, no duplicate"; a reconnecting tab re-runs its whole entry sequence,
+                // `initialize -> models/list -> session/list -> session/resume ->
+                // stream/subscribe`) and opening a still-working session from the roster (§9.1;
+                // the sidebar's own switch chain is `stream/unsubscribe -> session/resume ->
+                // stream/subscribe`). Both were measured failing against a real daemon on
+                // 2026-09-21 (`web/tests/e2e/reconnect.spec.ts`, `concurrent-turns.spec.ts`).
+                //
+                // What made the refusal look necessary — and what actually is: resume is a READ
+                // plus a recovery ladder, and only the ladder is unsafe over a log that is still
+                // growing. So the ladder is what a live turn skips ([`SessionStore::attach`],
+                // whose own doc names the two passes that would otherwise mis-repair a running
+                // turn's children). A session with a live turn has not crashed; running crash
+                // recovery over it was never the honest thing to do.
+                //
+                // `repaired` is empty on that path by construction, and the response shape is
+                // unchanged — a client cannot tell "resumed, nothing to repair" from "attached
+                // to a running turn" from this field, and does not need to: what it wants next
+                // is `stream/subscribe`, which replays from its own cursor either way.
+                let live_turn = self.turn_in_flight_for(&session).is_some();
+                let resumed = if live_turn {
+                    self.store_mut().attach(&session).map(|seq| (seq, Vec::new()))
+                } else {
+                    self.store_mut().resume(&session)
+                };
+                match resumed {
                 Ok((_next_seq, repaired)) => {
                     // Every repair mints real seqs (crash-recovery events actually appended to
                     // the log), so a watching subscriber must see them — same streaming
@@ -3154,12 +3216,28 @@ impl Server {
                             // `session/resume` too — after `resume` (and its repair) has
                             // succeeded, before the response, mirroring `session/create`'s own
                             // ordering (`finish_create_session`).
-                            self.dispatch_session_start_hook(
-                                &session,
-                                &summary.cwd,
-                                hephaestus_hooks::payload::SessionStartSource::Resume,
-                                emit,
-                            );
+                            //
+                            // concurrent-turns-plan.md Task 4c: **not** when this resume
+                            // attached to a LIVE turn. Two reasons, both load-bearing. (1) The
+                            // session did not start: a tab reconnecting mid-turn, or a roster
+                            // click onto a session that is working, is a reader arriving, and
+                            // hooks.md §3.1's `SessionStart` is about a session becoming
+                            // available to work in — firing it per reattach would also mean N
+                            // firings for N reconnects of one session. (2) `dispatch_session_
+                            // start_hook` APPENDS (`HookInvoked`/`HookSettled`) from the
+                            // DISPATCH thread, and concurrent-turns.md §4.2.1 refuses
+                            // `log/append` against a live turn for exactly that reason — a
+                            // second writer interleaving into a log a turn thread is mid-step
+                            // on. Skipping it keeps the "dispatch appends nothing to a session
+                            // with a live turn" property this whole pipeline rests on.
+                            if !live_turn {
+                                self.dispatch_session_start_hook(
+                                    &session,
+                                    &summary.cwd,
+                                    hephaestus_hooks::payload::SessionStartSource::Resume,
+                                    emit,
+                                );
+                            }
                             emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                         }
                         Err(e) => emit(store_error(Some(id), e, Some(&session))),
@@ -4386,6 +4464,7 @@ impl Server {
             commit_timestamp_ms,
             baseline_capture,
             mode,
+            frozen_skills_catalog,
             TurnTrigger::UserInput,
             emit,
         );
@@ -4449,83 +4528,57 @@ impl Server {
             }
         };
 
-        // mcp-plan.md Task 11: `self.ingredients.mcp()` is read once, right here — same
-        // discipline as `self.ingredients.build(...)` just above, a plain call on the
-        // `ingredients` field that borrows nothing else of `self` (`self.clock.as_ref()` below
-        // does the identical thing for a different field) — and held as owned `Arc`s for the
-        // rest of this function, so no borrow of `self.ingredients` is still alive by the time
-        // this function's later `self.store.take()`-style field moves happen.
-        let mcp_handle = self.ingredients.mcp();
-        // mcp-plan.md Task 14 (mcp.md §6.3, §8): wraps `mcp_handle`'s ops in a per-turn recorder
-        // so this turn's own `mcp_search`/`mcp_call` calls are known once `agent.run_turn`
-        // returns — declared at this scope (not inside the `let outcome = { .. }` block below)
-        // so it survives past that block, exactly like `mcp_handle` itself does. `None` exactly
-        // when `mcp_handle` is `None`, so every OTHER build (no `.mcp.json` configured) is
-        // untouched by this task.
-        let observing_mcp = mcp_handle
-            .as_ref()
-            .map(|(ops, _)| crate::mcp_ops::ObservingMcp::new(&**ops));
-
-        // diffs-plan.md Task 7 (diffs.md §2.8, §4.5): the baseline capture happens IMMEDIATELY
-        // before `Agent::new` below — nothing between here and there touches the workspace, so
-        // this is as close to "the turn's own first mutation" as the isolated-index snapshot
-        // can get. Captured unconditionally, even though `Agent::new` itself can still fail
-        // just below: a leaked commit under `refs/hephaestus/turns/` is harmless (diffs.md
-        // §2.5's own wording), and no `WorkspaceSnapshotted` names this baseline unless the
-        // turn actually produces a `TurnEndReason` (see the `matches!(outcome, Ok(Ok(_)))` gate
-        // near the bottom of this function). This turn's OWN base is captured fresh here, never
-        // reused from a previous turn's head — diffs.md §4.5's named trap: a user's own edits
-        // between turns must never be attributed to the turn that follows them.
+        // concurrent-turns-plan.md Task 4c (2026-09-21): `self.ingredients.mcp()`, `self.hooks`
+        // and `self.hook_reaper` are read ONCE, right here, through the single seam-input
+        // reader BOTH paths use ([`Server::turn_seam_inputs`]) — same discipline as
+        // `self.ingredients.build(..)` just above: a plain call on `self` that borrows nothing
+        // else and hands back owned `Arc`s/data, so no borrow of `self.ingredients` is still
+        // alive by the time this function's later `self.store.take()`-style field moves happen.
+        // Before Task 4c these three reads lived here and NOWHERE else, which is exactly how
+        // the threaded path came to have none of them.
+        //
+        // `repo_root`/`turn_ref_segment`/`commit_timestamp_ms` move ABOVE the seam inputs
+        // (rather than below the policy match, where they used to sit) only because `at` is one
+        // of those inputs: it is still ONE clock read, still the same value, still used for both
+        // the `Baseline`/`Head` captures and the `McpServerObserved` drafts (diffs.md §2.7's
+        // fixed-timestamp determinism claim is untouched).
         let repo_root = summary.cwd.clone();
         let turn_ref_segment = turn.0.to_string();
         // `vcs::capture` wants Unix SECONDS; `Timestamp` (`crates/events/src/ids.rs`) is
-        // milliseconds. One clock read, reused for both captures below, per diffs.md §2.7's
-        // fixed-timestamp determinism claim.
+        // milliseconds. One clock read, reused for both captures below.
         let commit_timestamp_ms = self.clock.now().0;
-        // mcp-plan.md Task 11: when MCP is configured, replace the `policy` `build()` returned
-        // — always a bare `AllowlistPolicy::v1()` with no pin store wired, since
-        // `core::build_agent_parts` has no store to wire (`core`'s own file, out of this
-        // task's scope) — with a fresh, EQUIVALENT `AllowlistPolicy::v1()` that DOES carry one,
-        // wrapped in `PinningPolicy` for the write half `core::Policy::remember` cannot itself
-        // have (`crate::mcp_pins`'s own doc comment on why the seam is shaped this way).
-        // `AllowlistPolicy::v1()` is stateless and deterministic (no field carries data between
-        // constructions), so building a second one here changes none of the bash-allowlist
-        // decisions every existing test already pins — only `mcp_search`/`mcp_call` gain a real
-        // answer instead of the unconditional `Ask` `AllowlistPolicy::v1()` alone would give
-        // them. Every OTHER `AgentIngredients` impl (every test double, and `LiveIngredients`
-        // with no `.mcp.json`) answers `mcp_handle: None` here, so `policy` is untouched for
-        // them — this is the one branch this task adds to an otherwise-unchanged path.
+        let seams = self.turn_seam_inputs(
+            summary.cwd.clone(),
+            frozen_skills_catalog,
+            Timestamp(commit_timestamp_ms),
+        );
+        // mcp-plan.md Task 14 (mcp.md §6.3, §8): the per-turn recorder over `seams.mcp`'s
+        // adapter, so this turn's own `mcp_search`/`mcp_call` calls are known once
+        // `agent.run_turn` returns — declared at this scope (not inside the `let outcome = { .. }`
+        // block below) so it survives past that block, exactly like `seams` itself does. `None`
+        // exactly when no MCP is configured, so every OTHER build is untouched.
+        let observing_mcp = seams.observing_mcp();
+
+        // diffs-plan.md Task 7 (diffs.md §2.8, §4.5): the baseline capture (just below) happens
+        // IMMEDIATELY before `Agent::new` — nothing between here and there touches the
+        // workspace, so this is as close to "the turn's own first mutation" as the isolated-index
+        // snapshot can get. Captured unconditionally, even though `Agent::new` itself can still
+        // fail: a leaked commit under `refs/hephaestus/turns/` is harmless (diffs.md §2.5's own
+        // wording), and no `WorkspaceSnapshotted` names this baseline unless the turn actually
+        // produces a `TurnEndReason` (see the `matches!(outcome, Ok(Ok(_)))` gate near the bottom
+        // of this function). This turn's OWN base is captured fresh here, never reused from a
+        // previous turn's head — diffs.md §4.5's named trap: a user's own edits between turns
+        // must never be attributed to the turn that follows them.
         //
-        // mcp-plan.md Task 16's own finding: the `Arc<dyn McpApprovals>` wired in is
-        // `crate::mcp_pins::TurnScopedApprovals`, NOT a bare `Arc::clone(pins)` — a bare
-        // `PinStore` has no per-turn data, and `AllowlistPolicy::decide`'s `mcp_call` branch ran
-        // a LIVE connection to answer a tool-level pin question before this fix, reachable even
-        // on a `Deny`. `TurnScopedApprovals` shares `observing_mcp`'s own entries map (built
-        // just above, alongside `mcp_handle`, for exactly this reason — that binding's own
-        // comment), so an `mcp_call` for a server this turn's own `mcp_search` already rostered
-        // gets the freshness-checked answer with zero additional connection, and one with no
-        // in-turn entry gets `PinStore::status`'s own two no-connection paths (`mcp_pins.rs`'s
-        // module doc has the full account).
-        let policy: Box<dyn Policy> = match mcp_handle.as_ref().zip(observing_mcp.as_ref()) {
-            Some(((_, pins), observing)) => {
-                let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> =
-                    Arc::new(crate::mcp_pins::TurnScopedApprovals::new(
-                        Arc::clone(pins),
-                        observing.entries_handle(),
-                    ));
-                Box::new(crate::mcp_pins::PinningPolicy::new(
-                    AllowlistPolicy::v1().with_mcp_approvals(turn_approvals),
-                    Arc::clone(pins),
-                    Timestamp(commit_timestamp_ms),
-                ))
-            }
-            None => policy,
-        };
+        // mcp-plan.md Tasks 11/14/16: the pin stack. Through [`wrap_mcp_policy`] since Task 4c —
+        // the SAME call `Server::spawn_turn_thread`'s closure makes, rather than a second copy
+        // of the match (that helper's own doc has the full ordering argument, and the reason the
+        // duplication had to end).
+        let policy: Box<dyn Policy> = wrap_mcp_policy(&seams, observing_mcp.as_ref(), policy);
         // permission-modes-plan.md Task 6 item 4 (Ruling P5, spec §4.3, Global Constraint 16):
-        // `ModePolicy` wraps OUTSIDE the match above in every branch, including the `None` one
+        // `ModePolicy` wraps OUTSIDE `wrap_mcp_policy` in every branch, including its `None` one
         // — `wrap_mode_policy`'s own doc has the full ordering argument and names the SAME call
-        // this function's threaded sibling makes, off `AgentIngredients::build`'s own bare
-        // policy, so the two stacks cannot drift apart.
+        // this function's threaded sibling makes, so the two stacks cannot drift apart.
         //
         // concurrent-turns-plan.md Task 9 (bug fix): through `wrap_session_policy` rather than
         // `wrap_mode_policy` directly — this function serves a DETACHED background child's own
@@ -4646,43 +4699,27 @@ impl Server {
                 inbox: Rc::clone(shared),
                 shares: shares.clone(),
             });
-            // compaction.md §8.1's ownership ruling, compaction-plan.md Task 10: constructed
-            // here, beside `live`, for the identical reason — it must outlive the `Agent`
-            // borrow `set_compaction_hooks` takes below, so it cannot be built inside the
-            // `Ok(mut agent) =>` arm itself. Carries its own clone of the turn-scoped store
-            // share, and this turn's `session` (todo-plan.md Task 5 — `after` needs to know
-            // which session's log to read `store` against), so todo.md §5's re-injection
-            // (wired below) has everything it needs.
-            let mut compaction_hooks = ServerCompactionHooks {
-                store: Rc::clone(&store_share),
-                session: session.clone(),
-                // skills-plan.md Task 10: the SAME frozen text read once, above, before any
-                // turn-scoped share existed — never re-read through `store` here, which could
-                // only ever answer "what is frozen right now", not "what did THIS turn's
-                // compaction owe the model" (both happen to be the same value in practice,
-                // since the freeze never changes mid-session, but `after` reads this field
-                // rather than leaning on that coincidence).
-                catalog: frozen_skills_catalog,
-                calls: RefCell::new(Vec::new()),
-                // hooks-plan.md Task 10: real shares, so `PostCompact` fires for this
-                // (turn-scoped, parent-session) compaction pass exactly as the other ten points
-                // do — see `ServerCompactionHooks::new`'s doc for the one caller that still
-                // defaults these (a child session's own pass, out of this task's file list).
-                hooks: Arc::clone(&self.hooks),
-                reaper: Arc::clone(&self.hook_reaper),
-                cwd: summary.cwd.clone(),
-            };
+            // compaction.md §8.1's ownership ruling, compaction-plan.md Task 10 + todo-plan.md
+            // Task 5 + skills-plan.md Task 10 + hooks-plan.md Task 10: built here, beside
+            // `live`, because it must outlive the `Agent` borrow `set_compaction_hooks` takes
+            // below (so it cannot be built inside the `Ok(mut agent) =>` arm itself).
+            //
+            // concurrent-turns-plan.md Task 4c: through [`TurnSeamInputs::compaction_hooks`],
+            // the SAME constructor the threaded path calls — `CompactionLogReader::Shared` is
+            // the one argument that differs, and it is the one thing that genuinely does. The
+            // frozen catalog, the hook config and the reaper all come off `seams`, read once at
+            // this function's own top.
+            let mut compaction_hooks = seams.compaction_hooks(
+                &session,
+                CompactionLogReader::Shared(Rc::clone(&store_share)),
+            );
             // hooks-plan.md Task 10 (hooks.md §4.2, §9): built beside `compaction_hooks` above,
             // for the identical reason — it must outlive the `Agent` borrow `set_tool_hooks`
-            // takes below. Holds `Rc` shares of this daemon's whole-lifetime hook config and
-            // detached-child reaper (`self.hooks`/`self.hook_reaper`, never turn-scoped
-            // themselves) plus this turn's own session id and cwd, which never change mid-turn.
-            let mut tool_hooks = crate::hooks::ServerToolHooks {
-                config: Arc::clone(&self.hooks),
-                session: session.clone(),
-                cwd: summary.cwd.clone(),
-                reaper: Arc::clone(&self.hook_reaper),
-            };
+            // takes below. Through the SAME constructor the threaded path calls
+            // (concurrent-turns-plan.md Task 4c); holds `Arc` shares of this daemon's
+            // whole-lifetime hook config and detached-child reaper plus this turn's own session
+            // id and cwd, which never change mid-turn.
+            let mut tool_hooks = seams.tool_hooks(&session);
             // subagents-plan.md Task 8 (subagents.md §8.4(c)-(d)): built beside `live`/
             // `compaction_hooks` above, for the identical reason — it must outlive the `Agent`
             // borrow `set_delegate` takes below. Holds its own clone of every turn-scoped share
@@ -4731,21 +4768,17 @@ impl Server {
                     if let Some(live) = live.as_mut() {
                         agent.set_controls(live);
                     }
-                    // mcp-plan.md Task 11: wires the live pool beside `set_controls` above,
-                    // exactly where `Agent::set_mcp`'s own doc comment says it belongs.
-                    // Revised at mcp-plan.md Task 14: wired through `observing_mcp` (built
-                    // above, beside `mcp_handle`) rather than the bare adapter directly, so
-                    // every `mcp_search`/`mcp_call` this turn makes is recorded for the
-                    // post-turn `McpServerObserved` append below — `observing_mcp` borrows
-                    // `mcp_handle`'s own `ops` internally, so this changes nothing about which
-                    // live pool actually answers the call.
-                    if let Some(observing) = &observing_mcp {
-                        agent.set_mcp(observing);
-                    }
-                    agent.set_compaction_hooks(&mut compaction_hooks);
-                    // hooks-plan.md Task 10 (hooks.md §4.2): beside `set_compaction_hooks`
-                    // above, the identical shape.
-                    agent.set_tool_hooks(&mut tool_hooks);
+                    // concurrent-turns-plan.md Task 4c: MCP, compaction hooks and tool hooks
+                    // go in through [`install_turn_seams`] — the SAME call
+                    // `Server::spawn_turn_thread`'s own closure makes, so the SET of seams a
+                    // turn's `Agent` gets cannot differ between the two paths (which is exactly
+                    // what it silently did between Task 3c's selector flip and this task).
+                    install_turn_seams(
+                        &mut agent,
+                        observing_mcp.as_ref(),
+                        &mut compaction_hooks,
+                        &mut tool_hooks,
+                    );
                     // subagents-plan.md Task 8 (subagents.md §8.4(d)): beside the existing
                     // `agent.set_controls(live)` above. On a bare `Server::new` there is no
                     // `AgentIngredients::subagents().enabled`, so `task` is never in `tools` in
@@ -4788,78 +4821,27 @@ impl Server {
 
         // mcp-plan.md Task 14 (mcp.md §6.3, §8): the servers THIS turn's `mcp_search`/
         // `mcp_call` calls actually touched, drained from `observing_mcp` (built above, beside
-        // `mcp_handle`) — independent of how the turn ended (unlike `WorkspaceSnapshotted` just
+        // `seams`) — independent of how the turn ended (unlike `WorkspaceSnapshotted` just
         // below, this observation is not bracketed by a `TurnStarted`/`TurnEnded` pair, and a
         // tool can have run before a later sink error or interruption ended the turn some other
-        // way), so this reads `outcome` not at all. Appended via `notify_subscribers` — the
-        // SAME fan-out `WorkspaceSnapshotted` uses below — never `StoreSink`, which is dead by
-        // now.
+        // way), so this reads `outcome` not at all.
         //
         // Global Constraint 9 (mcp-plan.md): every MCP round trip happens inside a
-        // `Tool::execute` — `agent.run_turn` has already returned above, so this loop makes NO
-        // live call of its own. `PinStore::observe` takes the `ServerEntry` `observing_mcp`
-        // already captured DURING the turn's own `mcp_search` `Tool::execute` (`ObservingMcp`'s
-        // own doc comment); a server `touched()` names but with no captured `entry` (touched
-        // only via `mcp_call`, which returns no roster) is a recorded gap, observed the next
-        // turn a `mcp_search` actually rosters it, exactly like `PinStore::observe`'s other
-        // documented gap (a server with nothing to fingerprint at all).
-        // `mcp_handle` is owned by this function (built at its top, alongside
-        // `observing_mcp`) and `observing_mcp` still borrows out of it below via `entry()` —
-        // so this destructures by reference, the same shape the pre-split code used, rather
-        // than moving `mcp_handle` here.
-        if let Some((_, pins)) = &mcp_handle {
-            let touched = observing_mcp
-                .as_ref()
-                .map(crate::mcp_ops::ObservingMcp::touched)
-                .unwrap_or_default();
-            let mut mcp_drafts = Vec::new();
-            for server in touched {
-                let Some(entry) = observing_mcp.as_ref().and_then(|o| o.entry(&server)) else {
-                    continue;
-                };
-                let Ok(observed) = pins.observe(&server, &entry) else {
-                    // `PinStore::observe`'s own doc: a server with nothing to fingerprint at
-                    // all (e.g. `Disabled` at config time) is left unobserved — a recorded
-                    // gap, not an oversight.
-                    continue;
-                };
-                // "the FIRST time a session touches that server, and AGAIN whenever the
-                // observed fingerprint differs from the pinned one" (mcp.md §6.3, §8), read as
-                // "differs from what THIS session last recorded observing": a server this
-                // session has never seen always gets one, and a repeat call with an unchanged
-                // definition gets none.
-                let previously_observed = self.store().log(&session).ok().and_then(|log| {
-                    log.events()
-                        .iter()
-                        .rev()
-                        .find_map(|event| match &event.body {
-                            EventBody::Journal(JournalEvent::McpServerObserved {
-                                server: recorded_server,
-                                observed: recorded_observed,
-                                ..
-                            }) if recorded_server == &server => Some(recorded_observed.clone()),
-                            _ => None,
-                        })
-                });
-                if previously_observed.as_ref() == Some(&observed.observed) {
-                    continue;
-                }
-                mcp_drafts.push(EventDraft {
-                    at: Timestamp(commit_timestamp_ms),
-                    body: EventBody::Journal(JournalEvent::McpServerObserved {
-                        server,
-                        status: observed.status,
-                        observed: observed.observed,
-                        pinned: observed.pinned,
-                        tools: observed.tools,
-                    }),
-                });
-            }
-            if !mcp_drafts.is_empty() {
-                match self.store_mut().append(&session, &mcp_drafts) {
-                    Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
-                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
-                }
+        // `Tool::execute` — `agent.run_turn` has already returned above, so neither
+        // [`collect_mcp_observations`] nor [`Server::append_mcp_observations`] makes a live call
+        // of its own.
+        //
+        // concurrent-turns-plan.md Task 4c: both halves are shared with the threaded path now —
+        // the turn thread calls the same `collect_mcp_observations` on its own thread and sends
+        // the result down `StoreOp::ObserveMcp`, whose handler calls the same
+        // `append_mcp_observations`. Before Task 4c this loop lived here and nowhere else, and a
+        // threaded turn appended no `McpServerObserved` at all.
+        if let Some((_, pins)) = &seams.mcp {
+            let observed = collect_mcp_observations(pins, observing_mcp.as_ref());
+            if let Err(e) =
+                self.append_mcp_observations(&session, Timestamp(commit_timestamp_ms), observed, emit)
+            {
+                return emit(store_error(Some(id), e, Some(&session)));
             }
         }
 
@@ -4932,6 +4914,93 @@ impl Server {
         }
     }
 
+    /// **concurrent-turns-plan.md Task 4c (2026-09-21): the ONE read site** for everything a
+    /// turn's tool hooks, MCP recorder and compaction hooks are built from — see
+    /// [`TurnSeamInputs`]'s own doc for why a single reader is the repair rather than a tidy-up.
+    /// Called once per `turn/submit` on the DISPATCH thread by both
+    /// [`Server::dispatch_submit_turn_inline`] (which uses the result in place) and
+    /// [`Server::dispatch_submit_turn_threaded`] (which moves it into the turn thread's closure,
+    /// which is what every field being `Send` is for).
+    ///
+    /// `self.ingredients.mcp()` is the only call here that is more than a field clone, and it is
+    /// exactly as lazy as it was when the inline path made it alone (`McpAdapter::new`/
+    /// `PinStore::open` contact nothing — mcp.md §5.1); this function performs no IO.
+    fn turn_seam_inputs(
+        &self,
+        cwd: String,
+        catalog: Option<String>,
+        at: Timestamp,
+    ) -> TurnSeamInputs {
+        TurnSeamInputs {
+            hooks: Arc::clone(&self.hooks),
+            reaper: Arc::clone(&self.hook_reaper),
+            mcp: self.ingredients.mcp(),
+            catalog,
+            cwd,
+            at,
+        }
+    }
+
+    /// Appends one `JournalEvent::McpServerObserved` per server whose definition this session
+    /// has not already recorded observing (mcp.md §6.3, §8: *"the FIRST time a session touches
+    /// that server, and AGAIN whenever the observed fingerprint differs from the pinned one"*,
+    /// read as *"differs from what THIS session last recorded observing"*), fanned out through
+    /// the SAME `notify_subscribers` an ordinary append uses.
+    ///
+    /// **Two callers since concurrent-turns-plan.md Task 4c, one body**:
+    /// [`Server::dispatch_submit_turn_inline`]'s own post-turn tail, and
+    /// [`StoreOp::ObserveMcp`]'s arm of [`Server::handle_store_op`] (a threaded turn, whose
+    /// `collect_mcp_observations` ran on the turn thread). The dedupe reads the session's log,
+    /// which is dispatch-thread state, which is precisely why the threaded path sends its
+    /// observations here rather than deciding for itself.
+    ///
+    /// Makes **no MCP round trip**: `observed` is already what `PinStore::observe` answered from
+    /// the `ServerEntry` the turn's own gated `mcp_search` captured (mcp-plan.md Global
+    /// Constraint 9, [`collect_mcp_observations`]'s own doc).
+    fn append_mcp_observations(
+        &mut self,
+        session: &SessionId,
+        at: Timestamp,
+        observed: Vec<(String, crate::mcp_pins::ObservedServer)>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) -> Result<(), StoreError> {
+        let mut drafts = Vec::new();
+        for (server, observation) in observed {
+            let previously_observed = self.store().log(session).ok().and_then(|log| {
+                log.events()
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.body {
+                        EventBody::Journal(JournalEvent::McpServerObserved {
+                            server: recorded_server,
+                            observed: recorded_observed,
+                            ..
+                        }) if recorded_server == &server => Some(recorded_observed.clone()),
+                        _ => None,
+                    })
+            });
+            if previously_observed.as_ref() == Some(&observation.observed) {
+                continue;
+            }
+            drafts.push(EventDraft {
+                at,
+                body: EventBody::Journal(JournalEvent::McpServerObserved {
+                    server,
+                    status: observation.status,
+                    observed: observation.observed,
+                    pinned: observation.pinned,
+                    tools: observation.tools,
+                }),
+            });
+        }
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let seqs = self.store_mut().append(session, &drafts)?;
+        self.notify_subscribers(session, &seqs, emit);
+        Ok(())
+    }
+
     /// concurrent-turns-plan.md Task 3's new code: concurrent-turns.md §2.2's four numbered
     /// steps 2-4 (step 1, the refusal, already ran — see `dispatch_submit_turn`'s own early
     /// check, run BEFORE the skill/hook work above so a busy session appends nothing). Inserts
@@ -4958,11 +5027,30 @@ impl Server {
         commit_timestamp_ms: u64,
         baseline_capture: hephaestus_vcs::CaptureResult,
         mode: PermissionMode,
+        // concurrent-turns-plan.md Task 4c: the session's FROZEN skills catalog
+        // (skills-plan.md Task 10, Ruling S9), read by `dispatch_submit_turn` before the turn
+        // ran and handed down here for exactly the reason `dispatch_submit_turn_inline` already
+        // took it — `ServerCompactionHooks` must re-append the text the model was originally
+        // shown, and a turn thread has no store to re-read it from. Before Task 4c the threaded
+        // path took no catalog at all, because it wired no compaction hooks at all.
+        frozen_skills_catalog: Option<String>,
         // concurrent-turns-plan.md Task 8: see `dispatch_submit_turn_inline`'s identical
         // parameter for why this is threaded through rather than hardcoded.
         trigger: TurnTrigger,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // concurrent-turns-plan.md Task 4c: the tool-hook/MCP/compaction-hook inputs, read on
+        // THIS thread through the same one reader `dispatch_submit_turn_inline` uses
+        // ([`Server::turn_seam_inputs`]) and moved into the turn thread's closure below. Read
+        // before the registry insert because `repo_root` is moved into `LiveTurn` by it, and the
+        // seams need the same string as their hook `cwd` (they are the same value: the session's
+        // own cwd).
+        let seams = self.turn_seam_inputs(
+            repo_root.clone(),
+            frozen_skills_catalog,
+            Timestamp(commit_timestamp_ms),
+        );
+
         // 2. Insert BEFORE spawning: concurrent-turns.md §2.2, "the turn registry is
         // single-threaded state" — the dispatch thread is the only writer and the only
         // reader, so there is no window between "decided to run" and "visible as running" for
@@ -5022,6 +5110,7 @@ impl Server {
             trigger,
             controls_rx,
             approval_timeout,
+            seams,
         );
 
         // 4. Answer at acceptance. concurrent-turns-plan.md Task 6: the real shape at last —
@@ -5061,21 +5150,34 @@ impl Server {
     /// on the dispatch thread (their own doc: the boundary poll and the approval wait never run
     /// concurrently on one turn).
     ///
-    /// **What is still deliberately NOT wired here, each a named gap rather than a silent one.**
-    /// `agent.set_mcp` is never called: `AgentIngredients::mcp()`'s own `ObservingMcp` recorder
-    /// borrows `&dyn McpOperations` for a single stack frame (`dispatch_submit_turn_inline`'s own
-    /// doc on why its `mcp_handle` parameter is a reference), so wiring MCP for a threaded turn
-    /// would need a `Send`-safe recorder this task does not build — a threaded turn's
-    /// `mcp_search`/`mcp_call` tools fail cleanly with "MCP not configured" (the same
-    /// `ToolFailure` a `task` call gets when no `Delegate` is wired) and append no
-    /// `McpServerObserved`. `agent.set_compaction_hooks`/`agent.set_tool_hooks` are never called:
-    /// `ServerCompactionHooks`/`ServerToolHooks` both hold `Rc<RefCell<SessionStore>>` shares
-    /// (`!Send`), so a threaded turn's preventive compaction pass and hook points
-    /// (`PreToolUse`/`PostToolUse`/`UserPromptSubmit`/`Stop`/`PostCompact`) do not fire — `core`'s
-    /// own `NoHooks`/no-op defaults apply, the same defaults `Agent`'s own tests already
-    /// exercise, so eviction (which is independent of `CompactionHooks`) is unaffected and no
-    /// `AssistantMessage` ever loses its declared `ToolResult` (Global Constraint 11) — only the
-    /// ADDITIONAL, optional behavior those seams layer on top is missing.
+    /// **concurrent-turns-plan.md Task 4c (2026-09-21) closes the last three gaps this doc used
+    /// to name.** Tool hooks, MCP and compaction hooks are all wired here now, through the SAME
+    /// [`install_turn_seams`] call `dispatch_submit_turn_inline` makes, off the SAME
+    /// [`TurnSeamInputs`] both paths read through — because between Task 3c's selector flip and
+    /// this task the threaded path was the ONLY path a real daemon took, so three "named gaps in
+    /// a named mode" were in fact "hooks and MCP do not work", which is what the 2026-09-21
+    /// Playwright run measured (`web/tests/e2e/hooks.spec.ts`, `mcp.spec.ts`).
+    ///
+    /// Two of the three old reasons were also **false of this tree, not merely outdated**:
+    /// `ServerToolHooks` holds no `Rc<RefCell<SessionStore>>` share and never did (`crate::hooks`
+    /// — its own struct doc argues, correctly, that every field must be `Send` because `Server`
+    /// itself is moved between threads), and `ObservingMcp`'s borrow does not need to cross a
+    /// thread: the `Arc<dyn McpOperations>` it borrows crosses, and the recorder is built on the
+    /// far side from it. Only `ServerCompactionHooks` was genuinely `!Send`, and
+    /// [`CompactionLogReader`] is what unpicks that — its store read becomes a `StoreOp` round
+    /// trip, the same rendezvous every append already uses.
+    ///
+    /// **What this function still does NOT do, named rather than silent**: a `Tool::execute`
+    /// that reaches MCP now runs its pool IO on the TURN thread rather than the dispatch thread
+    /// — which is the direction CLAUDE.md's IO list already moved in (its entry 3 was struck
+    /// precisely because dispatch stopped doing MCP IO on `turn/submit`), but it makes
+    /// `hephaestus_mcp::pool::Pool::call`'s filed TOCTOU race (`crate::mcp_ops::McpAdapter`'s own
+    /// doc, concurrent-turns-plan.md Task 1's audit #1) **reachable for the first time**: two
+    /// turn threads calling the same configured server close enough together can straddle each
+    /// other's ensure/use phases. That audit named this exact trigger — "the first time two
+    /// turn-runner threads can each call `mcp_call` against the same configured MCP server" — and
+    /// assigned the fix to the `mcp` crate, which this task does not open. Recorded here at the
+    /// site that makes it reachable.
     // Same precedent as `dispatch_submit_turn_inline`/`dispatch_submit_turn_threaded` above:
     // Task 6's `mode: PermissionMode` parameter pushed this over clippy's default threshold, and
     // is the 7th. Task 4's new `controls_rx` parameter is the 8th — the same shape
@@ -5083,6 +5185,9 @@ impl Server {
     // clippy's default of 7, both via the identical bare allow (their own doc comments are the
     // justification, not a second copy of it here). `approval_timeout` (routing debug fix) is
     // the 9th, past that same threshold either way, so it rides the identical `#[allow]`.
+    // Task 4c's `seams` is the 10th, and is deliberately ONE parameter rather than the six the
+    // three seams actually need (`TurnSeamInputs`) — bundling is what keeps this list from
+    // growing every time a seam does.
     #[allow(clippy::too_many_arguments)]
     fn spawn_turn_thread(
         &mut self,
@@ -5098,6 +5203,12 @@ impl Server {
         trigger: TurnTrigger,
         controls_rx: std::sync::mpsc::Receiver<RoutedControl>,
         approval_timeout: std::time::Duration,
+        // concurrent-turns-plan.md Task 4c: everything the closure needs to build the three
+        // seams the inline path has always built — see [`TurnSeamInputs`]. Every field is
+        // `Send`, which is what lets this whole value be MOVED into the thread and the `!Send`
+        // parts (`ObservingMcp`, `ServerCompactionHooks`, the `Agent` itself) be constructed on
+        // the far side of the boundary, per concurrent-turns.md §2.3.
+        seams: TurnSeamInputs,
     ) {
         let ops = self.inbound_sender();
         let ingredients = Arc::clone(&self.ingredients);
@@ -5148,9 +5259,9 @@ impl Server {
                         };
                     // permission-modes-plan.md Task 6 item 4: the SAME `wrap_session_policy`
                     // call `dispatch_submit_turn_inline` makes after its own mcp-pin match —
-                    // here there is no such match (a threaded turn never wires MCP,
-                    // `Server::spawn_turn_thread`'s own doc), so `policy` is `build()`'s bare
-                    // result and this wrap is its only one.
+                    // and since concurrent-turns-plan.md Task 4c there IS such a match here
+                    // too, through the same `wrap_mcp_policy` helper, so the two stacks are
+                    // now identical rather than merely similar.
                     //
                     // concurrent-turns-plan.md Task 9 (bug fix): `is_child`, captured on the
                     // DISPATCH thread before this closure was spawned (see `spawn_turn_thread`'s
@@ -5158,6 +5269,15 @@ impl Server {
                     // here), routes a DETACHED background child's own turn to `NoAsk(ModePolicy
                     // (..))` instead of the bare `ModePolicy(..)` a top-level turn gets. This is
                     // the path `StoreOp::StartChildTurn` takes for every background child.
+                    //
+                    // concurrent-turns-plan.md Task 4c: the mcp-pin wrap the inline path has
+                    // always applied is applied HERE too now, through the SAME
+                    // [`wrap_mcp_policy`] helper — this is the difference between
+                    // `AllowlistPolicy::decide_mcp_search` answering "no MCP approvals store is
+                    // wired for this session" (what a real daemon did until this task) and
+                    // `PinStore::describe`'s own server definition (what mcp.md §6.2 specifies).
+                    let observing_mcp = seams.observing_mcp();
+                    let policy = wrap_mcp_policy(&seams, observing_mcp.as_ref(), policy);
                     let policy = wrap_session_policy(mode, is_child, policy);
                     let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
                     let clock_ref: &dyn CoreClock = clock.as_ref();
@@ -5178,6 +5298,15 @@ impl Server {
                         approver,
                         approval_timeout,
                     ));
+                    // concurrent-turns-plan.md Task 4c: built HERE, beside `controls`, for
+                    // the identical reason the inline path builds its pair beside `live` — both
+                    // must outlive the `Agent` borrows `set_compaction_hooks`/`set_tool_hooks`
+                    // take, so neither can be built inside the `Ok(mut agent) =>` arm itself.
+                    // `CompactionLogReader::Routed` is the one argument that differs from the
+                    // inline path's, and it is the one thing that genuinely does.
+                    let mut compaction_hooks = seams
+                        .compaction_hooks(&session, CompactionLogReader::Routed(ops.clone()));
+                    let mut tool_hooks = seams.tool_hooks(&session);
                     match Agent::new(
                         &mut sink,
                         clock_ref,
@@ -5189,6 +5318,14 @@ impl Server {
                     ) {
                         Ok(mut agent) => {
                             agent.set_controls(&mut controls);
+                            // The SAME install call `dispatch_submit_turn_inline` makes, so the
+                            // SET of seams cannot drift between the two paths.
+                            install_turn_seams(
+                                &mut agent,
+                                observing_mcp.as_ref(),
+                                &mut compaction_hooks,
+                                &mut tool_hooks,
+                            );
                             let mut delegate = crate::delegate::ChannelTurnDelegate::new(
                                 ops.clone(),
                                 Arc::clone(&clock),
@@ -5207,7 +5344,34 @@ impl Server {
                                 delegate_inbox,
                             );
                             agent.set_delegate(&mut delegate);
-                            match agent.run_turn(turn, trigger, injections, content) {
+                            let result = agent.run_turn(turn, trigger, injections, content);
+                            // concurrent-turns-plan.md Task 4c (mcp.md §6.3, §8): the post-turn
+                            // observation the inline path performs on the dispatch thread, run
+                            // here instead — `collect_mcp_observations` is the SAME function,
+                            // and the dedupe/append half is reached through
+                            // `StoreOp::ObserveMcp`, whose handler calls the SAME
+                            // `Server::append_mcp_observations`. Sent BEFORE the
+                            // `Inbound::TurnFinished` below (that send is this closure's own
+                            // tail) so the `McpServerObserved` events land before the turn is
+                            // observed as finished, matching the inline path's own ordering.
+                            // Fire-and-forget: nothing here waits on an answer, and a dropped
+                            // channel means dispatch is already gone.
+                            if let Some((_, pins)) = &seams.mcp {
+                                let observed =
+                                    collect_mcp_observations(pins, observing_mcp.as_ref());
+                                if !observed.is_empty() {
+                                    let (reply_tx, _replies) = std::sync::mpsc::channel();
+                                    let _ = ops.send(Inbound::Store(
+                                        StoreOp::ObserveMcp {
+                                            session: session.clone(),
+                                            at: seams.at,
+                                            observed,
+                                        },
+                                        reply_tx,
+                                    ));
+                                }
+                            }
+                            match result {
                                 Ok(reason) => TurnOutcome::Ended(reason),
                                 Err(turn_err) => TurnOutcome::SinkFailed(turn_err.sink),
                             }
@@ -5244,10 +5408,14 @@ impl Server {
     /// answer with by the time a turn thread's own `Inbound::TurnFinished` arrives, arbitrarily
     /// later, on a connection that may not even still be attached.
     ///
-    /// **A recorded gap, not silently dropped**: `McpServerObserved` is never appended here,
-    /// because a threaded turn's `Agent` never had MCP wired in the first place
-    /// (`Server::spawn_turn_thread`'s own doc) — there is nothing to observe. The inline path
-    /// (`dispatch_submit_turn_inline`) is completely unaffected and still appends it every
+    /// **`McpServerObserved` is still not appended HERE, and since concurrent-turns-plan.md
+    /// Task 4c that is no longer a gap**: a threaded turn's `Agent` now does have MCP wired
+    /// (`Server::spawn_turn_thread`'s own doc), and the turn thread sends its own observations
+    /// down `StoreOp::ObserveMcp` BEFORE it sends `Inbound::TurnFinished` — so by the time this
+    /// handler runs the append has already happened, through the SAME
+    /// `Server::append_mcp_observations` the inline path calls. Appending here too would double
+    /// it. The inline path (`dispatch_submit_turn_inline`) is completely unaffected and still
+    /// appends it every
     /// time, unchanged. Pinned by
     /// `a_threaded_turns_ended_tail_never_appends_mcp_server_observed_task_4_8_gap` below, so
     /// this stays a documented, tested gap rather than a claim nobody checks.
@@ -5626,6 +5794,10 @@ impl Server {
             commit_timestamp_ms,
             baseline_capture,
             mode,
+            // A wake-up turn re-appends no skills catalog on compaction: it is a synthetic
+            // follow-up, and `dispatch_start_wake_up_turn`'s own inline branch just above has
+            // always passed `None` here for the identical reason.
+            None,
             TurnTrigger::FollowUp,
             &mut |_| {},
         );
@@ -6318,9 +6490,19 @@ impl Server {
         from_seq: Seq,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        // No turn can be running while `route` is on the call stack (`handle_emit` is not
-        // reentrant), so there is never a pending approval to replay here — Ruling A6 (spec
-        // §1.6) only ever fires from the mid-turn call site, `ControlInbox::classify_mid_turn`.
+        // No INLINE turn can be running while `route` is on the call stack (`handle_emit` is
+        // not reentrant), so `subscribe_at_seam`'s own `pending_approval` parameter — the
+        // `ControlInbox`-held one — is always `None` here; Ruling A6 (spec §1.6) fires from the
+        // mid-turn call site, `ControlInbox::classify_mid_turn`, for that path.
+        //
+        // concurrent-turns-plan.md Task 4c: a THREADED turn is a different story, and this
+        // comment used to be wrong about it. `route` runs while N turn threads run — that is
+        // the whole pipeline — so a `stream/subscribe` reaching here CAN be a connection
+        // arriving at a session whose turn is parked on an approval right now (a mid-turn
+        // reconnect, a roster switch onto a working session: both newly possible at all, since
+        // the same task stopped `session/resume` refusing such a session). The replay for that
+        // case reads `Server::turns`, which only this method can see, so it runs just after
+        // `subscribe_at_seam` returns rather than being threaded into it.
         let store = self
             .store
             .as_mut()
@@ -6329,7 +6511,45 @@ impl Server {
             .subs
             .as_mut()
             .expect("subs is Some whenever no turn is in progress (plan Task 5)");
-        subscribe_at_seam(store, subs, from, id, session, from_seq, None, emit);
+        subscribe_at_seam(store, subs, from, id, session.clone(), from_seq, None, emit);
+        self.replay_threaded_pending_approval(from, &session, emit);
+    }
+
+    /// Ruling A6 (spec §1.6) for a THREADED turn (concurrent-turns-plan.md Task 4c, 2026-09-21):
+    /// when `session`'s live turn is parked on an approval right now, `from` — which has just
+    /// subscribed — is sent the SAME `ApprovalId` and the SAME prompt every earlier recipient
+    /// got, and joins `sent_to`, the one set `approval/resolved` drains on every exit path
+    /// (`Server::handle_resolve_approval`). Never a second, per-connection way to answer one
+    /// approval; never a second `ApprovalId`.
+    ///
+    /// Ordered AFTER the `Subscribed` response and the historical range (`subscribe_at_seam`'s
+    /// own ordering rule: live server state, not history, and a client's inbound capability gate
+    /// is only meaningful once its own subscription exists) because its one caller runs it after
+    /// that whole call returns.
+    ///
+    /// Silent for a session with no live turn, no pending approval, or a pending approval this
+    /// connection was already sent (a client that subscribes twice is not owed two copies).
+    fn replay_threaded_pending_approval(
+        &mut self,
+        from: ConnectionId,
+        session: &SessionId,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let Some(live) = self.turns.get_mut(session) else {
+            return;
+        };
+        let Some(pending) = live.pending_approval.as_mut() else {
+            return;
+        };
+        if pending.sent_to.contains(&from) {
+            return;
+        }
+        emit(notification(Notification::ApprovalRequest {
+            approval: pending.approval,
+            session: session.clone(),
+            request: pending.prompt.clone(),
+        }));
+        pending.sent_to.push(from);
     }
 
     /// `stream/unsubscribe`. Unsubscribing a session never subscribed is refused with
@@ -6478,11 +6698,16 @@ pub enum TurnOutcome {
 // `ServerCompactionHooks::new` below rather than a struct literal, since `calls` (test-only
 // observability) has no reason to be constructible from outside this module.
 pub(crate) struct ServerCompactionHooks {
-    /// The turn-scoped store share, read by `after` to reach the session's raw journal events
-    /// (todo's `TodoUpdated` mirror included) without ever widening `EventSink` for todo's sake
-    /// — todo.md §5.4's own request, honoured literally by compaction.md §8.1: `EventSink`
-    /// grew exactly one method, and it was for compaction's own reason, not this one.
-    store: Rc<RefCell<SessionStore>>,
+    /// How `after` reaches the session's raw journal events (todo's `TodoUpdated` mirror
+    /// included) without ever widening `EventSink` for todo's sake — todo.md §5.4's own
+    /// request, honoured literally by compaction.md §8.1: `EventSink` grew exactly one method,
+    /// and it was for compaction's own reason, not this one.
+    ///
+    /// concurrent-turns-plan.md Task 4c: was a bare `Rc<RefCell<SessionStore>>` until
+    /// 2026-09-21, which is the single reason this whole struct was `!Send` and therefore the
+    /// single reason `Server::spawn_turn_thread` never wired `set_compaction_hooks` at all. The
+    /// share is now one arm of [`CompactionLogReader`] and a turn thread takes the other.
+    log: CompactionLogReader,
     /// Which session's log `store` is read against. `CompactionHooks::after`'s signature
     /// (compaction.md §8.1) carries no session id — only `at`/`first_free_slot`/the outcome —
     /// so this struct has to remember it itself; `store` alone is ambiguous, since one
@@ -6550,7 +6775,11 @@ impl ServerCompactionHooks {
         catalog: Option<String>,
     ) -> Self {
         ServerCompactionHooks {
-            store,
+            // concurrent-turns-plan.md Task 4c: this constructor's one external caller
+            // (`server::delegate::TurnDelegate::run`, an INLINE blocking child) still holds a
+            // real store share, so its parameter list is unchanged and the `Shared` arm is
+            // wrapped here rather than at the call site.
+            log: CompactionLogReader::Shared(store),
             session,
             catalog,
             calls: RefCell::new(Vec::new()),
@@ -6579,13 +6808,11 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
         // `sink` (a `StoreSink`) holds its OWN clone of this same `Rc<RefCell<SessionStore>>`
         // and would otherwise alias this read with its own `borrow_mut` (Constraint 9's
         // "borrow, use, drop — never held across a call" discipline, `StoreSink`'s own doc).
-        let content = {
-            let store = self.store.borrow();
-            let log = store
-                .log(&self.session)
-                .map_err(store_error_to_sink_error)?;
-            todo_reinjection(log)
-        };
+        // concurrent-turns-plan.md Task 4c: one question, two ways of asking it — see
+        // [`CompactionLogReader`]. The inline arm is byte-for-byte the borrow this line used to
+        // perform inline; the threaded arm is a `StoreOp` round trip to the one thread that may
+        // name a `SessionStore`.
+        let content = self.log.todo_reinjection(&self.session)?;
 
         // §5.3's skip table (todo.md): nothing live to restate. Append nothing, leave the slot
         // unchanged — `slot_after_todo` still feeds `reappend_skills_catalog` below, exactly
@@ -6880,13 +7107,264 @@ pub(crate) fn decide_set_mode(
     }
 }
 
+/// How [`ServerCompactionHooks::after`] reaches the session's RAW journal events (todo.md §5's
+/// re-injection) — **the one thing that genuinely differs between the inline turn and the
+/// threaded one**, factored into a named seam by concurrent-turns-plan.md Task 4c (2026-09-21)
+/// so everything else about `ServerCompactionHooks` can be built by ONE constructor both paths
+/// call ([`TurnSeamInputs::compaction_hooks`]).
+///
+/// Before Task 4c the struct held the `Rc<RefCell<SessionStore>>` share directly, which is
+/// exactly why `Server::spawn_turn_thread`'s own doc named `set_compaction_hooks` an unwired
+/// gap: `Rc` is `!Send`, so a turn thread could not hold one. It does not need to — the read is
+/// a question, and a turn thread already has a channel to ask the one thread that may name a
+/// `SessionStore` (concurrent-turns.md §3.1).
+pub(crate) enum CompactionLogReader {
+    /// The inline turn: the turn-scoped store share `StoreSink`/`LiveControls`/`ChannelApprover`
+    /// already carry. Unchanged behaviour from before Task 4c — the same `borrow()`, the same
+    /// "borrow, use, drop, never across a call" discipline (Global Constraint 9).
+    Shared(Rc<RefCell<SessionStore>>),
+    /// The threaded turn: the SAME `Sender<Inbound>` `TurnSink` writes appends on. Only the
+    /// ANSWER crosses the boundary — `Option<Vec<ContentBlock>>`, owned data — never the log
+    /// and never a `Ref` guard ([`StoreOp::TodoReinjection`]'s own doc).
+    Routed(std::sync::mpsc::Sender<Inbound>),
+}
+
+impl CompactionLogReader {
+    /// todo.md §5's re-injection content for `session`, or `None` when there is nothing live to
+    /// restate. Both arms answer the identical question against the identical log — the inline
+    /// one by borrowing it, the threaded one by asking dispatch to fold it.
+    fn todo_reinjection(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<Vec<ContentBlock>>, SinkError> {
+        match self {
+            CompactionLogReader::Shared(store) => {
+                // todo.md §5.4: read the log through the STORE share, never through `sink`/
+                // `EventSink` — compaction deliberately did not widen that trait with a
+                // raw-event read for todo's sake. The borrow ends with this block, before the
+                // caller's own `sink.append` runs (`StoreSink` holds its OWN clone of this same
+                // `Rc<RefCell<SessionStore>>` and would otherwise alias this read with its
+                // `borrow_mut`).
+                let store = store.borrow();
+                let log = store.log(session).map_err(store_error_to_sink_error)?;
+                Ok(todo_reinjection(log))
+            }
+            CompactionLogReader::Routed(ops) => {
+                match crate::turnsink::round_trip(
+                    ops,
+                    StoreOp::TodoReinjection {
+                        session: session.clone(),
+                    },
+                )? {
+                    StoreReply::TodoReinjection(result) => {
+                        result.map_err(store_error_to_sink_error)
+                    }
+                    StoreReply::Appended(_)
+                    | StoreReply::AppendedBatch(_)
+                    | StoreReply::Context(_)
+                    | StoreReply::SummaryContext(_)
+                    | StoreReply::Blob(_)
+                    | StoreReply::Approval(_)
+                    | StoreReply::ChildBegun(_)
+                    | StoreReply::SessionSummary(_)
+                    | StoreReply::Ack => unreachable!(
+                        "dispatch answers StoreOp::TodoReinjection with \
+                         StoreReply::TodoReinjection"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// **concurrent-turns-plan.md Task 4c (2026-09-21): the one read site for the three seams a
+/// turn's `Agent` gets beyond `set_controls`/`set_delegate`** — tool hooks, MCP, and compaction
+/// hooks. Built by [`Server::turn_seam_inputs`] on the DISPATCH thread, once per `turn/submit`,
+/// and then either used in place (`dispatch_submit_turn_inline`) or MOVED into the turn thread's
+/// closure (`Server::spawn_turn_thread`), which is why every field is `Send`: `Arc` shares of
+/// daemon-lifetime state plus plain owned data, exactly the shape concurrent-turns.md §2.3 rules
+/// ("only handles cross, never parts").
+///
+/// **This type is the repair for the defect the 2026-09-21 Playwright run measured.** Task 4's
+/// own addendum item 5 listed five things unwired for a threaded turn and wired two of them
+/// (steering, approvals); Task 3c's selector flip then made the threaded path the ONLY one a
+/// real daemon takes, so the remaining three stopped being "a gap in a named mode" and became
+/// "hooks and MCP do not work" — `hooks.spec.ts`/`mcp.spec.ts` measured exactly that. The
+/// addendum's own reason for two of the three was also **false of this tree**: `ServerToolHooks`
+/// holds no `Rc<RefCell<SessionStore>>` share and never did (`crate::hooks` — `Arc<HookConfig>`,
+/// `SessionId`, `String`, `Arc<Mutex<DetachedReaper>>`, every one of them `Send`, with that
+/// struct's own doc already arguing the point). Only `ServerCompactionHooks` was genuinely
+/// `!Send`, and [`CompactionLogReader`] above is what unpicks it.
+pub(crate) struct TurnSeamInputs {
+    /// The daemon's loaded `hooks.json` (`Server::hooks`), shared not copied — `Server::set_hooks`
+    /// replaces the `Arc`, so a turn that started before a reload keeps the config it started
+    /// with, on both paths identically.
+    hooks: Arc<hephaestus_hooks::config::HookConfig>,
+    /// The daemon-lifetime detached-child reaper (hooks.md §6.2), `Server::hook_reaper`.
+    reaper: Arc<Mutex<hephaestus_hooks::runner::DetachedReaper>>,
+    /// `AgentIngredients::mcp()`'s answer — the live `McpOperations` adapter and the pin store —
+    /// read ONCE here rather than at two call sites. `None` for every build with no `.mcp.json`
+    /// configured and for every test double, exactly as before.
+    mcp: Option<(
+        Arc<dyn hephaestus_core::McpOperations>,
+        Arc<crate::mcp_pins::PinStore>,
+    )>,
+    /// The session's FROZEN skills catalog (skills-plan.md Task 10, Ruling S9), read before the
+    /// turn ran — never re-rendered later.
+    catalog: Option<String>,
+    /// The session's cwd, for every hook payload (hooks.md §5.2).
+    cwd: String,
+    /// This turn's own fixed timestamp — one clock read per turn, reused by `PinningPolicy`'s
+    /// freshness question and by the post-turn `McpServerObserved` drafts.
+    at: Timestamp,
+}
+
+impl TurnSeamInputs {
+    /// The per-turn MCP recorder (mcp-plan.md Task 14), or `None` when no servers are configured.
+    /// Borrows `self.mcp`'s adapter for the turn's whole life — which is precisely why this is a
+    /// method on a value the caller owns for that whole life, rather than something built from a
+    /// temporary: on a turn thread `self` lives in the closure's own stack frame, so
+    /// `ObservingMcp`'s borrow never crosses a thread and the `!Send` recorder never has to.
+    fn observing_mcp(&self) -> Option<crate::mcp_ops::ObservingMcp<'_>> {
+        self.mcp
+            .as_ref()
+            .map(|(ops, _)| crate::mcp_ops::ObservingMcp::new(&**ops))
+    }
+
+    /// `core::ToolHooks` for this turn (hooks.md §4.2). Identical on both paths — there is
+    /// nothing path-shaped in it, which is the whole finding Task 4c's own doc above records.
+    fn tool_hooks(&self, session: &SessionId) -> crate::hooks::ServerToolHooks {
+        crate::hooks::ServerToolHooks {
+            config: Arc::clone(&self.hooks),
+            session: session.clone(),
+            cwd: self.cwd.clone(),
+            reaper: Arc::clone(&self.reaper),
+        }
+    }
+
+    /// `core::CompactionHooks` for this turn (compaction.md §8.1) — `log` is the one parameter,
+    /// because it is the one difference ([`CompactionLogReader`]).
+    fn compaction_hooks(
+        &self,
+        session: &SessionId,
+        log: CompactionLogReader,
+    ) -> ServerCompactionHooks {
+        ServerCompactionHooks {
+            log,
+            session: session.clone(),
+            catalog: self.catalog.clone(),
+            calls: RefCell::new(Vec::new()),
+            hooks: Arc::clone(&self.hooks),
+            reaper: Arc::clone(&self.reaper),
+            cwd: self.cwd.clone(),
+        }
+    }
+}
+
+/// Wraps `policy` with the MCP pin stack (mcp-plan.md Tasks 11/14/16) when servers are
+/// configured, and returns it untouched when they are not — **the SAME call from BOTH
+/// `dispatch_submit_turn_inline` and `Server::spawn_turn_thread`'s turn-thread closure**
+/// (concurrent-turns-plan.md Task 4c), for the identical reason [`wrap_mode_policy`] below is
+/// shared: two copies of this match is exactly how the threaded path came to run every
+/// `mcp_search` against a policy with no pin store wired, answering "no MCP approvals store is
+/// wired for this session" where the inline path answered `PinStore::describe`'s own server
+/// definition.
+///
+/// The ordering is mcp-plan.md Task 16's: `PinningPolicy` OUTSIDE an `AllowlistPolicy::v1()` that
+/// carries [`crate::mcp_pins::TurnScopedApprovals`] over `observing`'s own entries map, so an
+/// `mcp_call` for a server this turn's `mcp_search` already rostered is answered with zero
+/// additional connection. `AllowlistPolicy::v1()` is stateless, so building a second one here
+/// changes no bash-allowlist decision any existing test pins.
+fn wrap_mcp_policy(
+    seams: &TurnSeamInputs,
+    observing: Option<&crate::mcp_ops::ObservingMcp<'_>>,
+    policy: Box<dyn Policy>,
+) -> Box<dyn Policy> {
+    match seams.mcp.as_ref().zip(observing) {
+        Some(((_, pins), observing)) => {
+            let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> =
+                Arc::new(crate::mcp_pins::TurnScopedApprovals::new(
+                    Arc::clone(pins),
+                    observing.entries_handle(),
+                ));
+            Box::new(crate::mcp_pins::PinningPolicy::new(
+                AllowlistPolicy::v1().with_mcp_approvals(turn_approvals),
+                Arc::clone(pins),
+                seams.at,
+            ))
+        }
+        None => policy,
+    }
+}
+
+/// **The one install site for the three seams** (concurrent-turns-plan.md Task 4c): called by
+/// `dispatch_submit_turn_inline` and by `Server::spawn_turn_thread`'s turn-thread closure,
+/// immediately after each path's own `agent.set_controls(..)`, so the SET a turn's `Agent` gets
+/// cannot drift between them — which is the defect this function exists to make unrepeatable.
+/// `set_controls`/`set_delegate` stay at their own call sites: both are genuinely
+/// path-shaped (`LiveControls` vs `ThreadedControls`, `TurnDelegate` vs `ChannelTurnDelegate`),
+/// and pretending otherwise would need a trait object per path for no gain.
+///
+/// `inline_and_threaded_turns_install_the_same_three_seams` (this module's tests) pins that both
+/// call sites exist, grep-shaped, in the same idiom `delegate.rs`'s own
+/// `channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
+/// already uses.
+fn install_turn_seams<'a>(
+    agent: &mut Agent<'a>,
+    mcp: Option<&'a crate::mcp_ops::ObservingMcp<'a>>,
+    compaction_hooks: &'a mut ServerCompactionHooks,
+    tool_hooks: &'a mut crate::hooks::ServerToolHooks,
+) {
+    // mcp-plan.md Task 14: wired through the recorder rather than the bare adapter, so every
+    // `mcp_search`/`mcp_call` this turn makes is known once `run_turn` returns
+    // ([`collect_mcp_observations`] below).
+    if let Some(observing) = mcp {
+        agent.set_mcp(observing);
+    }
+    agent.set_compaction_hooks(compaction_hooks);
+    // hooks-plan.md Task 10 (hooks.md §4.2): beside `set_compaction_hooks`, the identical shape.
+    agent.set_tool_hooks(tool_hooks);
+}
+
+/// What this turn's own `mcp_search`/`mcp_call` calls learned, ready for
+/// [`Server::append_mcp_observations`] (mcp.md §6.3, §8) — **no live MCP round trip of its own**
+/// (mcp-plan.md Global Constraint 9): `PinStore::observe` reads the `ServerEntry` the turn's own
+/// gated `Tool::execute` already captured, and a server touched only via `mcp_call` (which
+/// returns no roster) is skipped here, observed the next turn an `mcp_search` rosters it — the
+/// recorded gap `ObservingMcp`'s own doc names, not a reason to fetch one from here.
+///
+/// Shared by both paths since concurrent-turns-plan.md Task 4c: the inline turn calls it on the
+/// dispatch thread after `run_turn` returns, the threaded turn calls it on the turn thread and
+/// sends the result down [`StoreOp::ObserveMcp`].
+fn collect_mcp_observations(
+    pins: &crate::mcp_pins::PinStore,
+    observing: Option<&crate::mcp_ops::ObservingMcp<'_>>,
+) -> Vec<(String, crate::mcp_pins::ObservedServer)> {
+    let touched = observing
+        .map(crate::mcp_ops::ObservingMcp::touched)
+        .unwrap_or_default();
+    let mut observations = Vec::new();
+    for server in touched {
+        let Some(entry) = observing.and_then(|o| o.entry(&server)) else {
+            continue;
+        };
+        let Ok(observed) = pins.observe(&server, &entry) else {
+            // `PinStore::observe`'s own doc: a server with nothing to fingerprint at all (e.g.
+            // `Disabled` at config time) is left unobserved — a recorded gap, not an oversight.
+            continue;
+        };
+        observations.push((server, observed));
+    }
+    observations
+}
+
 /// Wraps `policy` with `mode`'s narrowing (Ruling P5, docs/design/permission-modes.md §4.3):
 /// `ModePolicy` sits OUTSIDE `PinningPolicy`/`AllowlistPolicy` in every branch, including a
-/// `None`/unwrapped one. The SAME call from BOTH `dispatch_submit_turn_inline` (after the
-/// mcp-pin match, which either returns a `PinningPolicy`-wrapped policy or the bare one
-/// `AgentIngredients::build` returned) and `Server::spawn_turn_thread`'s own turn-thread
-/// closure (straight off `AgentIngredients::build`, which never wires MCP for a threaded turn
-/// at all — that function's own doc) — one helper, so the two paths' policy stacks cannot
+/// `None`/unwrapped one. The SAME call from BOTH `dispatch_submit_turn_inline` and
+/// `Server::spawn_turn_thread`'s own turn-thread closure, each immediately after its own
+/// [`wrap_mcp_policy`] call (concurrent-turns-plan.md Task 4c made that second wrap shared too;
+/// before it, the threaded path had no mcp-pin wrap at all) — one helper, so the two paths'
+/// policy stacks cannot
 /// drift apart (Global Constraint 16;
 /// `inline_and_threaded_paths_call_the_same_wrap_mode_policy_helper_with_identical_results`
 /// pins the shape). `NoAsk` is deliberately NOT applied here: it wraps a CHILD
@@ -8358,6 +8836,22 @@ mod tests {
         );
     }
 
+    /// A wire `ApprovalPrompt` for a `LiveTurn.pending_approval` literal
+    /// (concurrent-turns-plan.md Task 4c gave that struct a `prompt` field so Ruling A6's replay
+    /// can reach a connection that subscribes after the mint). The tests that hand-insert a
+    /// pending approval only ever assert on its `ApprovalId`, so the content here is a plausible
+    /// stand-in, never something a test reads back — except
+    /// `a_subscribe_during_a_threaded_turn_replays_its_pending_approval`, which reads `name`.
+    fn test_approval_prompt(name: &str) -> hephaestus_protocol::ApprovalPrompt {
+        hephaestus_protocol::ApprovalPrompt {
+            call: ToolCallId::new("call-1"),
+            name: name.to_string(),
+            args: serde_json::json!({}),
+            summary: format!("{name}: a stand-in prompt"),
+            policy: crate::controls::POLICY_LABEL.to_string(),
+        }
+    }
+
     /// A `LiveTurn` matching the shape `dispatch_submit_turn_threaded` inserts — factored out
     /// so the Task 3c tests below (which drive `handle_turn_finished` directly, never through a
     /// real spawned thread) don't each repeat the same literal.
@@ -8486,11 +8980,17 @@ mod tests {
     }
 
     /// concurrent-turns-plan.md Task 3c, pinning Amendment 7 finding 5 / review section 4's last
-    /// bullet ("`McpServerObserved` no longer brackets a threaded turn... Correctly documented
-    /// on `handle_turn_finished`, but it is a Done-line miss, not just a gap"): a threaded
-    /// turn's `Agent` never had MCP wired in (`Server::spawn_turn_thread`'s own doc), so its
-    /// `Ended` tail has nothing to observe. Task 4/8's own job to close — pinned here as a
-    /// currently-true gap, not a claim nobody checks.
+    /// bullet ("`McpServerObserved` no longer brackets a threaded turn"), **updated rather than
+    /// deleted by Task 4c** (2026-09-21), exactly as its own failure message asked. The CLAIM
+    /// has changed and the ASSERTION has not: `Server::handle_turn_finished`'s own `Ended` tail
+    /// still appends no `McpServerObserved`, but the reason is no longer "a threaded turn has
+    /// no MCP wired" — it is that the turn THREAD already appended it, through
+    /// `StoreOp::ObserveMcp` -> `Server::append_mcp_observations`, before it ever sent
+    /// `Inbound::TurnFinished`. This test drives `handle_turn_finished` directly, with no turn
+    /// thread and therefore no observations sent, so a second append here would be a double.
+    /// The end-to-end proof that a threaded turn DOES observe is
+    /// `a_threaded_turn_observes_its_mcp_servers_like_an_inline_one`
+    /// (`crates/server/tests/mcp.rs`).
     #[test]
     fn handle_turn_finished_never_appends_mcp_server_observed_for_a_threaded_turn_task_4_8_gap() {
         let mut server = test_server();
@@ -8517,9 +9017,9 @@ mod tests {
             !events
                 .iter()
                 .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::McpServerObserved { .. }))),
-            "McpServerObserved must NOT appear for a threaded turn today (Task 4/8's own job to \
-             wire) — if this now fails, MCP has been wired for threaded turns and this test (and \
-             the doc comments it pins) should be updated, not deleted: {events:?}"
+            "handle_turn_finished must not append McpServerObserved: a threaded turn's own \
+             thread already did (Task 4c, StoreOp::ObserveMcp), and this call site has no \
+             observations of its own to append: {events:?}"
         );
     }
 
@@ -9041,27 +9541,123 @@ mod tests {
         }
     }
 
-    /// H3, method 4 of 5 (concurrent-turns.md §4.2.1): `session/resume` against a session with
-    /// a live threaded turn — re-running the recovery ladder over a log that is still growing.
+    /// **concurrent-turns-plan.md Task 4c (2026-09-21) REVERSES H3's method 4 of 5**, and this
+    /// test is that reversal stated where the old claim lived rather than deleted. Task 4 refused
+    /// `session/resume` against a session with a live turn on concurrent-turns.md §4.2.1's own
+    /// ground — "re-running the recovery ladder over a log that is still growing" — which is
+    /// true of the LADDER and false of the READ that resume also is. The refusal made a mid-turn
+    /// reconnect (spec §4.5) and opening a working session from the roster (§9.1) structurally
+    /// impossible; both were measured failing against a real daemon on 2026-09-21.
+    ///
+    /// What this asserts now: the resume SUCCEEDS, reports `repaired: []` (the ladder was
+    /// skipped — [`SessionStore::attach`]), and — the property the old refusal was protecting —
+    /// **appends nothing at all**, which is the same "byte-identical log" check
+    /// `assert_turn_in_flight_and_appends_nothing` made for the refusal. The other four methods'
+    /// refusals are unchanged and still tested above/below.
     #[test]
-    fn session_resume_against_a_live_threaded_turn_is_refused_turn_in_flight() {
+    fn session_resume_against_a_live_threaded_turn_attaches_instead_of_refusing_task_4c() {
         let mut server = test_server();
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
         server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
-        assert_turn_in_flight_and_appends_nothing(
-            &mut server,
-            &session,
+        let before = server
+            .store()
+            .get_events(&session, Seq(0), 1000, None)
+            .expect("session exists");
+        let out = server.handle(msg(
             3,
             Request::ResumeSession {
                 session: session.clone(),
             },
+        ));
+        match expect_result(&out) {
+            Response::SessionResumed { summary, repaired } => {
+                assert_eq!(summary.id, session, "the summary must name the resumed session");
+                assert!(
+                    repaired.is_empty(),
+                    "attaching to a live turn runs no recovery ladder: {repaired:?}"
+                );
+            }
+            other => panic!("expected Response::SessionResumed, got {other:?}"),
+        }
+        let after = server
+            .store()
+            .get_events(&session, Seq(0), 1000, None)
+            .expect("session exists");
+        assert_eq!(
+            before, after,
+            "resume against a live turn must append nothing — no repair, and no SessionStart \
+             hook events either (dispatch appends nothing to a session a turn thread owns)"
         );
-        // Idle-path coverage for `session/resume` already lives elsewhere in this crate's own
-        // resume/recovery suites — this test's own job is only the NEW against-a-live-turn
-        // refusal.
+    }
+
+    /// concurrent-turns-plan.md Task 4c, the other half of the reversal above: a connection that
+    /// subscribes to a session whose LIVE turn is parked on an approval is sent that approval —
+    /// the SAME `ApprovalId`, the SAME prompt — and joins `sent_to`, so `approval/resolved`
+    /// reaches it too (Ruling A6, spec §1.6, previously reachable only through the inline path's
+    /// `ControlInbox::classify_mid_turn`). This is what makes a mid-turn reconnect land on a
+    /// usable screen rather than a silently stuck one: the tab that dropped was the one being
+    /// asked.
+    #[test]
+    fn a_subscribe_during_a_threaded_turn_replays_its_pending_approval() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        let (mut live, _rx) = live_turn_for_test(TurnId(0));
+        let approval = ApprovalId(7);
+        live.pending_approval = Some(crate::controls::PendingApprovalRouting {
+            approval,
+            // Nobody has been sent it yet — the connection that was, dropped.
+            sent_to: Vec::new(),
+            prompt: test_approval_prompt("curl"),
+        });
+        server.turns.insert(session.clone(), live);
+        server.turn_approvals.insert(approval, session.clone());
+
+        let out = server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        // No `_` arm on `ServerMessage` (Global Constraint 9): both variants are named. The
+        // inner `matches!`-style filter does use a catch-all over `Notification`, which has
+        // eleven variants none of this test asserts about — the same shape every other
+        // notification-hunting test in this module already uses.
+        let replayed = out.iter().find_map(|m| match m {
+            ServerMessage::Notification(JsonRpcNotification { notification, .. }) => {
+                match notification {
+                    Notification::ApprovalRequest {
+                        approval: id,
+                        session: s,
+                        request,
+                    } if s == &session => Some((*id, request.name.clone())),
+                    other => {
+                        let _ = other;
+                        None
+                    }
+                }
+            }
+            ServerMessage::Response(_) => None,
+        });
+        assert_eq!(
+            replayed,
+            Some((approval, "curl".to_string())),
+            "the pending approval must be replayed, same id and same prompt: {out:?}"
+        );
+        assert_eq!(
+            server
+                .turns
+                .get(&session)
+                .and_then(|l| l.pending_approval.as_ref())
+                .map(|p| p.sent_to.clone()),
+            Some(vec![ConnectionId::LOCAL]),
+            "the subscribing connection must join `sent_to` so approval/resolved reaches it too"
+        );
     }
 
     /// H3, method 5 of 5 (concurrent-turns.md §4.2): `session/close` against a session with a
@@ -9312,6 +9908,7 @@ mod tests {
         live.pending_approval = Some(crate::controls::PendingApprovalRouting {
             approval: real,
             sent_to: vec![ConnectionId::LOCAL],
+            prompt: test_approval_prompt("bash"),
         });
         server.turns.insert(session.clone(), live);
         server.turn_approvals.insert(real, session.clone());
@@ -9380,6 +9977,7 @@ mod tests {
         live_a.pending_approval = Some(crate::controls::PendingApprovalRouting {
             approval: approval_a,
             sent_to: vec![ConnectionId::LOCAL],
+            prompt: test_approval_prompt("bash"),
         });
         server.turns.insert(session_a.clone(), live_a);
         server.turn_approvals.insert(approval_a, session_a.clone());
@@ -9389,6 +9987,7 @@ mod tests {
         live_b.pending_approval = Some(crate::controls::PendingApprovalRouting {
             approval: approval_b,
             sent_to: vec![ConnectionId::LOCAL],
+            prompt: test_approval_prompt("bash"),
         });
         server.turns.insert(session_b.clone(), live_b);
         server.turn_approvals.insert(approval_b, session_b.clone());
@@ -9535,6 +10134,15 @@ mod tests {
             TurnTrigger::UserInput,
             controls_rx,
             crate::controls::APPROVAL_TIMEOUT,
+            // concurrent-turns-plan.md Task 4c: the seam inputs a real
+            // `dispatch_submit_turn_threaded` would have read. `test_server`'s ingredients wire
+            // no MCP and `Server::new` starts with an empty `HookConfig`, so all three seams
+            // are inert here — the point of this test is the `SinkError` path, unchanged.
+            server.turn_seam_inputs(
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                None,
+                Timestamp(0),
+            ),
         );
 
         // Drain the turn thread's FIRST `Inbound::Store` and drop its reply without answering.
@@ -18763,7 +19371,7 @@ mod tests {
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
@@ -18887,7 +19495,7 @@ mod tests {
 
         let range = SurfaceRange::new(StepId::new(0, 0), StepId::new(0, 0)).unwrap();
         let mut hooks = ServerCompactionHooks {
-            store: Rc::clone(&store_share),
+            log: CompactionLogReader::Shared(Rc::clone(&store_share)),
             session: session.clone(),
             catalog: None,
             calls: RefCell::new(Vec::new()),
@@ -19013,7 +19621,7 @@ mod tests {
             .unwrap();
 
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
@@ -19024,13 +19632,13 @@ mod tests {
             reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
             cwd: "/repo".to_string(),
         };
-        // A `MemorySink` unrelated to `hooks.store`'s session, exactly like the skip-path test
-        // above: `after` reads the log through `store`/`session` and appends through `sink` —
+        // A `MemorySink` unrelated to `hooks.log`'s session, exactly like the skip-path test
+        // above: `after` reads the log through `log`/`session` and appends through `sink` —
         // the two are deliberately decoupled here to prove `after` never reads back through the
         // sink it just wrote to.
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
         // `EventLog::append` requires a `Preamble` before any surface event — this sink's log
-        // is otherwise empty, unlike `hooks.store`'s (deliberately decoupled, see below).
+        // is otherwise empty, unlike `hooks.log`'s (deliberately decoupled, see below).
         sink.append(
             Timestamp(0),
             EventBody::Surface(SurfaceEvent::Preamble(Preamble {
@@ -19070,7 +19678,7 @@ mod tests {
 
     // ---- skills-plan.md Task 10: `ServerCompactionHooks::after`'s skills.md §11.2 extension —
     // the frozen catalog re-append. Same hook-level harness as the three tests just above
-    // (a `MemorySink` decoupled from `hooks.store`'s own session log), now varying `catalog`. ----
+    // (a `MemorySink` decoupled from `hooks.log`'s own session log), now varying `catalog`. ----
 
     /// skills.md §11.2: a session whose frozen catalog is `Some` gets it re-appended, verbatim
     /// — "re-rendered, not replayed" (§11.2's own wording) is exactly this: the SAME `String`
@@ -19093,7 +19701,7 @@ mod tests {
                              </available_skills>"
             .to_string();
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: Some(catalog_text.clone()),
             calls: RefCell::new(Vec::new()),
@@ -19165,7 +19773,7 @@ mod tests {
         store.append(&session, &[preamble_draft(0)]).unwrap();
 
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: None,
             calls: RefCell::new(Vec::new()),
@@ -19266,7 +19874,7 @@ mod tests {
                              </available_skills>"
             .to_string();
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: Some(catalog_text.clone()),
             calls: RefCell::new(Vec::new()),
@@ -19800,7 +20408,7 @@ mod tests {
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         let catalog_text = "# Skills\n\n- code-review".to_string();
         let mut hooks = ServerCompactionHooks {
-            store: Rc::new(RefCell::new(store)),
+            log: CompactionLogReader::Shared(Rc::new(RefCell::new(store))),
             session,
             catalog: Some(catalog_text.clone()),
             calls: RefCell::new(Vec::new()),
@@ -20673,6 +21281,375 @@ mod tests {
             !any_mode_prelude,
             "an all-Ask session must inject zero mode-prelude bytes"
         );
+    }
+
+    // ---- concurrent-turns-plan.md Task 4c (2026-09-21): the three seams, proved to FIRE on a
+    // real turn thread, not merely to be installed. Each is the threaded twin of an inline test
+    // already in this module, asserting the same fact through the same fixtures. ----
+
+    /// Drives a `Server` whose turn is running on a real turn-runner thread until that thread
+    /// reports `Inbound::TurnFinished`, handling every `Inbound` it sends on the way — the
+    /// dispatch loop `transport::dispatch_loop` runs in production, reduced to the one thing a
+    /// unit test needs (there is no connection here, so nothing else can arrive).
+    ///
+    /// Blocking, like every other `next_inbound()` call in this module's own suite: a genuine
+    /// regression hangs THIS test under the coordinator's gate timeout rather than silently
+    /// passing. The same precedent `a_dropped_reply_channel_ends_a_live_threaded_turn_as_sink_
+    /// failed_not_a_hang` above already records.
+    fn run_threaded_turn_to_completion(server: &mut Server) {
+        loop {
+            let inbound = server.next_inbound().expect(
+                "Server retains its own Sender for its whole lifetime (Amendment 3), so the \
+                 channel cannot close while the turn thread is still running",
+            );
+            let finished = matches!(inbound, Inbound::TurnFinished { .. });
+            server.handle_inbound(inbound);
+            if finished {
+                return;
+            }
+        }
+    }
+
+    /// **Seam 1 of 3 — tool hooks fire on a threaded turn.** The exact twin of
+    /// `pre_tool_use_hook_via_real_hooks_json_narrows_a_real_gate_decision` above (same real
+    /// `hooks.json`, same real `crates/hooks/examples/block` fixture binary, same scripted
+    /// `bash` call, same assertion), with `Server::enable_turn_threads` on — which, since Task
+    /// 3c flipped the selector, is what EVERY real daemon does.
+    ///
+    /// Before Task 4c this test could not have passed: `spawn_turn_thread` never called
+    /// `agent.set_tool_hooks`, so `core`'s `NoHooks` default applied and the `bash` call ran for
+    /// real. That is precisely what `web/tests/e2e/hooks.spec.ts` measured on 2026-09-21 — the
+    /// denied command resolving `ok` with its own output.
+    #[test]
+    fn a_threaded_turn_fires_its_pre_tool_use_hook_like_an_inline_one() {
+        let repo = SkillSourceTempDir::new("hooks-threaded");
+        let block = hooks_fixture_path("block");
+        write_hooks_json(
+            &repo.path,
+            &format!(
+                r#"{{"hooks": {{"PreToolUse": [{{"matcher": "Bash", "hooks": [{{"type": "command", "command": {block:?}}}]}}]}}}}"#
+            ),
+        );
+        let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
+            .expect("hooks.json must load");
+        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+
+        let path = temp_db_path();
+        let mut server = hook_narrows_server(&path);
+        server.set_hooks(config);
+        server.enable_turn_threads();
+        server.handle(initialize(1));
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("run `true`")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            // At ACCEPTANCE (concurrent-turns.md §2.4) — the turn has not run yet.
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        run_threaded_turn_to_completion(&mut server);
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed,
+            "a PreToolUse Deny is a passing case, not a stalled turn (hooks.md §5.3)"
+        );
+
+        let log = server.store.as_mut().unwrap().log(&session).unwrap();
+        let call_id = hook_narrows_bash_call_id();
+        let tool_result = log
+            .events()
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == call_id => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .expect("bash's ToolResult must have landed");
+        match &tool_result.outcome {
+            ToolOutcome::Synthetic { reason, message } => {
+                assert_eq!(*reason, SyntheticReason::Denied);
+                assert!(
+                    message.contains("blocked by the `block` fixture hook"),
+                    "expected the block fixture's own stderr line, got: {message}"
+                );
+            }
+            other => panic!(
+                "AllowlistPolicy::v1() alone would Allow `true` — only the hook can have \
+                 produced anything but a real execution, so this is the threaded turn running \
+                 with NoHooks again: {other:?}"
+            ),
+        }
+    }
+
+    /// **Seam 2 of 3 — MCP is wired on a threaded turn.** The twin of
+    /// `mcp_search_against_two_servers_appends_two_events_then_none_on_repeat` above, over the
+    /// same real `fixture_server` binary and the same real `PinStore`, with turn threads on.
+    ///
+    /// Two facts at once, and both were false of a real daemon until Task 4c: the turn's
+    /// `mcp_search` reached the configured servers at all (rather than `core`'s own "No MCP
+    /// servers are configured"), and its observations reached the LOG — through
+    /// `StoreOp::ObserveMcp`, sent by the turn thread, appended by the same
+    /// `Server::append_mcp_observations` the inline path calls.
+    #[test]
+    fn a_threaded_turn_observes_its_mcp_servers_like_an_inline_one() {
+        let dir = McpPinsTempDir::new("threaded-two-servers");
+        let mut servers = BTreeMap::new();
+        servers.insert("alpha".to_string(), Ok(mcp_fixture_spec(&[])));
+        servers.insert("beta".to_string(), Ok(mcp_fixture_spec(&[])));
+        let (ops, pins) = mcp_bundle(servers, dir.path.join("mcp-approvals.json"));
+        let current = Arc::new(Mutex::new((ops, pins)));
+
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(McpTestIngredients {
+                current: Arc::clone(&current),
+                next_call_id: std::sync::atomic::AtomicU64::new(0),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.enable_turn_threads();
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("search please")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        run_threaded_turn_to_completion(&mut server);
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
+
+        let observed = mcp_observed_events(&server, &session);
+        assert_eq!(
+            observed.len(),
+            2,
+            "one McpServerObserved per configured server, appended by the TURN thread's own \
+             StoreOp::ObserveMcp: {observed:?}"
+        );
+        let mut names: Vec<String> = observed
+            .iter()
+            .map(|e| match e {
+                JournalEvent::McpServerObserved { server, .. } => server.clone(),
+                other => panic!("mcp_observed_events filters to McpServerObserved: {other:?}"),
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);
+        for event in &observed {
+            match event {
+                JournalEvent::McpServerObserved { status, .. } => assert!(
+                    matches!(status, hephaestus_events::McpStatus::Ready { tools: 2, .. }),
+                    "the threaded turn reached the real fixture server: {status:?}"
+                ),
+                other => panic!("mcp_observed_events filters to McpServerObserved: {other:?}"),
+            }
+        }
+    }
+
+    /// **Seam 3 of 3 — the compaction hook reads the same log from a turn thread as from the
+    /// dispatch thread.** `ServerCompactionHooks` is the one of the three that was genuinely
+    /// `!Send` (its `Rc<RefCell<SessionStore>>` share), and [`CompactionLogReader`] is the seam
+    /// that unpicks it — so this test drives BOTH arms over the SAME `SessionStore` and asserts
+    /// the two `after` passes append byte-identical events.
+    ///
+    /// The `Routed` half is built INSIDE the spawned closure, never moved into it: the enum's
+    /// `Shared` arm keeps the whole type `!Send`, exactly as production does (the threaded path
+    /// builds its hooks on the turn thread, from a `Send` [`TurnSeamInputs`]). Driving it needs
+    /// a genuine second thread, for the same reason
+    /// `channel_blobs_get_matches_a_direct_session_store_get_for_a_memory_database` does: the
+    /// round trip blocks on its own reply channel, so nothing can drive both sides from one call
+    /// stack.
+    #[test]
+    fn a_threaded_compaction_hook_reads_the_same_todo_reinjection_as_an_inline_one() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+
+        // One live todo in the session's own log — the same three-event shape
+        // `server_compaction_hooks_returns_first_free_slot_plus_one_when_it_appends` builds.
+        let call = ToolCallId::new("t0");
+        server
+            .store_mut()
+            .append(
+                &session,
+                &[
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::ToolCallDispatched {
+                            call: call.clone(),
+                            step: StepId::new(0, 0),
+                            slot: 0,
+                            name: "todo".to_string(),
+                            args: serde_json::json!({}),
+                        }),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Surface(SurfaceEvent::ToolResult(
+                            hephaestus_events::ToolResult {
+                                call: call.clone(),
+                                step: StepId::new(0, 0),
+                                slot: 0,
+                                outcome: ToolOutcome::Ok {
+                                    content: vec![ContentBlock::text(
+                                        "todo list accepted — 1 items (1 pending)\n[ ] 1. still open",
+                                    )],
+                                },
+                            },
+                        )),
+                    },
+                    EventDraft {
+                        at: Timestamp(1),
+                        body: EventBody::Journal(JournalEvent::TodoUpdated {
+                            call,
+                            todos: vec![hephaestus_events::TodoItem {
+                                content: "still open".to_string(),
+                                status: hephaestus_events::TodoStatus::Pending,
+                            }],
+                        }),
+                    },
+                ],
+            )
+            .expect("the todo trio must append");
+
+        /// One `after` pass over a fresh `MemorySink`, returning the slot it answered and the
+        /// events it appended — run identically against both `CompactionLogReader` arms.
+        fn run_after(
+            log: CompactionLogReader,
+            session: SessionId,
+        ) -> (u16, Vec<hephaestus_events::Event>) {
+            let mut hooks = ServerCompactionHooks {
+                log,
+                session,
+                catalog: None,
+                calls: RefCell::new(Vec::new()),
+                hooks: Arc::new(hephaestus_hooks::config::HookConfig::empty()),
+                reaper: Arc::new(Mutex::new(hephaestus_hooks::runner::DetachedReaper::new())),
+                cwd: "/repo".to_string(),
+            };
+            let mut sink = hephaestus_core::MemorySink::new(SessionId::new("unused"));
+            sink.append(
+                Timestamp(0),
+                EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                    system_prompt: SystemPrompt("test".to_string()),
+                    tools: vec![],
+                })),
+            )
+            .expect("EventLog::append requires a Preamble before any surface event");
+            let clock = hephaestus_core::FixedClock::new(0);
+            let next = hephaestus_core::CompactionHooks::after(
+                &mut hooks,
+                &mut sink,
+                &clock,
+                &hephaestus_core::CompactionOutcome::NothingToDo,
+                StepId::new(0, 1),
+                5,
+            )
+            .expect("after must not fail against a healthy log");
+            (next, sink.log().events().to_vec())
+        }
+
+        let ops = server.inbound_sender();
+        let session_for_thread = session.clone();
+        let from_channel = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                run_after(CompactionLogReader::Routed(ops), session_for_thread)
+            });
+            // Exactly one round trip: `after`'s own `StoreOp::TodoReinjection`.
+            let inbound = server
+                .next_inbound()
+                .expect("the hook thread sends one Inbound::Store");
+            server.handle_inbound(inbound);
+            handle.join().expect("the hook thread must not panic")
+        });
+
+        // The SAME store, now owned inline — so any difference between the two results is the
+        // reader, never the log.
+        let store_share = Rc::new(RefCell::new(
+            server.store.take().expect("no turn is in progress"),
+        ));
+        let from_share = run_after(CompactionLogReader::Shared(store_share), session);
+
+        assert_eq!(
+            from_channel.0, from_share.0,
+            "both readers must answer the same first_free_slot"
+        );
+        assert_eq!(
+            from_channel.1, from_share.1,
+            "both readers must append byte-identical events"
+        );
+        assert_eq!(
+            from_channel.0, 6,
+            "one re-injection appended, so first_free_slot + 1"
+        );
+    }
+
+    /// **concurrent-turns-plan.md Task 4c's own acceptance criterion**: the inline turn and the
+    /// threaded turn install the SAME set of seams on their `Agent`. Grep-shaped, the same
+    /// idiom `delegate.rs`'s
+    /// `channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
+    /// already uses: scans the PRODUCTION half of this file (everything before `mod tests`, so
+    /// this test's own string literals can never self-match) for each function's body and
+    /// asserts (a) both call [`install_turn_seams`], and (b) NEITHER calls `agent.set_mcp(`,
+    /// `agent.set_compaction_hooks(` or `agent.set_tool_hooks(` directly — because a direct call
+    /// added to one path and not the other is exactly the drift that produced this task: the
+    /// threaded path ran with none of the three from Task 3c's selector flip (which made it the
+    /// only path a real daemon takes) until 2026-09-21, and `web/tests/e2e/hooks.spec.ts` and
+    /// `mcp.spec.ts` are what measured it.
+    ///
+    /// A behavioural companion, not a substitute: `hooks_fire_on_a_threaded_turn`,
+    /// `a_threaded_turn_observes_its_mcp_servers_like_an_inline_one` and
+    /// `a_threaded_turns_compaction_pass_runs_the_server_compaction_hook`
+    /// (`crates/server/tests/`) each prove one seam actually fires through a real turn thread.
+    #[test]
+    fn inline_and_threaded_turns_install_the_same_three_seams() {
+        let src = include_str!("dispatch.rs");
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        for (name, marker) in [
+            ("dispatch_submit_turn_inline", "fn dispatch_submit_turn_inline("),
+            ("spawn_turn_thread", "fn spawn_turn_thread("),
+        ] {
+            let body = production
+                .split(marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{name} must exist in production code"));
+            // Bound the scan to this function: the next `\n    fn ` at method indentation.
+            let body = body.split("\n    fn ").next().unwrap_or(body);
+            assert!(
+                body.contains("install_turn_seams("),
+                "{name} must install its seams through install_turn_seams (Task 4c) — if this \
+                 fails, one path has stopped installing them and the two have drifted again"
+            );
+            for direct in [
+                "agent.set_mcp(",
+                "agent.set_compaction_hooks(",
+                "agent.set_tool_hooks(",
+            ] {
+                assert!(
+                    !body.contains(direct),
+                    "{name} calls {direct} directly — route it through install_turn_seams so \
+                     the inline and threaded paths cannot install different sets"
+                );
+            }
+        }
     }
 
     /// permission-modes-plan.md Task 6's own instruction: "a test that both paths build the

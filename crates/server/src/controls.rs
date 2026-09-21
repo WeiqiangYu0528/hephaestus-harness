@@ -348,6 +348,13 @@ pub(crate) struct PendingApprovalRouting {
     pub(crate) approval: ApprovalId,
     /// Every connection the `approval/request` broadcast was actually sent to.
     pub(crate) sent_to: Vec<ConnectionId>,
+    /// The wire prompt the broadcast carried, kept so a connection that subscribes AFTER the
+    /// mint can be sent the identical request (Ruling A6, spec §1.6 — the SAME `ApprovalId`, the
+    /// SAME prompt). [`PendingApproval`], the inline path's own twin, has always carried its
+    /// `prompt` for exactly this reason; this field is concurrent-turns-plan.md Task 4c closing
+    /// the same hole on the threaded path, which is the only path a real daemon takes and the
+    /// one a mid-turn reconnect now reaches (`Server::dispatch_subscribe`).
+    pub(crate) prompt: hephaestus_protocol::ApprovalPrompt,
 }
 
 impl ControlInbox {
@@ -1662,6 +1669,7 @@ impl Approver for ThreadedApprover {
                 | StoreReply::Blob(_)
                 | StoreReply::ChildBegun(_)
                 | StoreReply::SessionSummary(_)
+                | StoreReply::TodoReinjection(_)
                 | StoreReply::Ack,
             )
             | Err(_) => return self.fallback.request(prompt),

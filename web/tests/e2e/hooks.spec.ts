@@ -48,32 +48,27 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
-// BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
-// after concurrent-turns-plan.md Tasks 4-8 landed). Both flows below are `test.fixme`d with
-// their bodies intact and their assertions unweakened -- nothing here is wrong, and nothing here
-// can pass against a real daemon today:
+// UNBLOCKED 2026-09-21 by concurrent-turns-plan.md Task 4c. Both flows below ran as
+// `test.fixme` for exactly one day, from the Playwright triage that measured them to the Rust
+// change that fixed them; their bodies and assertions are unchanged across that whole window.
 //
-// `crates/server/src/transport.rs:733` calls `server.enable_turn_threads()` unconditionally at
+// What was wrong: `crates/server/src/transport.rs` calls `server.enable_turn_threads()` at
 // `serve`'s own entry, so EVERY serve-driven daemon -- `scripted_daemon` included -- runs its
-// turns on turn-runner threads. And `Server::spawn_turn_thread`
-// (`crates/server/src/dispatch.rs`, its own doc comment, "What is still deliberately NOT wired
-// here, each a named gap rather than a silent one") never calls `agent.set_tool_hooks`:
-// `ServerToolHooks` holds an `Rc<RefCell<SessionStore>>` share, which is `!Send`, so a threaded
-// turn's hook points -- `PreToolUse` included -- do not fire at all and `core`'s own `NoHooks`
-// default applies. The run on 2026-09-21 is exactly that: the `bash` call the `block` fixture
-// should have denied resolved `data-tool-state="ok"` with the command's real output
-// ("01 - bash ✓ ok · 15ms echo hi / hi"), and the `slow` fixture's fail-to-`Ask` narrowing never
-// raised an approval (`data-approval` stayed "none" for the full 20s, turn completed).
+// turns on turn-runner threads, and `Server::spawn_turn_thread` never called
+// `agent.set_tool_hooks`. `core`'s `NoHooks` default applied, so no hook point fired at all: the
+// 2026-09-21 run shows the `bash` call the `block` fixture should have denied resolving
+// `data-tool-state="ok"` with the command's real output, and the `slow` fixture's fail-to-`Ask`
+// narrowing raising no approval in 20s.
 //
-// This is NOT a spec that drifted: `--hooks` still writes a real `hooks.json` at
-// `$HEPH_STATE_DIR` and `main` still calls `server.set_hooks(...)`
-// (`crates/gateway/examples/scripted_daemon.rs`) -- the config is loaded and the hooks are
-// registered; the turn thread simply never consults them. Enabling these two tests is a
-// one-line-per-seam Rust change (a `Send`-safe hook handle for the threaded path) that this
-// batch may not make. See
-// `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
+// The reason recorded for the gap was also false of the tree: `ServerToolHooks` holds no
+// `Rc<RefCell<SessionStore>>` share and never did -- it is `Arc<HookConfig>`, a `SessionId`, a
+// `String` and an `Arc<Mutex<DetachedReaper>>`, every one of them `Send`. Task 4c builds it on
+// the turn thread from those same inputs, through the one `install_turn_seams` call the inline
+// path also makes (`crates/server/src/dispatch.rs`), so the two paths cannot install different
+// sets of seams again. `a_threaded_turn_fires_its_pre_tool_use_hook_like_an_inline_one`
+// (`crates/server/src/dispatch.rs`) is the Rust-side twin of the first flow below.
 test.describe("hooks: a PreToolUse Deny renders the hook row, its ⚠ reason, and still completes the turn", () => {
-  test.fixme("a bash call denied by the `block` fixture hook", async ({ page }) => {
+  test("a bash call denied by the `block` fixture hook", async ({ page }) => {
     const daemon = await spawnDaemon({ plan: HOOK_DENIED_PLAN, hooks: true });
     try {
       await page.goto(daemonUrl(daemon));
@@ -111,8 +106,8 @@ test.describe("hooks: a PreToolUse Deny renders the hook row, its ⚠ reason, an
 });
 
 test.describe("hooks: a PreToolUse timeout degrades to Ask (fail-to-Ask, hooks.md §6.1), never a silent Allow", () => {
-  // Same Rust gap as flow 1 above -- see that test's own comment block.
-  test.fixme("a read call narrowed to a real approval by the `slow` fixture hook, then allowed", async ({ page }) => {
+  // Same Rust fix as flow 1 above -- see that test's own comment block.
+  test("a read call narrowed to a real approval by the `slow` fixture hook, then allowed", async ({ page }) => {
     // `cwd` (skills.spec.ts's own idiom): a fresh temp directory holding `note.txt` so the real
     // `read` tool this flow allows through has something real to read once approved -- never
     // `REPO_ROOT`, this actual checkout.

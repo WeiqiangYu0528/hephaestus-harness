@@ -6,3 +6,14 @@
 # instead of blocking a gate run indefinitely.
 [profile.default]
 slow-timeout = { period = "120s", terminate-after = 2 }
+
+# Measured 2026-09-21: the seven integration tests in
+# `crates/gateway/tests/scripted_daemon.rs` (binary `scripted_daemon`) each take ~160s when run
+# alone — every one spawns the real `scripted_daemon` example binary, and on this mac a freshly
+# built binary pays macOS Gatekeeper's first-launch assessment — so under any multi-crate
+# `nextest` run they exceed the 240s default budget above and are reported TIMEOUT (seen 3 times
+# today: 7/7 timeouts under `--workspace`, 7/7 pass alone). These tests are not slow by design;
+# give only this binary a longer budget rather than raising the default for everything else.
+[[profile.default.overrides]]
+filter = 'binary(scripted_daemon)'
+slow-timeout = { period = "300s", terminate-after = 3 }

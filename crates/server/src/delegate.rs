@@ -618,11 +618,17 @@ pub(crate) fn final_assistant_text(context: &ModelContext) -> String {
 /// wrong, or diverge on implementation, are recorded, not smoothed over) — see also the commit
 /// message.
 ///
-/// **The same gaps `Server::spawn_turn_thread`'s own doc names apply here too, for the
-/// identical reason**: no `agent.set_controls` (Task 4's own construction), no
-/// `agent.set_mcp` (the `ObservingMcp` recorder's borrow does not cross a thread), no
-/// `agent.set_compaction_hooks`/`agent.set_tool_hooks` (`ServerCompactionHooks`/
-/// `ServerToolHooks` hold `!Send` `Rc<RefCell<SessionStore>>` shares) — pinned by
+/// **Three gaps remain here, and they are now this type's OWN rather than shared with
+/// `Server::spawn_turn_thread`.** Task 4 closed `agent.set_controls` (`RoutedDelegatedControls`,
+/// below); concurrent-turns-plan.md **Task 4c** (2026-09-21) closed `agent.set_mcp`,
+/// `agent.set_compaction_hooks` and `agent.set_tool_hooks` for the PARENT turn thread, which is
+/// also where the old reason given here was corrected: `ServerToolHooks` never held an
+/// `Rc<RefCell<SessionStore>>` share (it is all `Arc`s and owned data), and only
+/// `ServerCompactionHooks` did — see `crate::dispatch::TurnSeamInputs`/`CompactionLogReader`.
+/// A BLOCKING child running inside such a turn still gets none of the three: closing them here
+/// means handing this type a `TurnSeamInputs` of its own (a child's `cwd`, a child's session id,
+/// a child's frozen catalog — `None` by skills.md's own rule) and is Task 8's "wire all four or
+/// collapse this type into `TurnDelegate`" instruction, untouched by Task 4c. Pinned by
 /// `channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
 /// below, a grep-shaped test in the same style `constraint_2_no_lock_over_session_store...`
 /// (`dispatch.rs`) already uses, so this stays a tracked gap rather than a claim nobody checks;
@@ -750,6 +756,7 @@ impl ChannelTurnDelegate {
                 | crate::turnsink::StoreReply::Blob(_)
                 | crate::turnsink::StoreReply::Approval(_)
                 | crate::turnsink::StoreReply::ChildBegun(_)
+                | crate::turnsink::StoreReply::TodoReinjection(_)
                 | crate::turnsink::StoreReply::Ack,
             ) => unreachable!(
                 "dispatch answers StoreOp::SessionSummary with StoreReply::SessionSummary"
@@ -869,6 +876,7 @@ impl Delegate for ChannelTurnDelegate {
                 | crate::turnsink::StoreReply::Blob(_)
                 | crate::turnsink::StoreReply::Approval(_)
                 | crate::turnsink::StoreReply::SessionSummary(_)
+                | crate::turnsink::StoreReply::TodoReinjection(_)
                 | crate::turnsink::StoreReply::Ack,
             ) => {
                 unreachable!("dispatch answers StoreOp::BeginChild with StoreReply::ChildBegun")

@@ -11,7 +11,8 @@
 // FIRES HERE` comments), and `AppState.approvals` was not session-keyed, so session A's
 // takeover hid session B's composer entirely (`runtime/reducer.ts`'s
 // `approvalsForActiveSession`, which is exactly the gap CLAUDE.md's concurrent-turns "what is
-// owed" list already named). The switch-BACK half is now its own `test.fixme` on a Rust gap.
+// owed" list already named). The switch-BACK half is its own test (split out 2026-09-21 while
+// it was blocked on a Rust gap; unblocked by concurrent-turns-plan.md Task 4c the same day).
 //
 // Two fixtures, both new (`web/tests/plans/`), because `QueueIngredients::build` pops ONE
 // `TurnPlan` per `turn/submit` off a SHARED queue (`scripted_daemon.rs`'s own doc comment: "the
@@ -110,34 +111,30 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
       await expect(session2Row).not.toHaveAttribute("data-session-status", "approval");
 
       // The switch BACK to session 1 -- whose own transcript has been filling server-side the
-      // whole time -- is the next test in this file, `test.fixme`d on a Rust gap rather than
-      // asserted here: see that test's own comment for the citation. Splitting it out keeps
-      // everything ABOVE this line (the whole of what this test's own name claims: both sidebars
-      // light, both transcripts fill, and the second submit is not refused) running for real.
+      // whole time -- is the next test in this file. It was split out on 2026-09-21 because it
+      // was blocked on a Rust gap (`session/resume` refusing a running session); Task 4c closed
+      // that the same day and it runs for real now. The split stays: two claims, two tests.
     } finally {
       await daemon.stop();
     }
   });
 
-  // BLOCKED ON A RUST GAP, NAMED RATHER THAN WORKED AROUND (2026-09-21, the Playwright triage
-  // after concurrent-turns-plan.md Tasks 4-8 landed). Body intact, assertions unweakened.
+  // UNBLOCKED 2026-09-21 by concurrent-turns-plan.md Task 4c. Body intact, assertions
+  // unweakened, `test.fixme` for exactly one day.
   //
-  // `Request::ResumeSession` refuses with `-32010 ErrorData::TurnInFlight` whenever the session
-  // named has a live turn (`crates/server/src/dispatch.rs:3109-3112`,
-  // `self.turn_in_flight_for(&session)`). The sidebar's own switch chain is
-  // `stream/unsubscribe -> session/resume -> stream/subscribe` (`runtime/reducer.ts`'s
-  // `switchSession`), so switching BACK to a session that is still running -- which is the whole
-  // point of this flow, and of `concurrent-two-sessions.json`'s `keep_polling` first entry --
-  // hits that refusal and the transcript never changes over.
+  // `Request::ResumeSession` used to answer `-32010 ErrorData::TurnInFlight` for a session with
+  // a live turn, and the sidebar's own switch chain is `stream/unsubscribe -> session/resume ->
+  // stream/subscribe` (`runtime/reducer.ts`'s `switchSession`), so switching BACK to a session
+  // that is still running -- the whole point of this flow, and of
+  // `concurrent-two-sessions.json`'s `keep_polling` first entry -- hit that refusal and the
+  // transcript never changed over. §9.1's roster exists so a human can watch N sessions work at
+  // once, which requires being able to OPEN one that is working; the refusal contradicted it.
   //
-  // This is the same refusal that makes a mid-turn reconnect impossible
-  // (`web/tests/e2e/reconnect.spec.ts`'s flow 8, also fixme'd, same citation), and it reads as a
-  // direct contradiction of what this pipeline is for: concurrent-turns.md §9.1's roster exists
-  // so a human can watch N sessions work at once, which requires being able to OPEN one that is
-  // working. Whether resume should refuse, or attach to the live turn, is a Rust decision this
-  // batch may not make. See
-  // `…/scratchpad/concurrent-turns/playwright-triage.md` for the write-up.
-  test.fixme("switching back to a still-running session shows its own transcript filling", async ({ page }) => {
+  // Task 4c splits resume's READ from its recovery ladder (`SessionStore::attach`) and lets the
+  // read through for a live turn, with a dated amendment at concurrent-turns.md §4.2.1. Same
+  // change, same day, as `web/tests/e2e/reconnect.spec.ts`'s flow 8 -- that file's own comment
+  // block has the full account.
+  test("switching back to a still-running session shows its own transcript filling", async ({ page }) => {
     const daemon = await spawnDaemon({ plan: TWO_SESSIONS_PLAN });
     try {
       await page.goto(daemonUrl(daemon));

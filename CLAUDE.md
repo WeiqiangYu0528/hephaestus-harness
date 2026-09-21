@@ -234,11 +234,24 @@ list of narrow dispatch-thread IO exceptions, each entry naming the method, the 
 production type and its date. **Shrunk for the first time in this repo's history by
 concurrent-turns-plan.md Task 4 (2026-09-20, Global Constraint 5): entry 3 (MCP pool IO on
 `turn/submit`) is struck** — `transport::serve`/`serve_stdio` thread every turn now
-(`Server::enable_turn_threads`, called unconditionally at `serve`'s own entry), and a threaded
-turn's `Agent` never gets `agent.set_mcp` wired (`Server::spawn_turn_thread`'s own doc: the
-`ObservingMcp` recorder's borrow does not cross a thread) — so for every REAL daemon,
-`Tool::execute`'s MCP calls fail cleanly (an unwired `McpOperations`) rather than blocking
-dispatch on a child process or a `ureq` POST. The struck entry's own mechanism is not deleted:
+(`Server::enable_turn_threads`, called unconditionally at `serve`'s own entry), so
+`Tool::execute` — and every MCP round trip inside it — runs on the turn thread rather than
+blocking dispatch on a child process or a `ureq` POST.
+
+**The strike stands; its stated REASON was wrong and is corrected here (concurrent-turns-plan.md
+Task 4c, 2026-09-21).** This paragraph used to say MCP calls "fail cleanly (an unwired
+`McpOperations`)" for every real daemon, because `Server::spawn_turn_thread` never called
+`agent.set_mcp`. That was true, and it was a defect, not a property: from Task 3c's selector flip
+until 2026-09-21, `mcp_search` on a real daemon answered *"No MCP servers are configured"* against
+a daemon that had one, and no tool hook fired at all — measured by `web/tests/e2e/mcp.spec.ts` and
+`hooks.spec.ts`, the first full Playwright run this pipeline ever had. Task 4c wires MCP, tool
+hooks and compaction hooks on the turn thread (one `Server::turn_seam_inputs` read, one
+`install_turn_seams` call, both paths). The entry stays struck for the reason that was always the
+real one — **dispatch does not do this IO; a turn thread does** — and the new cost is recorded at
+`spawn_turn_thread`'s own doc: `hephaestus_mcp::pool::Pool::call`'s filed TOCTOU race is now
+reachable, for the first time, by two turn threads calling one server.
+
+The struck entry's own mechanism is not deleted:
 a bare `Server` driven only through `handle`/`handle_emit` (Global Constraint 4's inline path,
 now test-only — no `serve`/`serve_stdio` build reaches it) still runs `dispatch_submit_turn_
 inline`, unchanged, MCP pool IO included; this list describes what a real daemon does, and no
@@ -895,8 +908,11 @@ rules in short form.)
   run nine hours. Named as that plan's **Task 4b** and not done.
 
   **What is owed, and none of it is claimed.** Task 4b, above. The Playwright spec
-  (`web/tests/e2e/concurrent-turns.spec.ts`) is **written and unrun**. `AppState.approvals` is
-  **not session-keyed**, a pre-existing web gap that N turns make reachable for the first time.
+  (`web/tests/e2e/concurrent-turns.spec.ts`) was **written and unrun** at closure — RUN on
+  2026-09-21, and what it found is the paragraph after this one. `AppState.approvals` was **not
+  session-keyed**, a pre-existing web gap that N turns made reachable for the first time; fixed
+  in the same 2026-09-21 batch (`approvalsForActiveSession`). Both are recorded as closed rather
+  than deleted, so the shape of what the closure missed stays legible.
   concurrent-turns.md §5.2's diff-overlap label is **specced and not built**, because the client
   retains no past turn's `[TurnStarted, TurnEnded]` interval to compute overlap from. A detached
   child's permission **mode** is its own session's folded mode, not the parent turn's captured one
@@ -909,6 +925,31 @@ rules in short form.)
   still an analogy, not a measurement**, and the only throughput figure this pipeline has is at
   N = 2.
 
+  **What running it found (2026-09-21, Task 4c) — the largest single lesson this pipeline has
+  produced.** The first full Playwright run against a real `scripted_daemon` (42 passed / 13
+  failed / 1 skipped) caught, among nine web defects, that **tool hooks and MCP had not worked on
+  any real daemon since Task 3c's selector flip**. Task 4's addendum named five seams unwired for
+  a threaded turn, wired two, and assigned three to "Task 8's own scope"; Task 8 did not take
+  them and Task 13 closed the plan. The flip is what turned those three from *a gap in a new
+  mode* into *the feature is off in production*, and **nothing in the tree registered that
+  change**: §10's own "the two paths produce identical event sequences" test passed the entire
+  time, because an echo turn calls no tool, configures no MCP server and compacts nothing.
+  **Equivalence asserted over a fixture is not equivalence asserted over the code.** The repair
+  is one read site (`Server::turn_seam_inputs`) and one install site (`install_turn_seams`), with
+  a grep-shaped test that fails the moment either path installs a seam the other does not. Two of
+  the three recorded REASONS for the gap were also false of the tree — `ServerToolHooks` was
+  already `Send` and always had been — which is why a wrong reason in a doc comment is worse than
+  no comment: it survived two tasks and a closure unchallenged. **A selector flip is not done
+  when the selector flips; it is done when every difference between the two paths has been
+  enumerated and closed or named with an owner.**
+
+  **`session/resume` stops refusing a live turn (Task 4c, concurrent-turns.md §4.2.1 amended).**
+  The same run showed the refusal made a mid-turn reconnect and opening a working session from
+  the roster structurally impossible — two flows §4.5 and §9.1 exist for. Resume is a read plus a
+  recovery ladder, and only the ladder was unsafe over a growing log; `SessionStore::attach` is
+  the read half, and a session with a live turn has not crashed. The other four refusals
+  (`log/append`, `turn/compact`, `session/delete`, `session/close`) are unchanged.
+
   **One operational finding, worth more than it looks.** A test waiting forever on an approval a
   threaded turn could not deliver blocked one gate run for **nine hours** before it was killed;
   this repo had no `.config/nextest.toml` at all. One was added
@@ -919,6 +960,8 @@ rules in short form.)
   `crates/gateway/tests/scripted_daemon.rs` tests time out and pass in isolation — macOS
   Gatekeeper's first-launch verification of the freshly built example binary costs roughly 160 s
   per spawn under that load. Re-run that file alone before believing a `--workspace` timeout on it.
+  A `[[profile.default.overrides]]` row keyed on `filter = 'binary(scripted_daemon)'` now gives
+  just that binary a 300s/terminate-after-3 budget instead of raising the default for every test.
 
 ## Where the docs are
 

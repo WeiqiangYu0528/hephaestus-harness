@@ -210,6 +210,48 @@ pub enum StoreOp {
         /// The child's first `UserMessage` content (the parent's own `task` call's `prompt`).
         brief: Vec<ContentBlock>,
     },
+    /// concurrent-turns-plan.md Task 4c (2026-09-21): todo.md §5's re-injection content for
+    /// `session`, computed from the session's RAW journal events. The turn-side caller is
+    /// [`crate::dispatch::CompactionLogReader::Routed`] — the threaded half of
+    /// `ServerCompactionHooks::after`'s own log read, which on the inline path borrows the
+    /// turn-scoped `Rc<RefCell<SessionStore>>` share directly and on a turn thread has no store
+    /// to borrow at all. Only the ANSWER crosses the boundary (`Option<Vec<ContentBlock>>`,
+    /// owned data) — never the log, never a `Ref` guard — for the identical reason
+    /// [`StoreOp::Blob`] hands back owned bytes rather than a borrow.
+    ///
+    /// `hephaestus_events::todo_reinjection` itself runs on the DISPATCH thread, inside
+    /// `Server::handle_store_op`, because it takes `&EventLog` and the log is dispatch-thread
+    /// state. That is a pure fold over events already in memory — no IO of its own, so it adds
+    /// no entry to CLAUDE.md's dispatch-thread IO list (the read it replaces, `SessionStore::
+    /// log`, is the same one every other `StoreOp` in this enum already performs).
+    TodoReinjection {
+        /// The session whose live todo list is being restated.
+        session: SessionId,
+    },
+    /// concurrent-turns-plan.md Task 4c (2026-09-21, mcp.md §6.3, §8): the servers a THREADED
+    /// turn's own `mcp_search`/`mcp_call` calls actually touched, with what
+    /// `crate::mcp_pins::PinStore::observe` said about each — sent once, after
+    /// `Agent::run_turn` has already returned on the turn thread, so this op carries no live
+    /// MCP round trip of its own (mcp-plan.md Global Constraint 9 is unweakened: every round
+    /// trip still happens inside a `Tool::execute`, and `observe` reads the `ServerEntry` the
+    /// turn's own gated `mcp_search` already captured).
+    ///
+    /// Dispatch answers by running [`crate::dispatch::Server::append_mcp_observations`] — the
+    /// SAME function `dispatch_submit_turn_inline`'s own post-turn tail calls, so the
+    /// "first time this session sees the server, and again whenever the fingerprint moved"
+    /// dedupe (mcp.md §6.3) cannot drift between the two paths. Fire-and-forget, like
+    /// [`StoreOp::ResolveApproval`]/[`StoreOp::SteerAcked`]: the turn thread is about to send
+    /// `Inbound::TurnFinished` and has nothing to do with an answer.
+    ObserveMcp {
+        /// The session that touched them.
+        session: SessionId,
+        /// The turn's own fixed timestamp — the SAME `Timestamp` the inline path stamps its
+        /// `McpServerObserved` drafts with (one clock read per turn, never a second one here).
+        at: Timestamp,
+        /// One entry per server this turn touched AND captured a roster entry for, in
+        /// `ObservingMcp::touched`'s own sorted order.
+        observed: Vec<(String, crate::mcp_pins::ObservedServer)>,
+    },
     // A recorded gap, not silently dropped: on a `Server` with `self.turn_threads == false`
     // (every bare/inline test that never calls `Server::enable_turn_threads` — no real daemon,
     // since `transport::serve` calls it unconditionally), this op's own handler runs the
@@ -267,10 +309,12 @@ pub enum StoreReply {
     ChildBegun(Result<SessionId, SinkError>),
     /// Answers `StoreOp::SessionSummary` (concurrent-turns-plan.md Task 3).
     SessionSummary(Result<hephaestus_protocol::SessionSummary, StoreError>),
-    /// Answers both `StoreOp::ResolveApproval` and `StoreOp::SteerAcked` (concurrent-turns-
-    /// plan.md Task 4) — neither caller ever calls `.recv()` on the reply channel it rides
-    /// (both are fire-and-forget), so this variant's only role is making `Server::
-    /// handle_store_op`'s match exhaustive; nothing ever reads it back.
+    /// Answers `StoreOp::TodoReinjection` (concurrent-turns-plan.md Task 4c).
+    TodoReinjection(Result<Option<Vec<ContentBlock>>, StoreError>),
+    /// Answers `StoreOp::ResolveApproval`, `StoreOp::SteerAcked` (concurrent-turns-plan.md
+    /// Task 4) and `StoreOp::ObserveMcp` (Task 4c) — no caller ever calls `.recv()` on the
+    /// reply channel it rides (all three are fire-and-forget), so this variant's only role is
+    /// making `Server::handle_store_op`'s match exhaustive; nothing ever reads it back.
     Ack,
 }
 
@@ -296,6 +340,22 @@ fn dispatch_gone() -> SinkError {
         detail: "the append server's reply channel closed before answering this StoreOp"
             .to_string(),
     }
+}
+
+/// One `StoreOp` round trip, for any turn-thread caller — [`TurnSink::send`]'s own body,
+/// lifted to a free function by concurrent-turns-plan.md Task 4c so a caller that is NOT an
+/// `EventSink` can use the identical rendezvous rather than open-coding a second one.
+/// [`crate::dispatch::CompactionLogReader::Routed`] is that caller: `ServerCompactionHooks::
+/// after`'s log read is not an append and has no `EventSink` to go through, but it needs the
+/// SAME "send on `Inbound`, block on a reply channel built fresh for this one call" discipline
+/// and the SAME `Err(RecvError) -> SinkError` ruling (this module's own doc explains why the
+/// channel must be per-call rather than per-turn).
+pub(crate) fn round_trip(ops: &Sender<Inbound>, op: StoreOp) -> Result<StoreReply, SinkError> {
+    let (reply_tx, replies) = std::sync::mpsc::channel();
+    if ops.send(Inbound::Store(op, reply_tx)).is_err() {
+        return Err(dispatch_gone());
+    }
+    replies.recv().map_err(|_| dispatch_gone())
 }
 
 /// The `Send` `EventSink` a turn-runner thread (Task 3 onward) holds instead of `StoreSink`'s
@@ -340,11 +400,7 @@ impl TurnSink {
     /// `Err(RecvError)` — `reply_tx` is THIS call's only `Sender`, so dropping it anywhere always
     /// brings the count to zero, with no leftover clone of `self`'s own to keep it alive.
     fn send(&self, op: StoreOp) -> Result<StoreReply, SinkError> {
-        let (reply_tx, replies) = std::sync::mpsc::channel();
-        if self.ops.send(Inbound::Store(op, reply_tx)).is_err() {
-            return Err(dispatch_gone());
-        }
-        replies.recv().map_err(|_| dispatch_gone())
+        round_trip(&self.ops, op)
     }
 }
 
@@ -365,6 +421,7 @@ impl EventSink for TurnSink {
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
             | StoreReply::SessionSummary(_)
+            | StoreReply::TodoReinjection(_)
             | StoreReply::Ack => {
                 unreachable!("dispatch answers StoreOp::Append with StoreReply::Appended")
             }
@@ -386,6 +443,7 @@ impl EventSink for TurnSink {
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
             | StoreReply::SessionSummary(_)
+            | StoreReply::TodoReinjection(_)
             | StoreReply::Ack => unreachable!(
                 "dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch"
             ),
@@ -406,6 +464,7 @@ impl EventSink for TurnSink {
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
             | StoreReply::SessionSummary(_)
+            | StoreReply::TodoReinjection(_)
             | StoreReply::Ack => {
                 unreachable!("dispatch answers StoreOp::Context with StoreReply::Context")
             }
@@ -432,6 +491,7 @@ impl EventSink for TurnSink {
             | StoreReply::Approval(_)
             | StoreReply::ChildBegun(_)
             | StoreReply::SessionSummary(_)
+            | StoreReply::TodoReinjection(_)
             | StoreReply::Ack => unreachable!(
                 "dispatch answers StoreOp::SummaryContext with StoreReply::SummaryContext"
             ),
@@ -491,6 +551,7 @@ impl BlobSource for ChannelBlobs {
                 | StoreReply::Approval(_)
                 | StoreReply::ChildBegun(_)
                 | StoreReply::SessionSummary(_)
+                | StoreReply::TodoReinjection(_)
                 | StoreReply::Ack,
             ) => unreachable!("dispatch answers StoreOp::Blob with StoreReply::Blob"),
             Err(_) => None,
