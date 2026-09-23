@@ -61,10 +61,14 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             writable_root_count: policy.writable_roots().len(),
         }
     } else if cfg!(target_os = "linux") {
-        // bwrap enforces the file-write policy as written, with two predicted gaps: hard links
-        // out of a writable root (reused from the macOS caveat, sandbox-linux.md §5.1) and
-        // writes to device nodes outside a writable root, which a read-only bind mount does not
-        // gate (§5.2). Hence Partial, never Full, exactly as on macOS.
+        // bwrap enforces the file-write policy as written, with one measured gap: hard links
+        // out of a writable root (reused from the macOS caveat, sandbox-linux.md §5.1; measured
+        // shared in a container, Task 5, 2026-09-23). The predicted device-node gap did not
+        // hold — a recursive `--ro-bind / /` carries a `nodev` `/dev` into the user namespace,
+        // refusing every device-node write outright rather than leaving one open, and `--dev
+        // /dev` (bwrap.rs) restores `/dev/null`/`/dev/full` without reopening it
+        // (`Caveat::DeviceNodeWrites` deleted, honesty.rs). Hence Partial, never Full, exactly
+        // as on macOS.
         ConfinedCommand {
             argv: bwrap::bwrap_argv(command, policy),
             enforcement: Enforcement::Partial {
@@ -203,11 +207,11 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert!(label.contains("hard links"), "label was: {label}");
+        // Linux names only hard links too (Task 5, 2026-09-23, measured in a container): the
+        // predicted device-node gap was refuted, `Caveat::DeviceNodeWrites` was deleted
+        // (honesty.rs), and `LINUX_BUBBLEWRAP_CAVEATS` is now exactly `[HardLinkTraversal]`.
         #[cfg(target_os = "linux")]
-        {
-            assert!(label.contains("hard links"), "label was: {label}");
-            assert!(label.contains("device nodes"), "label was: {label}");
-        }
+        assert!(label.contains("hard links"), "label was: {label}");
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert!(
             label.contains("no sandbox backend is implemented"),
@@ -402,9 +406,11 @@ mod tests {
         // element names an existing filesystem path" assertion is **deliberately widened**
         // here relative to the macOS block: bwrap's roots are their own raw argv elements
         // (spec §3.4 — no `-D` indirection), and `--ro-bind / /` puts two literal `/`
-        // elements in the argv, so both must be allowed alongside BWRAP itself. This is a
-        // widening, not a weakening — every element that is *not* BWRAP, `/`, or a known
-        // writable root must still name nothing that exists.
+        // elements in the argv, so both must be allowed alongside BWRAP itself. `--dev /dev`
+        // is allowed too: the ro-bind of / carries a nodev /dev inside the user namespace, so
+        // bwrap.rs mounts a real /dev over it. This is a widening, not a weakening — every
+        // element that is *not* BWRAP, `/`, `/dev`, or a known writable root must still name
+        // nothing that exists.
         #[cfg(target_os = "linux")]
         {
             assert!(first.profile().is_none());
@@ -418,13 +424,14 @@ mod tests {
                 .collect();
 
             for arg in &argv {
-                if arg == BWRAP || arg == "/" || root_paths.contains(arg) {
+                if arg == BWRAP || arg == "/" || arg == "/dev" || root_paths.contains(arg) {
                     continue;
                 }
                 assert!(
                     !Path::new(arg).exists(),
                     "argv element names an existing filesystem path outside BWRAP, the \
-                     --ro-bind '/' elements, and the writable roots: {arg}"
+                     --ro-bind '/' elements, the --dev /dev element (real /dev mounted over \
+                     the ro-bind's nodev copy), and the writable roots: {arg}"
                 );
             }
         }

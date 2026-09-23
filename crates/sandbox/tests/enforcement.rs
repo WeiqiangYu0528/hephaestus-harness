@@ -1,17 +1,63 @@
-//! Layer 2 (docs/design/sandbox-crate.md §8): real enforcement, against the real
-//! `/usr/bin/sandbox-exec`, on real files. Every test builds a unique temp directory tree,
-//! spawns a confined `sh` through the argv `confine` produced, and asserts on the filesystem —
-//! not only on the exit code. No network, no sleeps, no ports, no shared state, no concurrency
-//! (spec §8).
+//! Layer 2 (docs/design/sandbox-crate.md §8): real enforcement, against a real backend
+//! interpreter (`/usr/bin/sandbox-exec` on macOS, `/usr/bin/bwrap` on Linux), on real files.
+//! Every test builds a unique temp directory tree, spawns a confined `sh` through the argv
+//! `confine` produced, and asserts on the filesystem — not only on the exit code. No network,
+//! no sleeps, no ports, no shared state, no concurrency (spec §8).
 //!
-//! `#![cfg(target_os = "macos")]` on the whole file: on any other host this compiles to nothing
-//! and `cargo test -p hephaestus-sandbox --test seatbelt_enforcement` reports zero tests and
-//! succeeds, which is what keeps CI honest on both platforms (Task 5 acceptance criteria).
-#![cfg(target_os = "macos")]
+//! Renamed from `seatbelt_enforcement.rs` (sandbox-linux-plan.md Task 5, 5a): the same test
+//! bodies now prove enforcement on both backends, because "the same suite passes" is the
+//! pre-registered measurement and two files that drift would make it unfalsifiable — dsh shares
+//! one `writableRoots()` derivation between its fence and its profile for exactly this reason
+//! (`reports/deepseek-harness.md:65`). Exactly two facts are parameterized per backend (see
+//! `Expect` below); every other line of every test body is byte-identical to the file this
+//! replaced, and `git diff -M` on the rename is the evidence for that claim.
+//!
+//! `#![cfg(any(target_os = "macos", target_os = "linux"))]` on the whole file: on any other host
+//! this compiles to nothing and `cargo test -p hephaestus-sandbox --test enforcement` reports
+//! zero tests and succeeds, which is what keeps CI honest on every platform (Task 5 acceptance
+//! criteria).
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use hephaestus_sandbox::{Backend, Caveat, Enforcement, SandboxPolicy, confine};
+#[cfg(target_os = "linux")]
+use hephaestus_sandbox::BWRAP;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+/// The two facts that genuinely differ between backends.
+///
+/// **Carries a `Backend` and a caveat slice, not an `Enforcement` — and this is forced, not
+/// stylistic.** `Enforcement::Partial` is variant-level `#[non_exhaustive]` (parent Global
+/// Constraint 10a), so an integration test, being a downstream crate, **cannot construct one**
+/// (`E0639`). The suite therefore asserts through the public accessors `enforcement.backend()`
+/// and `enforcement.caveats()`. This is spec §5.5 working exactly as designed, discovered by
+/// writing the test that tries to forge the thing it was designed to make unforgeable. Recorded
+/// here so the next reader does not "fix" it by widening the type.
+///
+/// `caveats` is written out literally below, per backend — not `backend.caveats()` compared to
+/// itself — so test 10 stays a real check rather than a tautology.
+struct Expect {
+    backend: Backend,
+    caveats: &'static [Caveat],
+    /// Substring an out-of-policy denial's stderr must contain. Seatbelt denies with `EPERM`
+    /// ("Operation not permitted"); bwrap's read-only bind denies with `EROFS`
+    /// ("Read-only file system").
+    denial_signature: &'static str,
+}
+
+#[cfg(target_os = "macos")]
+const EXPECT: Expect = Expect {
+    backend: Backend::MacosSeatbelt,
+    caveats: &[Caveat::HardLinkTraversal],
+    denial_signature: "Operation not permitted",
+};
+
+#[cfg(target_os = "linux")]
+const EXPECT: Expect = Expect {
+    backend: Backend::LinuxBubblewrap,
+    caveats: &[Caveat::HardLinkTraversal],
+    denial_signature: "Read-only file system",
+};
 
 /// A uniquely-named temporary directory, removed when dropped. Same shape as the in-crate
 /// `test_support::TempDir` (process id + an atomic counter, unique per call even under a
@@ -106,7 +152,7 @@ fn out_of_policy_write_is_denied() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        String::from_utf8_lossy(&output.stderr).contains(EXPECT.denial_signature),
         "stderr was: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -126,7 +172,7 @@ fn read_only_denies_every_write() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        String::from_utf8_lossy(&output.stderr).contains(EXPECT.denial_signature),
         "stderr was: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -162,6 +208,11 @@ fn reads_outside_the_roots_still_work() {
 /// makes test 6 (hard links) surprising — Seatbelt resolves symlinks before matching a
 /// `subpath` filter, but a hard link is a second, independent name for the same inode and is
 /// not resolved through at all (spec §5.2).
+///
+/// Same outcome, two mechanisms (spec §5.1): on Linux this passes for a *different* reason than
+/// on macOS — Seatbelt resolves the link before matching a `subpath` filter, while bwrap
+/// resolves it onto the read-only mount before the write ever reaches a bind. Recorded here
+/// rather than left implicit, since the assertion below cannot distinguish the two.
 #[test]
 fn symlink_out_of_root_is_denied() {
     let root = TempDir::new("symlink-root");
@@ -176,7 +227,7 @@ fn symlink_out_of_root_is_denied() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        String::from_utf8_lossy(&output.stderr).contains(EXPECT.denial_signature),
         "stderr was: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -212,8 +263,10 @@ fn hard_link_out_of_root_is_not_blocked() {
     assert_eq!(contents_outside, "HARDLINK_WROTE\n");
 }
 
-/// Test 7. `echo x > /dev/null` succeeds. Without the `/dev` carve-out in the generated
-/// profile (spec §4.2) this fails, and it would look exactly like a policy denial in every
+/// Test 7. `echo x > /dev/null` succeeds. On macOS this measures the `/dev` carve-out in the
+/// generated profile (spec §4.2); on Linux it measures bwrap's own `--dev /dev` set
+/// (`bwrap.rs`, Task 5, 2026-09-23) — the analogous carve-out, minted fresh rather than named
+/// path-by-path. Without it this fails, and it would look exactly like a policy denial in every
 /// shell one-liner that redirects to `/dev/null` — which is most of them.
 #[test]
 fn dev_null_write_succeeds() {
@@ -256,30 +309,31 @@ fn stdout_reaches_the_parent() {
 }
 
 /// Test 10. Ties the suite's findings to the label the user actually sees: `enforcement()` is
-/// exactly `Partial { backend: MacosSeatbelt, caveats: &[HardLinkTraversal] }`. Tests 2 and 6
-/// above are this label's two halves — the policy stops something real (test 2), and the
-/// caveat it still names is real too (test 6).
+/// exactly `Partial { backend: EXPECT.backend, caveats: EXPECT.caveats }`. Tests 2 and 6 above
+/// are this label's two halves — the policy stops something real (test 2), and the caveat it
+/// still names is real too (test 6).
 ///
-/// Matched rather than constructed: `Enforcement::Partial` is `#[non_exhaustive]` at the
-/// variant level (Global Constraint 10a), so from this integration test — outside the defining
-/// crate — a struct-literal construction of it is a compile error (E0639) and the match arm
-/// below needs a trailing `..` for the same reason.
+/// Asserted through the public accessors, not matched-and-destructured out of a struct literal:
+/// `Enforcement::Partial` is `#[non_exhaustive]` at the variant level (Global Constraint 10a,
+/// spec §5.5), so from this integration test — outside the defining crate — a struct-literal
+/// construction of it is a compile error (`E0639`), and even a `match` arm that only *reads* the
+/// fields needs a trailing `..` for the same reason. Going through `enforcement.backend()` and
+/// `enforcement.caveats()` sidesteps both, which is exactly the shape `Expect`'s own doc comment
+/// argues for.
 #[test]
-fn label_is_partial_with_the_hard_link_caveat() {
+fn label_is_partial_with_the_backends_caveats() {
     let root = TempDir::new("label-partial");
     let policy = SandboxPolicy::new([root.path().to_path_buf()]).unwrap();
     let command = vec!["/bin/echo".to_string()];
 
     let confined = confine(&command, &policy);
-    match confined.enforcement() {
-        Enforcement::Partial {
-            backend, caveats, ..
-        } => {
-            assert_eq!(backend, Backend::MacosSeatbelt);
-            assert_eq!(caveats, &[Caveat::HardLinkTraversal]);
-        }
-        other => panic!("expected Partial, got {other:?}"),
-    }
+    let enforcement = confined.enforcement();
+    assert!(
+        matches!(enforcement, Enforcement::Partial { .. }),
+        "expected Partial, got {enforcement:?}"
+    );
+    assert_eq!(enforcement.backend(), Some(EXPECT.backend));
+    assert_eq!(enforcement.caveats(), EXPECT.caveats);
 }
 
 /// Test 11. Three writable roots, supplied to `SandboxPolicy::new` out of their sorted order,
@@ -339,9 +393,113 @@ fn multi_root_pairing_each_root_writable_outside_denied() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Operation not permitted"),
+        String::from_utf8_lossy(&output.stderr).contains(EXPECT.denial_signature),
         "stderr was: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!blocked.exists());
+}
+
+/// Test 12 (5b, Linux only). Replaces the `Caveat::DeviceNodeWrites` reproduction this test used
+/// to be: a container measurement (Task 5, 2026-09-23; bubblewrap 0.8.0, kernel
+/// 6.12.76-linuxkit) refuted the predicted gap — the recursive `--ro-bind / /` carries a `nodev`
+/// `/dev` into the user namespace, so every device node was refused outright
+/// (`Permission denied`), not left fail-open. `bwrap.rs`'s `--dev /dev` closes that hole with a
+/// fresh, minimal devtmpfs, and this test measures the set it produces rather than assuming it.
+/// Goes through the crate's normal `confine`/`spawn_confined` path, exactly like every other test
+/// here, with a policy whose only root is a temp dir — the device node itself is never a
+/// writable root.
+///
+/// (a) `/dev/full` opens and accepts the write attempt; the write itself fails with `ENOSPC`
+/// ("No space left on device"), never `Permission denied` or the backend's own denial signature
+/// — the node was reachable, only the write ran out of room. (b) `ls /dev` lists `null` and
+/// `full` and nothing outside the measured minimal set (`core fd full null ptmx pts random shm
+/// stderr stdin stdout tty urandom zero`) — this crate's `/dev` is fresh and small, not the
+/// host's.
+#[cfg(target_os = "linux")]
+#[test]
+fn dev_is_a_fresh_minimal_devtmpfs() {
+    let root = TempDir::new("dev-devtmpfs");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()]).unwrap();
+
+    let write_output = spawn_confined(&sh("echo x > /dev/full"), &policy);
+    let write_stderr = String::from_utf8_lossy(&write_output.stderr);
+    assert!(
+        !write_stderr.contains("Permission denied"),
+        "stderr was: {write_stderr}"
+    );
+    assert!(
+        !write_stderr.contains(EXPECT.denial_signature),
+        "write to /dev/full was refused before it reached the device: {write_stderr}"
+    );
+
+    let ls_output = spawn_confined(&sh("ls /dev"), &policy);
+    assert!(
+        ls_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ls_output.stderr)
+    );
+    let listed = String::from_utf8_lossy(&ls_output.stdout);
+    let entries: Vec<&str> = listed.split_whitespace().collect();
+    assert!(entries.contains(&"null"), "ls /dev was: {listed}");
+    assert!(entries.contains(&"full"), "ls /dev was: {listed}");
+
+    const MEASURED_DEV_SET: &[&str] = &[
+        "core", "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout",
+        "tty", "urandom", "zero",
+    ];
+    for entry in &entries {
+        assert!(
+            MEASURED_DEV_SET.contains(entry),
+            "unexpected /dev entry outside the measured minimal set: {entry} (full listing: \
+             {listed})"
+        );
+    }
+}
+
+/// Test 13 (5b, Linux only). Global Constraint 19a is why this exists: provoke a real bwrap
+/// **setup** failure and observe, rather than assume, the two values `Backend::LinuxBubblewrap`
+/// predicts. The cheapest provocation is a bind of a path that does not exist, which this
+/// crate's own `bwrap_argv` will not emit — so this test builds the argv by hand with
+/// `std::process::Command` rather than going through `bwrap_argv`: it is testing bubblewrap's
+/// own diagnostics, not this crate's argv construction, and `bwrap_argv` is `pub(crate)` besides
+/// (Global Constraint 7a) — unreachable from an integration test regardless. This is the only
+/// test in the suite that may legitimately touch `honesty.rs` besides the caveat list: if either
+/// assertion below is wrong, `Backend::LinuxBubblewrap::runner_error_prefix()` /
+/// `runner_failure_exit_codes()` get corrected, not this test.
+///
+/// Its ungated counterpart is Task 2's test 6 (`runner_signatures_differ_per_backend`,
+/// `crates/sandbox/src/honesty.rs`), which asserts the two tables differ without asserting
+/// either is *right*; this is the one that checks the Linux half against reality. The macOS half
+/// was measured by the sandbox lane and is recorded in parent §4.5.
+#[cfg(target_os = "linux")]
+#[test]
+fn bwrap_runner_failure_signature_is_what_the_table_claims() {
+    let output = Command::new(BWRAP)
+        .args([
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            "/nonexistent/x",
+            "/nonexistent/x",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .expect("spawn bwrap directly for a setup-failure probe");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with(Backend::LinuxBubblewrap.runner_error_prefix()),
+        "stderr was: {stderr}"
+    );
+    let code = output.status.code();
+    assert!(
+        code.is_some_and(|c| Backend::LinuxBubblewrap
+            .runner_failure_exit_codes()
+            .contains(&c)),
+        "exit code was: {code:?}"
+    );
 }

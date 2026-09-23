@@ -171,9 +171,10 @@ impl Backend {
     pub fn runner_error_prefix(self) -> &'static str {
         match self {
             Backend::MacosSeatbelt => crate::seatbelt::RUNNER_ERROR_PREFIX,
-            // [predicted] — bwrap was never run from this host (spec §1.5). Task 5 observes a
-            // real bwrap setup failure and corrects this if it differs (plan Global Constraint
-            // 19a).
+            // Measured in a container (Task 5, 2026-09-23; bubblewrap 0.8.0, kernel
+            // 6.12.76-linuxkit): a real bwrap setup failure (`--bind` of a nonexistent source)
+            // printed `bwrap: Can't find source path /nonexistent/x: No such file or
+            // directory`, exit 1 — matching this prefix exactly (plan Global Constraint 19a).
             Backend::LinuxBubblewrap => "bwrap: ",
         }
     }
@@ -183,11 +184,11 @@ impl Backend {
     /// the sandbox lane and recorded in parent §4.5); `&[1]` for bwrap, whose setup failures all
     /// exit 1.
     ///
-    /// **[predicted]** for the bwrap arm — bwrap was never run from this host (spec §1.5) — and
-    /// Task 5 corrects it on measurement (plan Global Constraint 19a). bwrap's exit code carries
-    /// less weight than Seatbelt's: `1` is the single most common exit code there is, so for
-    /// that backend `runner_error_prefix()` is doing all the discriminating on its own
-    /// (spec §6.1).
+    /// **Measured**, not predicted, for the bwrap arm (Task 5, 2026-09-23; bubblewrap 0.8.0,
+    /// kernel 6.12.76-linuxkit) — the same container probe that measured the prefix above exited
+    /// 1, confirming `&[1]` (plan Global Constraint 19a). bwrap's exit code carries less weight
+    /// than Seatbelt's: `1` is the single most common exit code there is, so for that backend
+    /// `runner_error_prefix()` is doing all the discriminating on its own (spec §6.1).
     pub fn runner_failure_exit_codes(self) -> &'static [i32] {
         match self {
             Backend::MacosSeatbelt => &[64, 65],
@@ -207,18 +208,16 @@ pub enum Caveat {
     /// **not** affected — Seatbelt resolves those before matching (spec §5.2).
     ///
     /// **Reused, not duplicated, for the Linux backend too** (sandbox-linux.md §5.1): the
-    /// phrasing is already backend-neutral and the *outcome* is predicted identical under a
+    /// phrasing is already backend-neutral and the *outcome* is measured identical under a
     /// writable bind mount, though the mechanism differs — bwrap denies by the per-mount
-    /// `MNT_RDONLY` flag, not by matching the path presented.
+    /// read-only flag, not by matching the path presented. **Measured in a container** (Task 5,
+    /// 2026-09-23; bubblewrap 0.8.0, kernel 6.12.76-linuxkit):
+    /// `hard_link_out_of_root_is_not_blocked` passed unmodified on Linux, so this is confirmed
+    /// shared, not merely predicted. An out-of-policy write on that same host is denied with
+    /// `EROFS` ("Read-only file system") — the bind mount's own read-only flag refusing the
+    /// open, not a path-matching filter the way Seatbelt's `EPERM` is;
+    /// `EXPECT.denial_signature` in `tests/enforcement.rs` carries the measured string.
     HardLinkTraversal,
-    /// A read-only mount refuses writes to regular files, directories and symlinks — it does
-    /// **not** refuse writes to character or block device nodes. So every device node the
-    /// invoking user can open stays writable, outside every writable root. The macOS backend
-    /// carves out nine device paths explicitly (parent §4.2); this one needs no carve-out and
-    /// pays for it with a larger hole. **[predicted]** — `device_node_write_is_not_blocked`
-    /// (Task 5) is the reproduction, and Global Constraint 19 says this variant is deleted if
-    /// that test cannot be written.
-    DeviceNodeWrites,
 }
 
 impl Caveat {
@@ -227,9 +226,6 @@ impl Caveat {
     pub fn reason(self) -> &'static str {
         match self {
             Caveat::HardLinkTraversal => "hard links out of a writable root are not blocked",
-            Caveat::DeviceNodeWrites => {
-                "writes to device nodes outside a writable root are not blocked"
-            }
         }
     }
 }
@@ -294,13 +290,20 @@ impl Unenforced {
 pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
 /// The caveat set of the Linux bubblewrap backend. `HardLinkTraversal` is reused, not
-/// duplicated (sandbox-linux.md §5.1) — the outcome is predicted identical to the macOS
-/// backend's even though the mechanism differs. `DeviceNodeWrites` is new (§5.2). Both are
-/// `[predicted]`; Task 5 either reproduces each as a passing test or this list is edited
-/// (plan Global Constraint 19). Its only non-test consumer is `Backend::caveats()`, for the
-/// same "unconditional consumer" reason `MACOS_SEATBELT_CAVEATS` documents above.
-pub(crate) const LINUX_BUBBLEWRAP_CAVEATS: &[Caveat] =
-    &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites];
+/// duplicated (sandbox-linux.md §5.1) — the outcome is measured identical to the macOS
+/// backend's even though the mechanism differs (Task 5, a container run: bubblewrap 0.8.0,
+/// kernel 6.12.76-linuxkit, 2026-09-23).
+///
+/// **`DeviceNodeWrites` was predicted and deleted, not confirmed** (plan Global Constraint 19):
+/// the same container measurement refuted it. A recursive `--ro-bind / /` carries the host's
+/// `/dev` into the user namespace as `ro,nosuid,nodev`, so every device node — not only the ones
+/// outside a writable root — was refused with `Permission denied`, root and unprivileged user
+/// alike; the predicted fail-open never occurred because bwrap's own mount flag closes the hole
+/// the profile-based Seatbelt carve-out was compared against. `bwrap.rs`'s `--dev /dev` is the
+/// fix that followed from the same measurement, restoring `/dev/null`/`/dev/full` without
+/// reopening this caveat. Its only non-test consumer is `Backend::caveats()`, for the same
+/// "unconditional consumer" reason `MACOS_SEATBELT_CAVEATS` documents above.
+pub(crate) const LINUX_BUBBLEWRAP_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
 #[cfg(test)]
 mod tests {
@@ -309,7 +312,7 @@ mod tests {
     /// Every `Caveat` variant that exists today, hand-maintained. `caveat_list_is_complete`
     /// checks this stays exhaustive via a compile-time match; `every_caveat_has_a_nonempty_reason`
     /// consumes it.
-    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites];
+    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
     /// Every `Backend` variant that exists today, hand-maintained, walked by the tests below
     /// so a third backend is covered without hunting down every single-arm assertion.
@@ -384,10 +387,11 @@ mod tests {
         // Exhaustive within this crate: `#[non_exhaustive]` only blocks exhaustive matching
         // from *outside* the defining crate, so this match still catches a new `Caveat`
         // variant at compile time — it will not compile until an arm (and `ALL_CAVEATS`) is
-        // updated for it. Two arms now, not one.
-        for sample in [Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites] {
+        // updated for it. One arm today (`DeviceNodeWrites` was deleted, Task 5, 2026-09-23 —
+        // measured, not merely predicted, to not exist: see `LINUX_BUBBLEWRAP_CAVEATS`'s doc).
+        for sample in [Caveat::HardLinkTraversal] {
             match sample {
-                Caveat::HardLinkTraversal | Caveat::DeviceNodeWrites => {
+                Caveat::HardLinkTraversal => {
                     assert!(ALL_CAVEATS.contains(&sample));
                 }
             }
@@ -469,27 +473,13 @@ mod tests {
         }
     }
 
-    /// Task 2 test 3. Exact `assert_eq!` on `LINUX_BUBBLEWRAP_CAVEATS`. **Task 5 may change
-    /// this assertion; nobody else may** (plan Global Constraint 19).
+    /// Task 2 test 3. Exact `assert_eq!` on `LINUX_BUBBLEWRAP_CAVEATS`. **Measured, not
+    /// predicted, as of Task 5 (2026-09-23, a container run: bubblewrap 0.8.0, kernel
+    /// 6.12.76-linuxkit) — `DeviceNodeWrites` was refuted and deleted (plan Global Constraint
+    /// 19); this is now exactly the macOS list, for a different measured reason.**
     #[test]
-    fn linux_caveats_are_the_predicted_pair() {
-        assert_eq!(
-            LINUX_BUBBLEWRAP_CAVEATS,
-            &[Caveat::HardLinkTraversal, Caveat::DeviceNodeWrites]
-        );
-    }
-
-    /// Task 2 test 4. `Backend::MacosSeatbelt.caveats()` does not contain `DeviceNodeWrites` —
-    /// the ungated counterpart to Global Constraint 14's per-platform reproduction: the
-    /// caveat's *absence* from the other backend is assertable on every platform even when its
-    /// presence is not.
-    #[test]
-    fn macos_does_not_claim_the_linux_caveat() {
-        assert!(
-            !Backend::MacosSeatbelt
-                .caveats()
-                .contains(&Caveat::DeviceNodeWrites)
-        );
+    fn linux_caveats_are_the_measured_set() {
+        assert_eq!(LINUX_BUBBLEWRAP_CAVEATS, &[Caveat::HardLinkTraversal]);
     }
 
     /// Task 2 test 5. Every backend's interpreter is pinned absolute.

@@ -793,6 +793,8 @@ applied again, put `interpreter()`, `runner_error_prefix()` and `runner_failure_
 enforcement suite has never been run against bwrap on a Linux host, so reason 1's warning about
 "a silent no-op wearing the name of a sandbox" is what sandbox-linux-plan.md Global Constraints
 19/19a exist to prevent, and their bill is unpaid. See sandbox-linux.md §0's result block.
+*(Paid 2026-09-23: the suite ran against bwrap in a Linux container, 13/13 — sandbox-linux.md
+§0.2.)*
 
 There are no Landlock or bwrap function stubs, no `todo!()`, and no trait with one
 implementation. Reasons, in order of weight:
@@ -849,6 +851,15 @@ nothing under §3's vocabulary is unaffected and in fact strengthened).
   been run on Linux, so neither the shared caveat nor the new one is measured
   (sandbox-linux.md §0's result block, §1.5).
 
+  *Amended 2026-09-23 (sandbox-linux-plan.md Task 5, measured in a Linux container).* The first
+  half held: `HardLinkTraversal` is shared, and the enforcement suite's hard-link test passes on
+  Linux unchanged. The second half was refuted. `DeviceNodeWrites` was never reproduced: the
+  ro-bound `/dev` is mounted `nodev`, so every device node was refused, `/dev/null` included.
+  The Linux argv now adds `--dev /dev` (a fresh private `/dev` with a fixed pseudo-device set),
+  and `DeviceNodeWrites` was deleted. So `Caveat` gains **no** variant from the Linux backend;
+  it stays at 1. The sentence above that says *"`Caveat` still gains a variant"* is therefore
+  wrong as of this date (sandbox-linux.md §0.2, §5.2).
+
 ---
 
 ## 7. Seams for `core`
@@ -891,6 +902,8 @@ backend falsified it, one because checking the tree found it had never been true
   half — Seatbelt's 64/65 are rare values, bwrap's **1** is the commonest exit code there is, so
   the prefix does all the work there, which is why sandbox-linux-plan.md Global Constraint 19a
   forbids shipping that pair unmeasured. It is still unmeasured as of this amendment.
+  *(Measured 2026-09-23: a real bwrap setup failure printed `bwrap: …` and exited 1, so the pair
+  stands — sandbox-linux.md §8.2.)*
 - **"Record the label" is specced and *not wired*, and has been since the macOS backend landed.**
   Checked against the tree on 2026-09-19 (sandbox-linux.md §8.4):
   `core::sandboxed::SandboxedExec::last_enforcement()` has **no non-test caller**;
@@ -1046,20 +1059,26 @@ wrong thing. Linux now takes its own arm. The example that replaces it, and the 
 still behaves the way the old text described:
 
 On **Linux**, the same call returns the bwrap argv — `/usr/bin/bwrap --unshare-user --ro-bind / /
---bind <root0> <root0> --bind <root1> <root1> -- <command…>` (sandbox-linux.md §3, §7) — and:
+--dev /dev --bind <root0> <root0> --bind <root1> <root1> -- <command…>` (sandbox-linux.md §3,
+§7) — and:
 
 ```
 partial (linux-bubblewrap): reads unrestricted; network uncontrolled; hard links out of a
-writable root are not blocked; writes to device nodes outside a writable root are not blocked;
-file writes confined to 2 roots
+writable root are not blocked; file writes confined to 2 roots
 ```
 
-**[predicted], and the tag is the point**: the caveat set above has never been reproduced on a
-Linux host (sandbox-linux.md §0's result block), so this label is what the code *emits*, not yet
-what has been *measured*. The extra clause against the macOS label is `DeviceNodeWrites`
-(sandbox-linux.md §5.2) — a read-only bind mount does not gate writes to character or block
-device nodes, so every device node the invoking user can open is writable through the `--ro-bind`,
-where Seatbelt needs a nine-entry carve-out (§4.2) to permit the eight benign ones.
+**[measured 2026-09-23]** (sandbox-linux-plan.md Task 5, a Linux container: bubblewrap 0.8.0,
+`6.12.76-linuxkit`; enforcement suite 13/13). The label is the macOS one with a different
+backend id.
+
+*Corrected 2026-09-23.* The 2026-09-19 version of this example was tagged [predicted]. It showed
+no `--dev /dev` in the argv and one extra label clause, *"writes to device nodes outside a
+writable root are not blocked"* (`DeviceNodeWrites`), on the reasoning that a read-only bind
+mount does not gate device nodes. The container run refuted it. The ro-bound `/dev` is mounted
+`nodev`, so every device node was refused — `/dev/null` too. The fix was `--dev /dev`, which
+gives the sandbox a fresh private `/dev` with a fixed set of pseudo-devices; the caveat was
+deleted (sandbox-linux.md §3.7, §5.2). Both backends now allow a fixed pseudo-device set: macOS
+through the nine-entry carve-out (§4.2), Linux through `--dev`.
 
 On a platform with **neither** backend — and on Linux with `/usr/bin/bwrap` absent, which fails
 per call rather than per host (sandbox-linux.md §4.1) — the call still returns `argv == command`

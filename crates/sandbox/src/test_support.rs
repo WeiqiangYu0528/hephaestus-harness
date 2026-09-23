@@ -3,7 +3,7 @@
 //! which a copy-pasted helper is a maintenance liability rather than a convenience (Task 5
 //! Step 0 item 5).
 //!
-//! `tests/seatbelt_enforcement.rs` cannot use this module and does not try to: integration
+//! `tests/enforcement.rs` cannot use this module and does not try to: integration
 //! tests link this crate as an external dependency, and `#[cfg(test)]` items are never part of
 //! a crate's compiled public API, so they are invisible from outside the crate regardless of
 //! visibility keywords. That test file keeps its own copy of this same helper, on purpose — see

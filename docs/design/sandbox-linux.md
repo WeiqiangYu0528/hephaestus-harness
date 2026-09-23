@@ -28,6 +28,12 @@ document therefore still stands, the §9 container recipe is still unrun, and th
 is a backend whose enforcement nobody has observed. §0's result block says exactly which clauses
 are closed and which are open; plan Global Constraints 19 and 19a are the unpaid bill.
 
+**Status, amended 2026-09-23 (plan Task 5): IMPLEMENTED AND MEASURED ON LINUX.** The container
+run happened. The enforcement suite passes **13/13** in a Linux container. One prediction was
+refuted — §5.2's device-node gap — and the refutation changed the argv (`--dev /dev` is now
+emitted, §3) and deleted a caveat (`DeviceNodeWrites`). §0.2 is the result. The paragraph above
+is kept as the record of the earlier state.
+
 **Provenance of every empirical claim below.** The maintainer's host is macOS (Darwin 25.6,
 arm64). There is no Linux host attached to this project. Findings are therefore tagged in three
 tiers and the tier is never quietly upgraded:
@@ -39,6 +45,9 @@ tiers and the tier is never quietly upgraded:
 - **[predicted]** — derived from kernel/tool semantics and from the two reference harnesses,
   **not run**. Every one of these is a falsifiable claim with a named test in the plan.
 - **[unmeasured]** — could not be observed from this host at all, with the reason recorded.
+- **[measured 2026-09-23]** — observed in the plan Task 5 container run: Docker Desktop,
+  `rust:1-bookworm`, bubblewrap 0.8.0, `6.12.76-linuxkit`, `--security-opt seccomp=unconfined`.
+  A tag of this form replaces a `[predicted]` that the run resolved.
 
 ---
 
@@ -81,6 +90,9 @@ This document exists to answer one pre-registered experiment
 > (`reports/deepseek-harness.md:63`). The parent spec predicted the ownership and not the arity.
 
 ### 0.1 Result — PARTIAL, 2026-09-19 (plan Task 6)
+
+*Superseded by §0.2 (2026-09-23). Kept as written: it is what was known before the container
+ran. Its "OPEN" and "[predicted]" items are resolved in §0.2.*
 
 **Headline: the hypothesis is NOT confirmed. Its mac-side, structural half is measured and
 holds; its Linux-side, behavioural half is untested and stays open, because plan Task 5 never
@@ -139,6 +151,75 @@ boundary rows / external dependencies **all +0**. Suites: `hephaestus-sandbox` *
 seccomp=unconfined` (§1.3), on any host with a working Docker or Podman daemon. Until then this
 document's Linux claims are engineering predictions with a test plan attached, and the plan's
 Task 5 is the outstanding work item — not a formality.
+
+### 0.2 Result — MEASURED, 2026-09-23 (plan Task 5)
+
+**Headline: the hypothesis holds, with one refuted prediction.** Spec §5.2 predicted that device
+nodes stay writable under bwrap. They were **blocked**, not open — and blocking `/dev/null`
+would have broken every `2>/dev/null` in production. The fix is one more flag, `--dev /dev`, and
+one fewer caveat.
+
+**How it was run.** Docker Desktop, `rust:1-bookworm`, bubblewrap 0.8.0, kernel
+`6.12.76-linuxkit`, `--security-opt seccomp=unconfined`. §9's Layer B recipe, verbatim. The
+2026-09-19 daemon failure did not recur.
+
+**Clause 5 — the suite re-points without rewriting a test body: HELD [measured 2026-09-23].**
+The suite is `crates/sandbox/tests/enforcement.rs` (renamed from `seatbelt_enforcement.rs`).
+Four bodies take a one-token substitution (`EXPECT.denial_signature`, in tests 2, 3, 5 and 11);
+test 10 is rewritten, as pre-registered. Test 11 is a fourth hard-coded macOS denial string the
+pre-registration missed; the first run found it. Test 12 was replaced (below) — it was a new
+Linux-only test, so replacing it rewrites no shared body.
+
+**First run: 10/13.** Tests 7 (`/dev/null`) and 12 (`/dev/full`) failed with `Permission
+denied`. Test 11 failed on the denial string.
+
+**The refuted prediction, and why.** `--ro-bind / /` is recursive, so it carries the host's
+`/dev` into the new user namespace. There it is mounted `ro,nosuid,nodev` (mountinfo:
+`/dev ro,nosuid,nodev - tmpfs`). `nodev` tells the kernel to refuse opening any device node on
+that mount. So every device node was refused, for root and unprivileged users alike. §5.2
+reasoned only about the read-only flag and never considered `nodev`. Whether the read-only flag
+alone would have let device writes through was not tested: `nodev` refused them first.
+
+**What changed in the code.**
+
+- The argv is now `bwrap --unshare-user --ro-bind / / --dev /dev [--bind R R]... -- cmd` (§3).
+  `--dev /dev` mounts a fresh private tmpfs at `/dev` with only `core fd full null ptmx pts random
+  shm stderr stdin stdout tty urandom zero`. `/dev/null` writes succeed; `/dev/full` opens (its
+  write fails `ENOSPC`, which is its job); `/etc` is still denied with `Read-only file system`;
+  writable binds still work. The flag's position relative to the binds made no difference.
+- `Caveat::DeviceNodeWrites` is deleted (plan Global Constraint 19). Linux caveats are exactly
+  `[HardLinkTraversal]`. `Caveat` has **1** variant, not the 2 the plan predicted.
+- Test 12 is now `dev_is_a_fresh_minimal_devtmpfs`: `/dev/full` opens without a denial, and
+  `ls /dev` lists nothing outside the set above.
+- The two backends are now symmetric on devices. Each allows a fixed set of pseudo-devices:
+  macOS by its nine-entry carve-out (parent §4.2), Linux by `--dev`.
+
+**Confirmed as predicted [measured 2026-09-23].**
+
+- `HardLinkTraversal` is **shared** (§5.1): test 6 passes on Linux unchanged.
+- Denial signature `Read-only file system` (`EROFS`) on tests 2, 3, 5 and 11 (§8.3).
+- `read_only()` denies every write (test 3, §3.6); the symlink out of a root is denied (test 5).
+- Runner signature (§8.2, test 13): a bwrap setup failure prints `bwrap: Can't find source path
+  /nonexistent/x: No such file or directory` and exits **1**. `"bwrap: "` / `&[1]` stand.
+
+**Final numbers.** `cargo test --locked -p hephaestus-sandbox` passes lib unit tests **50/50**
+and the enforcement suite **13/13** in the container, run both as **root** and as an
+**unprivileged user** — same result both ways.
+macOS: `cargo nextest run -p hephaestus-sandbox` **62/62** (63 → 62: the test that asserted
+macOS lacks `DeviceNodeWrites` went with the caveat), clippy clean. One lib test,
+`confine_is_pure`, added `/dev` to its allow-list of argv elements that are existing paths.
+Cost: image pull ~10 min (first time, ~1.5 GB), `apt-get install bubblewrap` seconds, compile
+12 s, suite 0.01 s.
+
+**Still not measured.** The nested-user-namespace remount (§5.3) was not probed. The Ubuntu
+AppArmor userns gate (§10 Q3) is still unmeasurable here, and linuxkit results still license
+kernel claims only (§2.3).
+
+**Measured 2026-09-23, separately from the enforcement suite: writes into the new private `/dev`
+tmpfs never reach the host.** Inside `bwrap --unshare-user --ro-bind / / --dev /dev`, as an
+unprivileged user, `echo x > /dev/shm/probe` and `echo y > /dev/newfile` both **succeed**, and
+after the sandboxed process exits **neither file exists on the host** — the sandbox's `/dev` is
+a private tmpfs discarded on exit (§3.7, §5.3).
 
 ---
 
@@ -238,6 +319,12 @@ one:
   still unrun**, `bwrap` has **still** never been executed from this project, and the
   `--security-opt seccomp=unconfined` requirement §1.3 measured has never been exercised against
   a real backend. Everything §0.1 lists as OPEN traces to this bullet.
+
+*Amended 2026-09-23 (plan Task 5): the first two bullets and the daemon bullet are closed.* The
+daemon stayed up. `rust:1-bookworm` was pulled (~10 min, ~1.5 GB, first time only), bubblewrap
+0.8.0 was installed from apt, and §9's recipe ran verbatim with `seccomp=unconfined`. bwrap has
+now been executed from this project; §0.2 has the results. The `landlock` dependency-tree bullet
+is unchanged — nothing in Task 5 touched it.
 
 ---
 
@@ -368,12 +455,18 @@ non-nested — parent §3.1):
 /usr/bin/bwrap
   --unshare-user
   --ro-bind / /
+  --dev /dev
   --bind <R0> <R0>
   --bind <R1> <R1>
   …
   --
   <command…>
 ```
+
+*Amended 2026-09-23 (plan Task 5): `--dev /dev` was added by measurement.* The first draft of
+this block had no `--dev` line, and §3.5 listed the flag as predicted unnecessary. The container
+run refuted that: without it, the ro-bound `/dev` is `nodev` and every device node, `/dev/null`
+included, is refused (§3.7, §5.2).
 
 Clause by clause, with why each is present and — more importantly — why the obvious extras are
 absent.
@@ -453,6 +546,8 @@ to escape.
   this crate performs, and it is worth naming because "paths are argv elements" alone does not
   imply it. **[predicted]** — bwrap was never run (§1.5); `root_is_its_own_argv_element_verbatim`
   (plan Task 1 test 4) pins the argv shape, and the container run is what proves bwrap accepts it.
+  *(Still [predicted] after 2026-09-23: the Task 5 suite binds only temp-dir roots, none
+  beginning `--`, so the container run did not exercise this.)*
 - **There *is* one parser between this crate and `execve`, and it lives in `core`.**
   `SandboxedExec::run` cannot hand `LocalExecOperations` an argv — that seam takes a single
   command string — so it shell-quotes every element with POSIX single-quoting and joins them,
@@ -470,7 +565,7 @@ at all; it *is* the argv, which `core` can already log.
 
 | Flag | Why not |
 |---|---|
-| `--dev /dev` | **Predicted unnecessary** — §5.2. A read-only mount does not gate device nodes, so `/dev/null` stays writable through the `--ro-bind`. The macOS backend needs a nine-entry literal carve-out (parent §4.2); this backend is predicted to need none. Test 7 of the suite is the measurement. |
+| ~~`--dev /dev`~~ | **REFUTED 2026-09-23 — now emitted; see §3.7.** The prediction read: *"Predicted unnecessary — §5.2. A read-only mount does not gate device nodes, so `/dev/null` stays writable through the `--ro-bind`. The macOS backend needs a nine-entry literal carve-out (parent §4.2); this backend is predicted to need none. Test 7 of the suite is the measurement."* Test 7 measured it and failed: the ro-bound `/dev` is `nodev`, so `/dev/null` was refused. |
 | `--proc /proc` | Unnecessary and harmful. No PID namespace is unshared, so the host `/proc` seen through the `--ro-bind` is correct and complete. Mounting a fresh procfs would make it **writable**, manufacturing an enforcement gap that the plain ro-bind does not have. |
 | `--tmpfs /tmp` | **A deliberate divergence from dsh** (`reports/deepseek-harness.md:63`). A tmpfs *hides* `/tmp`'s contents and creates a writable area outside every root. `core` already supplies `TMPDIR` as a writable root on every platform (`SandboxedExec::new`), so `/tmp` is writable through the ordinary mechanism and its contents are intact — and, decisively, **the same policy composition then means the same thing on both backends**, which is the whole hypothesis. |
 | `--unshare-pid` / `-ipc` / `-net` / `-uts` / `-cgroup` | Out of vocabulary. `--unshare-net` in particular would make `Network::Uncontrolled` **false** while the label kept claiming it — the exact failure the parent §3.4 rejected incidental network blocking to avoid. |
@@ -499,8 +594,36 @@ smell, not an enforcement gap, which is why it is a Q and not a `Caveat`.
 
 ### 3.6 `read_only()` is a real posture here too
 
-`SandboxPolicy::read_only()` emits `bwrap --unshare-user --ro-bind / / -- <command…>`: no
-writable bind at all. Not a degenerate case — a coherent one, and test 3 of the suite.
+`SandboxPolicy::read_only()` emits `bwrap --unshare-user --ro-bind / / --dev /dev --
+<command…>`: no writable bind at all. Not a degenerate case — a coherent one, and test 3 of the
+suite. **[measured 2026-09-23]**: test 3 passes; every write is denied with `Read-only file
+system`. (The `--dev /dev` element was added 2026-09-23; see §3.7.)
+
+### 3.7 `--dev /dev` — added by measurement, 2026-09-23
+
+**What it does.** `--dev /dev` tells bwrap to mount a new, private tmpfs (a RAM-backed
+filesystem) at `/dev` and populate it with a fixed set of pseudo-devices. Measured contents:
+`core fd full null ptmx pts random shm stderr stdin stdout tty urandom zero`.
+
+**Why it is needed.** `--ro-bind / /` is recursive, so the host's `/dev` rides along. Inside the
+new user namespace that mount appears as `ro,nosuid,nodev` (mountinfo: `/dev ro,nosuid,nodev -
+tmpfs`). `nodev` means the kernel refuses to open device nodes on that mount. So without
+`--dev`, `echo x > /dev/null` fails with `Permission denied` — for root and unprivileged users
+alike. Every `2>/dev/null` in every confined command would break.
+
+**What was measured with it [measured 2026-09-23].** `/dev/null` writes succeed. `/dev/full`
+opens, and its write fails with `ENOSPC` (that is what `/dev/full` is for). `/etc` is still
+denied with `Read-only file system`. Writable binds still work. Placing `--dev` before or after
+the `--bind` pairs made no difference; the builder emits it straight after `--ro-bind / /`.
+
+**Why it is inside the vocabulary.** The pseudo-devices it exposes are the benign ones any shell
+expects (`null`, `zero`, `tty`, the std streams). The tmpfs itself is private and discarded on
+exit, so a file created in it never reaches the host — **[measured 2026-09-23]**: inside
+`bwrap --unshare-user --ro-bind / / --dev /dev`, as an unprivileged user, `echo x >
+/dev/shm/probe` and `echo y > /dev/newfile` both succeed, and neither file exists on the host
+after the sandboxed process exits (§5.3). The macOS backend reaches the same place with a
+nine-entry literal carve-out of benign device paths (parent §4.2). Both backends now allow a
+fixed set of pseudo-devices and nothing else from the host's `/dev`.
 
 ---
 
@@ -656,12 +779,21 @@ predicted list; the first Task 5 run is licensed to delete from it and obliged t
 whichever happens is what this section then records. A reader who needs one sentence: **the Linux
 backend's caveat list is a hypothesis that is currently being displayed to users as a label.**
 
+*Amended 2026-09-23 (plan Task 5): the ruling is paid.* Task 5 ran. `HardLinkTraversal` was
+reproduced (§5.1) and stays. `DeviceNodeWrites` was refuted (§5.2) and was deleted. No new gap
+was found by the suite. `Backend::LinuxBubblewrap.caveats()` is now exactly
+`[HardLinkTraversal]` — measured, not predicted. The order the ruling set (predict generously,
+delete on measurement) is the order that happened.
+
 The safe direction is established by the parent §5.5's own asymmetry argument, applied one level
 down: **an invented caveat under-claims enforcement (safe); an omitted caveat over-claims it
 (the failure this crate exists to prevent).** So predicting generously and deleting on
 measurement is the correct order of operations, and the plan enforces it.
 
-### 5.1 `HardLinkTraversal` — **reused, not duplicated** — [predicted]
+### 5.1 `HardLinkTraversal` — **reused, not duplicated** — [measured 2026-09-23]
+
+*Measured: test 6 `hard_link_out_of_root_is_not_blocked` passes on Linux with its body
+unchanged. The caveat is shared. The text below is the prediction as written, and it held.*
 
 The parent spec §6 said the macOS caveat is *"macOS-specific in its phrasing, not its
 existence"*. Sharpened: the phrasing is already backend-neutral — `"hard links out of a writable
@@ -681,13 +813,32 @@ Getting that right is not pedantry: it is the same distinction that predicts the
 results. Test 5 (a symlink out of the root) still denies on Linux precisely because path resolution
 lands the write on the read-only mount — where macOS denies it because Seatbelt resolves the link
 before matching. And §5.2's device-node gap follows from the mount mechanism alone and has no macOS
-analogue at all. One sentence of mechanism buys three predictions.
+analogue at all. One sentence of mechanism buys three predictions. *(2026-09-23: two of the three
+held — test 6 and test 5 pass. The third, §5.2, was refuted: the mount mechanism had a second
+flag, `nodev`, that this paragraph did not consider.)*
 
 Consequence for the version accounting: `Caveat` gains **no** variant for this. Test 6 of the
 suite re-points and is expected to pass **unchanged**, which is a stronger result than the
 experiments row anticipated — it predicted test 6's caveat would be *replaced*.
 
-### 5.2 `DeviceNodeWrites` — a new variant — [predicted]
+### 5.2 `DeviceNodeWrites` — a new variant — **REFUTED and DELETED, [measured 2026-09-23]**
+
+> **What happened.** The prediction below said device nodes would stay writable through the
+> `--ro-bind`. In the container they were **all refused**. Tests 7 (`/dev/null`) and 12
+> (`/dev/full`) failed with `Permission denied`.
+>
+> **The mechanism the prediction missed.** `--ro-bind / /` is recursive, so it carries the host's
+> `/dev` into the new user namespace. There the mount shows as `ro,nosuid,nodev` (mountinfo:
+> `/dev ro,nosuid,nodev - tmpfs`). `nodev` makes the kernel refuse to open *any* device node on
+> that mount. So the "hole" never existed — but neither did `/dev/null`. Shipped as predicted,
+> every `2>/dev/null` in a confined command would have failed.
+>
+> **The fix.** The argv now emits `--dev /dev`, which mounts a fresh private `/dev` holding only
+> a fixed set of pseudo-devices (§3.7). `Caveat::DeviceNodeWrites` was deleted, per plan Global
+> Constraint 19, and test 12 was replaced by `dev_is_a_fresh_minimal_devtmpfs`. Linux now matches
+> macOS: a fixed pseudo-device set is allowed, and nothing else in `/dev`.
+>
+> The prediction is kept below, unedited, as the record of what was expected.
 
 A read-only mount refuses writes to regular files, directories and symlinks. It does **not**
 refuse writes to character or block device nodes: the kernel's read-only check is scoped to
@@ -725,7 +876,14 @@ Named so Task 4 probes them and so a later reader knows they were considered:
   "the process's view of the world differs". Recorded in §8.3 for `core`, not as a `Caveat`.
 - **`/dev/shm`.** Not mounted separately (§3.5 emits no `--dev`), so it is whatever the host has,
   read-only through the ro-bind. If some toolchain breaks on that, the repair is a writable root
-  from `core`, not a flag here.
+  from `core`, not a flag here. *Superseded 2026-09-23:* `--dev /dev` is now emitted (§3.7), and
+  `shm` appears in the fresh `/dev`. It is part of a private tmpfs, not the host's `/dev/shm`.
+  **[measured 2026-09-23]**: it is writable — `echo x > /dev/shm/probe` succeeds as an
+  unprivileged user — and the file does not exist on the host afterward, because the whole
+  private tmpfs is discarded on exit.
+
+*Amended 2026-09-23:* the nested-user-namespace remount above was **not probed** by the Task 5
+run. It stays a [predicted] non-escape.
 
 ---
 
@@ -741,12 +899,12 @@ pub enum Backend {
 }
 ```
 
-The rendered labels, in full:
+The rendered labels, in full (the `partial` line corrected 2026-09-23 — the device-node clause
+is gone with `DeviceNodeWrites`, §5.2; the line now matches macOS's apart from the backend id):
 
 ```
 partial (linux-bubblewrap): reads unrestricted; network uncontrolled; hard links out of a
-writable root are not blocked; writes to device nodes outside a writable root are not blocked;
-file writes confined to 2 roots
+writable root are not blocked; file writes confined to 2 roots
 ```
 
 ```
@@ -815,6 +973,7 @@ impl Backend {
 > bwrap prefixes its diagnostics. The asymmetry is tolerable in that direction and is recorded
 > rather than smoothed over. Both the prefix and the code are **[predicted]** — bwrap was never run
 > from this host (§1.5) — and the plan's Global Constraint 19 is extended to cover them.
+> **[measured 2026-09-23]**: both confirmed by test 13 (§8.2).
 
 `SANDBOX_EXEC` and `RUNNER_ERROR_PREFIX` stay public and unchanged — `core` imports both today
 and this backend does not get to break a caller to tidy a namespace. A new `BWRAP` constant is
@@ -922,6 +1081,10 @@ pair's status: `"bwrap: "` / `&[1]` were never observed, plan Task 5 never ran (
 unmeasured table. That is the single most consequential open item in this document (§0.1), and it
 is cheap to close — one container, one `--bind /nonexistent/x /nonexistent/x`.
 
+*Closed 2026-09-23 (plan Task 5, test 13) — [measured 2026-09-23].* That exact bind was run.
+bwrap printed `bwrap: Can't find source path /nonexistent/x: No such file or directory` and
+exited **1**. The table is right: `"bwrap: "` / `&[1]` stand unchanged.
+
 The repair is to drive it from `Backend::runner_error_prefix()` and
 `Backend::runner_failure_exit_codes()` (§6.1), taking the `Backend` from the `Enforcement` `core`
 already records. dsh reached the same shape from the other direction and shipped it as per-backend
@@ -946,7 +1109,8 @@ exists on macOS today and has simply never fired, because `sandbox-exec` is alwa
 
 - **The denial *signature* differs.** Seatbelt denials end `Operation not permitted` (`EPERM`);
   bwrap denials come from a read-only mount and say `Read-only file system` (`EROFS`)
-  — [predicted], and test 2 of the suite is the measurement. Any `core` classifier keying on the
+  — **[measured 2026-09-23]** on tests 2, 3, 5 and 11 (it was [predicted] until then). Any
+  `core` classifier keying on the
   macOS string alone is already half-wrong; the primary signal is the **exit status and the
   filesystem**, not the message.
 - **The mount table differs** (§5.3). Nothing in `core`'s plumbing reads it today; recorded so
@@ -995,7 +1159,8 @@ cargo clippy --target x86_64-unknown-linux-gnu -p hephaestus-sandbox --all-targe
 Catches everything structural: the `cfg` arm compiles, `bwrap.rs` is reachable, no constant is
 dead under the new gating. Catches **no** behaviour: nothing links and nothing runs.
 
-**Layer B — real enforcement, in a container.** [unmeasured — written, unrun; §1.5]
+**Layer B — real enforcement, in a container.** **[measured 2026-09-23]** — the recipe below ran
+verbatim and worked, 13/13 (§0.2). *(Was: [unmeasured — written, unrun; §1.5].)*
 
 ```bash
 docker run --rm \
@@ -1032,6 +1197,11 @@ Six details, each of which the recipe fails without:
 all, so `-p hephaestus-sandbox` compiles the lib plus its test targets and nothing else. Expect
 the image pull to dominate (~1–3 min once, cached after), `apt-get install bubblewrap` ~10 s, and
 the compile **well under a minute**. Cold total under 5 minutes; warm, under one.
+
+**Measured 2026-09-23.** The image pull took **~10 min** (first time, ~1.5 GB) — the one number
+the estimate got wrong, by 3–10x. `apt-get install bubblewrap` took seconds, the compile **12 s**,
+the suite **0.01 s**. So a cold run is dominated entirely by the pull; a warm one is under a
+minute, as estimated.
 
 ---
 
@@ -1085,6 +1255,10 @@ cannot reproduce it, it is deleted; if Task 4 finds something else, that is adde
 `Backend::caveats()` list containing an item no test reproduces is exactly as dishonest as one
 missing an item that does.
 
+*Closed 2026-09-23 (plan Task 5).* The caveat set is measured. `DeviceNodeWrites` could not be
+reproduced — device nodes were blocked, not open (§5.2) — and was deleted. `HardLinkTraversal`
+was reproduced and stays. The deletion is the rule above working as intended.
+
 **Q5 — what `core` does on a negative availability probe. Ruled, because leaving it open was
 leaving a shipped variant with no schedule.**
 
@@ -1134,6 +1308,10 @@ dated paragraph in [sandbox-crate.md](sandbox-crate.md), appended rather than su
 amendment 4, whose whole subject is a worked example that had become false and which is therefore
 replaced with the correction stating what it replaced. Two of the nine — 3(b) and the label in
 4 — assert Linux behaviour and carry **[predicted]** in the parent for the reason §0.1 gives.*
+
+*Amended 2026-09-23 (plan Task 5): both of those are now measured.* 3(b) held — the caveat is
+shared (§5.1). The label in 4 changed: the device-node clause is gone (§5.2, §6), and the parent's
+§9 example and §6 bullet are corrected to match.
 
 1. **§5.2's sentence "No v1 backend ever returns `Full`" stands** — `LinuxBubblewrap` reports
    `Partial` too. No edit, recorded because it was checked.

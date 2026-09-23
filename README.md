@@ -18,7 +18,7 @@ with provenance from deep-research reports on 10 existing harnesses, lives in
 | `protocol` | Client API + MCP-compatible extension API | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized to events | events |
 | `tools` | read / write / edit / bash / grep / glob | events |
-| `sandbox` | `confine(argv, policy) → argv' + enforcement label`; macOS Seatbelt, file writes only | — |
+| `sandbox` | `confine(argv, policy) → argv' + enforcement label`; macOS Seatbelt + Linux bubblewrap, file writes only | — |
 | `core` | Agent loop, steering, ToolOrchestrator, error taxonomy | events, providers, tools, sandbox |
 | `server` | Owns the event log, serves the client protocol | core, protocol, events |
 | `cli` | `hephaestus` binary: REPL client | server, protocol |

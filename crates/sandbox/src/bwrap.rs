@@ -24,13 +24,27 @@ use crate::policy::SandboxPolicy;
 /// wrong, and it is recorded there rather than papered over here.
 pub const BWRAP: &str = "/usr/bin/bwrap";
 
-/// The full argv to spawn: `bwrap --unshare-user --ro-bind / / [--bind R R]… -- <command…>`.
+/// The full argv to spawn:
+/// `bwrap --unshare-user --ro-bind / / --dev /dev [--bind R R]… -- <command…>`.
 ///
-/// Every flag not emitted here was considered and rejected — `--dev`, `--proc`, `--tmpfs`,
+/// Every flag not emitted here was considered and rejected — `--proc`, `--tmpfs`,
 /// `--die-with-parent`, `--new-session`, `--unshare-pid|ipc|net|uts|cgroup`, `--uid`/`--gid` and
 /// **`--unshare-user-try`** most of all — each with a reason recorded in spec §3.5/§3.1. This
 /// function does not grow a flag to fix a downstream problem; that is amending the spec, not
 /// implementing it.
+///
+/// **`--dev /dev` is the one exception, and it is measured, not speculative** (Task 5, a
+/// container run: bubblewrap 0.8.0, kernel 6.12.76-linuxkit). The recursive `--ro-bind / /`
+/// above carries the host's `/dev` along for the ride, and inside the user namespace that mount
+/// comes back `ro,nosuid,nodev` — `nodev` refuses every device-node open underneath it, for root
+/// and an unprivileged user alike, so `2>/dev/null` (and anything else that opens a device node)
+/// breaks under every writable-root policy including the empty one. `--dev /dev` layers a fresh,
+/// minimal devtmpfs over just that path — measured to contain exactly `core fd full null ptmx
+/// pts random shm stderr stdin stdout tty urandom zero` — restoring `/dev/null`, `/dev/full` and
+/// friends as writable/openable while every other path stays exactly as governed by the
+/// `--ro-bind` / `--bind` pairs around it. Emitted unconditionally, immediately after the
+/// `--ro-bind / /` pair and before the writable `--bind` roots, so no policy or root count
+/// changes whether it appears.
 ///
 /// `--` is emitted always, for the parent §4.4 reason, and bwrap recognizes it as the
 /// end-of-options terminator in the option position. A writable root whose path begins `--` is
@@ -49,12 +63,14 @@ pub const BWRAP: &str = "/usr/bin/bwrap";
 /// sanctioned caller.
 pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
     let mut argv =
-        Vec::with_capacity(4 + 1 + policy.writable_roots().len() * 2 + 1 + command.len());
+        Vec::with_capacity(4 + 1 + 2 + policy.writable_roots().len() * 2 + 1 + command.len());
     argv.push(BWRAP.to_string());
     argv.push("--unshare-user".to_string());
     argv.push("--ro-bind".to_string());
     argv.push("/".to_string());
     argv.push("/".to_string());
+    argv.push("--dev".to_string());
+    argv.push("/dev".to_string());
     for root in policy.writable_roots() {
         argv.push("--bind".to_string());
         argv.push(root.as_path().display().to_string());
@@ -90,6 +106,8 @@ mod tests {
                 "--ro-bind".to_string(),
                 "/".to_string(),
                 "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
                 "--bind".to_string(),
                 canonical.display().to_string(),
                 canonical.display().to_string(),
@@ -125,7 +143,7 @@ mod tests {
             .collect();
 
         let mut seen_roots = Vec::new();
-        let mut i = ro_bind_index + 3; // past "--ro-bind", "/", "/"
+        let mut i = ro_bind_index + 5; // past "--ro-bind", "/", "/", "--dev", "/dev"
         while i < separator_index {
             assert_eq!(argv[i], "--bind");
             seen_roots.push(argv[i + 1].clone());
@@ -153,6 +171,8 @@ mod tests {
                 "--ro-bind".to_string(),
                 "/".to_string(),
                 "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
                 "--".to_string(),
                 "/bin/echo".to_string(),
             ]
@@ -224,7 +244,7 @@ mod tests {
             .collect();
 
         let expected: std::collections::BTreeSet<&str> =
-            ["--unshare-user", "--ro-bind", "--bind", "--"]
+            ["--unshare-user", "--ro-bind", "--dev", "--bind", "--"]
                 .into_iter()
                 .collect();
 
