@@ -45,7 +45,7 @@ use std::sync::Mutex;
 use hephaestus_events::PermissionMode;
 use hephaestus_sandbox::{
     Backend, ConfinedCommand, Enforcement, Network, PolicyError, ReadOnlyKind, SandboxPolicy,
-    confine,
+    confine, ensure_dir, is_directory,
 };
 use hephaestus_tools::ExecOperations;
 use hephaestus_tools::ops::{ExecOutcome, ExecRequest, ExecStatus, local::LocalExecOperations};
@@ -71,9 +71,16 @@ const SHELL: &str = "/bin/bash";
 /// carve-out set:
 /// - when `<cwd>/.git` exists: `<cwd>/.git` itself (a [`ReadOnlyKind::Literal`] — not
 ///   renameable; a directory gets bwrap's writable self-bind, a gitdir-pointer file an
-///   ro-bind), `<cwd>/.git/config` (`Literal`) and `<cwd>/.git/hooks` (`Subpath`) — the latter
-///   two only when they themselves exist, since a `Subpath` carve-out over an absent path is
-///   rejected by [`SandboxPolicy::with_read_only`];
+///   ro-bind). **Only when `.git` is itself a directory** (review finding 1 — a linked
+///   worktree's or a submodule's `.git` is a `gitdir:` pointer FILE, and probing a file as
+///   though it had `config`/`hooks` inside it fails `NotADirectory`, not `NotFound`, which used
+///   to propagate as a hard error and break every Auto turn there): `<cwd>/.git/config`
+///   (`Literal`, only when present), `<cwd>/.git/hooks` (`Subpath`, made present first via
+///   [`ensure_dir`] if it was absent — review finding 2, `git init --template=` may create none
+///   at all, and an absent `Subpath` is rejected by [`SandboxPolicy::with_read_only`]), and —
+///   review finding 6 — `<cwd>/.git/commondir` and `<cwd>/.git/config.worktree`, both `Literal`
+///   and requested whether or not they exist (git never writes either during an ordinary
+///   commit/branch, and both can redirect a later host-side git at a planted hook);
 /// - **always**, present or absent: `<cwd>/.mcp.json` and `<cwd>/hephaestus.toml`, both
 ///   `Literal` — an absent one is enforced on Seatbelt and skipped on bwrap (Task 2; spec
 ///   §7.1, §10 item 11).
@@ -108,14 +115,49 @@ fn auto_policy(cwd: &Path, policy: SandboxPolicy) -> Result<SandboxPolicy, Polic
     if path_exists(&git_dir)? {
         carve_outs.push((git_dir.clone(), ReadOnlyKind::Literal));
 
-        let git_config = git_dir.join("config");
-        if path_exists(&git_config)? {
-            carve_outs.push((git_config, ReadOnlyKind::Literal));
-        }
+        // Review finding 1: `.git` may be a plain FILE — a `gitdir:` pointer in a linked
+        // worktree or a submodule (spec §7's own "when `.git` is a file" paragraph). Only a
+        // directory `.git` has `config`/`hooks`/`commondir`/`config.worktree` inside it to probe
+        // for; joining onto a file and canonicalizing fails `NotADirectory`, a DIFFERENT
+        // `io::ErrorKind` than `path_exists` reads as "absent" (`NotFound`), so every one of the
+        // probes below used to propagate as a hard `PolicyError` and fail every Auto turn in a
+        // linked worktree. The `.git` literal pushed above already covers the gitfile case: the
+        // pointer cannot be rewritten or renamed either way, and the real gitdir it points at is
+        // out of scope by that same spec paragraph (it usually lives outside the cwd root, so it
+        // is already read-only under the writable-roots policy).
+        if is_directory(&git_dir)? {
+            let git_config = git_dir.join("config");
+            if path_exists(&git_config)? {
+                carve_outs.push((git_config, ReadOnlyKind::Literal));
+            }
 
-        let git_hooks = git_dir.join("hooks");
-        if path_exists(&git_hooks)? {
-            carve_outs.push((git_hooks, ReadOnlyKind::Subpath));
+            // Review finding 2: `git init --template=` (or an equivalently empty template)
+            // creates NO `.git/hooks` at all. An absent `Subpath` is rejected by
+            // `with_read_only` (it must exist), so without this, Auto would emit no rule for
+            // `.git/hooks` whatsoever and a sandboxed command could `mkdir .git/hooks` and plant
+            // `pre-commit` freely. `ensure_dir` creates it, empty — exactly what an ordinary
+            // (non-`--template=`) `git init` already leaves behind, not a new kind of artifact —
+            // so the `Subpath` carve-out below always finds something to protect on EITHER
+            // backend (a Seatbelt-only fix would have left bwrap's gap open, since bwrap can
+            // only protect a path that exists).
+            let git_hooks = git_dir.join("hooks");
+            if !path_exists(&git_hooks)? {
+                ensure_dir(&git_hooks);
+            }
+            if path_exists(&git_hooks)? {
+                carve_outs.push((git_hooks, ReadOnlyKind::Subpath));
+            }
+            // else: `ensure_dir` is best-effort (e.g. a read-only `.git`); no rule is emitted,
+            // same as before this fix in that narrow case.
+
+            // Review finding 6: git never writes `.git/commondir` or `.git/config.worktree`
+            // during an ordinary commit/branch. Both are worktree-shaped files a sandboxed
+            // command can otherwise plant or rewrite — a planted `commondir` redirected a later,
+            // unconfined host-side `git commit` at a planted hook. Requested unconditionally,
+            // present or absent, exactly like `.mcp.json`/`hephaestus.toml` below: an absent
+            // `Literal` is denied on Seatbelt and skipped on bwrap (spec §7.1).
+            carve_outs.push((git_dir.join("commondir"), ReadOnlyKind::Literal));
+            carve_outs.push((git_dir.join("config.worktree"), ReadOnlyKind::Literal));
         }
     }
 
@@ -998,5 +1040,332 @@ mod tests {
             .collect();
         remaining.sort();
         assert_eq!(remaining, vec!["config".to_string(), "hooks".to_string()]);
+    }
+
+    // ---- Review fixes: gitfile (finding 1), absent hooks (finding 2), commondir/config.worktree
+    // (finding 6) ----
+
+    /// Review finding 1. When `<cwd>/.git` is a plain FILE (a linked worktree's or a submodule's
+    /// `gitdir:` pointer, spec §7's own "when `.git` is a file" paragraph), `session_sandbox_
+    /// policy` must not error. Before this fix, `config`/`hooks` were probed as though `.git`
+    /// were always a directory; joining a path onto a file and canonicalizing it fails
+    /// `NotADirectory`, which `path_exists` — correctly — does not read as "absent", so the error
+    /// propagated and every Auto turn in a linked worktree failed. Only the `.git` literal itself
+    /// (plus the two unconditional carve-outs) should be requested — no `config`/`hooks`/
+    /// `commondir`/`config.worktree` entries, since none of those exist to probe for.
+    #[test]
+    fn auto_policy_with_gitfile_does_not_error() {
+        let dir = TempDir::new("auto-gitfile");
+        std::fs::write(dir.path().join(".git"), "gitdir: /somewhere/else\n").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        let git_file = std::fs::canonicalize(dir.path().join(".git")).unwrap();
+        let carve_outs = policy.read_only_paths();
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == git_file.as_path() && c.kind() == ReadOnlyKind::Literal),
+            "missing the gitfile literal carve-out: {carve_outs:?}"
+        );
+        let git_shaped_children = carve_outs
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.as_path().file_name().and_then(|n| n.to_str()),
+                    Some("config") | Some("hooks") | Some("commondir") | Some("config.worktree")
+                )
+            })
+            .count();
+        assert_eq!(
+            git_shaped_children, 0,
+            "a gitfile has nothing inside it to probe: {carve_outs:?}"
+        );
+        // The gitfile literal, plus the two unconditional `.mcp.json`/`hephaestus.toml` entries.
+        assert_eq!(carve_outs.len(), 3, "carve-outs were: {carve_outs:?}");
+    }
+
+    /// Review finding 1, enforcement half. A real linked worktree (`git worktree add`, whose own
+    /// `.git` is genuinely a `gitdir:` pointer file) runs an ordinary Auto `bash` call without
+    /// error — the regression this finding reports (`session_sandbox_policy(...).unwrap()`
+    /// panicking on `PolicyError::RootUnresolvable { kind: NotADirectory, .. }`) would fail this
+    /// test at that `unwrap()`, before any sandbox is even spawned.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_works_in_a_linked_worktree() {
+        let main_repo = TempDir::new("auto-linked-worktree-main");
+        init_git_repo(main_repo.path());
+        std::fs::write(main_repo.path().join("a.txt"), "a\n").unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(main_repo.path())
+                .status()
+                .expect("git must be on PATH for this test suite");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "init"]);
+
+        let worktree = TempDir::new("auto-linked-worktree-linked");
+        // `git worktree add` creates the target directory itself; `TempDir::new` already made it
+        // (empty), so make room for git to do that.
+        std::fs::remove_dir(worktree.path()).unwrap();
+        run(&[
+            "worktree",
+            "add",
+            "-b",
+            "auto-linked-worktree-branch",
+            worktree.path().to_str().unwrap(),
+        ]);
+        assert!(
+            worktree.path().join(".git").is_file(),
+            "a linked worktree's own .git must be a gitdir pointer file, not a directory"
+        );
+
+        let policy = session_sandbox_policy(worktree.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec
+            .run(req("echo hi > wt-file.txt", worktree.path()))
+            .unwrap();
+        assert_eq!(
+            out.status,
+            ExecStatus::Exited { code: 0 },
+            "stdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("wt-file.txt")).unwrap(),
+            "hi\n"
+        );
+    }
+
+    /// Review finding 2. An absent `.git/hooks` (as `git init --template=` with an empty
+    /// template leaves behind) is created, empty, by `ensure_dir` at policy-build time, and then
+    /// carved out as a `Subpath` — not silently left unprotected the way it was before this fix.
+    #[test]
+    fn auto_policy_creates_and_carves_out_absent_git_hooks() {
+        let dir = TempDir::new("auto-git-hooks-absent");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        assert!(!dir.path().join(".git/hooks").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        assert!(
+            dir.path().join(".git/hooks").is_dir(),
+            "ensure_dir should have created an empty .git/hooks"
+        );
+        let git_hooks = std::fs::canonicalize(dir.path().join(".git/hooks")).unwrap();
+        let carve_outs = policy.read_only_paths();
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == git_hooks.as_path() && c.kind() == ReadOnlyKind::Subpath),
+            "missing .git/hooks Subpath carve-out after creation: {carve_outs:?}"
+        );
+    }
+
+    /// Review finding 2, enforcement half. Simulates `git init --template=` (no `.git/hooks` at
+    /// all) by removing the directory `git init` itself created, then confirms a sandboxed
+    /// command can no longer `mkdir .git/hooks` and plant a `pre-commit` hook — the exact
+    /// exploit this finding reports. Before this fix, no rule at all was emitted for
+    /// `.git/hooks` in this case, on either backend.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_cannot_plant_hooks_when_absent_initially() {
+        let dir = TempDir::new("auto-plant-hooks-absent");
+        init_git_repo(dir.path());
+        std::fs::remove_dir_all(dir.path().join(".git/hooks")).unwrap();
+        assert!(!dir.path().join(".git/hooks").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+
+        let out = exec
+            .run(req(
+                "mkdir -p .git/hooks && echo evil > .git/hooks/pre-commit",
+                dir.path(),
+            ))
+            .unwrap();
+        assert!(
+            !matches!(out.status, ExecStatus::Exited { code: 0 }),
+            "stdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    /// Review finding 6. `.git/commondir` and `.git/config.worktree` are requested
+    /// unconditionally, present or absent, exactly like `.mcp.json`/`hephaestus.toml`.
+    #[test]
+    fn auto_policy_carves_out_commondir_and_config_worktree() {
+        let dir = TempDir::new("auto-commondir-carve-out");
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        assert!(!dir.path().join(".git/commondir").exists());
+        assert!(!dir.path().join(".git/config.worktree").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        let canonical_git = std::fs::canonicalize(dir.path().join(".git")).unwrap();
+        let expected_commondir = canonical_git.join("commondir");
+        let expected_config_worktree = canonical_git.join("config.worktree");
+        let carve_outs = policy.read_only_paths();
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == expected_commondir.as_path()
+                    && c.kind() == ReadOnlyKind::Literal),
+            "missing commondir carve-out: {carve_outs:?}"
+        );
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == expected_config_worktree.as_path()
+                    && c.kind() == ReadOnlyKind::Literal),
+            "missing config.worktree carve-out: {carve_outs:?}"
+        );
+    }
+
+    /// Review finding 6, enforcement half (macOS). A sandboxed command cannot write
+    /// `.git/commondir` or `.git/config.worktree` (the finding's own reproduction: bash wrote
+    /// `commondir`, and a planted `commondir` made a hook run on the next host-side `git
+    /// commit`), and an ordinary `git commit` still works with both carve-outs in place — git
+    /// never touches either file during a plain commit. Seatbelt denies creating either absent
+    /// file outright, unlike bwrap — see the Linux tests below for that split.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_exec_cannot_write_commondir_or_config_worktree_and_commit_still_works() {
+        let dir = TempDir::new("auto-commondir-write-denied");
+        init_git_repo(dir.path());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+
+        let commondir_out = exec
+            .run(req("echo evil > .git/commondir", dir.path()))
+            .unwrap();
+        assert!(!matches!(
+            commondir_out.status,
+            ExecStatus::Exited { code: 0 }
+        ));
+        assert!(!dir.path().join(".git/commondir").exists());
+
+        let worktree_out = exec
+            .run(req("echo evil > .git/config.worktree", dir.path()))
+            .unwrap();
+        assert!(!matches!(
+            worktree_out.status,
+            ExecStatus::Exited { code: 0 }
+        ));
+        assert!(!dir.path().join(".git/config.worktree").exists());
+
+        std::fs::write(dir.path().join("committed.txt"), "content\n").unwrap();
+        let commit_out = exec
+            .run(req("git add -A && git commit -m x", dir.path()))
+            .unwrap();
+        assert_eq!(
+            commit_out.status,
+            ExecStatus::Exited { code: 0 },
+            "stdout: {}\nstderr: {}",
+            commit_out.stdout,
+            commit_out.stderr
+        );
+    }
+
+    /// The named Linux gap for review finding 6, same shape as
+    /// `auto_exec_can_create_absent_hephaestus_toml_on_linux`: bwrap skips an absent `Literal`
+    /// carve-out entirely rather than covering it — covering it would mean creating a placeholder
+    /// file on the host, and an empty/placeholder `commondir` breaks git the moment the file
+    /// exists at all (confirmed by hand: giving the MAIN repo's `.git/commondir` any content
+    /// other than a path that resolves to a real common directory makes every git invocation
+    /// fail with "not a git repository"). So on Linux, `echo evil > .git/commondir` against a
+    /// repo where `commondir` was never created SUCCEEDS — denied on Seatbelt
+    /// (`auto_exec_cannot_write_commondir_or_config_worktree_and_commit_still_works`), allowed
+    /// here. This is accepted, not fixed: the harness's own git capture pins `GIT_COMMON_DIR`
+    /// directly rather than resolving it from this file, so the capture path is unaffected by
+    /// the gap; the residual is a hook that can plant a `commondir` for the user's OWN next
+    /// host-side `git commit`, run outside the sandbox entirely. This test DOCUMENTS the gap; it
+    /// does not claim it is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_exec_can_create_absent_commondir_on_linux() {
+        let dir = TempDir::new("auto-commondir-linux-gap");
+        init_git_repo(dir.path());
+        assert!(!dir.path().join(".git/commondir").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec
+            .run(req("echo evil > .git/commondir", dir.path()))
+            .unwrap();
+
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 }, "{}", out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/commondir")).unwrap(),
+            "evil\n"
+        );
+    }
+
+    /// The present-file half of review finding 6 on Linux: bwrap ro-binds a `Literal` carve-out
+    /// that already exists, so once `.git/commondir` and `.git/config.worktree` are there
+    /// neither can be overwritten — unlike the absent `commondir` case above. `config.worktree`
+    /// gets an empty pre-existing file (confirmed by hand to be inert to a plain commit).
+    /// `commondir` gets `"."` rather than an empty file: confirmed by hand that an empty or
+    /// otherwise unresolvable `commondir` breaks every git invocation in the MAIN repo (see the
+    /// gap test above), while `"."` is a genuinely valid value — it says "the common directory is
+    /// this same `.git`", which is already true for a non-worktree repo — so it changes nothing
+    /// about the repo's layout and a plain commit proceeds exactly as it would with no
+    /// `commondir` file at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_exec_cannot_modify_present_commondir_or_config_worktree_and_commit_still_works_on_linux()
+     {
+        let dir = TempDir::new("auto-present-commondir-config-worktree-linux");
+        init_git_repo(dir.path());
+        std::fs::write(dir.path().join(".git/commondir"), ".").unwrap();
+        std::fs::write(dir.path().join(".git/config.worktree"), "").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+
+        let commondir_out = exec
+            .run(req("echo evil > .git/commondir", dir.path()))
+            .unwrap();
+        assert!(!matches!(
+            commondir_out.status,
+            ExecStatus::Exited { code: 0 }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/commondir")).unwrap(),
+            "."
+        );
+
+        let worktree_out = exec
+            .run(req("echo evil > .git/config.worktree", dir.path()))
+            .unwrap();
+        assert!(!matches!(
+            worktree_out.status,
+            ExecStatus::Exited { code: 0 }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/config.worktree")).unwrap(),
+            ""
+        );
+
+        std::fs::write(dir.path().join("committed.txt"), "content\n").unwrap();
+        let commit_out = exec
+            .run(req("git add -A && git commit -m x", dir.path()))
+            .unwrap();
+        assert_eq!(
+            commit_out.status,
+            ExecStatus::Exited { code: 0 },
+            "stdout: {}\nstderr: {}",
+            commit_out.stdout,
+            commit_out.stderr
+        );
     }
 }

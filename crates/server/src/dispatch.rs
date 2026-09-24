@@ -3836,9 +3836,39 @@ impl Server {
                     pending: false,
                 }),
             };
-            match self.store_mut().append(&session, &[draft]) {
-                Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
-                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            // auto-mode-plan.md Task 0 review finding 10 (minimal fix): this append failing
+            // must NOT abort `session/create` outright. `self.store_mut().create_session(..)`
+            // (`route`'s own `Request::CreateSession` arm, this function's only caller) already
+            // committed the session row before this function ever ran, so the old `return emit
+            // (store_error(..))` here used to leave that session sitting in the store with ZERO
+            // events at all — not even a `Preamble` — while telling the client creation had
+            // failed outright: "the session exists, unseeded," and unrecoverable, since the
+            // client that saw the error has no session id to retry against and no reason to
+            // suspect one exists. Made consistent instead with the state this function's own
+            // comment just above already treats as ordinary and fully supported: a session
+            // whose fold sees no `PermissionModeChanged` at all lands on `PermissionMode::Ask` —
+            // exactly what every daemon with the built-in default already produces. Proceeding
+            // past a failed non-`Ask` seed the identical way is a NARROWING, never a widening
+            // (Global Constraint 18's own doctrine, applied here rather than to a `Policy`
+            // decorator): the session ends up MORE conservative than `self.default_mode` asked
+            // for, never less, and session creation itself still succeeds — the one property a
+            // client acting on `Response::SessionCreated` needs to hold.
+            if let Ok(seqs) = self.store_mut().append(&session, &[draft]) {
+                self.notify_subscribers(&session, &seqs, emit);
+            } else {
+                // Re-review finding 7: the narrowing above is safe (this function's own comment
+                // just above), but a SILENT narrowing is not — nothing else tells the operator
+                // that the session they asked to start in `self.default_mode` is actually sitting
+                // in `Ask`. `eprintln!` to stderr, the daemon log (the convention this codebase
+                // already uses for operator-facing notices with no client to answer through —
+                // e.g. `crates/gateway/src/lib.rs`'s own "stderr *is* the daemon log" doctrine);
+                // `Response::SessionCreated` still succeeds either way, so this is the only
+                // surface this failure has.
+                eprintln!(
+                    "hephaestus: session {session:?}: failed to seed the requested default \
+                     permission mode {:?} — session remains in Ask",
+                    self.default_mode,
+                );
             }
         }
 
@@ -4830,6 +4860,17 @@ impl Server {
                 // `Agent::new`'s own `Err` arm below already takes (`ErrorData::Storage`), rather
                 // than a second, drifting copy of it.
                 Ok(mut agent) => 'agent_ready: {
+                    // auto-mode-plan.md Task 0 review finding 10: `Storage`'s own doc reads "A
+                    // SQLite, JSON, or IO failure" — a stretch for a sandbox POLICY construction
+                    // failure (`hephaestus_sandbox::PolicyError::RootUnresolvable`, an unresolvable
+                    // writable root), but `ErrorData` has no `Sandbox`/`Policy`-shaped variant to
+                    // reach for instead (its full member list, `crates/protocol/src/error.rs`, has
+                    // none), so `Storage` is left as the least-wrong existing fit rather than
+                    // stretched further. `io_kind` is left `None` deliberately, not by omission:
+                    // `server`'s own crate-graph row (CLAUDE.md) may depend on `core`, never
+                    // `sandbox` directly, so this function cannot even NAME
+                    // `PolicyError::RootUnresolvable` to read its `io::ErrorKind` back out —
+                    // `policy_err.to_string()` is as far as this boundary lets a caller here see.
                     if let Err(policy_err) = agent.set_permission_sandbox(mode) {
                         break 'agent_ready Err(ErrorData::Storage {
                             detail: policy_err.to_string(),
@@ -4862,6 +4903,11 @@ impl Server {
                     agent.set_delegate(&mut turn_delegate);
                     Ok(agent.run_turn(turn, trigger, injections, content))
                 }
+                // Same finding-10 ruling as `set_permission_sandbox`'s own arm just above:
+                // `Storage` is the least-wrong `ErrorData` variant that exists for a
+                // `PolicyError` (`Agent::new`'s own sandbox construction, the SAME error type),
+                // and `io_kind: None` is a crate-boundary fact, not an omission — see that arm's
+                // comment for the full argument.
                 Err(policy_err) => Err(ErrorData::Storage {
                     detail: policy_err.to_string(),
                     io_kind: None,
@@ -4930,13 +4976,30 @@ impl Server {
         // deliberately: neither produced a `TurnEndReason`, so neither logged a `TurnStarted`/
         // `TurnEnded` pair for a `WorkspaceSnapshotted` to bracket.
         if let Ok(Ok(_)) = &outcome {
-            let head_capture = hephaestus_vcs::capture(
-                Path::new(&repo_root),
-                session.as_str(),
-                &turn_ref_segment,
-                VcsStage::Head,
-                commit_timestamp,
+            // auto-mode-plan.md Task 0 review finding 4a: when the turn's OWN baseline capture
+            // already found `NoRepository`, never even ATTEMPT the head capture — the model
+            // (`bash`, unconfined, in Auto) can `git init` mid-turn and leave a repository behind
+            // that did not exist at baseline, and a background process it started can outlive the
+            // turn, so a concurrent writer to that repository is not merely hypothetical.
+            // `crate::vcs_map::compose_capture_status`'s own precedence already discards a
+            // successful head capture whenever baseline was not `Captured` (step 1 of its own doc
+            // comment) — this is the same conclusion, reached BEFORE `git` ever runs host-side
+            // against a repository this turn's own baseline never vouched for, rather than after.
+            let baseline_was_no_repository = matches!(
+                &baseline_capture,
+                hephaestus_vcs::CaptureResult::NoRepository
             );
+            let head_capture = if baseline_was_no_repository {
+                hephaestus_vcs::CaptureResult::NoRepository
+            } else {
+                hephaestus_vcs::capture(
+                    Path::new(&repo_root),
+                    session.as_str(),
+                    &turn_ref_segment,
+                    VcsStage::Head,
+                    commit_timestamp,
+                )
+            };
             // The manifest is only worth asking `git` for when both sides actually captured —
             // `vcs_map::compose_workspace_snapshot` owns the full honesty precedence for every
             // other combination (docs comment on that module), so this is purely the "is it
@@ -5393,6 +5456,18 @@ impl Server {
                         // second, fresh read. The failure path is the SAME `TurnOutcome::
                         // ConstructFailed` `Agent::new`'s own `Err` arm below already takes.
                         Ok(mut agent) => 'agent_ready: {
+                            // auto-mode-plan.md Task 0 review finding 10 — the "threaded twin" of
+                            // `dispatch_submit_turn_inline`'s identical guard, but NOT literally
+                            // `ErrorData::Storage`: by the time a turn thread runs, `Response::
+                            // TurnSubmitted` already left at acceptance (`dispatch_submit_turn_
+                            // threaded`'s own doc), so there is no request id and no per-connection
+                            // `emit` left to answer with an `ErrorData` at all — `TurnOutcome::
+                            // ConstructFailed` (a plain `String`, carried to `handle_turn_finished`)
+                            // is the only channel this failure has, and that is the same reason
+                            // `Agent::new`'s OWN `Err` arm just below takes the identical
+                            // `ConstructFailed`, never an `ErrorData`. Nothing to make "consistent"
+                            // with the inline path's `Storage` here: the two paths answer through
+                            // genuinely different channels by construction, not by drift.
                             if let Err(policy_err) = agent.set_permission_sandbox(mode) {
                                 break 'agent_ready TurnOutcome::ConstructFailed(
                                     policy_err.to_string(),
@@ -5553,19 +5628,33 @@ impl Server {
         let child_outcome = Self::turn_outcome_to_child_outcome(&outcome);
         match outcome {
             TurnOutcome::Ended(_reason) => {
-                let head_capture = hephaestus_vcs::capture(
-                    Path::new(&live.repo_root),
-                    session.as_str(),
-                    &live.turn_ref_segment,
-                    VcsStage::Head,
-                    live.commit_timestamp,
-                );
                 // `baseline_capture` is the RESULT captured at acceptance, before the turn ran
                 // — never recomputed here (`LiveTurn.baseline_capture`'s own doc explains why
                 // recomputing it now, after the turn has already run, would be a defect: it
                 // would capture the workspace's post-turn state and call that the "before"
                 // side).
                 let baseline_capture = live.baseline_capture;
+                // auto-mode-plan.md Task 0 review finding 4a — the threaded twin of
+                // `dispatch_submit_turn_inline`'s identical guard (that call site's own doc has
+                // the full argument): never attempt the head capture at all when this turn's own
+                // baseline already found `NoRepository`, rather than running `git` host-side
+                // against a repository the model may have created mid-turn and then discarding
+                // the result via `compose_capture_status`'s precedence.
+                let baseline_was_no_repository = matches!(
+                    &baseline_capture,
+                    hephaestus_vcs::CaptureResult::NoRepository
+                );
+                let head_capture = if baseline_was_no_repository {
+                    hephaestus_vcs::CaptureResult::NoRepository
+                } else {
+                    hephaestus_vcs::capture(
+                        Path::new(&live.repo_root),
+                        session.as_str(),
+                        &live.turn_ref_segment,
+                        VcsStage::Head,
+                        live.commit_timestamp,
+                    )
+                };
                 let manifest = if let (
                     hephaestus_vcs::CaptureResult::Captured { root, commit: base },
                     hephaestus_vcs::CaptureResult::Captured { commit: head, .. },
@@ -20769,15 +20858,29 @@ mod tests {
             .expect("store present")
             .log(&session)
             .expect("session loaded");
-        let first = log.events().first().expect("at least one event");
+        let events = log.events();
+        assert!(
+            matches!(
+                events.first().expect("at least one event").body,
+                EventBody::Journal(JournalEvent::SessionStarted { .. })
+            ),
+            "SessionStarted is always a session's first event"
+        );
         assert_eq!(
-            first.body,
+            events.get(1).expect("seed event").body,
             EventBody::Journal(JournalEvent::PermissionModeChanged {
                 from: PermissionMode::Ask,
                 to: PermissionMode::Auto,
                 pending: false,
             }),
-            "the seed must be the session's first event, before the Preamble"
+            "the seed must directly follow SessionStarted, before the Preamble"
+        );
+        assert!(
+            matches!(
+                events.get(2).expect("preamble event").body,
+                EventBody::Surface(SurfaceEvent::Preamble(_))
+            ),
+            "the Preamble must follow the seed"
         );
     }
 

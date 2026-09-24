@@ -18,12 +18,15 @@ pub use bwrap::BWRAP;
 pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
 pub use policy::{
     Network, PolicyError, ReadOnlyKind, ReadOnlyPath, Reads, SandboxPolicy, WritableRoot,
+    ensure_dir, is_directory,
 };
 // `seatbelt_argv` is deliberately not re-exported: see its doc comment in `seatbelt.rs` and
 // Task 5 Step 0 item 2 (Global Constraint 7a, spec §5.3). `seatbelt_profile`, `SANDBOX_EXEC`,
 // and `RUNNER_ERROR_PREFIX` carry no `Enforcement` and stay public. `bwrap_argv` is not
 // re-exported for the same reason (sandbox-linux.md Task 1) — `BWRAP` alone is.
 pub use seatbelt::{RUNNER_ERROR_PREFIX, SANDBOX_EXEC, seatbelt_profile};
+// `probe_backend` is defined in this file, not a submodule (Task 7 review fix) — it is the one
+// piece of IO this crate performs, deliberately kept out of `confine`'s own pure path.
 
 /// Transform a command into a confined invocation of the same command.
 ///
@@ -88,12 +91,20 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             writable_root_count: policy.writable_roots().len(),
             // bwrap skips an absent `Literal` (spec §7.1, bwrap.rs) — the count `label()`
             // reports is what this backend actually emitted, not what the policy asked for.
+            // Re-review item A: it now also skips a `Literal` whose own path is a symlink
+            // (`Presence::Symlink`, `bwrap.rs`'s pass 2) — that entry is never bound by name
+            // either, so it must not be counted here any more than an absent one is. A
+            // symlink's separately recorded, resolved TARGET is its own `Literal` entry with
+            // `Presence::File`/`Directory` and IS counted, exactly like any other literal.
             read_only_emitted_count: policy
                 .read_only_paths()
                 .iter()
                 .filter(|carve_out| {
                     !(carve_out.kind() == crate::policy::ReadOnlyKind::Literal
-                        && carve_out.presence() == crate::policy::Presence::Absent)
+                        && matches!(
+                            carve_out.presence(),
+                            crate::policy::Presence::Absent | crate::policy::Presence::Symlink
+                        ))
                 })
                 .count(),
         }
@@ -196,6 +207,53 @@ impl ConfinedCommand {
             n => format!("{root_clause}, {n} read-only paths inside them"),
         };
         format!("{enforcement}; {clause}")
+    }
+}
+
+/// Probes whether this host can actually run bubblewrap confinement, beyond `bwrap` merely
+/// being the architecture-selected backend (review fix, `core::policy::auto_mode_unavailable_
+/// reason`, Task 7). `confine` decides purely from `cfg!(target_os = "linux")` and does no
+/// IO (Global Constraint 4) — so it reports the Linux backend as enforced even on a host where
+/// `/usr/bin/bwrap` is missing, or where user-namespace creation is refused (e.g. Ubuntu 24.04's
+/// default `kernel.apparmor_restrict_unprivileged_userns=1`). This function is the IO `confine`
+/// itself may never do: it spawns the exact argv shape [`crate::confine`] generates for the
+/// Linux backend — `bwrap --unshare-user --ro-bind / / --dev /dev -- /bin/true` — and reports
+/// whether bubblewrap could actually confine anything here.
+///
+/// `Ok(())` when the probe command exits successfully. `Err` carries bwrap's own first stderr
+/// line (or, if `bwrap` itself could not be spawned at all, a description of the spawn error) —
+/// deciding what a human-facing refusal SAYS is the caller's job, not this function's.
+///
+/// Not gated behind `#[cfg(target_os = "linux")]`, the same Global Constraint 17 reasoning
+/// `confine` itself follows: this function type-checks and stays reachable on every target.
+/// Calling it on a host with no `bwrap` at all (macOS included) just fails the spawn and reports
+/// that — no production caller does so, because the caller gates on `target_os` itself
+/// (`core::policy::auto_mode_unavailable_reason`).
+pub fn probe_backend() -> Result<(), String> {
+    match std::process::Command::new(BWRAP)
+        .args([
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let first_line = stderr.lines().next().unwrap_or("").trim();
+            Err(if first_line.is_empty() {
+                format!("{BWRAP} exited with {} and no stderr output", output.status)
+            } else {
+                first_line.to_string()
+            })
+        }
+        Err(spawn_err) => Err(format!("failed to spawn {BWRAP}: {spawn_err}")),
     }
 }
 

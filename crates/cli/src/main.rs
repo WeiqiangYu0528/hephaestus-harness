@@ -316,21 +316,42 @@ fn no_daemon_flag(args: &[String]) -> bool {
 /// rather than silently accepted as a literal string nothing reads. `Ok(None)` when the flag is
 /// absent — "no override from the flag," resolved against `[permission] default_mode` and the
 /// built-in `Ask` one layer in (`server_for`'s own doc), never "the flag wants `Ask`."
+///
+/// **Review fix (Task 9c): two more inputs now refuse instead of silently answering `Ok(None)`.**
+/// `--permission-mode=auto` (the `=value` form) used to compare unequal to the bare
+/// `"--permission-mode"` literal and fall straight through the loop, exactly as if the flag had
+/// never been passed — Auto silently never took effect. A trailing `--permission-mode` with
+/// nothing after it failed the `let Some(value) = rest.next()` guard the same way, for the same
+/// silent-`None` reason. Both are usage errors now, consistent with this function's own doc
+/// ("a malformed value must be refused... rather than silently accepted"): an absent value is
+/// no less malformed than an unrecognized one.
 fn permission_mode_flag(args: &[String]) -> Result<Option<PermissionMode>, String> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg == "--permission-mode"
-            && let Some(value) = rest.next()
-        {
-            return match value.as_str() {
-                "ask" => Ok(Some(PermissionMode::Ask)),
-                "plan" => Ok(Some(PermissionMode::Plan)),
-                "auto" => Ok(Some(PermissionMode::Auto)),
-                other => Err(format!(
-                    "--permission-mode {other:?}: expected `ask`, `plan`, or `auto`"
-                )),
-            };
-        }
+        let value = if let Some(inline) = arg.strip_prefix("--permission-mode=") {
+            inline
+        } else if arg == "--permission-mode" {
+            match rest.next() {
+                Some(value) => value.as_str(),
+                None => {
+                    return Err(
+                        "--permission-mode: expected a value (`ask`, `plan`, or `auto`), \
+                         found none"
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            continue;
+        };
+        return match value {
+            "ask" => Ok(Some(PermissionMode::Ask)),
+            "plan" => Ok(Some(PermissionMode::Plan)),
+            "auto" => Ok(Some(PermissionMode::Auto)),
+            other => Err(format!(
+                "--permission-mode {other:?}: expected `ask`, `plan`, or `auto`"
+            )),
+        };
     }
     Ok(None)
 }
@@ -354,6 +375,21 @@ fn permission_mode_str(mode: PermissionMode) -> &'static str {
 /// no permission mode any more than it carries a config path. Not fixed here (a recorded gap,
 /// not a defect this task owns); printed so the flag having no effect is not silently confusing.
 /// Same pure-message-builder split as `mcp_config_ignored_warning`, for the same reason.
+///
+/// **This function fires only when a `--permission-mode` flag was actually passed on THIS
+/// invocation (Task 9c review, item (a)).** The wider case — attaching with NO flag at all to a
+/// daemon that itself started in Auto (via a PRIOR invocation's `[permission] default_mode`,
+/// gone by the time this process runs), so the human sees no notice at all — was investigated
+/// for this fix and is left unfixed, on the same "recorded gap" terms this doc already states
+/// for the flag case: `DaemonRecord` (`crates/gateway/src/registry.rs`) carries no permission
+/// mode field, `run_gui`/`run_attach` (this file) connect the raw socket and hand it straight to
+/// `hephaestus_tui::run` with no `session/create`/`session/resume` round trip of their own to
+/// read a mode off, and `SessionSummary.mode` (the one wire field that WOULD answer this) is
+/// only visible after that round trip, which lives inside `crates/tui`, not here. Answering "is
+/// the effective mode Auto" cheaply, before attaching, needs either a `DaemonRecord` field (a
+/// `gateway` change) or a new pre-attach query (a `protocol` change) — both out of this fix's
+/// scope (`crates/core/src/policy.rs` and `crates/cli/src/{main,config}.rs` only), so this is
+/// named rather than silently left for the next reader to rediscover.
 fn permission_mode_ignored_warning(permission_mode_flag: Option<PermissionMode>) -> Option<String> {
     let mode = permission_mode_flag?;
     Some(format!(
@@ -377,6 +413,28 @@ fn resolve_default_mode(
     cfg: Option<&AgentConfig>,
 ) -> Option<PermissionMode> {
     flag.or_else(|| cfg.and_then(|c| c.permission.default_mode))
+}
+
+/// Whether a project config file — never a `--permission-mode` flag — is the reason this run
+/// resolves to Auto (Task 9b review fix, auto-mode.md §4.2): `true` only when NO flag was
+/// passed AND the loaded config names `default_mode = "auto"`. Split out of
+/// [`resolve_default_mode`]'s own precedence as a predicate, pure and separately testable, so
+/// [`load_config`]'s startup notice can be pinned without a real `--config` file or a `Server`.
+/// A flag short-circuits to `false` even when the file ALSO names Auto — crediting the file for
+/// a decision the flag actually made would be a new, opposite silence bug.
+fn config_names_auto_mode(cfg: Option<&AgentConfig>, flag: Option<PermissionMode>) -> bool {
+    flag.is_none() && cfg.is_some_and(|c| c.permission.default_mode == Some(PermissionMode::Auto))
+}
+
+/// The Task 9b startup line itself, naming `config_path_display` so a human sees WHERE Auto
+/// came from rather than just THAT it did — the same complaint auto-mode.md §4.2's own review
+/// raised about the mid-session refusal, one layer earlier: silent is silent whether it is a
+/// refusal or an acceptance.
+fn auto_mode_from_config_notice(config_path_display: &str) -> String {
+    format!(
+        "hephaestus: starting in Auto mode — {config_path_display}'s [permission] \
+         default_mode = \"auto\""
+    )
 }
 
 /// The auto-mode-plan.md Task 13 startup refusal (spec §8.5) — a **pure** sibling of
@@ -674,7 +732,23 @@ fn print_help() {
 /// but broken) that fails to parse is a mistake worth stopping for, not a silent fallback
 /// to discovery or `RediscoveringNoProviders` — that's why this returns `Err(ExitCode::FAILURE)`
 /// instead of degrading.
-fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCode> {
+///
+/// **Review fix (Task 9b, auto-mode.md §4.2): `permission_mode_flag` is new, added so this
+/// function can also print the "starting in Auto because your config said so" line.** Before
+/// this fix a project `./hephaestus.toml` naming `[permission] default_mode = "auto"` enabled
+/// Auto with zero visible trace — the only place that reads `[permission]` at all is
+/// `resolve_default_mode`, deep inside `server_for`, which has no printing seam of its own.
+/// This is the SAME "honest startup reporting... before any terminal opens" spot the
+/// `discovered:` lines already use, for the same reason: every one of `load_config`'s four call
+/// sites already has `permission_mode` in scope (it is a sibling argument on every one of
+/// `run_repl`/`run_tui`/`run_serve_stdio`/`run_serve_ws`), so threading it one function over is
+/// cheaper than a second startup pass. Silent when a flag was passed (`resolve_default_mode`'s
+/// own flag-beats-config precedence — crediting the file for a flag's choice would be a new,
+/// opposite lie) or when the file does not name Auto at all.
+fn load_config(
+    config_flag: Option<&Path>,
+    permission_mode_flag: Option<PermissionMode>,
+) -> Result<Option<AgentConfig>, ExitCode> {
     let outcome = config::load_or_discover(
         config_flag,
         &|key| std::env::var(key).ok(),
@@ -695,7 +769,15 @@ fn load_config(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, ExitCo
                 eprintln!("{warning}");
             }
             match outcome.config {
-                Some(cfg) => Ok(Some(cfg)),
+                Some(cfg) => {
+                    if config_names_auto_mode(Some(&cfg), permission_mode_flag) {
+                        eprintln!(
+                            "{}",
+                            auto_mode_from_config_notice(&config::display_path(config_flag))
+                        );
+                    }
+                    Ok(Some(cfg))
+                }
                 None => {
                     // Fires only when explicit config AND discovery both found nothing:
                     // name every way in.
@@ -877,10 +959,19 @@ fn server_for(
     // auto-mode-plan.md Task 13 (spec §8.5): read BEFORE `cfg` is moved into the match below —
     // the identical `max_turns` pattern just below.
     let requested_mode = resolve_default_mode(permission_mode, cfg.as_ref());
-    check_start_mode(
-        requested_mode,
-        hephaestus_server::auto_mode_unavailable_reason(),
-    )?;
+    // Re-review nit 5: `auto_mode_unavailable_reason` is a cached-but-still-real probe (on
+    // Linux, one `bwrap` spawn — `hephaestus_core::policy::bwrap_probe`'s own doc) and every
+    // Linux CLI start used to pay it even in `Ask`/`Plan`, where its answer can never matter —
+    // `check_start_mode` only reads `unavailable` when `requested == Some(PermissionMode::Auto)`
+    // (its own body, just below). Evaluated lazily here so a non-Auto start never runs the probe
+    // at all, mirroring `dispatch_set_mode`'s own `mode == PermissionMode::Auto && let Some(..)`
+    // short-circuit (`crates/server/src/dispatch.rs`) for `session/setMode`.
+    let auto_unavailable = if requested_mode == Some(PermissionMode::Auto) {
+        hephaestus_server::auto_mode_unavailable_reason()
+    } else {
+        None
+    };
+    check_start_mode(requested_mode, auto_unavailable)?;
     // concurrent-turns-plan.md Task 9 (concurrent-turns.md §4.3's `[concurrency] max_turns`):
     // read BEFORE `cfg` is moved into the match below — `None` (no config file) leaves
     // `Server::with_ingredients`'s own built-in default (the SAME `CONCURRENCY_MAX_TURNS`
@@ -1057,7 +1148,7 @@ fn run_serve_stdio(
         Ok(store) => store,
         Err(code) => return code,
     };
-    let cfg = match load_config(config_flag.as_deref()) {
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -1201,7 +1292,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         Ok(store) => store,
         Err(code) => return code,
     };
-    let cfg = match load_config(config_path(args).as_deref()) {
+    let cfg = match load_config(config_path(args).as_deref(), permission_mode) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -1981,7 +2072,7 @@ fn run_repl(
         Err(code) => return code,
     };
 
-    let cfg = match load_config(config_flag.as_deref()) {
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -2099,7 +2190,7 @@ fn run_tui(
         Err(code) => return code,
     };
 
-    let cfg = match load_config(config_flag.as_deref()) {
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
@@ -2704,6 +2795,30 @@ mod tests {
         assert!(permission_mode_flag(&argv(&["--permission-mode", "banana"])).is_err());
     }
 
+    /// Review fix (Task 9c): `--permission-mode=auto`, the `=value` form, must parse exactly
+    /// like the two-argv form — before this fix it compared unequal to the bare
+    /// `"--permission-mode"` literal and fell through to `Ok(None)`, silently discarding Auto.
+    #[test]
+    fn permission_mode_flag_accepts_equals_form() {
+        assert_eq!(
+            permission_mode_flag(&argv(&["--permission-mode=auto"])),
+            Ok(Some(PermissionMode::Auto))
+        );
+        assert_eq!(
+            permission_mode_flag(&argv(&["--permission-mode=ask"])),
+            Ok(Some(PermissionMode::Ask))
+        );
+        assert!(permission_mode_flag(&argv(&["--permission-mode=banana"])).is_err());
+    }
+
+    /// Review fix (Task 9c): a trailing `--permission-mode` with nothing after it is a usage
+    /// error, not `Ok(None)` — before this fix the missing-value case was indistinguishable from
+    /// the flag never having been passed at all.
+    #[test]
+    fn permission_mode_flag_trailing_with_no_value_is_an_error() {
+        assert!(permission_mode_flag(&argv(&["--permission-mode"])).is_err());
+    }
+
     /// A minimal, real `AgentConfig` TOML — `toml::from_str`, not a hand-built struct literal
     /// (`PermissionConfig` is `core`'s own type, not re-exported by `hephaestus_server`, and
     /// `cli` may not depend on `core` directly, `scripts/check_boundaries.py`) — with
@@ -2737,6 +2852,46 @@ mod tests {
         // Neither flag nor file: `None` — `Server::set_default_mode` is never called, leaving
         // the built-in `Ask` in force.
         assert_eq!(resolve_default_mode(None, None), None);
+    }
+
+    // -- `config_names_auto_mode`/`auto_mode_from_config_notice` (Task 9b review fix) ------------
+
+    #[test]
+    fn config_names_auto_mode_true_when_file_says_so_and_no_flag() {
+        let cfg = config_with_default_mode_auto();
+        assert!(config_names_auto_mode(Some(&cfg), None));
+    }
+
+    /// A `--permission-mode` flag is what actually decided the mode — even one that AGREES with
+    /// the file must not be credited to it, or a later flag change would make the notice lie
+    /// about where the OLD notice's mode came from.
+    #[test]
+    fn config_names_auto_mode_false_when_a_flag_was_passed() {
+        let cfg = config_with_default_mode_auto();
+        assert!(!config_names_auto_mode(
+            Some(&cfg),
+            Some(PermissionMode::Auto)
+        ));
+        assert!(!config_names_auto_mode(Some(&cfg), Some(PermissionMode::Ask)));
+    }
+
+    #[test]
+    fn config_names_auto_mode_false_without_a_config_or_with_a_non_auto_one() {
+        assert!(!config_names_auto_mode(None, None));
+
+        let plan_cfg: AgentConfig = toml::from_str(
+            "[provider]\ndialect = \"openai\"\nbase_url = \"http://127.0.0.1:11434\"\n\
+             model = \"m\"\n\n[permission]\ndefault_mode = \"plan\"\n",
+        )
+        .expect("valid TOML");
+        assert!(!config_names_auto_mode(Some(&plan_cfg), None));
+    }
+
+    #[test]
+    fn auto_mode_from_config_notice_names_the_file() {
+        let notice = auto_mode_from_config_notice("./hephaestus.toml");
+        assert!(notice.contains("./hephaestus.toml"), "{notice:?}");
+        assert!(notice.to_lowercase().contains("auto"), "{notice:?}");
     }
 
     #[test]

@@ -33,6 +33,15 @@ use hephaestus_server::{
 /// Where `load` looks when `--config` is omitted.
 const DEFAULT_CONFIG: &str = "./hephaestus.toml";
 
+/// The path [`load`]/[`load_with_env`] actually reads, as a human-facing string — `--config`'s
+/// own value verbatim when one was passed, else [`DEFAULT_CONFIG`]. Review fix (Task 9b,
+/// auto-mode.md §4.2): `main.rs`'s `[permission] default_mode = "auto"` startup notice needs to
+/// NAME the file responsible, and this is the same resolution `load_with_env` itself does one
+/// line further down — exposed here rather than duplicated as a second literal in `main.rs`.
+pub fn display_path(config_flag: Option<&Path>) -> String {
+    config_flag.map_or_else(|| DEFAULT_CONFIG.to_string(), |p| p.display().to_string())
+}
+
 const ENV_BASE_URL: &str = "HEPH_OPENAI_BASE_URL";
 const ENV_MODEL: &str = "HEPH_OPENAI_MODEL";
 const ENV_API_KEY: &str = "HEPH_OPENAI_API_KEY";
@@ -61,6 +70,18 @@ pub fn load(config_flag: Option<&Path>) -> Result<Option<AgentConfig>, String> {
 /// injectable-`env` pattern as `core`'s `discover` (and its `Clock`), so the full load
 /// ladder is testable without mutating process env. `load` is the thin
 /// real-environment wrapper.
+///
+/// **Review item (Task 9d) investigated and left as-is: an unknown key anywhere in this TOML,
+/// `[permission]` included, is silently dropped.** `toml::from_str` here carries no
+/// `#[serde(deny_unknown_fields)]`, and neither does `AgentConfig` or any of its nested config
+/// structs (`ProviderProfile`, `SubagentConfig`, `ConcurrencyConfig`, `PermissionConfig`, all in
+/// `core`) — a typo'd `[permision]` or `default_mdoe` parses as an empty/absent table today,
+/// exactly as a typo'd `[providre]` or `modle` already does, with no warning anywhere in this
+/// module. This is uniform behavior across every table this file loads, not a gap specific to
+/// `[permission]`, so singling that one table out for a new warning would be inconsistent with
+/// how `load_with_env` treats every other one — the fix, if taken, belongs to `AgentConfig`'s
+/// own `Deserialize` derive in `core` (out of this task's file scope:
+/// `crates/core/src/policy.rs` only) and should cover the whole struct, not one table.
 pub fn load_with_env(
     config_flag: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,
@@ -685,5 +706,25 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&cwd);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // -- `display_path` (Task 9b review fix) -----------------------------------------------
+
+    /// No `--config` flag: the default `./hephaestus.toml` — `load_with_env`'s own resolution,
+    /// restated as a display string rather than a `PathBuf` it then reads.
+    #[test]
+    fn display_path_defaults_when_no_flag() {
+        assert_eq!(display_path(None), "./hephaestus.toml");
+    }
+
+    /// A `--config` flag's own value is echoed verbatim, not re-resolved against
+    /// `DEFAULT_CONFIG` — the same "explicit beats discovered" precedence this module's doc
+    /// states for the config it loads, restated here for the path it names.
+    #[test]
+    fn display_path_echoes_the_flag_verbatim() {
+        assert_eq!(
+            display_path(Some(Path::new("/etc/hephaestus/prod.toml"))),
+            "/etc/hephaestus/prod.toml"
+        );
     }
 }

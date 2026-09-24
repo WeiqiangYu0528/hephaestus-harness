@@ -24,8 +24,9 @@ pub const RUNNER_ERROR_PREFIX: &str = "sandbox-exec: ";
 /// `(allow default)` then `(deny file-write*)`, not `(deny default)` — **measured**: under
 /// `(deny default)`, `uname -a`, `hostname`, `git status`, `echo x > /dev/null`, and every
 /// network call fail, a surface far larger than "file effects" and one this project has
-/// neither audited nor tested (spec §4.1). Rule order itself does not matter (SBPL resolves
-/// by filter specificity, also measured); deny-then-allow is how the rule is meant to *read*.
+/// neither audited nor tested (spec §4.1). Rule order DOES matter — **measured**: in Seatbelt
+/// the LATER matching rule wins, which is why read-only carve-outs and Auto's denies are
+/// emitted after the writable-root allows rather than before them.
 ///
 /// The `/dev` carve-out is required, not cosmetic — **measured**: without it `cmd > /dev/null`
 /// fails with `Operation not permitted`. `/dev/stdout` and `/dev/stderr` are symlinks into

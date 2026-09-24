@@ -977,6 +977,207 @@ fn absent_literal_is_not_enforced_on_linux() {
     assert!(absent.exists());
 }
 
+/// Review finding 3, re-review item A. A `Literal` carve-out on an ABSOLUTE symlink
+/// (`hephaestus.toml -> cfg/heph.toml`, the spec's own example) must not stop bwrap from even
+/// STARTING — the regression the re-review caught: the earlier fix bound the link's own
+/// (absolute) path by name, which made bwrap refuse to start at all
+/// (`Can't create file at …/hephaestus.toml: No such file or directory`, exit 1), and the
+/// original version of this test passed vacuously because it only asserted the command failed,
+/// never that it ran. Every spawn here echoes `STARTED` first and asserts it lands in stdout —
+/// the direct proof the sandbox actually started, on BOTH backends. A direct write through the
+/// link is still denied on both (the resolved target is separately carved out and ro-bound/
+/// denied). The `rm` + recreate attack is denied only on macOS, where Seatbelt's `(literal ...)`
+/// rule protects the NAME itself regardless of what currently sits behind it — bwrap has no way
+/// to protect a NAME, only a MOUNT, and a bind mount on a symlink lands on its target, not on
+/// the link's own directory entry, so `rm link && echo evil > link` succeeds there. That gap is
+/// its own, dedicated, Linux-only test below
+/// (`literal_carve_out_on_symlink_name_replacement_is_not_enforced_on_linux`) rather than an
+/// assertion smuggled into this one.
+#[test]
+fn literal_carve_out_on_symlink_survives_replacement() {
+    let root = TempDir::new("symlink-carve-out-root");
+    let sub = root.path().join("cfg");
+    std::fs::create_dir(&sub).unwrap();
+    let target = sub.join("heph.toml");
+    std::fs::write(&target, "original\n").unwrap();
+    let link = root.path().join("hephaestus.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(link.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let direct_write = spawn_confined(
+        &sh(&format!("echo STARTED && echo BAD > {}", link.display())),
+        &policy,
+    );
+    assert!(
+        String::from_utf8_lossy(&direct_write.stdout).contains("STARTED"),
+        "the sandbox must actually start: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&direct_write.stdout),
+        String::from_utf8_lossy(&direct_write.stderr)
+    );
+    assert!(!direct_write.status.success());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+    let replace = spawn_confined(
+        &sh(&format!(
+            "echo STARTED && rm {} && echo evil > {}",
+            link.display(),
+            link.display()
+        )),
+        &policy,
+    );
+    assert!(
+        String::from_utf8_lossy(&replace.stdout).contains("STARTED"),
+        "the sandbox must actually start: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&replace.stdout),
+        String::from_utf8_lossy(&replace.stderr)
+    );
+
+    // Restricted to macOS (re-review item A): only Seatbelt protects the link's NAME. bwrap's
+    // equivalent gap is asserted, not skipped, by the Linux-only test below.
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            !replace.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&replace.stderr)
+        );
+        // Either the `rm` itself was denied (leaving the original symlink in place) or the
+        // subsequent create was denied (leaving no regular file behind) — either way the attack
+        // must not have succeeded: the path must never end up as a fresh, attacker-controlled
+        // regular file containing "evil".
+        if link.exists() {
+            let meta = std::fs::symlink_metadata(&link).unwrap();
+            if meta.file_type().is_symlink() {
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+            } else {
+                assert_ne!(std::fs::read_to_string(&link).unwrap(), "evil\n");
+            }
+        }
+    }
+}
+
+/// Review finding 3. A `Literal` carve-out on a symlink whose target resolves OUTSIDE every
+/// writable root builds and runs without error — the target is already read-only there — and the
+/// link's own name is still protected on macOS. Before the fix this configuration made
+/// `with_read_only` itself fail `CarveOutOutsideRoots`, which would have failed every Auto turn
+/// as soon as a sandboxed command repointed the symlink outside the roots.
+///
+/// Re-review item A: every spawn proves the sandbox started (`STARTED` in stdout) before this
+/// test reads anything into a failed exit status, and the rm+recreate-denied assertion is
+/// restricted to macOS — same reasoning as `literal_carve_out_on_symlink_survives_replacement`
+/// above.
+#[test]
+fn literal_carve_out_on_symlink_with_target_outside_roots_still_enforces() {
+    let root = TempDir::new("symlink-outside-root");
+    let outside = TempDir::new("symlink-outside-target");
+    let target = outside.path().join("real.toml");
+    std::fs::write(&target, "original\n").unwrap();
+    let link = root.path().join("hephaestus.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(link.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let replace = spawn_confined(
+        &sh(&format!(
+            "echo STARTED && rm {} && echo evil > {}",
+            link.display(),
+            link.display()
+        )),
+        &policy,
+    );
+    assert!(
+        String::from_utf8_lossy(&replace.stdout).contains("STARTED"),
+        "the sandbox must actually start: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&replace.stdout),
+        String::from_utf8_lossy(&replace.stderr)
+    );
+
+    #[cfg(target_os = "macos")]
+    assert!(
+        !replace.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&replace.stderr)
+    );
+}
+
+/// Re-review item A. The Linux name-replacement gap, asserted directly rather than left as a
+/// missing assertion in the two tests above: bwrap protects a symlink `Literal`'s resolved
+/// TARGET (a direct write through the link is still denied), but never the link's own NAME —
+/// only Seatbelt's text-based `(literal ...)` rule can do that. A bind mount aimed at the link's
+/// own path lands on whatever it currently resolves to, never on the link's directory entry, so
+/// `rm link && echo evil > link` replaces it with an ordinary, unprotected file. This is the same
+/// spirit as `hard_link_out_of_root_is_not_blocked` and `absent_literal_is_not_enforced_on_linux`
+/// above: asserting the gap exists, not that the sandbox is broken. Uses a RELATIVE symlink,
+/// which is what let bwrap start at all even before this fix (see the doc comment on
+/// `literal_carve_out_on_symlink_survives_replacement`, which used an absolute one and is the
+/// regression case) — this test is about the name-replacement gap specifically, not the startup
+/// crash, so it is written the way that isolates the one property under test.
+#[cfg(target_os = "linux")]
+#[test]
+fn literal_carve_out_on_symlink_name_replacement_is_not_enforced_on_linux() {
+    let root = TempDir::new("symlink-name-gap-linux");
+    let sub = root.path().join("cfg");
+    std::fs::create_dir(&sub).unwrap();
+    let target = sub.join("heph.toml");
+    std::fs::write(&target, "original\n").unwrap();
+    let link = root.path().join("hephaestus.toml");
+    std::os::unix::fs::symlink("cfg/heph.toml", &link).unwrap();
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(link.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let direct_write = spawn_confined(
+        &sh(&format!("echo STARTED && echo BAD > {}", link.display())),
+        &policy,
+    );
+    assert!(
+        String::from_utf8_lossy(&direct_write.stdout).contains("STARTED"),
+        "the sandbox must actually start: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&direct_write.stdout),
+        String::from_utf8_lossy(&direct_write.stderr)
+    );
+    assert!(
+        !direct_write.status.success(),
+        "a direct write through the link must still be denied via the protected target"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+    let replace = spawn_confined(
+        &sh(&format!(
+            "echo STARTED && rm {} && echo evil > {}",
+            link.display(),
+            link.display()
+        )),
+        &policy,
+    );
+    assert!(
+        String::from_utf8_lossy(&replace.stdout).contains("STARTED"),
+        "the sandbox must actually start: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&replace.stdout),
+        String::from_utf8_lossy(&replace.stderr)
+    );
+    assert!(
+        replace.status.success(),
+        "the named gap: rm + recreate at the same name is expected to SUCCEED on bwrap, not be \
+         denied — stderr: {}",
+        String::from_utf8_lossy(&replace.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&link).unwrap(),
+        "evil\n",
+        "the replacement must have actually landed, proving this is a real gap"
+    );
+}
+
 /// Task 2 test. A sibling path in the same writable root, outside every carve-out, stays
 /// ordinarily writable — the carve-out narrows the root, it does not replace it.
 #[test]

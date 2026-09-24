@@ -87,6 +87,26 @@ pub const BWRAP: &str = "/usr/bin/bwrap";
 /// is `Absent` is **skipped**: bwrap can only protect a path by mounting over it, and every way
 /// to mount over an absent path creates a host file/dir that outlives the command (spec §7.1) —
 /// the caveat this leaves is named there, not hidden here.
+///
+/// **A `Literal` whose `Presence` is `Symlink` is skipped too — never self-bound, never
+/// ro-bound, by name (re-review item A, fixing a regression the earlier "protect the link's own
+/// name" fix introduced).** Binding a symlink's own path is what broke: for an ABSOLUTE symlink,
+/// bwrap tries to create the bind's mount point by resolving the destination and fails to start
+/// AT ALL (`Can't create file at …/hephaestus.toml: No such file or directory`, exit 1) — every
+/// Auto bash call in a cwd whose `hephaestus.toml`/`.mcp.json`/`.git` happened to be an absolute
+/// symlink was broken by this, not merely under-protected. For a RELATIVE symlink bwrap does
+/// start, and a direct write through the link is denied — but only because a SEPARATE entry for
+/// the symlink's resolved TARGET (added by `SandboxPolicy::with_read_only`, when that target is
+/// inside a writable root) gets its own ro-bind pass 2 emits below; a bind mount aimed at the
+/// link's own path lands on whatever the link resolves to, never on the link's directory entry
+/// itself, so it was never actually protecting the NAME the way the doc comment above claims for
+/// an ordinary literal. **The gap this leaves, recorded exactly like the absent-literal gap
+/// above**: `rm link && echo evil > link` still replaces a protected symlink literal on bwrap,
+/// because nothing bwrap can bind stops `rm` from unlinking the directory entry and a fresh
+/// `echo >` from creating an ordinary, unprotected file at the same name — Seatbelt has no
+/// equivalent gap here (`seatbelt.rs` denies by the literal's TEXT, never by mounting, so it
+/// never needed this carve-out and is unaffected by this fix). `enforcement.rs`'s Linux-only
+/// `literal_carve_out_on_symlink_name_replacement_is_not_enforced_on_linux` is the reproduction.
 pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
     let denied = policy.network == Network::Denied;
     let read_only = policy.read_only_paths();
@@ -129,7 +149,11 @@ pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<Stri
             argv.push(path);
         }
     }
-    // Pass 2: ro-binds — every Subpath, and a file Literal. An absent Literal is skipped.
+    // Pass 2: ro-binds — every Subpath, and a file Literal. An absent OR a symlink Literal is
+    // skipped (re-review item A: never bind a symlink literal's own name — see this function's
+    // doc comment). A symlink's separately-recorded resolved TARGET, when one exists, is its
+    // own `ReadOnlyPath` entry with `Presence::File`/`Directory` and is ro-bound here like any
+    // other literal — this loop does not know or need to know that entry came from a symlink.
     for carve_out in read_only {
         let ro_bind = match carve_out.kind() {
             ReadOnlyKind::Subpath => true,
@@ -518,6 +542,62 @@ mod tests {
         assert_eq!(
             bind_count, 1,
             "only the root bind, no self-bind for a file literal: {argv:?}"
+        );
+    }
+
+    /// Re-review item A. A `Literal` carve-out whose own path is a symlink is never bound BY
+    /// NAME on bwrap — neither self-bound (pass 1) nor ro-bound (pass 2) — while its separately
+    /// recorded, resolved TARGET (a plain file, inside the writable root) still gets its own
+    /// `--ro-bind`. Binding the link's own name is what made bwrap refuse to start at all for an
+    /// absolute symlink (`bwrap.rs`'s own doc comment, `Presence::Symlink`'s doc in `policy.rs`)
+    /// — this test pins the argv-shape half of that fix; `enforcement.rs`'s
+    /// `literal_carve_out_on_symlink_survives_replacement` and its Linux-only sibling pin the
+    /// real-sandbox half.
+    #[test]
+    fn argv_never_binds_a_symlink_literal_by_name() {
+        let tmp = TempDir::new("symlink-literal-argv");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("real.toml");
+        std::fs::write(&target, "").unwrap();
+        let link = root.join("hephaestus.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let policy = SandboxPolicy::new([root.clone()])
+            .unwrap()
+            .with_read_only([(link.clone(), ReadOnlyKind::Literal)])
+            .unwrap();
+        // The link's own recorded path: every ancestor canonicalized, the final component
+        // (`hephaestus.toml`) preserved verbatim and NOT resolved — exactly what
+        // `canonicalize_literal` (`policy.rs`) returns as `own_path`.
+        let own_link_path = std::fs::canonicalize(&root)
+            .unwrap()
+            .join("hephaestus.toml")
+            .display()
+            .to_string();
+        let canonical_target = std::fs::canonicalize(&target).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = bwrap_argv(&command, &policy);
+
+        assert!(
+            !argv.contains(&own_link_path),
+            "the symlink literal's own name must never appear as a bind operand: {argv:?}"
+        );
+        let bind_count = argv.iter().filter(|a| *a == &"--bind".to_string()).count();
+        assert_eq!(
+            bind_count, 1,
+            "only the root bind — no self-bind for the symlink literal's own name: {argv:?}"
+        );
+        let ro_bind_index = argv
+            .iter()
+            .rposition(|a| a == "--ro-bind")
+            .expect("a ro-bind for the symlink's resolved target");
+        assert_eq!(
+            argv[ro_bind_index + 1],
+            canonical_target.display().to_string(),
+            "the resolved target, not the link's own name, must be the thing bwrap protects: \
+             {argv:?}"
         );
     }
 }

@@ -36,7 +36,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::git::{Git, Outcome};
+use crate::git::{Git, Outcome, RepoResolution};
 use crate::status::bounded_detail;
 use crate::{ObjectId, Stage};
 
@@ -111,43 +111,36 @@ pub enum CaptureResult {
 #[must_use]
 pub fn probe(root: &Path) -> ProbeResult {
     let git = Git::new(root);
-    // `rev-parse --show-toplevel` creates nothing, so the fixed identity/timestamp environment
-    // `apply_environment` sets is inert for this invocation — 0 is as good as any real clock
-    // reading, and `probe`'s public signature (diffs.md §2.5 step 1) takes no timestamp because
-    // nothing about this call needs one.
-    probe_root(&git, 0)
+    probe_root(&git)
 }
 
 /// The shared body behind both [`probe`] and [`capture`]'s own first step (diffs.md §3.3: "once
-/// per session, at capture time").
-fn probe_root(git: &Git, commit_timestamp: i64) -> ProbeResult {
-    let outcome = git.run(
-        &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
-        commit_timestamp,
-    );
-    match outcome {
-        Outcome::Completed {
-            code: Some(0),
-            stdout,
-            ..
-        } => {
-            let root = String::from_utf8_lossy(&stdout).trim().to_string();
-            if root.is_empty() {
-                ProbeResult::Failed {
-                    detail: "git rev-parse --show-toplevel produced no output".to_string(),
-                }
-            } else {
-                ProbeResult::Found { root }
-            }
-        }
-        // diffs.md §2.5 step 1 defines a non-zero exit as meaning "not a repository" — full
-        // stop, no further distinguishing by stderr text. This is a reachable, ordinary outcome
-        // (diffs.md §3.2), not an error the caller must diagnose.
-        Outcome::Completed { .. } => ProbeResult::NoRepository,
-        Outcome::TimedOut => ProbeResult::Timeout,
-        Outcome::Spawn(err) => ProbeResult::GitUnavailable {
-            detail: bounded_detail(err.to_string().as_bytes()),
+/// per session, at capture time"). Delegates entirely to [`Git::resolve_repo`] (auto-mode.md
+/// §10.1 findings 4/8's post-review hardening) rather than running its own `git rev-parse
+/// --show-toplevel` — `resolve_repo` IS this crate's repository probe now, resolved once and
+/// cached per `Git` instance, and every subsequent invocation that same `Git` makes (`capture`'s
+/// own `git add -A`/`write-tree`/`commit-tree`/`update-ref`) pins to the IDENTICAL answer this
+/// function reads, never a second, independently-resolved location. No `commit_timestamp`
+/// parameter: `resolve_repo`'s own resolving call hardcodes `0` internally (`git.rs`'s own doc —
+/// a read-only `rev-parse` needs no real clock reading), exactly as this function's previous
+/// body already reasoned for `probe`'s own zero.
+fn probe_root(git: &Git) -> ProbeResult {
+    match git.resolve_repo() {
+        RepoResolution::Resolved { work_tree, .. } => ProbeResult::Found {
+            root: work_tree.to_string_lossy().into_owned(),
         },
+        // A `--show-toplevel` answer outside the requested root's own ancestry (a `core.worktree`
+        // redirect — nit 4, re-review) or a repository whose local config declares
+        // `[include]`/`[includeIf]` (finding 4c) is refused, exactly like an ordinary
+        // non-repository — never an error a caller must diagnose (`git.rs`'s own
+        // `RepoResolution::Unsupported` doc). A gitfile `.git` (a linked worktree or submodule)
+        // is NOT refused here any more — see `git.rs`'s top doc comment for the regression this
+        // crate used to have and the re-review fix that replaced the FILE-shape check with the
+        // ancestor check above.
+        RepoResolution::Unsupported | RepoResolution::NoRepository => ProbeResult::NoRepository,
+        RepoResolution::GitUnavailable { detail } => ProbeResult::GitUnavailable { detail },
+        RepoResolution::Timeout => ProbeResult::Timeout,
+        RepoResolution::Failed { detail } => ProbeResult::Failed { detail },
     }
 }
 
@@ -174,7 +167,7 @@ pub fn capture(
 ) -> CaptureResult {
     let git = Git::new(root);
 
-    let resolved_root = match probe_root(&git, commit_timestamp) {
+    let resolved_root = match probe_root(&git) {
         ProbeResult::Found { root } => root,
         ProbeResult::NoRepository => return CaptureResult::NoRepository,
         ProbeResult::GitUnavailable { detail } => {
@@ -812,6 +805,198 @@ mod tests {
         assert!(
             leaked.is_empty(),
             "capture must remove its temp index unconditionally, found: {leaked:?}"
+        );
+    }
+
+    // ---- auto-mode-plan.md Task 0 review findings 4, 4c and 8 (post-review hardening) ----
+
+    /// Re-review fix: a `.git` that is a FILE — a linked worktree's `gitdir: <path>` pointer — is
+    /// a LEGITIMATE repository shape (an ordinary `git worktree add` checkout, not merely an
+    /// attacker-controlled redirect), and refusing it outright was a regression: worktree users
+    /// silently lost the per-turn diff view that worked before this hardening landed (it was
+    /// never refused before `Git::resolve_repo`'s own gitfile check existed). This test replaces
+    /// `capture_refuses_a_gitfile_dot_git_worktree`, which locked the regression in — `probe` and
+    /// `capture` must both find and use a linked worktree normally, and a change made INSIDE the
+    /// worktree must show up in the capture it produces.
+    #[test]
+    fn capture_works_in_a_linked_worktree() {
+        let dir = TempDir::new("gitfile-src");
+        init_repo(dir.path());
+        std::fs::write(dir.path().join("f.txt"), b"x").expect("write fixture file");
+        let add = run_git(dir.path(), &["add", "f.txt"]);
+        match add {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("fixture `git add` failed: {}", describe(&other)),
+        }
+        let commit = run_git(dir.path(), &["commit", "-m", "init"]);
+        match commit {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("fixture `git commit` failed: {}", describe(&other)),
+        }
+
+        // `git worktree add <path>` wants `<path>` to not already exist — `TempDir::new` already
+        // created (and will, on `Drop`, remove) an empty directory at a fresh, unique path, so
+        // reusing its own naming rather than inventing a second one just means removing that one
+        // empty placeholder immediately before handing the path to `git worktree add`.
+        let worktree_holder = TempDir::new("gitfile-worktree");
+        let worktree_path = worktree_holder.path().to_path_buf();
+        std::fs::remove_dir(&worktree_path).expect("remove the empty placeholder directory");
+        let add_worktree = run_git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                worktree_path.to_str().expect("temp path is valid UTF-8"),
+                "-b",
+                "hephaestus-vcs-test-linked-worktree",
+            ],
+        );
+        match add_worktree {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("fixture `git worktree add` failed: {}", describe(&other)),
+        }
+        assert!(
+            worktree_path.join(".git").is_file(),
+            "sanity: a linked worktree's own `.git` must be a FILE, or this test proves nothing"
+        );
+
+        assert!(
+            matches!(probe(&worktree_path), ProbeResult::Found { .. }),
+            "regression: a gitfile `.git` (linked worktree) is a legitimate repository and must \
+             be found, not refused"
+        );
+
+        // A change made INSIDE the worktree, not the main checkout — this is what the per-turn
+        // diff view depends on: capture must reflect the worktree's OWN working tree state.
+        std::fs::write(
+            worktree_path.join("new.txt"),
+            b"new content in the worktree",
+        )
+        .expect("write fixture file inside the worktree");
+
+        let result = capture(
+            &worktree_path,
+            "session-worktree",
+            "1",
+            Stage::Baseline,
+            TEST_TIMESTAMP,
+        );
+        match result {
+            CaptureResult::Captured { root, commit } => {
+                let expected_root =
+                    std::fs::canonicalize(&worktree_path).expect("canonicalize worktree path");
+                assert_eq!(
+                    std::fs::canonicalize(Path::new(&root)).expect("canonicalize capture's answer"),
+                    expected_root,
+                    "a linked-worktree session must resolve to the WORKTREE's own root, not the \
+                     main checkout's"
+                );
+                // The main checkout's `git` can read this commit too — worktrees share one
+                // object database (the common dir) — which is itself part of what this test
+                // proves: capture wrote through to the shared store, not into some private copy.
+                let ls_tree = run_git(
+                    dir.path(),
+                    &["ls-tree", "-r", "--name-only", commit.as_str()],
+                );
+                let listing = stdout_text(ls_tree);
+                assert!(
+                    listing.lines().any(|line| line == "new.txt"),
+                    "the worktree's own change must be in the captured tree: {listing:?}"
+                );
+                assert!(
+                    listing.lines().any(|line| line == "f.txt"),
+                    "the tree must also still contain the file committed before the worktree \
+                     was created: {listing:?}"
+                );
+            }
+            other => panic!("expected Captured in a linked worktree, got {other:?}"),
+        }
+    }
+
+    /// Finding 8: `capture`'s own `Git` used to key its `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE`
+    /// pin on a literal `<cwd>/.git`, which does not exist at all when a session's `cwd` is a
+    /// SUBDIRECTORY of a larger repository — the pin was silently skipped, and the repository git
+    /// naturally discovered from there was left exactly as unprotected as before Task 0's whole
+    /// section. Resolving via `git rev-parse --absolute-git-dir --show-toplevel` instead closes
+    /// it: this proves both that the reported root is the REPOSITORY's root (not the session's own
+    /// subdirectory) and that the capture still succeeds (the pin did not misroute the invocation).
+    #[test]
+    fn capture_from_a_subdirectory_pins_to_the_real_repo_root() {
+        let dir = TempDir::new("subdir-session");
+        init_repo(dir.path());
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).expect("create subdirectory");
+        std::fs::write(sub.join("nested.txt"), b"nested").expect("write fixture file");
+
+        let result = capture(&sub, "session-sub", "1", Stage::Baseline, TEST_TIMESTAMP);
+
+        match result {
+            CaptureResult::Captured { root, commit } => {
+                let expected_root =
+                    std::fs::canonicalize(dir.path()).expect("canonicalize fixture");
+                assert_eq!(
+                    std::fs::canonicalize(Path::new(&root)).expect("canonicalize capture's answer"),
+                    expected_root,
+                    "a subdirectory session must resolve to the REPOSITORY's root, not its own \
+                     cwd (finding 8)"
+                );
+                let ls_tree = run_git(
+                    dir.path(),
+                    &["ls-tree", "-r", "--name-only", commit.as_str()],
+                );
+                let listing = stdout_text(ls_tree);
+                assert!(
+                    listing.lines().any(|line| line == "sub/nested.txt"),
+                    "tree listing was: {listing:?}"
+                );
+            }
+            other => panic!("expected Captured, got {other:?}"),
+        }
+    }
+
+    /// Finding 4c / defect 5: a repository whose LOCAL config declares `[include]`/`[includeIf]`
+    /// is refused outright — this crate cannot prove the included file (an ordinary,
+    /// unlocked working-tree path, per the finding's own `[include] path=../x` example) is not
+    /// rewritten between filter-driver enumeration and the mutating call that follows it.
+    #[test]
+    fn capture_refuses_a_repository_whose_local_config_declares_include() {
+        let dir = TempDir::new("include-refused");
+        init_repo(dir.path());
+        std::fs::write(dir.path().join("f.txt"), b"x").expect("write fixture file");
+        std::fs::write(
+            dir.path().join("included.gitconfig"),
+            b"[core]\n\tfakeSetting = true\n",
+        )
+        .expect("write the included file");
+        let set_include = run_git(
+            dir.path(),
+            &["config", "--local", "include.path", "../included.gitconfig"],
+        );
+        match set_include {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!(
+                "fixture `git config include.path` failed: {}",
+                describe(&other)
+            ),
+        }
+
+        assert_eq!(
+            probe(dir.path()),
+            ProbeResult::NoRepository,
+            "finding 4c: a repo-local [include] must be refused, not reported `Found`"
+        );
+        let result = capture(
+            dir.path(),
+            "session-include",
+            "1",
+            Stage::Baseline,
+            TEST_TIMESTAMP,
+        );
+        assert_eq!(
+            result,
+            CaptureResult::NoRepository,
+            "finding 4c: capture must refuse a repository whose local config declares \
+             [include]/[includeIf] (NoRepository, never an error that fails the turn)"
         );
     }
 }

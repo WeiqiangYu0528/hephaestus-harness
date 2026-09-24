@@ -1030,6 +1030,29 @@ fn response_for(harness: &mut Harness, id: u64) -> Response {
     }
 }
 
+/// Reads raw frames until an `approval/request` notification arrives, returning its id.
+///
+/// Needed only by this file's threaded Ask-mode positive controls (re-review item C): on the
+/// bare `.handle()` topology this whole file otherwise uses, an `Ask` decision resolves
+/// synchronously through whatever `Approver` `Ingredients` was built with (`allowing_approver`
+/// here), so those tests never need this. On the real threaded `serve()` path, with a genuine
+/// connected client — this harness itself — the SAME `Ask` decision instead routes through
+/// `ChannelApprover`, which raises `Notification::ApprovalRequest` and blocks on
+/// `approval/respond`; it only falls back to the ingredients-built approver when nobody is
+/// listening, which is not this harness's situation. `poll_events`/`get_events` cannot see this:
+/// it is a raw `Notification`, never a `JournalEvent` `get_events` would return.
+fn wait_for_approval(harness: &mut Harness) -> hephaestus_protocol::ApprovalId {
+    loop {
+        let frame = read_frame(harness).expect("EOF before an approval/request notification");
+        if let ServerMessage::Notification(n) = &frame
+            && let hephaestus_protocol::Notification::ApprovalRequest { approval, .. } =
+                &n.notification
+        {
+            return *approval;
+        }
+    }
+}
+
 fn handshake_create(harness: &mut Harness, cwd: &Path) -> SessionId {
     send(
         harness,
@@ -1239,4 +1262,426 @@ fn set_mode_auto_is_idempotent() {
         after.len(),
         "a second identical setMode auto must append nothing (GC 18)"
     );
+}
+
+// ==========================================================================================
+// (11) Same probe as (3) above, but through the REAL threaded turn path (`serve()`, site 2,
+//      `Server::spawn_turn_thread`) rather than the bare `.handle()` topology every other Auto
+//      test in this file uses (this file's own top-of-file doc: `transport::serve`/
+//      `serve_stdio` call `Server::enable_turn_threads` unconditionally at their own entry, so
+//      every real daemon's top-level turn takes this path, never `dispatch_submit_turn_inline`).
+//      Guards `agent.set_permission_sandbox(mode)` inside `Server::spawn_turn_thread`'s own
+//      `'agent_ready` block (`crates/server/src/dispatch.rs`, the threaded top-level turn's own
+//      call, currently around line 5396) — delete that call and this bash probe reaches the
+//      host loopback listener (Ask's sandbox, uncontrolled network) instead of being denied, so
+//      the `!... .contains("connected")` assertion below fails.
+#[test]
+fn threaded_auto_bash_cannot_reach_host_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let port = listener.local_addr().expect("local_addr").port();
+    // `echo STARTED` first (re-review item C): a sandbox that failed to start, or a `bash`
+    // lacking `/dev/tcp`, would ALSO produce output missing "connected" — the assertion this
+    // test exists to make would then pass for the wrong reason. `STARTED` proves the confined
+    // process actually ran before this test reads anything into "connected" being absent.
+    let probe = format!("echo STARTED && exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected");
+
+    let db_path = unique_temp_db_path("threaded-loopback-auto");
+    let dir = unique_temp_dir("threaded-loopback-auto");
+    let auto_turn: TurnScript = vec![
+        tool_use_step(bash_call("net", &probe)),
+        end_turn_step("done"),
+    ];
+    let ingredients = Ingredients::new(vec![auto_turn], allow_policy, denying_approver);
+    let mut harness = start_server(&db_path, ingredients);
+    let session = handshake_create(&mut harness, &dir);
+
+    send(
+        &mut harness,
+        3,
+        Request::SetMode {
+            session: session.clone(),
+            mode: PermissionMode::Auto,
+        },
+    );
+    match response_for(&mut harness, 3) {
+        Response::ModeSet { .. } => {}
+        other => panic!("expected ModeSet, got {other:?}"),
+    }
+
+    send(
+        &mut harness,
+        4,
+        Request::SubmitTurn {
+            session: session.clone(),
+            content: vec![ContentBlock::text("probe")],
+            skills: vec![],
+        },
+    );
+    match response_for(&mut harness, 4) {
+        Response::TurnSubmitted { .. } => {}
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
+    let mut next_id = 100u64;
+    let events = poll_events(&mut harness, &mut next_id, &session, |events| {
+        tool_results(events)
+            .iter()
+            .any(|r| r.call == ToolCallId::new("net"))
+    });
+
+    assert!(
+        journal_events(&events)
+            .iter()
+            .all(|j| !matches!(j, JournalEvent::ApprovalRequested { .. })),
+        "Auto must run the off-allowlist bash call unasked on the threaded path too"
+    );
+
+    let result = tool_results(&events)
+        .into_iter()
+        .find(|r| r.call == ToolCallId::new("net"))
+        .expect("ToolResult for the network probe");
+    match &result.outcome {
+        ToolOutcome::Ok { content } => {
+            let text = joined_text(content);
+            assert!(
+                text.contains("STARTED"),
+                "the sandbox must actually have started for this denial to mean anything: {text}"
+            );
+            assert!(
+                !text.contains("connected"),
+                "Auto must deny outbound loopback traffic on the threaded path too: {text}"
+            );
+        }
+        other => {
+            panic!("expected Ok (the sandbox denies the connection, not the policy), got {other:?}")
+        }
+    }
+
+    // Positive control (re-review item C): the IDENTICAL probe, in Ask mode with the approval
+    // auto-granted (mirrors every other Ask-mode control in this file, e.g.
+    // `auto_bash_cannot_reach_host_loopback` above), run on the SAME threaded `serve()` path,
+    // DOES print "connected". Without this, the denial above could just as well mean "this
+    // `bash` has no `/dev/tcp`" or "the sandbox never started" — both would also produce output
+    // without "connected".
+    let control_db_path = unique_temp_db_path("threaded-loopback-auto-control");
+    let control_dir = unique_temp_dir("threaded-loopback-auto-control");
+    let control_turn: TurnScript = vec![
+        tool_use_step(bash_call("net-control", &probe)),
+        end_turn_step("done"),
+    ];
+    let control_ingredients = Ingredients::new(vec![control_turn], allow_policy, allowing_approver);
+    let mut control_harness = start_server(&control_db_path, control_ingredients);
+    let control_session = handshake_create(&mut control_harness, &control_dir);
+
+    // `approval/request` is a push NOTIFICATION, delivered only to a SUBSCRIBED connection
+    // (`ControlInbox::request_approval`, `crates/server/src/controls.rs`) — an ordinary
+    // connected-but-unsubscribed client (what `handshake_create` alone leaves this harness as)
+    // never receives it and would stall the `Ask` for the full approval timeout with nobody
+    // able to answer it. `stream/subscribe` from `Seq(0)` is what this file's OTHER Ask-mode
+    // controls never needed (they run on the bare `.handle()` topology, where an `Ask`
+    // resolves synchronously through the ingredients-built `Approver` with no notification
+    // involved at all).
+    send(
+        &mut control_harness,
+        3,
+        Request::Subscribe {
+            session: control_session.clone(),
+            from_seq: Seq(0),
+        },
+    );
+    match response_for(&mut control_harness, 3) {
+        Response::Subscribed { .. } => {}
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+
+    // Ask is the session's default mode — no `SetMode` needed, same as this file's other
+    // Ask-mode controls.
+    send(
+        &mut control_harness,
+        4,
+        Request::SubmitTurn {
+            session: control_session.clone(),
+            content: vec![ContentBlock::text("probe")],
+            skills: vec![],
+        },
+    );
+    match response_for(&mut control_harness, 4) {
+        Response::TurnSubmitted { .. } => {}
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
+    // Unlike the bare `.handle()` topology's Ask-mode controls elsewhere in this file, a
+    // connected client on the real threaded path gets an actual `approval/request` notification
+    // for this `Ask` decision and must answer it explicitly (`wait_for_approval`'s own doc).
+    let approval = wait_for_approval(&mut control_harness);
+    send(
+        &mut control_harness,
+        5,
+        Request::ApprovalResponse {
+            approval,
+            decision: ApprovalDecision::AllowOnce,
+        },
+    );
+    match response_for(&mut control_harness, 5) {
+        Response::ApprovalRecorded { .. } => {}
+        other => panic!("expected ApprovalRecorded, got {other:?}"),
+    }
+
+    let mut control_next_id = 100u64;
+    let control_events = poll_events(
+        &mut control_harness,
+        &mut control_next_id,
+        &control_session,
+        |events| {
+            tool_results(events)
+                .iter()
+                .any(|r| r.call == ToolCallId::new("net-control"))
+        },
+    );
+    let control_result = tool_results(&control_events)
+        .into_iter()
+        .find(|r| r.call == ToolCallId::new("net-control"))
+        .expect("ToolResult for the control network probe");
+    match &control_result.outcome {
+        ToolOutcome::Ok { content } => assert!(
+            joined_text(content).contains("connected"),
+            "Ask's sandbox is uncontrolled network — an approved call must reach it, which is \
+             what proves the probe itself works and the Auto denial above is real: {}",
+            joined_text(content)
+        ),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    shutdown(control_harness);
+
+    shutdown(harness);
+    drop(listener);
+}
+
+// ==========================================================================================
+// (12) A BLOCKING (non-background) child of an Auto parent, through the real threaded turn
+//      path — the threaded counterpart of (8) `blocking_child_inherits_auto` above. That test
+//      uses the inline `.handle()` topology, where a blocking child always runs through
+//      `TurnDelegate::run` (site 3) — it never touches `ChannelTurnDelegate` at all, because
+//      `dispatch_submit_turn_inline` never threads the parent turn in the first place. Guards
+//      `agent.set_permission_sandbox(self.parent_mode)` inside `ChannelTurnDelegate::run`
+//      (`crates/server/src/delegate.rs`, currently around line 997) — delete that call and the
+//      child's bash probe below reaches the host loopback listener instead of being denied,
+//      failing the `!... .contains("connected")` assertion.
+#[test]
+fn threaded_blocking_child_inherits_auto_sandbox() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let port = listener.local_addr().expect("local_addr").port();
+    // `echo STARTED` first (re-review item C, same reasoning as
+    // `threaded_auto_bash_cannot_reach_host_loopback`): proves the child's confined process
+    // actually ran, so "no connected in the output" cannot be mistaken for "the sandbox never
+    // started" or "this bash has no /dev/tcp".
+    let probe = format!("echo STARTED && exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected");
+
+    let db_path = unique_temp_db_path("threaded-child-auto");
+    let dir = unique_temp_dir("threaded-child-auto");
+
+    let parent_turn: TurnScript = vec![
+        tool_use_step(call(
+            "task-auto",
+            "task",
+            serde_json::json!({ "description": "probe the sandbox", "prompt": "probe" }),
+        )),
+        end_turn_step("parent done"),
+    ];
+    // `ChannelTurnDelegate::begin`'s own model-validation call (step 3, `self.ingredients.build`)
+    // — its script is never streamed (mirrors `blocking_child_inherits_auto`'s identical
+    // `begin_validation_turn` above); one harmless step is enough.
+    let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
+    let child_turn: TurnScript = vec![
+        tool_use_step(bash_call("child-net", &probe)),
+        end_turn_step("child done"),
+    ];
+
+    let ingredients = Ingredients::new(
+        vec![parent_turn, begin_validation_turn, child_turn],
+        allow_policy,
+        denying_approver,
+    )
+    .with_subagents(enabled_subagents());
+
+    let mut harness = start_server(&db_path, ingredients);
+    let parent = handshake_create(&mut harness, &dir);
+
+    send(
+        &mut harness,
+        3,
+        Request::SetMode {
+            session: parent.clone(),
+            mode: PermissionMode::Auto,
+        },
+    );
+    match response_for(&mut harness, 3) {
+        Response::ModeSet { .. } => {}
+        other => panic!("expected ModeSet, got {other:?}"),
+    }
+
+    send(
+        &mut harness,
+        4,
+        Request::SubmitTurn {
+            session: parent.clone(),
+            content: vec![ContentBlock::text("delegate")],
+            skills: vec![],
+        },
+    );
+    match response_for(&mut harness, 4) {
+        Response::TurnSubmitted { .. } => {}
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
+    let mut next_id = 100u64;
+    let parent_events = poll_events(&mut harness, &mut next_id, &parent, |events| {
+        journal_events(events)
+            .iter()
+            .any(|j| matches!(j, JournalEvent::ChildSpawned { .. }))
+    });
+    let child = journal_events(&parent_events)
+        .iter()
+        .find_map(|j| match j {
+            JournalEvent::ChildSpawned { child, .. } => Some(child.clone()),
+            _ => None,
+        })
+        .expect("parent log has a ChildSpawned");
+
+    let child_events = poll_events(&mut harness, &mut next_id, &child, |events| {
+        tool_results(events)
+            .iter()
+            .any(|r| r.call == ToolCallId::new("child-net"))
+    });
+
+    assert!(
+        journal_events(&child_events)
+            .iter()
+            .all(|j| !matches!(j, JournalEvent::ApprovalRequested { .. })),
+        "a blocking child of an Auto parent must run its off-allowlist bash unasked, threaded too"
+    );
+
+    let result = tool_results(&child_events)
+        .into_iter()
+        .find(|r| r.call == ToolCallId::new("child-net"))
+        .expect("ToolResult for the child's network probe");
+    match &result.outcome {
+        ToolOutcome::Ok { content } => {
+            let text = joined_text(content);
+            assert!(
+                text.contains("STARTED"),
+                "the child's sandbox must actually have started for this denial to mean \
+                 anything: {text}"
+            );
+            assert!(
+                !text.contains("connected"),
+                "a blocking child of an Auto parent must inherit the network deny on the \
+                 threaded path too: {text}"
+            );
+        }
+        other => panic!(
+            "expected Ok (the child's off-allowlist bash must run unasked, then be denied by \
+             the sandbox, not by policy), got {other:?}"
+        ),
+    }
+
+    // Positive control (re-review item C): the IDENTICAL probe, in Ask mode with the approval
+    // auto-granted, on the SAME threaded `serve()` path, DOES print "connected". Deliberately
+    // NOT routed through a second `task` delegation: a CHILD's policy is always wrapped in
+    // `NoAsk` (subagents.md §5.3) regardless of the parent's mode, and `NoAsk` sits OUTSIDE
+    // `ModePolicy` in the stack — only `Auto`'s `ModePolicy` arm promotes an `Ask` decision to
+    // `Allow` before `NoAsk` ever sees it (`ModePolicy::decide`, `crates/core/src/policy.rs`).
+    // An Ask-mode child's off-allowlist bash call therefore ALWAYS denies before reaching the
+    // sandbox at all — measured: an earlier version of this control routed through a second
+    // `task` call under an Ask-mode parent and every run failed
+    // `Synthetic { reason: Denied, message: "would have asked an operator for approval, but \
+    // nobody can be asked on behalf of a child session" }`, never reaching a sandbox to
+    // measure. A plain top-level Ask turn is what actually proves the property this control
+    // needs — that THIS probe script, run under an uncontrolled-network sandbox with a real
+    // approval, DOES print "connected" — ruling out "this bash has no /dev/tcp" as an
+    // explanation for the child denial above; `STARTED` in that same result already proves the
+    // CHILD's own sandbox started.
+    let control_db_path = unique_temp_db_path("threaded-child-auto-control");
+    let control_dir = unique_temp_dir("threaded-child-auto-control");
+    let control_turn: TurnScript = vec![
+        tool_use_step(bash_call("child-net-control", &probe)),
+        end_turn_step("done"),
+    ];
+    let control_ingredients = Ingredients::new(vec![control_turn], allow_policy, allowing_approver);
+    let mut control_harness = start_server(&control_db_path, control_ingredients);
+    let control_session = handshake_create(&mut control_harness, &control_dir);
+
+    // `approval/request` is a push notification delivered only to a SUBSCRIBED connection
+    // (`wait_for_approval`'s own doc) — subscribe first, same as the sibling control in
+    // `threaded_auto_bash_cannot_reach_host_loopback` above.
+    send(
+        &mut control_harness,
+        3,
+        Request::Subscribe {
+            session: control_session.clone(),
+            from_seq: Seq(0),
+        },
+    );
+    match response_for(&mut control_harness, 3) {
+        Response::Subscribed { .. } => {}
+        other => panic!("expected Subscribed, got {other:?}"),
+    }
+
+    // Ask is the session's default mode — no `SetMode` needed.
+    send(
+        &mut control_harness,
+        4,
+        Request::SubmitTurn {
+            session: control_session.clone(),
+            content: vec![ContentBlock::text("probe")],
+            skills: vec![],
+        },
+    );
+    match response_for(&mut control_harness, 4) {
+        Response::TurnSubmitted { .. } => {}
+        other => panic!("expected TurnSubmitted, got {other:?}"),
+    }
+
+    let approval = wait_for_approval(&mut control_harness);
+    send(
+        &mut control_harness,
+        5,
+        Request::ApprovalResponse {
+            approval,
+            decision: ApprovalDecision::AllowOnce,
+        },
+    );
+    match response_for(&mut control_harness, 5) {
+        Response::ApprovalRecorded { .. } => {}
+        other => panic!("expected ApprovalRecorded, got {other:?}"),
+    }
+
+    let mut control_next_id = 100u64;
+    let control_events = poll_events(
+        &mut control_harness,
+        &mut control_next_id,
+        &control_session,
+        |events| {
+            tool_results(events)
+                .iter()
+                .any(|r| r.call == ToolCallId::new("child-net-control"))
+        },
+    );
+    let control_result = tool_results(&control_events)
+        .into_iter()
+        .find(|r| r.call == ToolCallId::new("child-net-control"))
+        .expect("ToolResult for the control network probe");
+    match &control_result.outcome {
+        ToolOutcome::Ok { content } => assert!(
+            joined_text(content).contains("connected"),
+            "Ask's sandbox is uncontrolled network — an approved call must reach it, which is \
+             what proves the probe itself works and the child denial above is real: {}",
+            joined_text(content)
+        ),
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    shutdown(control_harness);
+
+    shutdown(harness);
+    drop(listener);
 }

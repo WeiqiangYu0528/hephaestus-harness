@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hephaestus_events::{PermissionMode, ToolCallRef};
-use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine};
+use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine, probe_backend};
 
 use crate::bash::{Command, commands_invoked};
 use crate::containment::{self, WriteTarget};
@@ -559,13 +559,59 @@ pub fn auto_mode_enforcement() -> Enforcement {
 /// `None` when Auto may be entered on this host; `Some(label)` otherwise — the honest label
 /// `ConfinedCommand::label` would attach to an unenforced invocation, for
 /// `session/setMode { mode: "auto" }`'s refusal (auto-mode.md §4.2, Ruling A1) to name. A
-/// second, otherwise-identical `confine` call: still pure, still no IO.
+/// second, otherwise-identical `confine` call for the architecture check: still pure, still no
+/// IO.
+///
+/// **Review fix (Task 7): the architecture check alone is not enough on Linux.** `confine`
+/// (hence `auto_mode_enforcement`) decides purely from `cfg!(target_os = "linux")` — it reports
+/// `Partial`/enforced on every Linux host, including one where `/usr/bin/bwrap` is missing or
+/// user-namespace creation is refused (e.g. Ubuntu 24.04's default
+/// `kernel.apparmor_restrict_unprivileged_userns=1`). Left unchecked, such a host sails past
+/// this refusal into Auto, and every subsequent `bash` call fails at runner-spawn time with an
+/// opaque error instead of a clear, up-front one. So on Linux, once the architecture check
+/// passes, this function ALSO consults [`bwrap_probe`] — the one IO this module performs, and
+/// the reason it lives in this function rather than in `auto_mode_enforcement`: that function's
+/// purity is load-bearing elsewhere (`ModePolicy::new`'s doc, `step.rs`'s speculative path) and
+/// stays untouched. `core` has no run-a-process seam of its own (Global Constraint 4); the
+/// actual `Command::new` lives in `hephaestus_sandbox::probe_backend`, called from here and
+/// cached for the life of the process — a host's user-namespace posture does not change
+/// mid-run, and `session/setMode` is not a hot path. macOS is unaffected: no probe runs, exactly
+/// as before this fix.
 pub fn auto_mode_unavailable_reason() -> Option<String> {
-    if auto_mode_enforcement().is_enforced() {
-        return None;
+    if !auto_mode_enforcement().is_enforced() {
+        let policy = SandboxPolicy::read_only().with_network(Network::Denied);
+        return Some(confine(&[], &policy).label());
     }
-    let policy = SandboxPolicy::read_only().with_network(Network::Denied);
-    Some(confine(&[], &policy).label())
+    if cfg!(target_os = "linux")
+        && let Err(reason) = bwrap_probe()
+    {
+        return Some(reason.clone());
+    }
+    None
+}
+
+/// The one-time bubblewrap capability probe (Linux only), cached in a `std::sync::OnceLock` for
+/// the life of the process (Task 7 review fix). Spawns the same argv shape `bwrap.rs` uses to confine a
+/// real command, on the harmless `/bin/true`, via `hephaestus_sandbox::probe_backend` — the IO
+/// lives in `sandbox`, not here, because `core` has no seam of its own that spawns a process.
+/// `Err` carries the human-facing refusal text, built once by [`bwrap_probe_unavailable_reason`]
+/// from bwrap's own first stderr line.
+fn bwrap_probe() -> &'static Result<(), String> {
+    static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    PROBE.get_or_init(|| {
+        probe_backend().map_err(|first_line| bwrap_probe_unavailable_reason(&first_line))
+    })
+}
+
+/// Turns bubblewrap's own first stderr line into the `session/setMode { mode: "auto" }` refusal
+/// text (Task 7 review fix). Pure and separately testable from [`bwrap_probe`]'s IO — this
+/// function never spawns anything, only formats a string, so a test can inject an arbitrary
+/// stderr line without a real broken host to reproduce.
+fn bwrap_probe_unavailable_reason(probe_stderr_first_line: &str) -> String {
+    format!(
+        "auto mode is unavailable: bubblewrap could not confine this host (bwrap: \
+         {probe_stderr_first_line})"
+    )
 }
 
 /// Applies a session's `PermissionMode` over any [`Policy`] (permission-modes.md §3.2, §4.2).
@@ -1940,6 +1986,23 @@ mod tests {
             "Auto's sandbox must be enforced on macOS and Linux: {enforcement:?}"
         );
         assert_eq!(enforcement.network(), Some(Network::Denied));
+    }
+
+    /// Test 6 (Task 7 review fix): `bwrap_probe_unavailable_reason` is pure — given an injected
+    /// stderr line (no real broken host needed to reproduce), it quotes that line verbatim and
+    /// names auto mode, so `session/setMode { mode: "auto" }`'s refusal is legible without
+    /// re-deriving what bwrap said.
+    #[test]
+    fn bwrap_probe_reason_quotes_injected_stderr_line() {
+        let reason = bwrap_probe_unavailable_reason("bwrap: setting up uid map: Permission denied");
+        assert!(
+            reason.contains("bwrap: setting up uid map: Permission denied"),
+            "must quote the probe's stderr line verbatim: {reason:?}"
+        );
+        assert!(
+            reason.to_lowercase().contains("auto mode"),
+            "must name auto mode, the thing being refused: {reason:?}"
+        );
     }
 
     // ---- Task 0b: file-tool containment + protected paths (auto-mode-plan.md, auto-mode.md

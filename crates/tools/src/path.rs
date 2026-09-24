@@ -1,6 +1,10 @@
 //! Lexical path resolution (spec §6). No filesystem access, no symlink following, no
 //! containment decision — `core` is the one crate that compares a resolved path against its
 //! roots.
+//!
+//! File-tool containment is enforced in `hephaestus_core`'s `containment` module
+//! (`classify_write`), which is what makes `write`/`edit` ask outside the project, and on
+//! protected paths, in every mode.
 
 use std::path::{Component, Path, PathBuf};
 
