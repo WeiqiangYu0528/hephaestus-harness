@@ -18,9 +18,9 @@
 //! criteria).
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use hephaestus_sandbox::{Backend, Caveat, Enforcement, SandboxPolicy, confine};
 #[cfg(target_os = "linux")]
 use hephaestus_sandbox::BWRAP;
+use hephaestus_sandbox::{Backend, Caveat, Enforcement, Network, SandboxPolicy, confine};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -96,6 +96,39 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A short-named temp directory rooted at `/tmp`, used only by the Unix-socket pair below.
+/// macOS caps `sockaddr_un.sun_path` at 104 bytes (`SUN_LEN`), and `TempDir`'s home under
+/// `std::env::temp_dir()` — `/var/folders/.../T/hephaestus-sandbox-enforcement-test-<label>-
+/// <pid>-<counter>/probe.sock` — blows past that there. `/tmp` resolves to `/private/tmp` on
+/// macOS, so this canonicalizes eagerly for the same reason `TempDir` does (spec §3.1): a
+/// writable root built from the unresolved form matches nothing in a generated Seatbelt profile.
+/// Used as both the socket's parent dir and the policy's sole writable root, so root and socket
+/// stay consistent the way `TempDir`-based tests already keep them.
+struct ShortDir(PathBuf);
+
+impl ShortDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from("/tmp").join(format!("hs-{}-{counter}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create short temp dir for unix socket test");
+        let canonical = std::fs::canonicalize(&dir)
+            .expect("canonicalize short temp dir for unix socket test (spec §3.1)");
+        Self(canonical)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ShortDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
@@ -501,5 +534,276 @@ fn bwrap_runner_failure_signature_is_what_the_table_claims() {
             .runner_failure_exit_codes()
             .contains(&c)),
         "exit code was: {code:?}"
+    );
+}
+
+/// Task 1 test. `Network::Denied` refuses a connection to a TCP listener on host loopback —
+/// macOS: `EPERM` from `(deny network-outbound)`; Linux: a separate network namespace with no
+/// route to the host's loopback at all. `Network::Uncontrolled` (today's default) still
+/// connects, which is what proves the denial above is the sandbox and not a broken script.
+#[test]
+fn network_denied_refuses_host_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind a throwaway TCP listener on host loopback");
+    let port = listener.local_addr().unwrap().port();
+    // Accept in the background so a successful confined connect does not hang this test
+    // waiting on a peer that never arrives.
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected");
+
+    let denied_root = TempDir::new("network-denied-loopback-denied");
+    let denied_policy = SandboxPolicy::new([denied_root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+    let denied_output = spawn_confined(&["/bin/bash", "-c", &script], &denied_policy);
+    assert!(
+        !String::from_utf8_lossy(&denied_output.stdout).contains("connected"),
+        "stdout was: {}",
+        String::from_utf8_lossy(&denied_output.stdout)
+    );
+    assert!(!denied_output.status.success());
+
+    let uncontrolled_root = TempDir::new("network-denied-loopback-uncontrolled");
+    let uncontrolled_policy = SandboxPolicy::new([uncontrolled_root.path().to_path_buf()]).unwrap();
+    let uncontrolled_output = spawn_confined(&["/bin/bash", "-c", &script], &uncontrolled_policy);
+    assert!(
+        String::from_utf8_lossy(&uncontrolled_output.stdout).contains("connected"),
+        "stdout was: {}",
+        String::from_utf8_lossy(&uncontrolled_output.stdout)
+    );
+    assert!(uncontrolled_output.status.success());
+}
+
+/// Task 1 test, Linux only. `--unshare-net` still leaves the sandbox's own private loopback
+/// intact — a bind and a connect **inside** one confined invocation both succeed, unlike the
+/// host-loopback case above (spec §5.3: "a private network namespace with only its own
+/// loopback").
+#[cfg(target_os = "linux")]
+#[test]
+fn network_denied_keeps_private_loopback_on_linux() {
+    let root = TempDir::new("private-loopback-linux");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let script = "( ( /bin/sh -c 'exec 4<>/dev/tcp/127.0.0.1/34567' & ) ); \
+                   /usr/bin/python3 -c \"\
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', 34567))
+s.listen(1)
+c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+c.connect(('127.0.0.1', 34567))
+conn, _ = s.accept()
+print('connected')
+\"";
+
+    let output = spawn_confined(&["/bin/sh", "-c", script], &policy);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("connected"),
+        "stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Task 1 test. `Caveat::UnixSocketsReachable`'s two halves, one assertion each: macOS blocks a
+/// path-bound Unix-domain socket under `Network::Denied` (`(deny network-outbound)` covers
+/// AF_UNIX too, measured); Linux does **not** — `--unshare-net` only removes IP networking, and
+/// a socket at a filesystem path under a writable root (outside `/run`) stays reachable. The
+/// Linux half **asserts the gap exists**, the reproduction for the narrowed caveat, like
+/// `hard_link_out_of_root_is_not_blocked`. Both skip with a printed reason if `/usr/bin/python3`
+/// is absent, since neither backend's own tooling can bind/connect a Unix socket without it.
+#[cfg(target_os = "macos")]
+#[test]
+fn network_denied_refuses_unix_socket_on_macos() {
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("skipping: /usr/bin/python3 not present");
+        return;
+    }
+    let root = ShortDir::new();
+    let socket_path = root.path().join("probe.sock");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+        .expect("bind a throwaway Unix listener under the writable root");
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let script = format!(
+        "/usr/bin/python3 -c \"import socket; s = socket.socket(socket.AF_UNIX, \
+         socket.SOCK_STREAM); s.connect('{}'); print('connected')\"",
+        socket_path.display()
+    );
+    let output = spawn_confined(&["/bin/sh", "-c", &script], &policy);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("connected"),
+        "stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Linux half of the pair above: a path-bound Unix socket **outside `/run`** — under the
+/// writable root, like a shared temp dir — stays reachable under `Network::Denied`. This
+/// asserts the gap `Caveat::UnixSocketsReachable` names, not that the sandbox is broken.
+#[cfg(target_os = "linux")]
+#[test]
+fn network_denied_leaves_unix_socket_on_linux() {
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("skipping: /usr/bin/python3 not present");
+        return;
+    }
+    let root = ShortDir::new();
+    let socket_path = root.path().join("probe.sock");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+        .expect("bind a throwaway Unix listener under the writable root");
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let script = format!(
+        "/usr/bin/python3 -c \"import socket; s = socket.socket(socket.AF_UNIX, \
+         socket.SOCK_STREAM); s.connect('{}'); print('connected')\"",
+        socket_path.display()
+    );
+    let output = spawn_confined(&["/bin/sh", "-c", &script], &policy);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("connected"),
+        "stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Task 1 test, Linux only. `--tmpfs /run` hides a Unix socket placed under
+/// `/run/user/<uid>/` on the host — the sandboxed command cannot even `stat` it, let alone
+/// connect, because `/run` itself is replaced by an empty tmpfs. Skips with a printed reason if
+/// `/run/user` is not writable in the test environment (root-only CI, container quirks).
+#[cfg(target_os = "linux")]
+#[test]
+fn network_denied_hides_run_user_socket_on_linux() {
+    let Some(uid) = current_uid_on_linux() else {
+        eprintln!("skipping: could not determine the current uid from /proc/self/status");
+        return;
+    };
+    let run_user_dir = PathBuf::from(format!("/run/user/{uid}"));
+    let socket_path = run_user_dir.join("hephaestus-sandbox-test.sock");
+
+    if std::os::unix::net::UnixListener::bind(&socket_path).is_err() {
+        eprintln!("skipping: /run/user/{uid} is not writable in this test environment");
+        return;
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+        .expect("bind a throwaway Unix listener under /run/user");
+    std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
+
+    let root = TempDir::new("run-user-hidden");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let output = spawn_confined(
+        &sh(&format!("stat {} 2>&1", socket_path.display())),
+        &policy,
+    );
+    assert!(
+        !output.status.success(),
+        "expected stat to fail: hidden by --tmpfs /run"
+    );
+
+    let _ = std::fs::remove_file(&socket_path);
+}
+
+/// The current uid, read from `/proc/self/status` rather than an FFI `getuid()` call — this
+/// file has no `libc` dependency and none is worth adding for one syscall
+/// (`EXTERNAL["sandbox"]` stays `set()`, parent CLAUDE.md), and this crate's own lib is
+/// `#![forbid(unsafe_code)]` (Global Constraint 8), a posture worth keeping in its tests too.
+#[cfg(target_os = "linux")]
+fn current_uid_on_linux() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Task 1 test, macOS only. `(deny user-preference-write)` blocks `defaults write` (measured:
+/// exit non-zero, and a following host-side `defaults read` on the same throwaway domain
+/// reports the domain does not exist — the write never reached `~/Library/Preferences` through
+/// `cfprefsd`). Cleans up with `defaults delete` in case a regression here ever lets the write
+/// through.
+#[cfg(target_os = "macos")]
+#[test]
+fn network_denied_refuses_defaults_write_on_macos() {
+    let domain = format!(
+        "com.hephaestus.sandbox-test.auto-mode-task1.{}",
+        std::process::id()
+    );
+    let root = TempDir::new("defaults-write-denied");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let output = spawn_confined(
+        &[
+            "/usr/bin/defaults",
+            "write",
+            &domain,
+            "probe-key",
+            "probe-value",
+        ],
+        &policy,
+    );
+    assert!(!output.status.success());
+
+    let read_after = Command::new("/usr/bin/defaults")
+        .args(["read", &domain])
+        .output()
+        .expect("run defaults read on the host");
+    assert!(
+        !read_after.status.success(),
+        "the throwaway domain should not exist: stdout was {}",
+        String::from_utf8_lossy(&read_after.stdout)
+    );
+
+    let _ = Command::new("/usr/bin/defaults")
+        .args(["delete", &domain])
+        .output();
+}
+
+/// Companion to the test above: an ordinary preference **read** still works under the same
+/// Auto-shaped profile — `(deny user-preference-write)` is asymmetric by design.
+#[cfg(target_os = "macos")]
+#[test]
+fn defaults_read_still_works_in_auto_on_macos() {
+    let root = TempDir::new("defaults-read-still-works");
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_network(Network::Denied);
+
+    let output = spawn_confined(
+        &["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
+        &policy,
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

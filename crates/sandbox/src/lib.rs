@@ -55,7 +55,8 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             argv: seatbelt::seatbelt_argv(command, policy),
             enforcement: Enforcement::Partial {
                 backend: Backend::MacosSeatbelt,
-                caveats: Backend::MacosSeatbelt.caveats(),
+                caveats: Backend::MacosSeatbelt.caveats_for(policy.network),
+                network: policy.network,
             },
             profile: Some(seatbelt::seatbelt_profile(policy)),
             writable_root_count: policy.writable_roots().len(),
@@ -73,7 +74,8 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             argv: bwrap::bwrap_argv(command, policy),
             enforcement: Enforcement::Partial {
                 backend: Backend::LinuxBubblewrap,
-                caveats: Backend::LinuxBubblewrap.caveats(),
+                caveats: Backend::LinuxBubblewrap.caveats_for(policy.network),
+                network: policy.network,
             },
             // `None`, not "`None` off macOS": the bwrap policy has no out-of-band text at all —
             // it *is* the argv, which `core` can already log (spec §3.4).

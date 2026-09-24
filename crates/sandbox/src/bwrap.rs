@@ -6,7 +6,7 @@
 //! that decides *whether* to call this function belongs to `confine` in `lib.rs` (Task 3), not
 //! here. The mirror of `seatbelt.rs`, one module over (sandbox-linux.md §3).
 
-use crate::policy::SandboxPolicy;
+use crate::policy::{Network, SandboxPolicy};
 
 /// The bubblewrap interpreter, pinned absolutely and never resolved through `PATH`.
 ///
@@ -25,13 +25,25 @@ use crate::policy::SandboxPolicy;
 pub const BWRAP: &str = "/usr/bin/bwrap";
 
 /// The full argv to spawn:
-/// `bwrap --unshare-user --ro-bind / / --dev /dev [--bind R R]… -- <command…>`.
+/// `bwrap --unshare-user [--unshare-net] --ro-bind / / --dev /dev [--tmpfs /run --new-session]
+/// [--bind R R]… -- <command…>`.
 ///
-/// Every flag not emitted here was considered and rejected — `--proc`, `--tmpfs`,
-/// `--die-with-parent`, `--new-session`, `--unshare-pid|ipc|net|uts|cgroup`, `--uid`/`--gid` and
-/// **`--unshare-user-try`** most of all — each with a reason recorded in spec §3.5/§3.1. This
-/// function does not grow a flag to fix a downstream problem; that is amending the spec, not
-/// implementing it.
+/// Every flag not emitted here was considered and rejected — `--proc`, `--die-with-parent`,
+/// `--unshare-pid|ipc|uts|cgroup`, `--uid`/`--gid` and **`--unshare-user-try`** most of all —
+/// each with a reason recorded in spec §3.5/§3.1. This function does not grow a flag to fix a
+/// downstream problem; that is amending the spec, not implementing it.
+///
+/// **`--unshare-net`, `--tmpfs /run` and `--new-session` are the one exception, and they are
+/// gated on `policy.network == Network::Denied`** (auto-mode-plan.md Task 1,
+/// docs/design/auto-mode.md §5.3, §5.4, Q3): `--unshare-net` immediately after
+/// `--unshare-user` — a private network namespace whose only interface is its own loopback;
+/// `--tmpfs /run --new-session` immediately after `--dev /dev` and before the writable `--bind`
+/// roots, so a writable root under `/run` (none in practice) would still win. `--tmpfs /run`
+/// hides `/run/user/*` daemon sockets (docker, the systemd user bus) while `/var/run → /run`
+/// still resolves for ordinary tools, measured [bwrap 0.8.0]. `--new-session` (a fresh session
+/// keyring / detached controlling terminal) defeats `TIOCSTI` injection on Linux, the analogue
+/// of the macOS `/dev/tty` ioctl deny [predicted]. `Network::Uncontrolled` emits none of the
+/// three — the argv is byte-identical to before this task.
 ///
 /// **`--dev /dev` is the one exception, and it is measured, not speculative** (Task 5, a
 /// container run: bubblewrap 0.8.0, kernel 6.12.76-linuxkit). The recursive `--ro-bind / /`
@@ -62,15 +74,30 @@ pub const BWRAP: &str = "/usr/bin/bwrap";
 /// caller a `/usr/bin/bwrap …` argv for a binary that is not there. `confine` is the only
 /// sanctioned caller.
 pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
-    let mut argv =
-        Vec::with_capacity(4 + 1 + 2 + policy.writable_roots().len() * 2 + 1 + command.len());
+    let denied = policy.network == Network::Denied;
+    let mut argv = Vec::with_capacity(
+        4 + 1
+            + 2
+            + if denied { 4 } else { 0 }
+            + policy.writable_roots().len() * 2
+            + 1
+            + command.len(),
+    );
     argv.push(BWRAP.to_string());
     argv.push("--unshare-user".to_string());
+    if denied {
+        argv.push("--unshare-net".to_string());
+    }
     argv.push("--ro-bind".to_string());
     argv.push("/".to_string());
     argv.push("/".to_string());
     argv.push("--dev".to_string());
     argv.push("/dev".to_string());
+    if denied {
+        argv.push("--tmpfs".to_string());
+        argv.push("/run".to_string());
+        argv.push("--new-session".to_string());
+    }
     for root in policy.writable_roots() {
         argv.push("--bind".to_string());
         argv.push(root.as_path().display().to_string());
@@ -117,6 +144,65 @@ mod tests {
                 "hi".to_string(),
             ]
         );
+    }
+
+    /// Task 1 test. Full-text `assert_eq!` for `Network::Denied` — pins the whole order:
+    /// `bwrap --unshare-user --unshare-net --ro-bind / / --dev /dev --tmpfs /run --new-session
+    /// [--bind R R]… -- cmd`.
+    #[test]
+    fn argv_with_network_denied_matches_expected_text() {
+        let tmp = TempDir::new("network-denied");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()])
+            .unwrap()
+            .with_network(Network::Denied);
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+        let command = vec!["/bin/echo".to_string(), "hi".to_string()];
+
+        let argv = bwrap_argv(&command, &policy);
+
+        assert_eq!(
+            argv,
+            vec![
+                BWRAP.to_string(),
+                "--unshare-user".to_string(),
+                "--unshare-net".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--tmpfs".to_string(),
+                "/run".to_string(),
+                "--new-session".to_string(),
+                "--bind".to_string(),
+                canonical.display().to_string(),
+                canonical.display().to_string(),
+                "--".to_string(),
+                "/bin/echo".to_string(),
+                "hi".to_string(),
+            ]
+        );
+    }
+
+    /// Task 1 test. `Network::Uncontrolled` output is byte-identical to a policy that never
+    /// calls `with_network` at all — the regression guard for the `Denied` branch above.
+    #[test]
+    fn argv_uncontrolled_is_unchanged() {
+        let tmp = TempDir::new("network-uncontrolled");
+        let plain = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        let explicit = SandboxPolicy::new([tmp.path().to_path_buf()])
+            .unwrap()
+            .with_network(Network::Uncontrolled);
+        let command = vec!["/bin/echo".to_string()];
+
+        assert_eq!(
+            bwrap_argv(&command, &plain),
+            bwrap_argv(&command, &explicit)
+        );
+        let argv = bwrap_argv(&command, &plain);
+        assert!(!argv.contains(&"--unshare-net".to_string()));
+        assert!(!argv.contains(&"--tmpfs".to_string()));
+        assert!(!argv.contains(&"--new-session".to_string()));
     }
 
     /// Test 2. The two `--bind` pairs appear in `writable_roots()` order, after `--ro-bind`,

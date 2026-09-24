@@ -77,6 +77,12 @@ impl SandboxPolicy {
     pub fn writable_roots(&self) -> &[WritableRoot] {
         &self.writable_roots
     }
+
+    /// Returns this policy with `network` set. `new`/`read_only` still start `Uncontrolled`
+    /// (auto-mode-plan.md Task 1).
+    pub fn with_network(self, network: Network) -> Self {
+        Self { network, ..self }
+    }
 }
 
 /// A canonical, absolute directory under which writes are permitted.
@@ -98,7 +104,7 @@ impl WritableRoot {
     }
 }
 
-/// What this policy says about the network. One variant, deliberately.
+/// What this policy says about the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Network {
@@ -106,6 +112,12 @@ pub enum Network {
     /// user may open. This is not a default that can be changed — it is the boundary of what
     /// the sandbox vocabulary covers (docs/design.md 2.6, spec §3.4).
     Uncontrolled,
+    /// Outbound connections are refused (docs/design/auto-mode.md §5, Ruling A2).
+    /// macOS: `(deny network-outbound)` — IP, loopback included, and Unix-domain sockets, so
+    /// DNS through mDNSResponder too. Linux: `--unshare-net` — a private namespace whose only
+    /// interface is its own loopback; Unix sockets on the host filesystem stay reachable
+    /// (`Caveat::UnixSocketsReachable`).
+    Denied,
 }
 
 /// What this policy says about reads. One variant, deliberately.
@@ -301,6 +313,25 @@ mod tests {
         let read_only = SandboxPolicy::read_only();
         assert_eq!(read_only.network, Network::Uncontrolled);
         assert_eq!(read_only.reads, Reads::Unrestricted);
+    }
+
+    /// Task 1 test. `with_network` sets `Denied`; a freshly built policy (`new`/`read_only`)
+    /// still starts `Uncontrolled` — `with_network` does not become an implicit default.
+    #[test]
+    fn with_network_sets_denied_and_new_stays_uncontrolled() {
+        let tmp = TempDir::new("with-network");
+        let policy = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        assert_eq!(policy.network, Network::Uncontrolled);
+
+        let denied = policy.with_network(Network::Denied);
+        assert_eq!(denied.network, Network::Denied);
+
+        let fresh = SandboxPolicy::new([tmp.path().to_path_buf()]).unwrap();
+        assert_eq!(fresh.network, Network::Uncontrolled);
+
+        let read_only_denied = SandboxPolicy::read_only().with_network(Network::Denied);
+        assert_eq!(read_only_denied.network, Network::Denied);
+        assert_eq!(SandboxPolicy::read_only().network, Network::Uncontrolled);
     }
 
     #[test]

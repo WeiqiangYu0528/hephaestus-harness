@@ -1,6 +1,8 @@
 //! `Enforcement` — the reported fact, per invocation, of what confining a command actually
 //! achieved.
 
+use crate::policy::Network;
+
 /// What confining a command actually achieved. A **reported fact**, never a configured
 /// claim (`reports/deepseek-harness.md`).
 #[must_use = "the enforcement label is the honest answer to `was this actually sandboxed?`; \
@@ -25,6 +27,8 @@ pub enum Enforcement {
     Full {
         /// The backend that achieved full enforcement.
         backend: Backend,
+        /// The network posture this invocation was confined under (auto-mode-plan.md Task 1).
+        network: Network,
     },
     /// The backend enforces the policy with known, enumerated gaps.
     ///
@@ -38,6 +42,8 @@ pub enum Enforcement {
         backend: Backend,
         /// Every known gap in that enforcement, named so the caller does not have to guess.
         caveats: &'static [Caveat],
+        /// The network posture this invocation was confined under (auto-mode-plan.md Task 1).
+        network: Network,
     },
     /// Nothing was confined. The command runs exactly as it would have unconfined.
     ///
@@ -63,7 +69,9 @@ impl Enforcement {
     /// The backend that ran, if any.
     pub fn backend(self) -> Option<Backend> {
         match self {
-            Enforcement::Full { backend } | Enforcement::Partial { backend, .. } => Some(backend),
+            Enforcement::Full { backend, .. } | Enforcement::Partial { backend, .. } => {
+                Some(backend)
+            }
             Enforcement::Unenforced { .. } => None,
         }
     }
@@ -75,30 +83,69 @@ impl Enforcement {
             Enforcement::Full { .. } | Enforcement::Unenforced { .. } => &[],
         }
     }
+
+    /// The network posture this invocation was confined under. `None` for `Unenforced` —
+    /// nothing was confined, so no network rule was ever applied (auto-mode-plan.md Task 1).
+    pub fn network(self) -> Option<Network> {
+        match self {
+            Enforcement::Full { network, .. } | Enforcement::Partial { network, .. } => {
+                Some(network)
+            }
+            Enforcement::Unenforced { .. } => None,
+        }
+    }
 }
 
-// `reads unrestricted; network uncontrolled` is hard-coded rather than derived from `Reads`
-// and `Network` because both are markers, not settings (policy.rs), and each has exactly one
-// variant today. The day either gains a second variant, this string goes stale and the
-// compiler will not catch it — `markers_are_fixed` (Task 1 test 7) is the tripwire that must
-// be updated alongside it (spec §5.4).
-const VOCABULARY: &str = "reads unrestricted; network uncontrolled";
+// `reads unrestricted` is hard-coded rather than derived from `Reads` because it is a marker,
+// not a setting (policy.rs), and has exactly one variant today. The day it gains a second
+// variant, this string goes stale and the compiler will not catch it — `markers_are_fixed`
+// (policy.rs) is the tripwire that must be updated alongside it (spec §5.4).
+//
+// The network clause is no longer fixed (auto-mode-plan.md Task 1: `Network` gained `Denied`)
+// — `network_clause` derives it from the `Enforcement::Full`/`Partial` variants' own carried
+// `Network`, via an exhaustive match with no `_` arm (Global Constraint 21), so a third
+// `Network` variant fails to compile here until this function accounts for it.
+const READS_CLAUSE: &str = "reads unrestricted";
+
+/// The network clause `Display for Enforcement` renders for an **enforced** invocation — the
+/// carried `Network` is the honest answer, unlike `Unenforced`'s hard-coded clause below, where
+/// nothing was confined and the network was never touched.
+fn network_clause(network: Network) -> &'static str {
+    match network {
+        Network::Uncontrolled => "network uncontrolled",
+        Network::Denied => "network denied",
+    }
+}
 
 impl std::fmt::Display for Enforcement {
     /// Composes, in this fixed order:
-    /// `<level> (<backend id or os>): reads unrestricted; network uncontrolled[; <caveat or
-    /// reason>…]`.
+    /// `<level> (<backend id or os>): reads unrestricted; network uncontrolled|denied[; <caveat
+    /// or reason>…]`.
     ///
     /// The policy clause (root count) is deliberately absent — `Enforcement` does not carry it
     /// (spec §5.4); `ConfinedCommand::label()` (Task 4) appends it, from the policy — never
     /// splicing into the middle of this output.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Enforcement::Full { backend } => {
-                write!(f, "full ({}): {VOCABULARY}", backend.id())
+            Enforcement::Full { backend, network } => {
+                write!(
+                    f,
+                    "full ({}): {READS_CLAUSE}; {}",
+                    backend.id(),
+                    network_clause(*network)
+                )
             }
-            Enforcement::Partial { backend, caveats } => {
-                write!(f, "partial ({}): {VOCABULARY}", backend.id())?;
+            Enforcement::Partial {
+                backend,
+                caveats,
+                network,
+            } => {
+                write!(
+                    f,
+                    "partial ({}): {READS_CLAUSE}; {}",
+                    backend.id(),
+                    network_clause(*network)
+                )?;
                 for caveat in *caveats {
                     write!(f, "; {}", caveat.reason())?;
                 }
@@ -111,11 +158,19 @@ impl std::fmt::Display for Enforcement {
                 // nowhere and would render `unenforced (macos)` for a `BackendUnavailable`
                 // built on a mac dev machine, which parent §5.5 licenses and this would lie
                 // about.
+                //
+                // Unconditionally "network uncontrolled" — nothing was confined, so no network
+                // rule was ever applied, no matter what policy asked for (auto-mode-plan.md
+                // Task 1: `Enforcement::Unenforced` carries no `Network` at all).
                 let slot = match reason {
                     Unenforced::UnsupportedPlatform { os } => *os,
                     Unenforced::BackendUnavailable { backend } => backend.id(),
                 };
-                write!(f, "unenforced ({slot}): {VOCABULARY}; {}", reason.reason())
+                write!(
+                    f,
+                    "unenforced ({slot}): {READS_CLAUSE}; network uncontrolled; {}",
+                    reason.reason()
+                )
             }
         }
     }
@@ -147,6 +202,25 @@ impl Backend {
         match self {
             Backend::MacosSeatbelt => MACOS_SEATBELT_CAVEATS,
             Backend::LinuxBubblewrap => LINUX_BUBBLEWRAP_CAVEATS,
+        }
+    }
+
+    /// This backend's enforcement gaps for a **specific** network posture (auto-mode-plan.md
+    /// Task 1): macOS carries the same set regardless — `(deny network-outbound)` also covers
+    /// Unix-domain sockets, measured. Linux gains `Caveat::UnixSocketsReachable` only under
+    /// `Network::Denied` — `caveats()` above stays the `Uncontrolled` set (`confine`, `lib.rs`,
+    /// is this method's only non-test caller; `caveats()` keeps every other caller's meaning
+    /// unchanged). No `_` arm on `Network` (Global Constraint 21): a third `Network` variant
+    /// fails to compile here until this match accounts for it.
+    pub fn caveats_for(self, network: Network) -> &'static [Caveat] {
+        match self {
+            Backend::MacosSeatbelt => match network {
+                Network::Uncontrolled | Network::Denied => MACOS_SEATBELT_CAVEATS,
+            },
+            Backend::LinuxBubblewrap => match network {
+                Network::Uncontrolled => LINUX_BUBBLEWRAP_CAVEATS,
+                Network::Denied => LINUX_BUBBLEWRAP_DENIED_CAVEATS,
+            },
         }
     }
 
@@ -218,6 +292,15 @@ pub enum Caveat {
     /// open, not a path-matching filter the way Seatbelt's `EPERM` is;
     /// `EXPECT.denial_signature` in `tests/enforcement.rs` carries the measured string.
     HardLinkTraversal,
+    /// Linux only, `Network::Denied` only (auto-mode-plan.md Task 1, docs/design/auto-mode.md
+    /// §5.3, Q3): `--unshare-net` removes IP networking but not the filesystem, and `--tmpfs
+    /// /run` closes the dangerous daemon sockets (docker, the systemd user bus) and abstract
+    /// sockets, which live under `/run` or are namespace-scoped — both measured closed. What
+    /// remains is a **path-bound** Unix-domain socket outside `/run`, e.g. one placed under the
+    /// temp dir (a shared writable root): still reachable from inside the sandbox, measured.
+    /// macOS does not carry this caveat — `(deny network-outbound)` covers Unix-domain sockets
+    /// too, measured blocked.
+    UnixSocketsReachable,
 }
 
 impl Caveat {
@@ -226,6 +309,10 @@ impl Caveat {
     pub fn reason(self) -> &'static str {
         match self {
             Caveat::HardLinkTraversal => "hard links out of a writable root are not blocked",
+            Caveat::UnixSocketsReachable => {
+                "connections to path-bound Unix-domain sockets outside /run (e.g. under the \
+                 temp dir) are not blocked"
+            }
         }
     }
 }
@@ -305,6 +392,15 @@ pub(crate) const MACOS_SEATBELT_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal
 /// "unconditional consumer" reason `MACOS_SEATBELT_CAVEATS` documents above.
 pub(crate) const LINUX_BUBBLEWRAP_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
 
+/// The Linux bubblewrap backend's caveat set under `Network::Denied` (auto-mode-plan.md Task
+/// 1, docs/design/auto-mode.md §5.3, Q3): `HardLinkTraversal` plus the narrowed
+/// `UnixSocketsReachable` — `--unshare-net` + `--tmpfs /run` close the dangerous daemon and
+/// abstract sockets, leaving only a path-bound socket outside `/run` reachable, measured. Its
+/// only non-test consumer is `Backend::caveats_for`, for the same "unconditional consumer"
+/// reason `MACOS_SEATBELT_CAVEATS` documents above.
+pub(crate) const LINUX_BUBBLEWRAP_DENIED_CAVEATS: &[Caveat] =
+    &[Caveat::HardLinkTraversal, Caveat::UnixSocketsReachable];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,7 +408,7 @@ mod tests {
     /// Every `Caveat` variant that exists today, hand-maintained. `caveat_list_is_complete`
     /// checks this stays exhaustive via a compile-time match; `every_caveat_has_a_nonempty_reason`
     /// consumes it.
-    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal];
+    const ALL_CAVEATS: &[Caveat] = &[Caveat::HardLinkTraversal, Caveat::UnixSocketsReachable];
 
     /// Every `Backend` variant that exists today, hand-maintained, walked by the tests below
     /// so a third backend is covered without hunting down every single-arm assertion.
@@ -323,11 +419,76 @@ mod tests {
         let enforcement = Enforcement::Partial {
             backend: Backend::MacosSeatbelt,
             caveats: MACOS_SEATBELT_CAVEATS,
+            network: Network::Uncontrolled,
         };
         assert_eq!(
             enforcement.to_string(),
             "partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links out \
              of a writable root are not blocked"
+        );
+    }
+
+    /// Task 1 test. `Display` renders `network denied` for an enforced invocation whose carried
+    /// `Network` is `Denied` — both `Full` and `Partial`.
+    #[test]
+    fn display_renders_network_denied() {
+        let full = Enforcement::Full {
+            backend: Backend::MacosSeatbelt,
+            network: Network::Denied,
+        };
+        assert_eq!(
+            full.to_string(),
+            "full (macos-seatbelt): reads unrestricted; network denied"
+        );
+
+        let partial = Enforcement::Partial {
+            backend: Backend::MacosSeatbelt,
+            caveats: MACOS_SEATBELT_CAVEATS,
+            network: Network::Denied,
+        };
+        assert_eq!(
+            partial.to_string(),
+            "partial (macos-seatbelt): reads unrestricted; network denied; hard links out of a \
+             writable root are not blocked"
+        );
+    }
+
+    /// Task 1 test. `Unenforced` always says `network uncontrolled` — nothing was confined, so
+    /// no network rule was ever applied, no matter what the policy that produced it asked for.
+    #[test]
+    fn unenforced_display_still_says_network_uncontrolled() {
+        let enforcement = Enforcement::Unenforced {
+            reason: Unenforced::UnsupportedPlatform { os: "linux" },
+        };
+        assert!(enforcement.to_string().contains("network uncontrolled"));
+        assert!(!enforcement.to_string().contains("network denied"));
+    }
+
+    /// Task 1 test. `Backend::caveats_for` on Linux gains `UnixSocketsReachable` under `Denied`
+    /// and keeps only `HardLinkTraversal` under `Uncontrolled`.
+    #[test]
+    fn linux_denied_carries_unix_socket_caveat() {
+        assert_eq!(
+            Backend::LinuxBubblewrap.caveats_for(Network::Uncontrolled),
+            &[Caveat::HardLinkTraversal]
+        );
+        assert_eq!(
+            Backend::LinuxBubblewrap.caveats_for(Network::Denied),
+            &[Caveat::HardLinkTraversal, Caveat::UnixSocketsReachable]
+        );
+    }
+
+    /// Task 1 test. macOS's caveat set does not grow under `Denied` — `(deny network-outbound)`
+    /// already covers Unix-domain sockets there, so there is nothing narrower left to name.
+    #[test]
+    fn macos_denied_carries_no_extra_caveat() {
+        assert_eq!(
+            Backend::MacosSeatbelt.caveats_for(Network::Uncontrolled),
+            Backend::MacosSeatbelt.caveats_for(Network::Denied)
+        );
+        assert_eq!(
+            Backend::MacosSeatbelt.caveats_for(Network::Denied),
+            &[Caveat::HardLinkTraversal]
         );
     }
 
@@ -349,11 +510,13 @@ mod tests {
         let labels = [
             Enforcement::Full {
                 backend: Backend::MacosSeatbelt,
+                network: Network::Uncontrolled,
             }
             .to_string(),
             Enforcement::Partial {
                 backend: Backend::MacosSeatbelt,
                 caveats: MACOS_SEATBELT_CAVEATS,
+                network: Network::Uncontrolled,
             }
             .to_string(),
             Enforcement::Unenforced {
@@ -389,9 +552,10 @@ mod tests {
         // variant at compile time — it will not compile until an arm (and `ALL_CAVEATS`) is
         // updated for it. One arm today (`DeviceNodeWrites` was deleted, Task 5, 2026-09-23 —
         // measured, not merely predicted, to not exist: see `LINUX_BUBBLEWRAP_CAVEATS`'s doc).
-        for sample in [Caveat::HardLinkTraversal] {
+        // `UnixSocketsReachable` (auto-mode-plan.md Task 1) is the second arm.
+        for sample in [Caveat::HardLinkTraversal, Caveat::UnixSocketsReachable] {
             match sample {
-                Caveat::HardLinkTraversal => {
+                Caveat::HardLinkTraversal | Caveat::UnixSocketsReachable => {
                     assert!(ALL_CAVEATS.contains(&sample));
                 }
             }
@@ -418,7 +582,8 @@ mod tests {
     fn is_enforced_is_false_only_for_unenforced() {
         assert!(
             Enforcement::Full {
-                backend: Backend::MacosSeatbelt
+                backend: Backend::MacosSeatbelt,
+                network: Network::Uncontrolled,
             }
             .is_enforced()
         );
@@ -426,6 +591,7 @@ mod tests {
             Enforcement::Partial {
                 backend: Backend::MacosSeatbelt,
                 caveats: MACOS_SEATBELT_CAVEATS,
+                network: Network::Uncontrolled,
             }
             .is_enforced()
         );
@@ -442,6 +608,7 @@ mod tests {
         let a = Enforcement::Partial {
             backend: Backend::MacosSeatbelt,
             caveats: MACOS_SEATBELT_CAVEATS,
+            network: Network::Uncontrolled,
         };
         let b = a; // `a` remains usable below only if `Enforcement: Copy`.
         assert_eq!(a, b);
