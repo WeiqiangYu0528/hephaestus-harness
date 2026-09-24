@@ -403,24 +403,33 @@ mod tests {
     /// delta above (that plan landed first the same day — concurrent-turns-plan.md's own
     /// "Sequencing against permission-modes" note) — the same delta-chaining discipline, one
     /// bump later.
+    ///
+    /// *Amended by auto-mode-plan.md Task 4 (2026-09-24):* +1 SCHEMA more for
+    /// `PermissionMode::Auto` (docs/design/auto-mode.md §8.1, §9) — a new value inside
+    /// `PermissionModeChanged`'s existing payload, not a new `JournalEvent` variant, so
+    /// `JournalEvent::VARIANTS`'s own delta stays unextended here and only the SCHEMA line
+    /// grows, the same distinction `SCHEMA_VERSION`'s own doc comment draws for this bump.
     #[test]
     fn schema_version_and_journal_variants_bumped_by_task_7_for_hook_events() {
         let baseline_schema_version = 6;
         let baseline_journal_event_variants = 34;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            baseline_schema_version + 1 + 1 + 1,
+            baseline_schema_version + 1 + 1 + 1 + 1,
             "hooks-plan.md Task 7 bumps SCHEMA_VERSION by one for HookInvoked/HookSettled, \
              permission-modes-plan.md Task 4 bumps it by one more for \
-             PermissionModeChanged, and concurrent-turns-plan.md Task 6 bumps it by one \
-             more still for ChildDetached"
+             PermissionModeChanged, concurrent-turns-plan.md Task 6 bumps it by one \
+             more still for ChildDetached, and auto-mode-plan.md Task 4 bumps it by one more \
+             still for PermissionMode::Auto"
         );
         assert_eq!(
             crate::journal::JournalEvent::VARIANTS,
             baseline_journal_event_variants + 2 + 1 + 1,
             "hooks-plan.md Task 7 adds two JournalEvent variants (HookInvoked, HookSettled), \
-             permission-modes-plan.md Task 4 adds one more (PermissionModeChanged), and \
-             concurrent-turns-plan.md Task 6 adds one more still (ChildDetached)"
+             permission-modes-plan.md Task 4 adds one more (PermissionModeChanged), \
+             concurrent-turns-plan.md Task 6 adds one more still (ChildDetached), and \
+             auto-mode-plan.md Task 4 adds zero — PermissionMode::Auto is a new value inside \
+             an existing variant's payload, not a new JournalEvent variant"
         );
     }
 }

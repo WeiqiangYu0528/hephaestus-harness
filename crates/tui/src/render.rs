@@ -130,6 +130,7 @@ fn mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => "ask",
         PermissionMode::Plan => "plan",
+        PermissionMode::Auto => "auto",
     }
 }
 
@@ -1791,12 +1792,17 @@ pub fn status_line(
     if let Some((mode, pending)) = mode {
         match mode {
             PermissionMode::Ask => {}
-            PermissionMode::Plan => {
+            // auto-mode-plan.md Task 4 (auto-mode.md §8.6): Plan and Auto share the segment's
+            // shape (a separator, then a label), but not its non-pending text — Auto's carries
+            // the standing "sandboxed" fact Plan has no equivalent of.
+            PermissionMode::Plan | PermissionMode::Auto => {
                 spans.push(sep());
                 let text = if pending {
-                    format!("{} · next turn", mode_label(PermissionMode::Plan))
+                    format!("{} · next turn", mode_label(mode))
+                } else if mode == PermissionMode::Auto {
+                    format!("{} · sandboxed", mode_label(mode))
                 } else {
-                    mode_label(PermissionMode::Plan).to_string()
+                    mode_label(mode).to_string()
                 };
                 spans.push(Span::styled(text, dim()));
             }

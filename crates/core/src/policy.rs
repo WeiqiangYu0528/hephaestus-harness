@@ -545,6 +545,8 @@ impl Policy for ModePolicy {
                     },
                 }
             }
+            // Identity until auto-mode-plan.md Task 6 lands the one widened cell (Ruling A0).
+            PermissionMode::Auto => inner,
         }
     }
 

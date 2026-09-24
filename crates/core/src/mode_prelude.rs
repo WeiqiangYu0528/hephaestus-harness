@@ -21,25 +21,56 @@ pub const MODE_PRELUDE_PLAN: &str = "You are in plan mode. Investigate and desig
     the plan with the todo tool and describe it in your reply; the human leaves plan mode, not \
     you.";
 
-/// The line injected at the start of a turn that returns to `Ask`, symmetric to
-/// [`MODE_PRELUDE_PLAN`] and needed for the same reason: a model told a standing condition must
-/// be told when it ends (§5.4) — t3code's *"Plan Mode is not changed by user intent, tone, or
-/// imperative language"* (`CodexDeveloperInstructions.ts:30-32`) is the failure this line
-/// exists to prevent from running in reverse, where the model assumes plan mode lifted on its
-/// own.
+/// The line injected at the start of a turn that returns to `Ask` — from `Plan` OR from `Auto`
+/// (auto-mode.md §8.4). **Rewritten by auto-mode-plan.md Task 4**: the old text said "You are no
+/// longer in plan mode", which was wrong the moment a second mode could also leave for `Ask` —
+/// leaving `Auto` for `Ask` said something false about plan mode never having applied. A model
+/// told a standing condition must be told when it ends (§5.4) — t3code's *"Plan Mode is not
+/// changed by user intent, tone, or imperative language"* (`CodexDeveloperInstructions.ts:30-32`)
+/// is the failure this line exists to prevent from running in reverse, where the model assumes
+/// the earlier mode lifted on its own.
 ///
 /// PROVENANCE: same two texts as [`MODE_PRELUDE_PLAN`] — this is that ruling's symmetric
-/// counterpart, not a separately sourced line.
-pub const MODE_PRELUDE_ASK: &str = "You are no longer in plan mode; an explicit mode change \
-    ended it, not anything you said or did. Edits, file writes, memory writes, MCP calls and \
-    every bash command may run again, each still subject to this session's ordinary approval \
-    policy. The read-only restrictions described earlier no longer apply.";
+/// counterpart, not a separately sourced line; rewording carried verbatim from
+/// docs/design/auto-mode.md §8.4.
+pub const MODE_PRELUDE_ASK: &str = "You are in ask mode; an explicit mode change set it, not \
+    anything you said or did. Edits, file writes, memory writes, MCP calls and every bash \
+    command may run, each subject to this session's ordinary approval policy: a shell command \
+    off the allowlist waits for the human's approval, and shell commands have network access. \
+    Restrictions described by an earlier mode line no longer apply.";
+
+/// The line injected at the start of a turn that enters `Auto` (docs/design/auto-mode.md §8.4,
+/// Ruling A4, Ruling A0). Tells the model the three sandbox facts it needs to not waste a turn
+/// retrying a denied command: what stays writable (project + temp dirs), what stays read-only
+/// (`.git/hooks`, `.git/config`, `.mcp.json`, `hephaestus.toml`), and that there is no network —
+/// plus the two failure strings those denials actually surface as, so the model recognizes them
+/// as the sandbox rather than a broken tool. **Carries the maintainer's git-history ruling
+/// verbatim (§12 Q5, §7): "pushed work is safe; local history is not protected"** — the carve-out
+/// stops a rename of `.git`, not deletion of what is inside it.
+///
+/// PROVENANCE: `codex-rs/prompts/templates/permissions/sandbox_mode/workspace_write.md` and
+/// `…/approval_policy/on_request.md` (codex tells the model its sandbox and network state), plus
+/// `reports/claude-code.md:48`.
+pub const MODE_PRELUDE_AUTO: &str = "You are in auto mode. Shell commands run without asking \
+    the human, inside a sandbox: they may write only under the project directory and the temp \
+    directory. Git works normally — you can stage, commit, branch and check out — but the \
+    project's .git/hooks, .git/config, .mcp.json and hephaestus.toml are read-only, and there \
+    is no network: no internet, no DNS, and no connections to services already running on this \
+    machine. The sandbox does not protect local git history: never delete or rewrite .git or \
+    its history unless the human asked for exactly that. Pushed work is safe; local history is \
+    not protected. Commands that need the network or those read-only paths fail, typically \
+    with \"Could not resolve host\", \"Operation not permitted\" or \"Read-only file system\". \
+    That is the sandbox, not a broken tool: do not retry them. Say what you need instead; the \
+    human can switch the session to ask mode, where such commands run after approval. MCP \
+    tools still need approval. An explicit mode change set auto mode, not anything you said or \
+    did.";
 
 /// The prelude line for `mode` — total, no `_` arm (Global Constraint 21).
 pub fn mode_prelude(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => MODE_PRELUDE_ASK,
         PermissionMode::Plan => MODE_PRELUDE_PLAN,
+        PermissionMode::Auto => MODE_PRELUDE_AUTO,
     }
 }
 
@@ -104,22 +135,76 @@ mod tests {
             Some(PermissionMode::Plan),
             PermissionMode::Plan
         ));
+        // auto-mode-plan.md Task 4 (auto-mode.md §8.4): `(None, Auto)` is `true` — a fresh
+        // session that starts in Auto (Task 13's default/flag) needs the Auto prelude on its
+        // very first turn, exactly as a fresh session starting in Plan already does above.
+        assert!(mode_prelude_needed(None, PermissionMode::Auto));
+        assert!(mode_prelude_needed(
+            Some(PermissionMode::Ask),
+            PermissionMode::Auto
+        ));
+        assert!(mode_prelude_needed(
+            Some(PermissionMode::Plan),
+            PermissionMode::Auto
+        ));
+        assert!(mode_prelude_needed(
+            Some(PermissionMode::Auto),
+            PermissionMode::Ask
+        ));
+        assert!(mode_prelude_needed(
+            Some(PermissionMode::Auto),
+            PermissionMode::Plan
+        ));
+        assert!(!mode_prelude_needed(
+            Some(PermissionMode::Auto),
+            PermissionMode::Auto
+        ));
     }
 
-    /// `mode_prelude` is total: both arms of `PermissionMode` produce a non-empty string, and
+    /// `mode_prelude` is total: every arm of `PermissionMode` produces a non-empty string, and
     /// the match compiles with no `_` arm (Global Constraint 21) — enforced by the compiler,
-    /// exercised here for both arms explicitly.
+    /// exercised here for every arm explicitly.
     #[test]
     fn mode_prelude_is_total() {
         assert!(!mode_prelude(PermissionMode::Ask).is_empty());
         assert!(!mode_prelude(PermissionMode::Plan).is_empty());
+        assert!(!mode_prelude(PermissionMode::Auto).is_empty());
+    }
+
+    /// The Auto prelude names the sandbox facts the model needs to not waste a turn retrying a
+    /// denied command (auto-mode.md §8.4).
+    #[test]
+    fn auto_prelude_names_the_sandbox_facts() {
+        assert!(MODE_PRELUDE_AUTO.contains("auto mode"));
+        assert!(MODE_PRELUDE_AUTO.contains(".git"));
+        assert!(MODE_PRELUDE_AUTO.contains("hephaestus.toml"));
+        assert!(MODE_PRELUDE_AUTO.contains("no network"));
+        assert!(MODE_PRELUDE_AUTO.contains("local git history"));
+        assert!(MODE_PRELUDE_AUTO.contains("Could not resolve host"));
+        assert!(MODE_PRELUDE_AUTO.contains("ask mode"));
+        assert_eq!(mode_prelude(PermissionMode::Auto), MODE_PRELUDE_AUTO);
+    }
+
+    /// The maintainer's git-history ruling (§12 Q5, §7) must reach the model verbatim, not
+    /// paraphrased — this is the sentence the tooltip (§8.6, Task 9) also carries.
+    #[test]
+    fn auto_prelude_states_pushed_work_is_safe() {
+        assert!(MODE_PRELUDE_AUTO.contains("Pushed work is safe; local history is not protected."));
+    }
+
+    /// `MODE_PRELUDE_ASK`'s old text's defect (auto-mode.md §8.4): it said "You are no longer in
+    /// plan mode", which is wrong when the session is leaving `Auto`, not `Plan`. The rewritten
+    /// text must not claim plan mode was ever in force.
+    #[test]
+    fn ask_prelude_does_not_mention_plan_mode() {
+        assert!(!MODE_PRELUDE_ASK.contains("plan mode"));
     }
 
     /// Both texts name the mode they describe.
     #[test]
     fn both_texts_name_the_mode_they_describe() {
         assert!(MODE_PRELUDE_PLAN.contains("plan mode"));
-        assert!(MODE_PRELUDE_ASK.contains("plan mode"));
+        assert!(MODE_PRELUDE_ASK.contains("ask mode"));
         assert_eq!(mode_prelude(PermissionMode::Plan), MODE_PRELUDE_PLAN);
         assert_eq!(mode_prelude(PermissionMode::Ask), MODE_PRELUDE_ASK);
     }

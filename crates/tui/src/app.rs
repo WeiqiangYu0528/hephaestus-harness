@@ -1132,6 +1132,8 @@ impl<W: Write> App<W> {
         let next = match summary.mode.unwrap_or_default() {
             PermissionMode::Ask => PermissionMode::Plan,
             PermissionMode::Plan => PermissionMode::Ask,
+            // auto-mode-plan.md Task 4: placeholder order — Task 10 sets the final cycle.
+            PermissionMode::Auto => PermissionMode::Plan,
         };
         self.issue_request(Request::SetMode { session, mode: next })
     }

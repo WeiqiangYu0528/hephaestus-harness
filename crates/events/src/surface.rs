@@ -1051,16 +1051,23 @@ mod tests {
     /// *Amended by concurrent-turns-plan.md Task 6 (2026-09-20):* `SCHEMA_VERSION` has moved
     /// again, by one more, for `JournalEvent::ChildDetached` — extended to `before + 1 + 1 + 1`
     /// rather than rewritten, the same discipline one bump later.
+    ///
+    /// *Amended by auto-mode-plan.md Task 4 (2026-09-24):* `SCHEMA_VERSION` has moved again, by
+    /// one more, for `PermissionMode::Auto` (docs/design/auto-mode.md §8.1, §9) — a new value
+    /// inside `PermissionModeChanged`'s existing payload, not a new `JournalEvent` variant, so
+    /// this test's own live check is extended to `before + 1 + 1 + 1 + 1` rather than
+    /// rewritten, the same delta-chaining discipline used one bump earlier.
     #[test]
     fn schema_version_bumped_by_exactly_one_for_hook_events() {
         let before = 6;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            before + 1 + 1 + 1,
+            before + 1 + 1 + 1 + 1,
             "hooks-plan.md Task 7 (docs/design/hooks.md §7.1, §8) bumps SCHEMA_VERSION by one \
              for JournalEvent::HookInvoked/HookSettled, permission-modes-plan.md Task 4 bumps \
-             it by one more for PermissionModeChanged, and concurrent-turns-plan.md Task 6 \
-             bumps it by one more still for ChildDetached"
+             it by one more for PermissionModeChanged, concurrent-turns-plan.md Task 6 bumps it \
+             by one more still for ChildDetached, and auto-mode-plan.md Task 4 bumps it by one \
+             more still for PermissionMode::Auto"
         );
     }
 }

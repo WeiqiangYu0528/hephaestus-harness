@@ -9,13 +9,16 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// A session's standing permission posture (docs/design/permission-modes.md §3).
+/// A session's standing permission posture (docs/design/permission-modes.md §3;
+/// docs/design/auto-mode.md §8.1).
 ///
-/// **Narrow-only by construction:** every arm but `Ask` may only make a `PolicyDecision`
-/// stricter, never looser — the same property `HookNarrowing` has (hooks.md §4.2) and for the
-/// same reason (Global Constraint 18 of permission-modes-plan.md). `AutoEdit` is refused as a
-/// measured no-op and `Bypass` is refused outright (permission-modes.md §3.1) — this enum stays
-/// two arms until one of those refusals is repealed, not extended to hold a third.
+/// **`Ask` and `Plan` are narrow-only. `Auto` widens exactly one cell** — `bash` whose inner
+/// decision is `Ask`, when the Auto sandbox is enforced (docs/design/auto-mode.md Ruling A0).
+/// Every other cell, for every mode, only ever makes a `PolicyDecision` stricter, never
+/// looser — the same property `HookNarrowing` has (hooks.md §4.2) and for the same reason
+/// (Global Constraint 18 of permission-modes-plan.md). `AutoEdit` is refused as a measured
+/// no-op and `Bypass` is refused outright (permission-modes.md §3.1) — those two stay refused;
+/// this enum does not grow a fourth arm for either.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -32,6 +35,11 @@ pub enum PermissionMode {
     /// Read-only: the session may look at the world and may not change it
     /// (permission-modes.md §3.2).
     Plan,
+    /// Shell commands run without asking, inside the Auto sandbox: writes only under the
+    /// project and temp dirs, `.git` hooks/config read-only (commit still works), no network
+    /// (docs/design/auto-mode.md §4, §5, §7). The one mode that widens a decision — exactly one
+    /// cell (auto-mode.md §3, Ruling A0). Declared last, so no existing discriminant moves.
+    Auto,
 }
 
 #[cfg(test)]
@@ -51,12 +59,20 @@ mod tests {
             "\"plan\""
         );
         assert_eq!(
+            serde_json::to_string(&PermissionMode::Auto).unwrap(),
+            "\"auto\""
+        );
+        assert_eq!(
             serde_json::from_str::<PermissionMode>("\"ask\"").unwrap(),
             PermissionMode::Ask
         );
         assert_eq!(
             serde_json::from_str::<PermissionMode>("\"plan\"").unwrap(),
             PermissionMode::Plan
+        );
+        assert_eq!(
+            serde_json::from_str::<PermissionMode>("\"auto\"").unwrap(),
+            PermissionMode::Auto
         );
     }
 

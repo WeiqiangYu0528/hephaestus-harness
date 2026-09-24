@@ -28,6 +28,7 @@ import type { PermissionMode } from "../wire/generated/PermissionMode";
 const MODE_LABEL: { readonly [K in PermissionMode]: string } = {
   ask: "ask",
   plan: "plan",
+  auto: "auto",
 };
 
 /** The chip's own text (permission-modes.md §12.1: *"the chip reads `ask` or `plan`... and

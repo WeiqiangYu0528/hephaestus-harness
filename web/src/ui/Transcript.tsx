@@ -374,6 +374,7 @@ export function hookReasonText(reason: string): string {
 const PERMISSION_MODE_LABEL: { readonly [K in PermissionMode]: string } = {
   ask: "ask",
   plan: "plan",
+  auto: "auto",
 };
 
 /** The `permission_mode_changed` row's text (permission-modes.md §5.3's own worked example:

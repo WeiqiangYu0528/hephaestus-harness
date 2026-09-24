@@ -261,13 +261,17 @@ describe("permissionModeChangedText -- the permission_mode_changed row's text (p
     expect(permissionModeChangedText("plan", "ask", false)).toBe("permission mode · plan → ask");
   });
 
+  it("reads the auto arm's own sentence too", () => {
+    expect(permissionModeChangedText("ask", "auto", false)).toBe("permission mode · ask → auto");
+  });
+
   it("pending appends the 'next turn' affordance; a resolved change carries no such suffix", () => {
     expect(permissionModeChangedText("ask", "plan", true)).toBe("permission mode · ask → plan (next turn)");
     expect(permissionModeChangedText("ask", "plan", false)).not.toContain("next turn");
   });
 
   it("every PermissionMode arm has a label -- a total record, so a third arm is a compile error, not a silent gap", () => {
-    const modes: PermissionMode[] = ["ask", "plan"];
+    const modes: PermissionMode[] = ["ask", "plan", "auto"];
     for (const mode of modes) {
       expect(permissionModeChangedText(mode, mode, false)).toContain(mode);
     }

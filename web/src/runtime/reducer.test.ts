@@ -3344,6 +3344,15 @@ describe("set_mode (permission-modes-plan.md Task 9, permission-modes.md §12.1)
     ]);
   });
 
+  // auto's own row (auto-mode-plan.md Task 5): `auto: "plan"` -- Task 9 sets the final cycle
+  // order later, this is only TOGGLE_TARGET's placeholder arm for the new mode.
+  it("auto's own row -- toggling from auto asks for plan", () => {
+    const [, effects] = update(readyStateWithMode("auto"), { type: "set_mode" });
+    expect(effects).toEqual([
+      { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "plan" } } },
+    ]);
+  });
+
   it("refuses while the ordinary slot is busy (a turn running), without sending session/setMode", () => {
     const busy: AppState = { ...readyStateWithMode("ask"), turn: "running" };
     const [state, effects] = update(busy, { type: "set_mode" });

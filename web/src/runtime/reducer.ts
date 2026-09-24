@@ -1322,7 +1322,11 @@ export function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent
  * (refused today, permission-modes.md §3.1) would be a TYPE ERROR here rather than a silently
  * wrong toggle target -- the same Global Constraint 22 discipline `ui/Transcript.tsx`'s own
  * `PERMISSION_MODE_LABEL` and `ui/ModeChip.tsx`'s own label record already apply. */
-const TOGGLE_TARGET: { readonly [K in PermissionMode]: PermissionMode } = { ask: "plan", plan: "ask" };
+const TOGGLE_TARGET: { readonly [K in PermissionMode]: PermissionMode } = {
+  ask: "plan",
+  plan: "ask",
+  auto: "plan",
+};
 
 /** UI fix-up (2026-09-03, items 1+2): whether it is actually safe to append a NEW
  * client-authored item at the chat log's tail -- `entry.kind === "ready"` names a SESSION, but

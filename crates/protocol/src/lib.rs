@@ -215,7 +215,14 @@ pub use view::*;
 /// permission-modes" note), so this bump's own absolute is 20 -> 21, not the plan's own
 /// parenthesised `now:` figure of 19, which was read off the tree before either same-day
 /// plan's events/protocol task.
-pub const PROTOCOL_VERSION: u32 = 21;
+///
+/// 21 -> 22 (auto-mode-plan.md Task 4, docs/design/auto-mode.md §8.1): `PermissionMode` gains
+/// `"auto"` on `Request::SetMode`, `Response::ModeSet` and `SessionSummary.mode` — the same
+/// enum three existing wire sites already carry, widened by one arm, not a new method,
+/// response variant, notification, capability or error variant. Census deltas: `Request::
+/// METHODS` +0, `Response::VARIANTS` +0, `Notification::METHODS` +0, `Capability`'s arm count
+/// +0, `ErrorData::VARIANTS` +0.
+pub const PROTOCOL_VERSION: u32 = 22;
 
 #[cfg(test)]
 mod tests {
@@ -540,15 +547,85 @@ mod tests {
     /// before this task landed (permission-modes-plan.md Task 4's own result — that plan landed
     /// first the same day), so this asserts the DELTA, not an absolute post-bump number — the
     /// same discipline as every test above.
+    ///
+    /// *Amended by auto-mode-plan.md Task 4 (2026-09-24):* PROTOCOL_VERSION +1 (21 -> 22) for
+    /// `PermissionMode::Auto`, so this can no longer assert against the LIVE `crate::PROTOCOL_
+    /// VERSION` — the same fate the tests above recorded for themselves one bump earlier. Kept
+    /// as a static historical record of concurrent-turns-plan.md Task 6's own delta, exactly as
+    /// that task's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_concurrent_turns() {
         let before = 20;
         assert_eq!(
+            before + 1,
+            21,
+            "historical record of concurrent-turns-plan.md Task 6's own bump, kept as a delta \
+             rather than rewritten now that auto-mode-plan.md Task 4 has moved the constant \
+             again"
+        );
+    }
+
+    /// auto-mode-plan.md Task 4 (docs/design/auto-mode.md §8.1, §9): `PROTOCOL_VERSION` moves
+    /// by exactly one, once, for `PermissionMode::Auto` riding the three existing wire sites
+    /// that already carry `PermissionMode` (`Request::SetMode`, `Response::ModeSet`,
+    /// `SessionSummary.mode`) — a widened enum, not a new method or variant. `before` is the
+    /// value this constant carried immediately before this task landed
+    /// (concurrent-turns-plan.md Task 6's own result), so this asserts the DELTA, not an
+    /// absolute post-bump number — the same discipline as every test above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_auto_mode() {
+        let before = 21;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §4.3, §8.1) \
-             bumps PROTOCOL_VERSION by exactly one for ErrorData::TurnInFlight and \
-             Response::TurnSubmitted's reshape together -- one bump, not two"
+            "auto-mode-plan.md Task 4 (docs/design/auto-mode.md §8.1, §9) bumps \
+             PROTOCOL_VERSION by exactly one for PermissionMode::Auto"
+        );
+    }
+
+    /// auto-mode-plan.md Task 4's own claim (docs/design/auto-mode.md §9): this task's delta to
+    /// the protocol census is zero on every axis but `PROTOCOL_VERSION` itself —
+    /// `PermissionMode::Auto` widens an existing enum already on the wire, it adds no method,
+    /// response variant, notification, capability arm or error variant. Asserted against the
+    /// values concurrent-turns-plan.md Task 6's own investigation found on HEAD before landing
+    /// — a DELTA of zero, not a fresh literal, exactly as Global Constraint 17 requires.
+    #[test]
+    fn protocol_census_deltas_for_auto_mode() {
+        let baseline_request_methods = 23;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 18;
+        let baseline_response_variants = 22;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods,
+            "auto-mode-plan.md Task 4's delta to Request::METHODS must be zero \
+             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode)"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "auto-mode-plan.md Task 4's delta to Notification::METHODS must be zero \
+             (auto-mode.md §9)"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "auto-mode-plan.md Task 4's delta to Capability's arm count must be zero \
+             (auto-mode.md §9)"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "auto-mode-plan.md Task 4's delta to ErrorData::VARIANTS must be zero \
+             (auto-mode.md §9)"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants,
+            "auto-mode-plan.md Task 4's delta to Response::VARIANTS must be zero \
+             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet)"
         );
     }
 

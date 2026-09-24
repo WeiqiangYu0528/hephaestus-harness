@@ -119,4 +119,9 @@ pub use validate::*;
 /// header names schema 8 and is rejected outright on `session/resume` regardless — every local
 /// session becomes unresumable, the known, documented cost of this bump
 /// (concurrent-turns.md §8.1).
-pub const SCHEMA_VERSION: u32 = 9;
+///
+/// 9 -> 10: `PermissionMode::Auto` (docs/design/auto-mode.md §8.1, §9; auto-mode-plan.md
+/// Task 4). A new value inside an existing variant's payload — no new variant. An older binary
+/// cannot decode a log containing `"auto"`; every local session becomes unresumable, the known
+/// cost.
+pub const SCHEMA_VERSION: u32 = 10;

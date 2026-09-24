@@ -15,6 +15,7 @@ describe("modeChipLabel -- a total record over PermissionMode (Global Constraint
   it("reads the bare mode word when nothing is pending", () => {
     expect(modeChipLabel("ask", null)).toBe("ask");
     expect(modeChipLabel("plan", null)).toBe("plan");
+    expect(modeChipLabel("auto", null)).toBe("auto");
   });
 
   it("reads '<target> · next turn' while pending -- the worked example, ask -> plan mid-turn", () => {
@@ -26,7 +27,7 @@ describe("modeChipLabel -- a total record over PermissionMode (Global Constraint
   });
 
   it("every PermissionMode arm has a label -- a total record, so a third arm would be a compile error, not a silent gap", () => {
-    const modes: PermissionMode[] = ["ask", "plan"];
+    const modes: PermissionMode[] = ["ask", "plan", "auto"];
     for (const mode of modes) {
       expect(modeChipLabel(mode, null).length).toBeGreaterThan(0);
     }
