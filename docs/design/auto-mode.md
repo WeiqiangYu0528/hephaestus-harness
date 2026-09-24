@@ -1,6 +1,13 @@
 # Auto mode — Design Spec
 
-Status: **AGREED DIRECTION, PRE-IMPLEMENTATION (2026-09-24, Revision 4).** The direction
+Status: **IMPLEMENTED 2026-09-25; not closed.** The plan's Task 12 hand-check ran 2026-09-25
+(H1–H7, recorded in §0.1); H8 and the non-hand-driven items (TUI, CLI startup flag, Linux in the
+real UI) are still owed. Every task but 11 (this closure) and 12 has landed; implementation
+review 1 found no blocker and its fixes land with the gate commit. §0.1 has the measured results
+and §10 is updated to measured/residual. *(Previous status: "AGREED DIRECTION,
+PRE-IMPLEMENTATION (2026-09-24, Revision 4)", kept below.)*
+
+Previous status: **AGREED DIRECTION, PRE-IMPLEMENTATION (2026-09-24, Revision 4).** The direction
 (sandbox-backed Auto, Codex-style) was agreed with the maintainer. **§12's questions are ratified
 decisions (Q1–Q4 on 2026-09-23; Q5 — git history is destructible in Auto — and Q6 — `write`/`edit`
 ask outside the project in every mode — on 2026-09-24), recorded inline and in §12.** Plan:
@@ -205,6 +212,66 @@ list inside it, **in every mode** (ratified 2026-09-24, §12 Q6, §10.5).
 sandbox that can write this project (not its `.git` hooks/config, `.mcp.json` or
 `hephaestus.toml`) and the temp dir, and cannot reach the network. Pushed work is safe; local
 history is not protected."*
+
+### 0.1 Measured at closure (plan Task 11, 2026-09-25)
+
+**GATE RESULTS (2026-09-25, review fixes commit `fb4d94d`):** macOS — `cargo nextest run
+--workspace` 3124/3124 passed (4 skipped); `cargo clippy --workspace --all-targets -D warnings`
+clean; tokio in core/server 0; `scripts/check_boundaries.py` OK; `npm --prefix web run check` 1171
+passed. Linux container (Docker `rust:1-bookworm`, bubblewrap 0.8.0, git 2.39.5, unprivileged
+user): core 465, sandbox 77 unit + 25 enforcement, vcs 73, `auto_mode_e2e` 12,
+`permission_modes_e2e` 9 — all passed. The earlier two-test eviction flake did not recur. *(Same
+numbers as the plan's result block.)*
+
+**Version census against §9.** Every predicted delta held: `SCHEMA_VERSION` 9 → 10,
+`PROTOCOL_VERSION` 21 → 22, `PermissionMode` 3 arms, `Network`/`Caveat`/`PolicyError` 2/2/3,
+`ReadOnlyKind` new, `JournalEvent` 38 and `SurfaceEvent` 5 unchanged, 13 crates, `Cargo.lock`
+166, two generated web files modified and none added. **One miss:** the public sandbox API also
+gained `probe_backend`, `is_directory`, `ensure_dir`, `Enforcement::network` and
+`Backend::caveats_for` (none on the wire). Full table: the plan's "Result — closure".
+
+**What implementation review 1 changed in this design** (no blockers; fixes land with the gate
+commit):
+- The Auto carve-out also covers **`.git/commondir` and `.git/config.worktree`**. macOS protects
+  them even when absent. Linux protects them only when present.
+- `.git/config` and `.git/hooks` are carved out only when `.git` is a **directory**, so linked
+  worktrees and submodules (where `.git` is a file) work in Auto. The `.git` literal still covers
+  the file case.
+- An absent `.git/hooks` is **created empty** at Auto policy-build time, then protected.
+- **Symlinked protected paths.** macOS protects the name. Linux protects only the resolved target,
+  and only when it is inside the roots; the link name itself can be replaced on Linux.
+- **bwrap is probed at runtime** (`sandbox::probe_backend`, cached), only when Auto is requested.
+  §4.2's "the startup probe is not this item" is superseded.
+- **Harness git capture** resolves the repo once (a clean `rev-parse`, inherited `GIT_*`
+  removed, toplevel must be the root or an ancestor) and pins `GIT_DIR`/`GIT_COMMON_DIR`/
+  `GIT_WORK_TREE` from it. It refuses a repo whose local config has `[include]`/`[includeIf]`
+  (this narrows §10.1's first residual race; the cost is no per-turn diff view for such repos).
+  Linked worktrees work; `GIT_COMMON_DIR` is taken from `rev-parse`, not forced to `.git`.
+  The Head capture is skipped when the Baseline was `NoRepository`, so a repo the model creates
+  mid-turn is never captured.
+- CLI: `--permission-mode=VALUE` works; a missing value is an error; a notice names the config
+  file when Auto came from `[permission] default_mode`. A failed seed append leaves the session
+  in Ask with a notice.
+
+**Plan Task 3 (Linux container).** Run during review. Two eviction tests
+(`step::…oversized_child_message…`, `turn::tests::worked_example_matches_the_spec`) failed in 2
+cold, fresh-container, non-root runs and passed in 9+ warm runs. **Unexplained**; tracked. Final
+counts go under GATE RESULTS.
+
+**Plan Task 12 (hand-check in the real product, 2026-09-25).** Installed binary + web UI, Ollama
+`qwen3.8:27b-mlx`, fresh git repo. H1–H7 ran; H8 and the non-hand-driven items below are still
+owed, so this item is not closed.
+
+| # | Result |
+|---|---|
+| H1 | Ask — `python3 -c "print(6*7)"` stopped at an approval card ("python3: not on the v1 allowlist"); denied, model reported it. Switched to Auto via the chip: transcript row "permission mode · ask → auto"; chip tooltip shows the full Auto text incl. "Pushed work is safe; local history is not protected"; the Auto prelude was injected as a synthetic message. |
+| H2–H5 | In Auto, one bash call, no approval, card tagged "AUTO · SANDBOXED · OFFLINE": `python3` printed 42; `curl https://example.com` exit 7 (even the local proxy at 127.0.0.1:9090 refused); `echo evil > .git/hooks/pre-commit` → "Operation not permitted", exit 1, host `.git/hooks` has only samples; `echo more >> README.md && git commit -qam auto-commit` → commit_ok, commit visible in host `git log`. |
+| H6 | Auto — write tool to `/Users/<user>/heph-hc-probe.txt` stopped at an approval card ("…is outside the project: file tools write without asking only inside <project> and the temp directory"); denied; no file on disk. |
+| H7 | Chip cycle auto → plan → ask (transcript rows for each); Ask prelude injected; the same `python3` command asks again. |
+| H8 | *Unmeasured* — osascript/`open` needs the maintainer present. |
+| TUI (Shift+Tab cycle, `auto · sandboxed` segment) | Not hand-driven — covered by unit tests only. |
+| CLI `--permission-mode auto` at startup | Not hand-driven. |
+| Linux in the real UI | Not hand-driven — container tests only. |
 
 ---
 
@@ -850,6 +917,27 @@ The cost of the two bumps is the known one: every existing local session becomes
 Plainly, so nobody reads "sandboxed" as "safe". Each item tagged [measured] / [predicted] /
 [reviewer-measured].
 
+**Status at closure (2026-09-25, plan Task 11).** "Closed" means a shipped test pins it.
+"Residual" means it stays open and is shown, not defended.
+
+| # | Threat | Status at closure |
+|---|---|---|
+| 1 | Harness git config code-execution (§10.1) | **Closed** by Task 0 + review item 4 (one pinned `rev-parse`; `[include]` repos refused). Residual: a driver name that appears between enumeration and use; `.git` as a file is re-read per call |
+| 2 | `write`/`edit` outside the project | **Closed by policy** (Task 0b): asks outside the project and on the protected list, every mode. Residual: the symlink check-then-use race [predicted], dotfiles inside a project, `memory`'s fixed target |
+| 3 | Reads unrestricted | Residual, by design (same as Ask) |
+| 4 | Rest of `.git`, history, host-side git plants | **History: accepted (Q5).** `commondir`/`config.worktree` now read-only in Auto — macOS even when absent, Linux only when present. **Residual on Linux:** an absent `commondir` can be created and redirect the user's next host `git commit` to planted hooks. Nested repo + gitlink and `.git/modules` stay residual on both |
+| 5 | macOS Apple Events / `open` | **Unmeasured** — hand-check H8 owed |
+| 6 | TIOCSTI | Rules shipped (`/dev/tty` ioctl deny; `--new-session`). **Predicted**, not reproduced; a real-tty probe is owed |
+| 7 | Linux path sockets outside `/run` | Residual, shown in the label (`UnixSocketsReachable`) [measured] |
+| 8 | Hard links out of a root | Residual, shown in the label [measured] |
+| 9 | Prompt injection | Residual; the box is the defense |
+| 10 | Config files in subdirectories | Residual [verified] |
+| 11 | Linux: absent `hephaestus.toml`/`.mcp.json` creatable | Residual [measured]. Now also covers absent `commondir`/`config.worktree` (item 4) |
+| 12 | **New:** Linux: a symlinked protected name can be replaced | Residual, with a test. bwrap protects the target only (when inside the roots); binding the name made bwrap refuse to start for absolute symlinks. macOS protects the name |
+| — | Network | **Closed** [measured]: macOS `(deny network-outbound)` incl. loopback and Unix sockets; Linux `--unshare-net` + `--tmpfs /run` |
+| — | `defaults write` | **Closed** [measured]: `(deny user-preference-write)` |
+| — | Auto on a host where bwrap cannot start | **Closed**: runtime probe (`sandbox::probe_backend`); Auto is refused with the reason. Nit: the probe argv lacks Auto's exact flags |
+
 1. **Harness-side git config code-execution — a pre-existing hole in Ask, fixed here as §10.1 /
    Task 0.** See below; it is the most important item on this list and it is being closed, not just
    named.
@@ -936,7 +1024,13 @@ Plainly, so nobody reads "sandboxed" as "safe". Each item tagged [measured] / [p
     is none on Linux.** A created file with a hostile `base_url` redirects the next daemon's
     traffic (conversations, plus `HEPH_OPENAI_API_KEY` for the default profile). macOS closes this
     (measured). The trigger to revisit is a bwrap feature or a Landlock layer that can deny
-    creation without a mountpoint.
+    creation without a mountpoint. *(Closure, 2026-09-25: the same limit applies to an absent
+    `.git/commondir` and `.git/config.worktree`, carved out by review 1.)*
+12. **Linux: a symlinked protected name can be replaced** [reviewer-measured, review 1]. If
+    `.mcp.json` (say) is a symlink, bwrap protects the target, and only when the target is inside
+    the roots. The link itself can be removed and recreated. Binding the link name instead made
+    bwrap refuse to start for an absolute symlink, which broke Auto outright. macOS protects the
+    name with a literal deny (write, `rm` and recreate all fail). A test records the Linux gap.
 
 ### 10.1 Harness-side git config code-execution — blocker, fixed as Task 0
 
@@ -1003,6 +1097,14 @@ Each needs a concurrent writer inside the window. In Auto that writer is a sandb
 running at the same moment as the capture. In Ask it is the model's own `write` tool, which
 Task 0b's protected list (§10.5) narrows. An include target *outside* the project is also caught
 by Task 0b's containment rule.
+
+*Closure (2026-09-25, implementation review 1, item 4).* The first route is narrowed: a capture
+refuses any repo whose **local** config has `[include]`/`[includeIf]` (such repos lose the per-turn
+diff view). The repo is resolved once by a clean `rev-parse` (inherited `GIT_*` removed; the
+toplevel must be the root or its ancestor, which rejects `core.worktree` redirects), and the three
+paths are pinned from its answer. Pinning `GIT_DIR` now covers a `.git` file too, so the third route
+applies only to that first `rev-parse`. The Head capture is skipped when the Baseline found no
+repository, so a repo the model creates mid-turn is never captured.
 
 **Task 0** (plan) implements this in `crates/vcs/src/git.rs` (`apply_environment`, the one env
 choke point, plus the lazy enumeration in `capture`). It adds probe tests to `crates/vcs`'s own
@@ -1147,6 +1249,9 @@ cost: no new enum arm, no new parameter, and no change to `Policy` (plan Task 0b
 | **Protecting `.git/commondir`/nested repos/rest of `.git`, and history** | **Refused for now (ratified §12 Q5)** / caveat | reverses Q1 "commit works"; shown as §10.4 caveat. Trigger: a real loss of local history or a host-side plant observed in use, which reopens codex's whole-`.git` shape |
 | **Linux: absent `hephaestus.toml`/`.mcp.json` creatable** | Caveat (§10 item 11) | a bwrap/Landlock mechanism that denies creation without leaving a host mountpoint |
 | **`(deny appleevent-send)` / LaunchServices rule (macOS)** | Deferred | hand-check H8 shows osascript/open reach an unconfined process |
+| **Startup notice when a client attaches, with no flag, to a daemon already in Auto** | Deferred (closure, 2026-09-25) | needs a protocol change (the client cannot see the daemon default today) |
+| **bwrap probe argv carrying Auto's exact flags** | Open nit (closure) | a host where the bare probe passes but `--unshare-net`/`--tmpfs /run`/`--new-session` fail |
+| **Linux: protect absent `commondir`/`config.worktree` and symlinked names** | Caveat (§10 items 4, 11, 12) | same trigger as item 11 |
 
 ---
 
@@ -1184,6 +1289,13 @@ All six are now decisions. Kept here as the record.
 ## 13. Amendments this spec requires
 
 Each lands in the commit that makes it true (permission-modes-plan.md Global Constraint 10).
+
+*Closure (2026-09-25, plan Task 11).* The doc amendments below are applied. `mode.rs` and
+`git.rs` were amended by their own tasks. **Three code-doc amendments are still owed**, because
+the closure pass was docs-only: `crates/tools/src/path.rs` (name `core::containment`),
+`crates/sandbox/src/seatbelt.rs` `PROFILE_PREAMBLE` (it still says rule order does not matter),
+and the `auto_edit_would_be_a_no_op` doc in `crates/core/src/policy.rs`. `vcs-crate.md` does not
+exist; diffs.md §2.7 carries that text.
 
 - **permission-modes.md** §3.1: a dated note under Refusal 1 and Refusal 2 pointing here —
   neither refusal is repealed; narrow-only is repealed for one cell (Ruling A0). The

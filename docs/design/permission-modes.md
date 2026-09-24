@@ -641,6 +641,15 @@ and a compile error at every exhaustive match. openclaw's *"small closed union"*
 > row) asks about *any* write, `AutoEdit` becomes meaningful, and
 > `auto_edit_would_be_a_no_op` fails on that day and says so.
 
+*Dated note, 2026-09-25 (auto-mode.md §3, §10.5, §13; auto-mode-plan.md Task 0b).* Refusal 1's
+first ground now holds **inside the project only**. Since Task 0b, `AllowlistPolicy::decide`
+returns `Ask` for `write`/`edit` when the target is outside the project (the bash sandbox's
+writable roots: the session cwd and the temp dir) or on the protected list (`.git/config`,
+`.git/hooks/**`, `.git/commondir`, `.git/config.worktree`, a `.git` file, `hephaestus.toml`,
+`.mcp.json`), in every mode. **The refusal still stands.** An `acceptEdits`-style arm would ask in
+the same outside/protected cells, as claude-code's does (`CHANGELOG.md:4043`, `:1920`), so it
+still changes zero decisions. The second, structural ground is unchanged for `AutoEdit`.
+
 > **Refusal 2 — `Bypass` does not ship, and it is refused rather than deferred.** Three arguments,
 > the third of which is the one that would still hold if the first two were answered.
 >
@@ -666,6 +675,15 @@ and a compile error at every exhaustive match. openclaw's *"small closed union"*
 > a batch eval. **The trigger, named rather than left to judgement: `bypass` lands when the
 > `Scored evals` row (`docs/experiments/README.md:19`) needs unattended runs, and it lands as a
 > *run posture with a sandbox precondition*, never as a fourth arm a human can click in a chip.**
+
+*Dated note, 2026-09-25 (auto-mode.md, Ruling A0).* A third arm, **`Auto`**, now ships. Neither
+refusal is repealed. `Auto` is not `Bypass`: nothing runs unsandboxed, and Auto is refused on a
+host whose sandbox does not enforce. **Narrow-only is repealed for exactly one cell:** `ModePolicy`
+turns an inner `Ask` into `Allow` only for (`Auto`, `bash`, sandbox enforced), and a lattice test
+counts widened cells and asserts 1. In Auto every `bash` call runs in a tighter sandbox: no
+network, and `.git/hooks`, `.git/config`, the `.git` path, `.mcp.json` and `hephaestus.toml`
+read-only. The `PermissionMode` enum above therefore has three arms; its doc in
+`crates/events/src/mode.rs` was amended with it.
 
 ### 3.2 What each mode means, per tool class
 
@@ -925,6 +943,21 @@ whatever they got in `NoAsk` (`crates/server/src/delegate.rs:314`).
   fold it either. Inert today (hooks.md §10: `delegate.rs` never calls `Agent::set_tool_hooks`),
   and named here so §7.2's reasoning is not read as resting on "there are no `Ask`s in `Plan`".
 
+*Amended 2026-09-25 (auto-mode.md §8.3, §10.5; auto-mode-plan.md Tasks 0b, 6).* Two changes, and
+the stack order above is untouched by both.
+- **File-tool containment lives in `AllowlistPolicy::decide`, the innermost layer.** `write` and
+  `edit` return `Ask` when the target is outside the project (the session cwd and the temp dir,
+  built by the same `core::containment` function the bash sandbox uses) or on the protected list
+  (`.git/config`, `.git/hooks/**`, `.git/commondir`, `.git/config.worktree`, a `.git` file,
+  `hephaestus.toml`, `.mcp.json`). This holds in every mode. `ModePolicy` passes that `Ask` through
+  in Ask and Auto; in Plan rule (a) still makes both tools `Deny`. It is a new returned value on
+  existing inputs, not a new arm or decorator, and it does IO (a read-only stat walk), which is why
+  it sits in `AllowlistPolicy` and not in the pure `ModePolicy`. It never runs speculatively.
+- **`ModePolicy` has one widening cell.** In `Auto`, `bash` with an inner `Ask` becomes `Allow`
+  when the Auto sandbox enforces. Every other Auto cell equals Ask's. The lattice test counts
+  widened cells and asserts 1. So the "no decorator may produce `Allow` from a non-`Allow`" rule
+  now has exactly this one exception.
+
 ---
 
 ## 5. Where the mode lives
@@ -1072,6 +1105,26 @@ ended. t3code's text makes the durability explicit — *"You are in Plan Mode un
 message explicitly ends it. Plan Mode is not changed by user intent, tone, or imperative
 language"* (`CodexDeveloperInstructions.ts:30-32`) — and that sentence is adopted in substance,
 because a model that talks itself out of plan mode is the failure this line exists to prevent.
+
+*Amended 2026-09-25 (auto-mode.md §8.4; auto-mode-plan.md Task 4).* `MODE_PRELUDE_ASK` was
+rewritten, because leaving `Auto` for `Ask` made "You are no longer in plan mode" false. It now
+reads:
+
+> *You are in ask mode; an explicit mode change set it, not anything you said or did. Edits, file
+> writes, memory writes, MCP calls and every bash command may run, each subject to this session's
+> ordinary approval policy: a shell command off the allowlist waits for the human's approval, and
+> shell commands have network access. Restrictions described by an earlier mode line no longer
+> apply.*
+
+A third line, `MODE_PRELUDE_AUTO` (`crates/core/src/mode_prelude.rs`), is injected on entering
+Auto. It names what the sandbox allows, that there is no network, the failure strings the model
+will see, and that *"pushed work is safe; local history is not protected"*.
+
+**Starting in a mode** (auto-mode.md §8.5, plan Task 13). `--permission-mode <ask|plan|auto>` on
+every verb that starts a daemon, and a `[permission] default_mode` key in `hephaestus.toml`. The
+flag beats the config, which beats `Ask`. The server seeds a client-created session's first mode
+event from it; child sessions are never seeded. Auto on a host whose sandbox does not enforce
+exits non-zero with the reason, before any daemon starts.
 
 ---
 

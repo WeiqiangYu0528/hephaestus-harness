@@ -1,8 +1,128 @@
 # Implementation Plan — Auto mode (`PermissionMode::Auto`, the Auto sandbox, one widened cell)
 
-**STATUS: PLANNED 2026-09-24, Revision 4.** Task 0 landed (`4a50487`). Tasks 1 and 4 are in
-flight. Revision 4 rewrites Task 0b only, plus its ripple into Task 7, Task 11, Task 12 and the
-graph. It does not touch the text of Task 1 or Task 4.
+**STATUS: IMPLEMENTED 2026-09-25 (Revision 4). NOT CLOSED — Task 12's hand-check ran 2026-09-25
+(H1–H7) but H8 and the non-hand-driven items (TUI, CLI startup flag, Linux in the real UI) are
+still owed.**
+Tasks 0, 0b, 1, 2, 4–10 and 13 have landed; implementation review 1's fixes land with the gate
+commit. Task 11 (this closure) is written below. The item closes only after Task 12 records
+H1–H12 in spec §0.1. *(Old status line: "PLANNED 2026-09-24, Revision 4. Task 0 landed. Tasks 1
+and 4 are in flight.")*
+
+## Result — closure (Task 11, 2026-09-25)
+
+**GATE RESULTS (2026-09-25, review fixes commit `fb4d94d`):** macOS — `cargo nextest run
+--workspace` 3124/3124 passed (4 skipped); `cargo clippy --workspace --all-targets -D warnings`
+clean; tokio in core/server 0; `scripts/check_boundaries.py` OK; `npm --prefix web run check` 1171
+passed. Linux container (Docker `rust:1-bookworm`, bubblewrap 0.8.0, git 2.39.5, unprivileged
+user): core 465, sandbox 77 unit + 25 enforcement, vcs 73, `auto_mode_e2e` 12,
+`permission_modes_e2e` 9 — all passed. The earlier two-test eviction flake did not recur.
+
+### What shipped
+
+| Commit | Task | What |
+|---|---|---|
+| `4a50487` | 0 | `crates/vcs`: every override via `GIT_CONFIG_COUNT`; `core.fsmonitor=`; per-driver filter blanks + `required=false`; `core.hooksPath=/dev/null`; explicit `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` |
+| `2e00f23` | 1 | `Network::Denied`; macOS `(deny network-outbound)`, `(deny user-preference-write)`, `(deny file-ioctl (literal "/dev/tty"))`; Linux `--unshare-net`, `--tmpfs /run`, `--new-session`; label says `network denied` |
+| `324ddc2` | 2 | read-only carve-outs (`ReadOnlyKind::{Subpath, Literal}`), order-sensitive on both backends |
+| `d4d5b6d` | 4 + 5 + spec | `PermissionMode::Auto`, both bumps, web records |
+| `183c9d8` | 0b | `write`/`edit` ask outside the project and on the protected list, every mode (`core::containment`) |
+| `4c5383d` | 9 | web: Auto in the chip cycle, tooltip, `auto · sandboxed · offline` card tag |
+| `a24fc08` | 10 | TUI: Auto in the Shift+Tab cycle, `auto · sandboxed` status segment |
+| `1d79f66` | 6 + 7 | the one widened cell; one sandbox policy per mode, set per turn |
+| `3b564fe` | 8 + 13 | Auto refused on unenforced hosts; per-mode sandbox at every turn site; `--permission-mode` and `[permission] default_mode` |
+| *(gate commit)* | review 1 | the fixes listed next |
+
+### Implementation review 1 — no blockers, fixes landing with the gate commit
+
+1. **Linked worktrees and submodules broke Auto.** `.git/config` and `.git/hooks` are now probed
+   only when `.git` is a directory.
+2. **Absent `.git/hooks`.** In Auto only, the harness creates it empty when it builds the policy
+   (`sandbox::ensure_dir`). Then both backends protect it.
+3. **A symlinked protected literal could be replaced.** macOS now protects the *name* (a literal
+   deny blocks direct write, `rm` and recreate). Linux protects only the resolved *target*, and
+   only when it is inside the roots. It never binds the link name: doing so made bwrap refuse to
+   start for absolute symlinks (a regression the re-review caught). **So on Linux the name can
+   still be removed and recreated.** Recorded gap, with a test.
+4. **A model-created repo.** The server skips the Head capture when the Baseline was
+   `NoRepository`. The capture refuses a repo whose local config has `[include]`/`[includeIf]`
+   (cost: such repos lose the per-turn diff view). The repo is resolved once, by one clean
+   `git rev-parse --absolute-git-dir --git-common-dir --show-toplevel` with inherited `GIT_*`
+   removed. The toplevel must be the root or its ancestor, which rejects `core.worktree` tricks.
+   Then `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` are pinned. Linked worktrees work (the
+   re-review caught a regression that had refused them in every mode).
+5. **The threaded (production) turn path** now has Auto sandbox tests, with positive controls.
+6. **`.git/commondir` and `.git/config.worktree` are read-only in Auto.** macOS: even when
+   absent. Linux: only when present. Absent ones can be created on Linux — a tracked gap (below).
+7. **bwrap is probed at runtime** (`sandbox::probe_backend`, cached), and only when Auto is
+   requested. The probe argv does not yet carry Auto's exact flags (open nit).
+8. **CLI.** Accepts `--permission-mode=VALUE`; a missing value is an error. A startup notice names
+   the config file when `[permission] default_mode = "auto"` came from config. Unknown
+   `[permission]` keys are ignored, like every other config key (by design).
+9. **Seed-append failure** leaves the session in Ask and prints a notice (`eprintln`).
+
+### What the build refuted or changed, against the predictions
+
+- **Task 0's single-probe shape was not enough.** Review 1 found the repo must be resolved once
+  and pinned (item 4). Two regressions (worktrees refused; bwrap refusing absolute-symlink binds)
+  came from first fixes and were caught only by re-review.
+- **"Protect the path" means different things on the two backends.** macOS protects a name. bwrap
+  can protect only an existing inode, so Linux protects targets and cannot stop a name being
+  replaced or an absent file being created. The spec's Linux absent-path gap (§10 item 11) now
+  covers `commondir`, `config.worktree` and symlinked names too.
+- **The startup probe was predicted "not this item"** (What this plan owns). It shipped, because
+  `confine` alone reported Linux as enforced on hosts where bwrap cannot start.
+- **Public sandbox API grew more than §9 predicted:** besides `ReadOnlyKind`/`ReadOnlyPath`, three
+  new `pub fn`s (`probe_backend`, `is_directory`, `ensure_dir`) and `Enforcement::network` /
+  `Backend::caveats_for`. None is on the wire.
+- **An `[include]` repo loses its diff view.** Not predicted; the price of closing the include race.
+
+### Version accounting — MEASURED (read off the working tree, 2026-09-25)
+
+| Constant / census | Predicted | Measured |
+|---|---|---|
+| `events::SCHEMA_VERSION` | +1 (9 → 10) | **9 → 10** ✓ |
+| `protocol::PROTOCOL_VERSION` | +1 (21 → 22) | **21 → 22** ✓ |
+| `JournalEvent::VARIANTS` / `SurfaceEvent::VARIANTS` | +0 (38 / 5) | **38 / 5** ✓ |
+| `Response::VARIANTS` / `ErrorData::VARIANTS` | +0 (22 / 18) | **22 / 18** ✓ |
+| `PermissionMode` arms | 2 → 3 | **3** ✓ |
+| `sandbox::Network` / `Caveat` / `PolicyError` | 2 / 2 / 3 | **2 / 2 / 3** ✓ |
+| `sandbox::ReadOnlyKind` | new | **new** (`Subpath`, `Literal`) ✓ |
+| other new public sandbox items | none predicted | **`probe_backend`, `is_directory`, `ensure_dir`, `Enforcement::network`, `Backend::caveats_for`** ✗ |
+| crates / `Cargo.lock` packages | +0 (13 / 166) | **13 / 166** ✓ |
+| `web/src/wire/generated/` | +0 new, ≥1 modified | **0 new, 2 modified** (`PermissionMode.ts`, `kinds.ts`) ✓ |
+| `hephaestus.toml` keys / CLI flags | +1 / +1 | **+1 / +1** ✓ |
+
+### Tracked follow-ups (none blocks the gate; each has a trigger in spec §10/§11)
+
+1. **Linux: absent `.git/commondir` / `.git/config.worktree` can be created.** A planted
+   `commondir` can redirect the user's *next host-side* `git commit` to a planted hooks dir. The
+   harness's own capture is immune (it pins paths).
+2. **Linux: absent `hephaestus.toml` / `.mcp.json` can be created** (spec §10 item 11, unchanged).
+3. **Linux: a symlinked protected name can be removed and recreated** (review item 3).
+4. **Attach notice.** Attaching, with no flag, to a daemon already started in Auto prints nothing.
+   Needs a protocol change; deferred.
+5. **Probe argv** lacks Auto's exact flags (`--unshare-net`, `--tmpfs /run`, `--new-session`).
+6. **TIOCSTI** defense is predicted, not reproduced. Owes a real-tty probe on both backends.
+7. **osascript / `open` (H8)** — still unmeasured; Task 12 with the maintainer present.
+8. **Symlink check-then-use race** for `write`/`edit` (spec §10 item 2) — deferred repair.
+9. **Linux eviction flake.** `step::…oversized_child_message…` and
+   `turn::tests::worked_example_matches_the_spec` failed in 2 cold, fresh-container, non-root
+   runs. Not reproduced in 9+ warm runs. **Unexplained.**
+
+### Amendments applied by this task
+
+Spec status + §0.1 + §10 (this commit). permission-modes.md §3.1 (Refusals 1 and 2), §4, §5.4.
+sandbox-crate.md §3.4, §5.4. sandbox-linux.md §3.5. diffs.md §2.7. cli-crate.md (flag/key).
+events-crate.md §8.2. experiments/README.md (Permission modes row). CLAUDE.md (decorator
+paragraph, refusal ground, sandbox row, a new Auto status paragraph). README.md (sandbox row).
+
+**Owed, because this pass is docs-only and may not touch `.rs` files:** the three code-doc
+amendments — `crates/tools/src/path.rs` module doc (name `core::containment`),
+`crates/sandbox/src/seatbelt.rs` `PROFILE_PREAMBLE` doc (it still says *"Rule order itself does
+not matter"*; spec §7 measured that it does for nested rules), and the doc of
+`auto_edit_would_be_a_no_op` in `crates/core/src/policy.rs` (Refusal 1's ground now holds inside
+the project only). `crates/vcs/src/git.rs` and `crates/events/src/mode.rs` were amended by their
+own tasks. `docs/design/vcs-crate.md` does not exist; diffs.md §2.7 carries that text.
 
 Spec: **[docs/design/auto-mode.md](../design/auto-mode.md)** — authoritative. This plan sequences
 its rulings and does not re-open them. **Spec §12's six questions are ratified (Q1–Q4
@@ -222,7 +342,9 @@ per pipeline.
 Task 0 and 0b add **zero** to every wire/schema constant: a `crates/vcs` env change, and a
 `crates/core` policy narrowing plus one `pub(crate)` module (`containment`) with no public export,
 no enum and no version bump. Task 13's flag/key are not wire types.
-Task 11 records the measured column beside this one.
+Task 11 records the measured column beside this one. **Done 2026-09-25:** see "Result — closure"
+at the top of this plan. Every predicted delta held; the public sandbox API grew more than
+predicted.
 
 ---
 

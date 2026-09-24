@@ -286,6 +286,21 @@ reporting the same label. And it presents to the model as a *silent* failure: `c
 `000` with exit 0 is not a denial the agent can reason about, which is the opposite of codex's
 rule that sandbox denials go back to the model as denials.
 
+*Amended 2026-09-25 (auto-mode.md §5; auto-mode-plan.md Task 1).* `Network` gains a second
+variant, **`Denied`**, set with `SandboxPolicy::with_network`. It is a written, tested rule, not
+incidental blocking, so the objections above do not apply to it. `Uncontrolled` stays the default
+and is still what Ask and Plan use.
+- macOS: `(deny network-outbound)`. It blocks IP (loopback included) and Unix-domain sockets,
+  so DNS fails too. The Auto profile also adds `(deny user-preference-write)` and
+  `(deny file-ioctl (literal "/dev/tty"))`.
+- Linux: `--unshare-net` (only a private loopback), plus `--tmpfs /run` and `--new-session`.
+  Path-bound Unix sockets outside `/run` stay reachable, reported as
+  `Caveat::UnixSocketsReachable`.
+
+The same pass added **read-only carve-outs inside a writable root** (`with_read_only`,
+`ReadOnlyKind::{Subpath, Literal}`) and a third `PolicyError` arm for a carve-out outside every
+root. Rule order matters for them on both backends (auto-mode.md §7, measured).
+
 ---
 
 ## 4. The Seatbelt profile
@@ -684,6 +699,19 @@ individual clauses; the `reads unrestricted; network uncontrolled` text is a sin
 constant, correct because `Reads` and `Network` each have exactly one variant — when either
 gains a second, the compiler will *not* catch this string, so `markers_are_fixed` is the
 tripwire that must be updated alongside it.
+
+*Amended 2026-09-25 (auto-mode.md §5.3; auto-mode-plan.md Task 1).* `Network` gained its second
+variant, so the network clause is no longer a constant. It is read from the enforcement:
+`network uncontrolled` or `network denied`. An `unenforced` line always says `network
+uncontrolled`, because nothing was confined. Example, Auto on macOS:
+
+```
+partial (macos-seatbelt): reads unrestricted; network denied; hard links out of a writable
+root are not blocked
+```
+
+On Linux, `Denied` adds the caveat clause *"connections to path-bound Unix-domain sockets outside
+/run (e.g. under the temp dir) are not blocked"* (`Backend::caveats_for`).
 
 ### 5.5 An enforcement claim is unforgeable; a disclaimer is not — **[verified]**
 

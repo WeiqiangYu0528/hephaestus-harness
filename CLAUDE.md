@@ -122,7 +122,7 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
 | `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md), plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
-| `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes only | — |
+| `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto) | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
 | `hooks` | Hook runner: one child process per invocation, claude-code's contract adopted unchanged (`hooks.json`, JSON on stdin, exit code + optional structured stdout back); spawn/stdin/bounded-wait/kill-and-reap plus the detached-observer reaper, the config loader, the payload builders and the §5.4 tool-name table — no runtime, no regex crate (docs/design/hooks.md §1.1) | events |
@@ -208,13 +208,17 @@ degraded case: broken transcripts poison the log and the cache.
   are alternative impls, not forks of the loop. **`Policy` is also DECORATED, and two decorators
   ship** (added 2026-09-20, permission-modes.md §4.3): **`NoAsk`** (subagents.md §5.3 — a child
   cannot reach a human, so `Ask → Deny` carrying the summary verbatim) and **`ModePolicy`**
-  (permission-modes.md §4.2 — a session-scoped permission mode, `Ask`/`Plan`). The stack order is
+  (permission-modes.md §4.2 — a session-scoped permission mode, `Ask`/`Plan`/`Auto`). The stack order is
   **ruled, not incidental**: `NoAsk` → `ModePolicy` → `PinningPolicy` → `AllowlistPolicy`, outside
   → inside, asserted by a test that builds the orderings and pins which are legal. Both obey the
   same narrowing lattice `HookNarrowing` does — **no decorator may produce `Allow` from an inner
-  decision that was not `Allow`** — and `ModePolicy` is additionally **pure** (no IO, no process,
-  no clock), which is the entire reason hooks.md §4.1's refusal of the decorator shape does not
-  reach it: `step.rs` calls `policy.decide` bare on the speculative path.
+  decision that was not `Allow`** — **with exactly one exception, since 2026-09-25**: `ModePolicy`
+  in `Auto` turns `bash` + inner `Ask` into `Allow` when the Auto sandbox enforces (auto-mode.md
+  Ruling A0; a lattice test counts widened cells and asserts 1) — and `ModePolicy` is additionally
+  **pure** (no IO, no process, no clock), which is the entire reason hooks.md §4.1's refusal of the
+  decorator shape does not reach it: `step.rs` calls `policy.decide` bare on the speculative path.
+  `AllowlistPolicy` itself now asks for `write`/`edit` outside the project or on a protected list,
+  in every mode (auto-mode.md §10.5, `core::containment`).
 - `confine(argv, policy) -> ConfinedCommand` (`sandbox`) — total: an unsupported platform is
   *reported* as `Enforcement::Unenforced`, never an `Err`, so no caller can route around the
   honesty label. Never drop the `Enforcement`; never try to construct one.
@@ -760,7 +764,9 @@ rules in short form.)
   the experiments README's **Permission modes** row and in the spec's own §0.2. **Two arms ship,
   `Ask` (default) and `Plan`, and two more were REFUSED rather than deferred**: `AutoEdit` because
   `AllowlistPolicy::v1()` already returns `Allow` unconditionally for `write` and `edit` — so the
-  arm would change zero decisions — *and* because `acceptEdits` is a **widening** while
+  arm would change zero decisions (*corrected 2026-09-25: since auto-mode Task 0b this holds
+  inside the project only; an `acceptEdits` arm would ask in the same outside/protected cells, so
+  the refusal still stands*) — *and* because `acceptEdits` is a **widening** while
   `PermissionMode` is narrow-only by construction, which makes it inexpressible in this type
   against any policy; `bypass` because no v1 sandbox backend reports `Enforcement::Full`, so the
   arm would claim another layer is holding a line that layer reports, in a type, it is not. The
@@ -961,6 +967,26 @@ rules in short form.)
   per spawn under that load. Re-run that file alone before believing a `--workspace` timeout on it.
   A `[[profile.default.overrides]]` row keyed on `filter = 'binary(scripted_daemon)'` now gives
   just that binary a 300s/terminate-after-3 budget instead of raising the default for every test.
+
+  **Auto mode has landed; the hand-check is owed** (auto-mode-plan.md Tasks 0–10, 13, 2026-09-25)
+  — spec [docs/design/auto-mode.md](docs/design/auto-mode.md), plan
+  [docs/plans/auto-mode-plan.md](docs/plans/auto-mode-plan.md), result in the spec's §0.1 and the
+  experiments README's **Permission modes** row. A third arm, `PermissionMode::Auto`: off-allowlist
+  `bash` runs **unasked**, but only inside a tighter sandbox — **no network** (macOS
+  `(deny network-outbound)`, loopback included; Linux `--unshare-net` + `--tmpfs /run` +
+  `--new-session`) and `.git/hooks`, `.git/config`, the `.git` path, `.git/commondir`,
+  `.git/config.worktree`, `.mcp.json` and `hephaestus.toml` read-only. Local git history is
+  destructible in Auto (ratified). Auto is refused on a host whose sandbox does not enforce (bwrap
+  is probed at runtime). `SandboxedExec` gets one policy per mode, set per turn, at every turn
+  site. Start in Auto with `--permission-mode auto` or `[permission] default_mode`. **Two
+  pre-existing holes closed on the way, in every mode:** `crates/vcs` git calls no longer run
+  planted repo config (filters, fsmonitor, hooks; repo resolved once and pinned), and `write`/`edit`
+  ask outside the project and on a protected list. **Version cost:** `SCHEMA_VERSION` 9 → 10,
+  `PROTOCOL_VERSION` 21 → 22, no new event, method, crate or dependency. **Named gaps:** on Linux,
+  bwrap can protect only paths that exist, so an absent `commondir`/`config.worktree`/
+  `hephaestus.toml` can be created and a symlinked protected name can be replaced; TIOCSTI and
+  osascript/`open` are unmeasured; a cold-container eviction-test flake is unexplained. Full list:
+  the plan's "Result — closure".
 
 ## Where the docs are
 

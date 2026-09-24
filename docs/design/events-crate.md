@@ -1228,6 +1228,16 @@ fixes it either. MCP is expected to move the constant again after this line was 
 literal above is honest **as of `058fb23`** and the ledger — not the literal — is the durable
 record.*
 
+*Amended 2026-09-25 (auto-mode-plan.md Tasks 4 and 11).* **`9 -> 10`: `PermissionMode::Auto`**
+(auto-mode.md §8.1). One new enum value in the log vocabulary: no new `JournalEvent` (still 38),
+no surface variant (still 5), no field. `PROTOCOL_VERSION` moved 21 → 22 in the same commit,
+because `PermissionMode` is on the wire. The historical delta pins in `surface.rs`, `hooks.rs`
+and `protocol/src/lib.rs` were extended by one step. The declaration above still shows `5`; the
+live value (`crates/events/src/lib.rs`) is **10**, and the `5 -> 9` lines belong to the items
+that made them (permission modes took 7 → 8, concurrent turns 8 → 9) — this amendment writes only its own
+line. Additive again, so the ungated `log/events` / `stream/subscribe` reprieve described below
+has held once more.
+
 **It is the third consecutive additive bump relying on the ungated
 `log/events` / `stream/subscribe` gap**, and the count is recorded here so it is visible rather
 than rediscovered: protocol-amendments-gui.md Q11 found the gap, diffs.md §10 Q9 recorded the

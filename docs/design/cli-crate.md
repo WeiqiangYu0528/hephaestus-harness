@@ -88,6 +88,23 @@ decision lives in `parse_invocation`, split out of `main` so the rules are unit-
 The REPL's transport code is identical in both worlds because it is generic over
 `BufRead + Write` — which is also what makes it testable (§7).
 
+*Amended 2026-09-25 — starting in a permission mode* (auto-mode.md §8.5; auto-mode-plan.md
+Task 13). Every verb that builds or starts a daemon (`serve`, `serve --listen`, `gui`, bare/`tui`,
+`repl`) takes **`--permission-mode <ask|plan|auto>`** (also `--permission-mode=VALUE`; a missing
+value is a usage error). `hephaestus.toml` gains **`[permission] default_mode`**. The flag beats
+the config, which beats the built-in `Ask`.
+- The CLI hands the value to `Server::set_default_mode`. The server seeds only client-created
+  sessions (their first mode event); child sessions are never seeded. If that seed append fails,
+  the session stays in Ask and a notice is printed.
+- A spawned daemon gets the flag forwarded in its argv, like `--config`.
+- When `default_mode = "auto"` came from the config file, a startup notice names the file.
+- **Auto on a host whose sandbox does not enforce is refused**: the CLI prints the reason and
+  exits non-zero before building or spawning a daemon. No silent downgrade.
+- **Known gaps.** Attaching to an already-running daemon ignores the flag, the same gap as
+  `--config` (gateway-crate.md §16 Q12). Attaching *without* a flag to a daemon already in Auto
+  prints no notice; that needs a protocol change and is deferred. Unknown `[permission]` keys are
+  ignored, like every other config key.
+
 ### 2.1 Correlation, and why there is no reader thread
 
 Responses and notifications interleave on pipe B. The rule is deliberately the simplest one

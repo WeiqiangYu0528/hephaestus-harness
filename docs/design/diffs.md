@@ -355,6 +355,36 @@ extended to a subprocess):
   settings that actually matter for claude-code's raw-blob rule are neutralised by explicit
   flags instead (§5.7)
 
+*Amended 2026-09-25 (auto-mode.md §10.1; auto-mode-plan.md Task 0 and implementation review 1).*
+The first bullet is superseded. **A planted repo config used to run code host-side on the next
+capture** [measured: a `.git/config` filter driver with an in-tree `.gitattributes`, and
+`core.fsmonitor`, both executed on `git add -A`]. Every invocation now neutralizes config-driven
+code execution:
+- every override rides `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` (the old
+  `GIT_CONFIG_PARAMETERS` quoting was bypassed by a driver name containing `=`);
+- `core.fsmonitor=`, `core.hooksPath=/dev/null` (load-bearing: `update-ref` runs the
+  `reference-transaction` hook), plus `core.sshCommand=`, `credential.helper=`, `core.editor=`,
+  `core.askPass=`;
+- filter drivers are **enumerated per capture** (`git config --name-only -z --get-regexp
+  '^filter\.'`) and each gets blank `clean`/`smudge`/`process` and `required=false`. Cost: an
+  LFS-tracked file is snapshotted as its full blob, not as a pointer;
+- the repo is resolved **once**, by a clean `git rev-parse --absolute-git-dir --git-common-dir
+  --show-toplevel` with inherited `GIT_*` removed. The toplevel must be the root or its ancestor.
+  Every later call pins `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` to that answer, so a planted
+  `.git/commondir` cannot redirect it. Linked worktrees work;
+- a repo whose **local** config has `[include]`/`[includeIf]` is refused and reported as having
+  no repository, so it gets no per-turn diff view;
+- the Head capture is skipped when the Baseline found no repository, so a repo created mid-turn
+  is never captured.
+
+`GIT_CONFIG_NOSYSTEM` is still not set, for the reason above: the exec keys are now neutralized
+explicitly instead.
+
+**In Auto, earlier-turn `turn/diff` can be lost** (auto-mode.md §7, §12 Q5). A sandboxed
+`rm -rf .git` deletes `refs/hephaestus/turns/*` with the rest of history (measured, both
+backends). `turn/diff` for those turns then fails. This is an accepted consequence of Q5: local
+history is not protected in Auto.
+
 ### 2.8 Where it runs, and what it costs
 
 Capture happens in `server::dispatch`'s `handle_submit_turn`: the baseline immediately before
