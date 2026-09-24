@@ -48,7 +48,7 @@ pub use dispatch::LiveIngredients;
 pub use dispatch::*;
 pub use hephaestus_core::{
     AgentConfig, Dialect, DiscoveredSource, Discovery, ProviderError, ProviderProfile, Timeouts,
-    Transport, discover, discover_config, discovery_transport,
+    Transport, auto_mode_unavailable_reason, discover, discover_config, discovery_transport,
 };
 // mcp-plan.md Task 11 (Global Constraint 5): `server` re-exports `mcp`'s config surface so
 // `cli` (Task 12) never names `hephaestus_mcp` directly — the identical reason this file

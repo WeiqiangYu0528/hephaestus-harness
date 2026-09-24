@@ -38,6 +38,7 @@
 //! hatch back to `run_tui`'s in-process topology (gui.md §3.5's named fallback), unchanged by
 //! this task.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -53,6 +54,7 @@ use hephaestus_cli::config;
 use hephaestus_cli::connection::Connection;
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
+use hephaestus_events::PermissionMode;
 use hephaestus_gateway::assets;
 use hephaestus_gateway::auth::Secret;
 use hephaestus_gateway::client;
@@ -125,14 +127,40 @@ fn main() -> ExitCode {
     match parse_invocation(&args) {
         // spec §8.3, plan Task 18: the default is now discover-or-start-then-attach;
         // `--no-daemon` is the named escape hatch back to today's in-process pipes, verbatim.
-        Invocation::Tui if no_daemon_flag(&args) => run_tui(
-            &db_path(&args),
-            config_path(&args),
-            mcp_config_path(&args),
-            continue_flag(&args),
-        ),
+        Invocation::Tui if no_daemon_flag(&args) => {
+            // auto-mode-plan.md Task 13: validated once here — this branch builds its own
+            // `Server` directly (no daemon, no `spawn_daemon` argv to forward it through).
+            let permission_mode = match permission_mode_flag(&args) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_tui(
+                &db_path(&args),
+                config_path(&args),
+                mcp_config_path(&args),
+                continue_flag(&args),
+                permission_mode,
+            )
+        }
         Invocation::Tui => run_attach(&args),
-        Invocation::Repl => run_repl(&db_path(&args), config_path(&args), mcp_config_path(&args)),
+        Invocation::Repl => {
+            let permission_mode = match permission_mode_flag(&args) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            run_repl(
+                &db_path(&args),
+                config_path(&args),
+                mcp_config_path(&args),
+                permission_mode,
+            )
+        }
         Invocation::Serve => run_serve(&args),
         Invocation::Gui => run_gui(&args),
         Invocation::Help => {
@@ -279,6 +307,101 @@ fn no_open_flag(args: &[String]) -> bool {
 /// if the daemon path misbehaves. Same shape as `no_open_flag`/`continue_flag`.
 fn no_daemon_flag(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--no-daemon")
+}
+
+/// Reads and validates `--permission-mode <ask|plan|auto>` out of `args` (auto-mode-plan.md
+/// Task 13, spec §8.5) — the one other exception, alongside `parse_listen`, to this file's
+/// "scan, don't parse" split: unlike `--db`/`--config`, a malformed value must be refused as a
+/// usage error (`main-crate.md`'s own precedent, `--idle-shutdown`'s `resolve_idle_shutdown`)
+/// rather than silently accepted as a literal string nothing reads. `Ok(None)` when the flag is
+/// absent — "no override from the flag," resolved against `[permission] default_mode` and the
+/// built-in `Ask` one layer in (`server_for`'s own doc), never "the flag wants `Ask`."
+fn permission_mode_flag(args: &[String]) -> Result<Option<PermissionMode>, String> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--permission-mode"
+            && let Some(value) = rest.next()
+        {
+            return match value.as_str() {
+                "ask" => Ok(Some(PermissionMode::Ask)),
+                "plan" => Ok(Some(PermissionMode::Plan)),
+                "auto" => Ok(Some(PermissionMode::Auto)),
+                other => Err(format!(
+                    "--permission-mode {other:?}: expected `ask`, `plan`, or `auto`"
+                )),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// `PermissionMode`'s own `--permission-mode`/`hephaestus.toml` spelling — the exact inverse of
+/// [`permission_mode_flag`]'s match arms, kept as one function so a forwarded child argv
+/// ([`spawn_daemon_argv`]) and the attach-time warning ([`permission_mode_ignored_warning`])
+/// cannot drift from what the flag itself accepts (`ready_line`/`READY_LINE_PREFIX`'s own
+/// reason for being one function, not two independent string literals).
+fn permission_mode_str(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::Plan => "plan",
+        PermissionMode::Auto => "auto",
+    }
+}
+
+/// Task 13's own instance of the gap [`mcp_config_ignored_warning`] names (gateway-crate.md
+/// §16 Q12, widened by auto-mode-plan.md Task 13, spec §8.5): attaching to an already-running
+/// daemon means a freshly-passed `--permission-mode` never reaches it — `DaemonRecord` carries
+/// no permission mode any more than it carries a config path. Not fixed here (a recorded gap,
+/// not a defect this task owns); printed so the flag having no effect is not silently confusing.
+/// Same pure-message-builder split as `mcp_config_ignored_warning`, for the same reason.
+fn permission_mode_ignored_warning(permission_mode_flag: Option<PermissionMode>) -> Option<String> {
+    let mode = permission_mode_flag?;
+    Some(format!(
+        "hephaestus: attaching to an already-running daemon — --permission-mode {} was NOT \
+         applied (the daemon serves whatever mode it started with; gateway-crate.md §16 Q12, \
+         widened by auto-mode-plan.md Task 13); kill the daemon and run `hephaestus` again to \
+         start a fresh one in this mode",
+        permission_mode_str(mode)
+    ))
+}
+
+/// Flag beats config beats the built-in `Ask` (auto-mode-plan.md Task 13, spec §8.5) — the
+/// `--permission-mode`/`[permission] default_mode`/built-in precedence, split out of
+/// `server_for` as its own pure function so it is testable without a `SessionStore` or a real
+/// `AgentConfig` fixture. `None` here (no `--permission-mode`) falls through to whatever
+/// `[permission] default_mode` `cfg` named; `None` from BOTH means `Server::set_default_mode`
+/// is simply never called, leaving `Server`'s own construction-time `Ask` in place, exactly as
+/// before this field existed.
+fn resolve_default_mode(
+    flag: Option<PermissionMode>,
+    cfg: Option<&AgentConfig>,
+) -> Option<PermissionMode> {
+    flag.or_else(|| cfg.and_then(|c| c.permission.default_mode))
+}
+
+/// The auto-mode-plan.md Task 13 startup refusal (spec §8.5) — a **pure** sibling of
+/// `hephaestus_server::dispatch_set_mode`'s own mid-session refusal (Task 8): entering Auto on
+/// a host whose sandbox does not enforce is refused with the SAME wording
+/// (`hephaestus_server::auto_mode_refusal`, `server`'s own `pub use dispatch::*` re-export), so
+/// the daemon's mid-session refusal and this startup refusal can never drift apart. No silent
+/// downgrade to `Ask` (spec §8.5) — `main`/`server_for` print this and exit non-zero rather than
+/// starting an unconfined "Auto" that would silently drop the "unasked but contained" contract.
+///
+/// `unavailable` is [`hephaestus_server::auto_mode_unavailable_reason`]'s own `Some(..)`
+/// payload, passed in rather than read here (the injection point this task's own tests use) —
+/// the function that actually probes the real host stays the caller's job, keeping this one
+/// pure and free of the `confine`-on-an-empty-argv call `auto_mode_unavailable_reason` itself
+/// makes.
+fn check_start_mode(
+    requested: Option<PermissionMode>,
+    unavailable: Option<String>,
+) -> Result<(), String> {
+    if requested == Some(PermissionMode::Auto)
+        && let Some(label) = unavailable
+    {
+        return Err(hephaestus_server::auto_mode_refusal(&label));
+    }
+    Ok(())
 }
 
 /// Resolves `--listen`'s value against spec §8.1's grammar, applying the default (`stdio://`)
@@ -734,6 +857,7 @@ fn server_for(
     mcp_config: hephaestus_server::McpConfig,
     mcp_pin_path: PathBuf,
     hooks_config: hephaestus_server::HookConfig,
+    permission_mode: Option<PermissionMode>,
 ) -> Result<Server, String> {
     // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp`) refuses a
     // state directory looser than `0700` rather than repairing it, and `$HEPH_STATE_DIR` is
@@ -750,6 +874,13 @@ fn server_for(
         ));
     }
     let home = home_env().map(PathBuf::from);
+    // auto-mode-plan.md Task 13 (spec §8.5): read BEFORE `cfg` is moved into the match below —
+    // the identical `max_turns` pattern just below.
+    let requested_mode = resolve_default_mode(permission_mode, cfg.as_ref());
+    check_start_mode(
+        requested_mode,
+        hephaestus_server::auto_mode_unavailable_reason(),
+    )?;
     // concurrent-turns-plan.md Task 9 (concurrent-turns.md §4.3's `[concurrency] max_turns`):
     // read BEFORE `cfg` is moved into the match below — `None` (no config file) leaves
     // `Server::with_ingredients`'s own built-in default (the SAME `CONCURRENCY_MAX_TURNS`
@@ -786,6 +917,9 @@ fn server_for(
     let mut server = Server::with_ingredients(store, ingredients, Box::new(CoreSystemClock));
     if let Some(turns) = max_turns {
         server.set_max_turns(turns);
+    }
+    if let Some(mode) = requested_mode {
+        server.set_default_mode(mode);
     }
     if let Some(dir) = home {
         server = server.with_home_dir(dir);
@@ -873,12 +1007,27 @@ fn run_serve(args: &[String]) -> ExitCode {
         }
     };
 
+    // auto-mode-plan.md Task 13: validated here, before either topology runs — a typo must
+    // never open the stdio path OR bind the ws socket. `run_serve_ws` re-validates the same
+    // flag on its own branch (it needs the parsed value there, not here) and takes the
+    // identical early-exit path if this one somehow let a bad value through.
+    let permission_mode = match permission_mode_flag(args) {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("{}", sanitize_for_log(&e));
+            return ExitCode::FAILURE;
+        }
+    };
+
     match endpoint {
         // stdio:// (the default, and a bare `hephaestus serve`): byte-identical to every
         // commit before this task (spec §10) — no `Listener`, no accept/dispatch threads.
-        Endpoint::Stdio => {
-            run_serve_stdio(&db_path(args), config_path(args), mcp_config_path(args))
-        }
+        Endpoint::Stdio => run_serve_stdio(
+            &db_path(args),
+            config_path(args),
+            mcp_config_path(args),
+            permission_mode,
+        ),
         Endpoint::Ws(bind) => run_serve_ws(bind, args),
     }
 }
@@ -902,6 +1051,7 @@ fn run_serve_stdio(
     db_path: &Path,
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
+    permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
@@ -940,6 +1090,7 @@ fn run_serve_stdio(
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
+        permission_mode,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -991,6 +1142,16 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     };
     let idle_shutdown = match resolve_idle_shutdown(idle_shutdown_value(args).as_deref()) {
         Ok(value) => value,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // auto-mode-plan.md Task 13: validated before `Listener::bind` too — same "a typo must
+    // never create a database [or bind a socket]" discipline `run_serve`'s own doc states for
+    // `--listen`.
+    let permission_mode = match permission_mode_flag(args) {
+        Ok(mode) => mode,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1061,6 +1222,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         mcp_config,
         state_dir_for_mcp.join("mcp-approvals.json"),
         hooks_config,
+        permission_mode,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -1163,6 +1325,59 @@ impl std::fmt::Display for SpawnError {
     }
 }
 
+/// [`spawn_daemon`]'s own child argv, a pure builder over its own five optional pieces — one
+/// `Vec<OsString>`, not `String`, because [`spawn_daemon`] used to hand each of `db`/
+/// `config_flag`/`mcp_config_flag` straight to `Command::arg` as a `&Path` (lossless on a
+/// non-UTF8 path); collecting through `OsString` keeps that fidelity while still giving
+/// `spawn_daemon_argv_forwards_permission_mode` (auto-mode-plan.md Task 13) a plain value to
+/// assert against without spawning a real child process. Order matches the doc comment on
+/// [`spawn_daemon`] itself: `serve --listen ws://127.0.0.1:0 --db <db>`, then `--config`,
+/// `--mcp-config`, `--idle-shutdown`, `--permission-mode`, each only when its own `Option` is
+/// `Some` — byte-identical to every arg this function used to build inline.
+fn spawn_daemon_argv(
+    db: &Path,
+    config_flag: Option<&Path>,
+    mcp_config_flag: Option<&Path>,
+    idle_shutdown_raw: Option<&str>,
+    permission_mode: Option<PermissionMode>,
+) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        "serve".into(),
+        "--listen".into(),
+        "ws://127.0.0.1:0".into(),
+        "--db".into(),
+        db.into(),
+    ];
+    if let Some(config_flag) = config_flag {
+        argv.push("--config".into());
+        argv.push(config_flag.into());
+    }
+    // mcp-plan.md Task 12: forwarded exactly like `--config` just above — a FRESHLY spawned
+    // daemon really does read this (it parses `--mcp-config` on its own `serve` startup, the
+    // same as any other `hephaestus serve --listen …` invocation would). The gap this task
+    // widens (Amendment 4) is the OTHER case — attaching to a daemon that was already running
+    // before this invocation, which never runs this function at all; see
+    // `mcp_config_ignored_warning`.
+    if let Some(mcp_config_flag) = mcp_config_flag {
+        argv.push("--mcp-config".into());
+        argv.push(mcp_config_flag.into());
+    }
+    if let Some(idle_shutdown_raw) = idle_shutdown_raw {
+        argv.push("--idle-shutdown".into());
+        argv.push(idle_shutdown_raw.into());
+    }
+    // auto-mode-plan.md Task 13: forwarded exactly like `--config`/`--mcp-config`/
+    // `--idle-shutdown` above — a freshly spawned daemon parses `--permission-mode` on its own
+    // `serve` startup the same as any other `hephaestus serve --listen …` invocation would.
+    // Attaching to an already-running daemon never runs this function at all — see
+    // `permission_mode_ignored_warning`.
+    if let Some(mode) = permission_mode {
+        argv.push("--permission-mode".into());
+        argv.push(permission_mode_str(mode).into());
+    }
+    argv
+}
+
 /// Spawns a fresh daemon (spec §8.5): re-invokes `exe` (production callers pass
 /// `std::env::current_exe()`; a parameter rather than a call to it internally so this task's
 /// own test 6 can point at a binary that actually implements `serve`, since `current_exe()`
@@ -1182,12 +1397,19 @@ impl std::fmt::Display for SpawnError {
 /// THIS thread bounds it with `mpsc::Receiver::recv_timeout` (Global Constraint 15: no
 /// polling, no sleep; `ChildStdout` has no `set_read_timeout` the way `TcpStream` does, so a
 /// thread plus a channel is the std-only way to bound the read at all).
+///
+/// The child's own argv — `serve --listen ws://127.0.0.1:0 --db <db> [--config <config_flag>]
+/// [--mcp-config <mcp_config_flag>] [--idle-shutdown <idle_shutdown_raw>]
+/// [--permission-mode <permission_mode>]` — is [`spawn_daemon_argv`], factored out as a pure
+/// builder (auto-mode-plan.md Task 13's own `spawn_daemon_argv_forwards_permission_mode` test)
+/// so `--permission-mode`'s forwarding is provable without spawning a real child process.
 fn spawn_daemon(
     exe: &Path,
     db: &Path,
     config_flag: Option<&Path>,
     mcp_config_flag: Option<&Path>,
     idle_shutdown_raw: Option<&str>,
+    permission_mode: Option<PermissionMode>,
     log_path: &Path,
 ) -> Result<SocketAddr, SpawnError> {
     if let Err(e) = ensure_daemons_dir_exists(log_path) {
@@ -1204,27 +1426,13 @@ fn spawn_daemon(
         .map_err(|e| SpawnError::CouldNotStart(format!("opening {}: {e}", log_path.display())))?;
 
     let mut command = Command::new(exe);
-    command
-        .arg("serve")
-        .arg("--listen")
-        .arg("ws://127.0.0.1:0")
-        .arg("--db")
-        .arg(db);
-    if let Some(config_flag) = config_flag {
-        command.arg("--config").arg(config_flag);
-    }
-    // mcp-plan.md Task 12: forwarded exactly like `--config` just above — a FRESHLY spawned
-    // daemon really does read this (it parses `--mcp-config` on its own `serve` startup, the
-    // same as any other `hephaestus serve --listen …` invocation would). The gap this task
-    // widens (Amendment 4) is the OTHER case — attaching to a daemon that was already running
-    // before this invocation, which never runs this function at all; see
-    // `mcp_config_ignored_warning`.
-    if let Some(mcp_config_flag) = mcp_config_flag {
-        command.arg("--mcp-config").arg(mcp_config_flag);
-    }
-    if let Some(idle_shutdown_raw) = idle_shutdown_raw {
-        command.arg("--idle-shutdown").arg(idle_shutdown_raw);
-    }
+    command.args(spawn_daemon_argv(
+        db,
+        config_flag,
+        mcp_config_flag,
+        idle_shutdown_raw,
+        permission_mode,
+    ));
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1649,6 +1857,19 @@ fn run_gui(args: &[String]) -> ExitCode {
     };
     let config_flag = config_path(args);
     let mcp_config_flag = mcp_config_path(args);
+    // auto-mode-plan.md Task 13: validated before `discover_or_start` runs at all, the same
+    // "a typo must never [do the expensive thing]" discipline `run_serve`/`run_serve_ws` apply
+    // to `--listen` — this parent never checks `check_start_mode` itself (the spawned child,
+    // if one is spawned, does that through its own `run_serve_ws` -> `server_for`, and a
+    // refused child surfaces through `SpawnError::Died`'s log tail exactly like any other
+    // startup failure `discover_or_start`'s `Died` arm already reports).
+    let permission_mode = match permission_mode_flag(args) {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
@@ -1670,6 +1891,7 @@ fn run_gui(args: &[String]) -> ExitCode {
                 config_flag.as_deref(),
                 mcp_config_flag.as_deref(),
                 None,
+                permission_mode,
                 &log_path,
             )
         },
@@ -1691,6 +1913,12 @@ fn run_gui(args: &[String]) -> ExitCode {
     // already running before this invocation, where the flag had no way to reach it at all.
     if !spawned.get()
         && let Some(warning) = mcp_config_ignored_warning(mcp_config_flag.as_deref())
+    {
+        eprintln!("{warning}");
+    }
+    // auto-mode-plan.md Task 13: same recorded gap, one flag over.
+    if !spawned.get()
+        && let Some(warning) = permission_mode_ignored_warning(permission_mode)
     {
         eprintln!("{warning}");
     }
@@ -1744,6 +1972,7 @@ fn run_repl(
     db_path: &Path,
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
+    permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
 
@@ -1785,6 +2014,7 @@ fn run_repl(
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
+        permission_mode,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -1862,6 +2092,7 @@ fn run_tui(
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
     continue_session: bool,
+    permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
     let store = match open_store(db_path) {
         Ok(store) => store,
@@ -1901,6 +2132,7 @@ fn run_tui(
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
+        permission_mode,
     ) {
         Ok(server) => server,
         Err(e) => {
@@ -2018,6 +2250,14 @@ fn run_attach(args: &[String]) -> ExitCode {
     };
     let config_flag = config_path(args);
     let mcp_config_flag = mcp_config_path(args);
+    // auto-mode-plan.md Task 13: `run_gui`'s own validate-before-discover, ported verbatim.
+    let permission_mode = match permission_mode_flag(args) {
+        Ok(mode) => mode,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
@@ -2038,6 +2278,7 @@ fn run_attach(args: &[String]) -> ExitCode {
                 config_flag.as_deref(),
                 mcp_config_flag.as_deref(),
                 None,
+                permission_mode,
                 &log_path,
             )
         },
@@ -2057,6 +2298,12 @@ fn run_attach(args: &[String]) -> ExitCode {
     // `--mcp-config` at all (`DaemonRecord` carries no config path, §16 Q12's own reason).
     if !spawned.get()
         && let Some(warning) = mcp_config_ignored_warning(mcp_config_flag.as_deref())
+    {
+        eprintln!("{warning}");
+    }
+    // auto-mode-plan.md Task 13: same recorded gap, one flag over.
+    if !spawned.get()
+        && let Some(warning) = permission_mode_ignored_warning(permission_mode)
     {
         eprintln!("{warning}");
     }
@@ -2436,6 +2683,120 @@ mod tests {
         assert!(resolve_idle_shutdown(Some("banana")).is_err());
     }
 
+    // -- `permission_mode_flag`/`resolve_default_mode`/`check_start_mode` (auto-mode-plan.md
+    // Task 13) ---------------------------------------------------------------------------------
+
+    #[test]
+    fn permission_mode_flag_parsed_from_argv() {
+        assert_eq!(permission_mode_flag(&argv(&[])), Ok(None));
+        assert_eq!(
+            permission_mode_flag(&argv(&["--permission-mode", "ask"])),
+            Ok(Some(PermissionMode::Ask))
+        );
+        assert_eq!(
+            permission_mode_flag(&argv(&["--permission-mode", "plan"])),
+            Ok(Some(PermissionMode::Plan))
+        );
+        assert_eq!(
+            permission_mode_flag(&argv(&["--permission-mode", "auto"])),
+            Ok(Some(PermissionMode::Auto))
+        );
+        assert!(permission_mode_flag(&argv(&["--permission-mode", "banana"])).is_err());
+    }
+
+    /// A minimal, real `AgentConfig` TOML — `toml::from_str`, not a hand-built struct literal
+    /// (`PermissionConfig` is `core`'s own type, not re-exported by `hephaestus_server`, and
+    /// `cli` may not depend on `core` directly, `scripts/check_boundaries.py`) — with
+    /// `[permission] default_mode = "auto"` set, for [`default_mode_read_from_config`] and
+    /// [`flag_beats_config_beats_default`] to resolve against.
+    fn config_with_default_mode_auto() -> AgentConfig {
+        toml::from_str(
+            "[provider]\ndialect = \"openai\"\nbase_url = \"http://127.0.0.1:11434\"\n\
+             model = \"m\"\n\n[permission]\ndefault_mode = \"auto\"\n",
+        )
+        .expect("valid TOML")
+    }
+
+    #[test]
+    fn default_mode_read_from_config() {
+        let cfg = config_with_default_mode_auto();
+        assert_eq!(
+            resolve_default_mode(None, Some(&cfg)),
+            Some(PermissionMode::Auto)
+        );
+    }
+
+    #[test]
+    fn flag_beats_config_beats_default() {
+        let cfg = config_with_default_mode_auto();
+        // The flag wins over the file.
+        assert_eq!(
+            resolve_default_mode(Some(PermissionMode::Plan), Some(&cfg)),
+            Some(PermissionMode::Plan)
+        );
+        // Neither flag nor file: `None` — `Server::set_default_mode` is never called, leaving
+        // the built-in `Ask` in force.
+        assert_eq!(resolve_default_mode(None, None), None);
+    }
+
+    #[test]
+    fn check_start_mode_refuses_auto_with_label() {
+        let err = check_start_mode(
+            Some(PermissionMode::Auto),
+            Some("sandbox unenforced on this host".to_string()),
+        )
+        .expect_err("Auto on an unenforced host must be refused");
+        assert!(
+            err.contains("sandbox unenforced on this host"),
+            "the refusal must name the label verbatim: {err:?}"
+        );
+    }
+
+    #[test]
+    fn check_start_mode_allows_auto_when_enforced() {
+        assert_eq!(check_start_mode(Some(PermissionMode::Auto), None), Ok(()));
+    }
+
+    #[test]
+    fn check_start_mode_allows_ask_on_unenforced_host() {
+        assert_eq!(
+            check_start_mode(
+                Some(PermissionMode::Ask),
+                Some("sandbox unenforced on this host".to_string())
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn spawn_daemon_argv_forwards_permission_mode() {
+        let with_mode = spawn_daemon_argv(
+            Path::new("/unused.db"),
+            None,
+            None,
+            None,
+            Some(PermissionMode::Auto),
+        );
+        assert_eq!(
+            with_mode,
+            vec![
+                OsString::from("serve"),
+                OsString::from("--listen"),
+                OsString::from("ws://127.0.0.1:0"),
+                OsString::from("--db"),
+                OsString::from("/unused.db"),
+                OsString::from("--permission-mode"),
+                OsString::from("auto"),
+            ]
+        );
+
+        let without_mode = spawn_daemon_argv(Path::new("/unused.db"), None, None, None, None);
+        assert!(
+            !without_mode.contains(&OsString::from("--permission-mode")),
+            "absent --permission-mode must forward nothing: {without_mode:?}"
+        );
+    }
+
     // -- `absolute_path` ---------------------------------------------------------------------
 
     #[test]
@@ -2682,6 +3043,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &log_path,
         );
 
@@ -2716,6 +3078,7 @@ mod tests {
         let result = spawn_daemon(
             &missing_exe,
             Path::new("/unused.db"),
+            None,
             None,
             None,
             None,
@@ -2764,6 +3127,7 @@ mod tests {
         let result = spawn_daemon(
             &script,
             Path::new("/unused.db"),
+            None,
             None,
             None,
             None,
@@ -2830,6 +3194,7 @@ mod tests {
         let result = spawn_daemon(
             &script,
             Path::new("/unused.db"),
+            None,
             None,
             None,
             None,

@@ -386,6 +386,11 @@ fn env_only_config(
         // (`hephaestus_core::config::CONCURRENCY_MAX_TURNS`), identical to a file with no
         // `[concurrency]` table at all.
         concurrency: Default::default(),
+        // auto-mode-plan.md Task 13: env alone names no `[permission]` table either — same
+        // discipline, same boundary reason (`PermissionConfig` is not re-exported by
+        // `hephaestus_server` either); its value is `default_mode: None`, identical to a file
+        // with no `[permission]` table at all.
+        permission: Default::default(),
     }
 }
 

@@ -519,6 +519,21 @@ impl Delegate for TurnDelegate<'_, '_> {
                 };
             }
         };
+        // auto-mode-plan.md Task 8 (Ruling A5): the SAME `self.parent_mode` this method's own
+        // `wrap_child_mode_policy(self.parent_mode, policy)` call above used — the parent turn's
+        // captured mode, never re-read here. A blocking child's own sandbox is built from the
+        // CHILD's cwd (`agent.cfg.cwd`, set by the `ingredients.build` just above), so a nested
+        // child in a different directory still gets a correctly-rooted Auto envelope; only the
+        // MODE itself is the parent's. Errors take the same `ChildOutcome::Failed` path
+        // `Agent::new`'s own `Err` arm above already takes.
+        if let Err(policy_err) = agent.set_permission_sandbox(self.parent_mode) {
+            return DelegateResult {
+                outcome: ChildOutcome::Failed,
+                final_message: format!(
+                    "could not build the child's sandbox for its own turn: {policy_err}"
+                ),
+            };
+        }
         agent.set_controls(&mut *controls);
         if let Some((ops, _)) = &mcp_handle {
             agent.set_mcp(&**ops);
@@ -975,6 +990,18 @@ impl Delegate for ChannelTurnDelegate {
                 };
             }
         };
+        // auto-mode-plan.md Task 8 (Ruling A5): mirrors `TurnDelegate::run`'s identical call,
+        // over this type's own `self.parent_mode` (carried across the thread boundary — see that
+        // field's own doc). Errors take the same `ChildOutcome::Failed` path `Agent::new`'s own
+        // `Err` arm above already takes.
+        if let Err(policy_err) = agent.set_permission_sandbox(self.parent_mode) {
+            return DelegateResult {
+                outcome: ChildOutcome::Failed,
+                final_message: format!(
+                    "could not build the child's sandbox for its own turn: {policy_err}"
+                ),
+            };
+        }
         agent.set_controls(&mut controls);
         // No `set_mcp`/`set_compaction_hooks`/`set_tool_hooks` — see this type's own doc for
         // why each is still a named gap, not an oversight (`set_controls` is wired now).

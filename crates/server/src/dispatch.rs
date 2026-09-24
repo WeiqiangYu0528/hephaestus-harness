@@ -1941,6 +1941,15 @@ pub struct Server {
     /// turns at once, not a measurement (§11 Q7: "8 is an analogy... not a measurement" is
     /// this constant's own honest provenance, restated here per Global Constraint 8).
     max_turns: u32,
+    /// The mode a **client-facing** `session/create` seeds a brand-new session's log with
+    /// (auto-mode-plan.md Task 13, spec §8.5) — `--permission-mode`/`[permission] default_mode`,
+    /// folded together and resolved by `cli` before this setter is ever called. `Ask`, the
+    /// built-in default, seeds nothing (`finish_create_session`'s own doc): a fresh log's fold
+    /// already lands on `Ask` with no event at all, so this field is a `Server`-local default
+    /// with a setter — [`Server::set_default_mode`] — exactly like `max_turns` just above,
+    /// rather than an `AgentConfig` field itself, since `AgentConfig` is `None` on a
+    /// discovery-only daemon and the effective default still has to exist there too.
+    default_mode: PermissionMode,
 }
 
 impl Server {
@@ -1987,6 +1996,10 @@ impl Server {
             // own `serde` default and `crates/cli/src/main.rs::server_for` do, rather than a
             // second hardcoded `8` that could drift from it.
             max_turns: hephaestus_core::config::CONCURRENCY_MAX_TURNS,
+            // auto-mode-plan.md Task 13: the built-in default, unchanged until `cli`
+            // (`server_for`) calls `set_default_mode` with an explicit `--permission-mode`
+            // or `[permission] default_mode` value.
+            default_mode: PermissionMode::Ask,
         }
     }
 
@@ -2050,6 +2063,10 @@ impl Server {
             // own `serde` default and `crates/cli/src/main.rs::server_for` do, rather than a
             // second hardcoded `8` that could drift from it.
             max_turns: hephaestus_core::config::CONCURRENCY_MAX_TURNS,
+            // auto-mode-plan.md Task 13: the built-in default, unchanged until `cli`
+            // (`server_for`) calls `set_default_mode` with an explicit `--permission-mode`
+            // or `[permission] default_mode` value.
+            default_mode: PermissionMode::Ask,
         }
     }
 
@@ -2328,6 +2345,18 @@ impl Server {
     /// `AgentConfig`'s own `serde` default and this field's own construction now both read).
     pub fn set_max_turns(&mut self, max_turns: u32) {
         self.max_turns = max_turns;
+    }
+
+    /// Overrides [`Server.default_mode`]'s built-in `Ask` (auto-mode-plan.md Task 13, spec
+    /// §8.5) — the same shape [`Server::set_max_turns`] just above already is: this crate's one
+    /// production call site, `crates/cli/src/main.rs::server_for`, calls this once, right
+    /// beside its own `set_max_turns` call, with whichever of `--permission-mode` or
+    /// `[permission] default_mode` won (flag beats config beats this built-in), only when that
+    /// resolution is `Some`. Idempotent to call with `PermissionMode::Ask` (a no-op, since that
+    /// is the field's own construction-time value already) — a caller never needs to check
+    /// first.
+    pub fn set_default_mode(&mut self, mode: PermissionMode) {
+        self.default_mode = mode;
     }
 
     /// `connection`'s own writer (plan Task 4, resolving the Amendment 12 hazard:
@@ -3782,6 +3811,37 @@ impl Server {
         cwd: &str,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        // auto-mode-plan.md Task 13 (spec §8.5): seed a brand-new session's log with the
+        // daemon's standing default — the session's first MODE event, appended before even the
+        // `Preamble` (a `JournalEvent`, not a `SurfaceEvent`, so `EventLog::append`'s
+        // `PreambleMissing` check does not reach it). `Ask` seeds nothing: a fresh log's own
+        // fold (`permission_mode_in_force`) already lands on `Ask` with no
+        // `PermissionModeChanged` at all, exactly as before this field existed, so this is a
+        // pure addition for every daemon nobody pointed `--permission-mode`/`[permission]
+        // default_mode` at.
+        //
+        // `finish_create_session` is the CLIENT-FACING `Request::CreateSession` arm's own
+        // finisher, and its ONLY caller (`route`'s `Request::CreateSession { .. }` match arm) —
+        // never `StoreOp::BeginChild`'s detached-child path, which mints no `RequestId`/`emit`
+        // frame to answer through in the first place. So a `task`-tool child, blocking or
+        // detached, never reaches this seed and keeps folding `Ask` regardless of this
+        // daemon's own default — exactly what Task 8's own
+        // `detached_child_of_auto_parent_denies_off_allowlist_bash` requires stay true.
+        if self.default_mode != PermissionMode::Ask {
+            let draft = EventDraft {
+                at: self.clock.now(),
+                body: EventBody::Journal(JournalEvent::PermissionModeChanged {
+                    from: PermissionMode::Ask,
+                    to: self.default_mode,
+                    pending: false,
+                }),
+            };
+            match self.store_mut().append(&session, &[draft]) {
+                Ok(seqs) => self.notify_subscribers(&session, &seqs, emit),
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            }
+        }
+
         // mcp-plan.md Task 11 (subagents.md §8.4(a), Global Constraint 24): the ONE read site
         // for a session's tool list is `AgentIngredients::catalog()`, not the free function —
         // `self.ingredients.build()`'s own tool list (used at `turn/submit`) answers the
@@ -4764,7 +4824,18 @@ impl Server {
                 session.clone(),
             );
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
-                Ok(mut agent) => {
+                // auto-mode-plan.md Task 8 (Ruling A5): the SAME `mode` this function wrapped
+                // `policy` with, via `wrap_session_policy` above — never re-read. A labeled
+                // block, not a nested `match`, so the failure path is exactly the one line
+                // `Agent::new`'s own `Err` arm below already takes (`ErrorData::Storage`), rather
+                // than a second, drifting copy of it.
+                Ok(mut agent) => 'agent_ready: {
+                    if let Err(policy_err) = agent.set_permission_sandbox(mode) {
+                        break 'agent_ready Err(ErrorData::Storage {
+                            detail: policy_err.to_string(),
+                            io_kind: None,
+                        });
+                    }
                     if let Some(live) = live.as_mut() {
                         agent.set_controls(live);
                     }
@@ -5316,7 +5387,17 @@ impl Server {
                         threaded_approver,
                         cfg,
                     ) {
-                        Ok(mut agent) => {
+                        // auto-mode-plan.md Task 8 (Ruling A5): the SAME `mode` this closure's
+                        // own `wrap_mode_policy(mode, policy)` call above used, and the SAME
+                        // value `ChannelTurnDelegate::new` is handed a few lines down — never a
+                        // second, fresh read. The failure path is the SAME `TurnOutcome::
+                        // ConstructFailed` `Agent::new`'s own `Err` arm below already takes.
+                        Ok(mut agent) => 'agent_ready: {
+                            if let Err(policy_err) = agent.set_permission_sandbox(mode) {
+                                break 'agent_ready TurnOutcome::ConstructFailed(
+                                    policy_err.to_string(),
+                                );
+                            }
                             agent.set_controls(&mut controls);
                             // The SAME install call `dispatch_submit_turn_inline` makes, so the
                             // SET of seams cannot drift between the two paths.
@@ -6011,6 +6092,15 @@ impl Server {
     /// Errors reuse what exists (§6.2): an unknown, closed, hidden, poisoned, or not-yet-loaded
     /// session answers through the same `store_error` -> `ErrorData::Session` path every other
     /// session-scoped method already uses — `ErrorData::VARIANTS` is unchanged by this task.
+    ///
+    /// auto-mode-plan.md Task 8: `Auto` is refused BEFORE any of that — before the store is even
+    /// touched — when [`hephaestus_core::auto_mode_unavailable_reason`] says this host's sandbox
+    /// does not enforce (Ruling A0/A1: entering Auto on an unenforced host would silently drop
+    /// the whole "unasked but contained" contract). The check is pure (a `confine` call on an
+    /// empty argv, no IO — Global Constraint 4) and appends nothing on refusal. `invalid_params`
+    /// because the VALUE (`"auto"`) is not valid on this host, not because the session is
+    /// unknown or the store failed — no `ErrorData` variant carries this, and none is added
+    /// (+0, auto-mode-plan.md's version accounting).
     fn dispatch_set_mode(
         &mut self,
         id: RequestId,
@@ -6018,6 +6108,14 @@ impl Server {
         mode: PermissionMode,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
+        if mode == PermissionMode::Auto
+            && let Some(label) = hephaestus_core::auto_mode_unavailable_reason()
+        {
+            return emit(error_frame(
+                Some(id),
+                RpcError::invalid_params(auto_mode_refusal(&label)),
+            ));
+        }
         let turn_open = self.turn_threads && self.turns.contains_key(&session);
         let decision = match self.store().log(&session) {
             Ok(log) => decide_set_mode(log.events(), mode, turn_open),
@@ -7785,6 +7883,20 @@ fn repair_action_seqs(action: &RepairAction) -> Vec<Seq> {
     }
 }
 
+/// The text `dispatch_set_mode` refuses `session/setMode { mode: "auto" }` with, on a host whose
+/// sandbox [`hephaestus_core::auto_mode_unavailable_reason`] reports as not enforcing
+/// (auto-mode-plan.md Task 8; auto-mode.md §8.5). `label` is that function's own `Some(..)`
+/// payload — the `Enforcement`'s `Display` text — verbatim.
+///
+/// `pub`, not `pub(crate)`: auto-mode-plan.md Task 13 reuses this SAME string from `cli`'s own
+/// `check_start_mode` (the `--permission-mode auto` / `[permission] default_mode` startup
+/// refusal), reached through `server`'s existing `pub use dispatch::*` (`crates/server/src/
+/// lib.rs`) — one wording, one function, so the daemon's mid-session refusal and the CLI's
+/// startup refusal cannot drift apart.
+pub fn auto_mode_refusal(label: &str) -> String {
+    format!("auto mode needs an enforcing sandbox; this host reports: {label}")
+}
+
 /// Builds a successful `ServerMessage::Response`. `pub(crate)` since the §6.4 split:
 /// `controls.rs`'s mid-turn acks (`Response::Interrupted`/`Steered`) are built with the same
 /// helper so the wire shape cannot drift between the idle and mid-turn paths.
@@ -7853,11 +7965,15 @@ pub(crate) fn store_error(
 }
 
 /// Builds a `ServerMessage::Response` from an envelope-level `RpcError` (no typed `data`) —
-/// used by the client-notification (`id: None`) refusal in `handle`. `Request::TurnDiff` used
-/// this too, briefly (diffs-plan.md Task 8's temporary stub, honest about having checked
-/// nothing yet); Task 9's real `dispatch_turn_diff` answers with `error_data`/`ok` like every
-/// other real handler, so this function's callers are back down to the one. Every other
-/// dispatch-layer error carries `data: Some(..)` via `error_data` above.
+/// used by the client-notification (`id: None`) refusal in `handle`, and — since auto-mode-
+/// plan.md Task 8 — by `dispatch_set_mode`'s own `Auto`-on-an-unenforced-host refusal, WITH an
+/// id (the request being refused has one). `Request::TurnDiff` used this too, briefly
+/// (diffs-plan.md Task 8's temporary stub, honest about having checked nothing yet); Task 9's
+/// real `dispatch_turn_diff` answers with `error_data`/`ok` like every other real handler, so
+/// this function's callers stayed down to the one until Task 8 added the second. Every other
+/// dispatch-layer error carries `data: Some(..)` via `error_data` above — `RpcError::
+/// invalid_params` carries none by construction (`data: None`), which is exactly the shape this
+/// function exists for.
 fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
     ServerMessage::Response(JsonRpcResponse {
         jsonrpc: JsonRpcVersion,
@@ -10333,6 +10449,9 @@ mod tests {
             // — this fixture never touches `Server::max_turns` directly, so the exact number is
             // irrelevant to every test that uses it.
             concurrency: Default::default(),
+            // auto-mode-plan.md Task 13: `PermissionConfig::default()` is `default_mode: None`
+            // — this fixture never touches `Server::set_default_mode` directly either.
+            permission: Default::default(),
         }
     }
 
@@ -20620,6 +20739,85 @@ mod tests {
             }
             other => panic!("expected SessionCreated, got {other:?}"),
         }
+    }
+
+    /// auto-mode-plan.md Task 13 (spec §8.5): `Server::set_default_mode` (`cli`'s own
+    /// resolution of `--permission-mode`/`[permission] default_mode`, folded before this call)
+    /// seeds a brand-new CLIENT session's log with exactly one `PermissionModeChanged { from:
+    /// Ask, to: Auto, pending: false }`, appended before even the `Preamble` — the fold then
+    /// lands on `Auto` for `Response::SessionCreated.mode`, exactly as if a client had called
+    /// `session/setMode { mode: "auto" }` on turn 1 of an `Ask` session (Ruling P7's own
+    /// standing contract, extended to a session that never asked at all).
+    #[test]
+    fn default_mode_seeds_client_created_session() {
+        let mut server = test_server();
+        server.set_default_mode(PermissionMode::Auto);
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(2, create_session_request()));
+        let session = match expect_result(&out) {
+            Response::SessionCreated { summary } => {
+                assert_eq!(summary.mode, Some(PermissionMode::Auto));
+                summary.id
+            }
+            other => panic!("expected SessionCreated, got {other:?}"),
+        };
+
+        let log = server
+            .store
+            .as_ref()
+            .expect("store present")
+            .log(&session)
+            .expect("session loaded");
+        let first = log.events().first().expect("at least one event");
+        assert_eq!(
+            first.body,
+            EventBody::Journal(JournalEvent::PermissionModeChanged {
+                from: PermissionMode::Ask,
+                to: PermissionMode::Auto,
+                pending: false,
+            }),
+            "the seed must be the session's first event, before the Preamble"
+        );
+    }
+
+    /// auto-mode-plan.md Task 13's own "never" clause: `finish_create_session` — the ONLY place
+    /// the seed above is appended — is the CLIENT-FACING `Request::CreateSession` arm's own
+    /// finisher and has exactly one caller (`route`'s `Request::CreateSession { .. }` match
+    /// arm). `StoreOp::BeginChild`'s own finisher, [`Server::handle_begin_child`], never calls
+    /// it — it calls `hephaestus_core::author_preamble` directly — so a `task`-tool child keeps
+    /// folding `Ask` regardless of this daemon's own `default_mode`, exactly as Task 8's
+    /// `detached_child_of_auto_parent_denies_off_allowlist_bash` requires stay true.
+    #[test]
+    fn default_mode_does_not_seed_child_sessions() {
+        let mut server = test_server();
+        server.set_default_mode(PermissionMode::Auto);
+        server.handle(initialize(1));
+        let parent = expect_session_created(&mut server, 2);
+
+        let child = server
+            .handle_begin_child(
+                &parent,
+                ChildSpec {
+                    cwd: "/repo".to_string(),
+                    model: "claude".to_string(),
+                    parent_at: Seq(0),
+                    strip_task_tool: false,
+                },
+            )
+            .expect("begin_child must succeed");
+
+        let log = server
+            .store
+            .as_ref()
+            .expect("store present")
+            .log(&child)
+            .expect("child session loaded");
+        assert_eq!(
+            permission_mode_in_force(log.events()),
+            PermissionMode::Ask,
+            "a child session must never inherit the daemon's default_mode"
+        );
     }
 
     /// Ruling P7's other half: `Response::SessionResumed` also always carries `Some` — whatever

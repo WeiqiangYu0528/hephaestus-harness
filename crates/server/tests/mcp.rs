@@ -397,6 +397,8 @@ fn openai_agent_config() -> AgentConfig {
         subagents: Default::default(),
         // concurrent-turns-plan.md Task 9: this fixture never touches `Server::max_turns`.
         concurrency: Default::default(),
+        // auto-mode-plan.md Task 13: this fixture never touches `Server::set_default_mode`.
+        permission: Default::default(),
     }
 }
 

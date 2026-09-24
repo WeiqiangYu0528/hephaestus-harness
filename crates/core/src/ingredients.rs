@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use hephaestus_events::DrainMode;
+use hephaestus_events::{DrainMode, PermissionMode};
 use hephaestus_providers::{
     AnthropicProvider, OpenAiProvider, ProviderConfig, TransportConfig, UreqTransport,
 };
@@ -62,6 +62,13 @@ pub struct AgentConfig {
     /// existence.
     #[serde(default)]
     pub concurrency: ConcurrencyConfig,
+    /// The daemon-wide permission-mode default (auto-mode-plan.md Task 13, spec §8.5).
+    /// `#[serde(default)]`: a TOML with no `[permission]` table at all — the shape of every
+    /// file written before this field existed — parses to `PermissionConfig::default()`
+    /// (`default_mode: None`), the identical "never invent config that wasn't written"
+    /// discipline `subagents`/`concurrency` already carry.
+    #[serde(default)]
+    pub permission: PermissionConfig,
 }
 
 /// Depth and per-turn spawn budget for the `task` tool (subagents.md §6). A TOML author writes
@@ -163,6 +170,27 @@ impl Default for ConcurrencyConfig {
 /// Mirrors [`crate::config::CONCURRENCY_MAX_TURNS`] as a `serde` default fn.
 fn default_concurrency_max_turns() -> u32 {
     CONCURRENCY_MAX_TURNS
+}
+
+/// `[permission]`'s own table (auto-mode-plan.md Task 13, spec §8.5). A TOML author writes
+/// `[permission]\ndefault_mode = "auto"` to start every new client session of this daemon in
+/// Auto rather than the built-in `Ask` — `cli`'s `--permission-mode` flag, when given, still
+/// wins over this (provider-wiring's own "flag beats config beats default" precedence, applied
+/// one subsystem over).
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct PermissionConfig {
+    /// The mode a daemon starts every new **client** session in, absent a `--permission-mode`
+    /// flag (auto-mode-plan.md Task 13). `None` — the derived `Default`, and what a TOML with
+    /// no `[permission]` table or no `default_mode` key parses to — means "the file names no
+    /// override," never "the file wants `Ask`": `core` reads no file itself, so `AgentConfig`
+    /// only ever carries what was actually written (the same discipline
+    /// `ProviderProfile::context_window`'s doc states for its own `None`). The EFFECTIVE
+    /// default lives one layer up, on `hephaestus_server::Server` (`Server::set_default_mode`,
+    /// beside `set_max_turns`) — a discovery-only daemon (`AgentConfig: None`, no
+    /// `hephaestus.toml` at all) still needs an honest default and has no `AgentConfig` to
+    /// carry one on.
+    #[serde(default)]
+    pub default_mode: Option<PermissionMode>,
 }
 
 /// One provider endpoint: which dialect it speaks, where it lives, and the request

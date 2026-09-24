@@ -664,6 +664,10 @@ fn setup_mcp(cwd: &Path, state_dir: &Path) -> Result<McpBundle, String> {
             max_concurrent_children: 0,
         },
         concurrency: Default::default(),
+        // auto-mode-plan.md Task 13 — mechanical consequence of widening `AgentConfig` by one
+        // field, same as `concurrency`'s own comment just above: this fixture never touches
+        // `Server::set_default_mode` directly, so `default_mode: None` is all it needs.
+        permission: Default::default(),
     };
     // A SUBDIRECTORY of `state_dir`, not `state_dir.join("mcp-approvals.json")` directly (the
     // literal path mcp.md §6.4 names, and what `crates/cli/src/main.rs` actually uses in

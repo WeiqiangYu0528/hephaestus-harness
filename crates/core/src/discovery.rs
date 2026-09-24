@@ -258,6 +258,9 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
         // concurrent-turns-plan.md Task 9: same discipline, one table over — synthesized
         // zero-config discovery never invents a `[concurrency]` table either.
         concurrency: crate::ingredients::ConcurrencyConfig::default(),
+        // auto-mode-plan.md Task 13: same discipline again — synthesized zero-config discovery
+        // never invents a `[permission]` table either.
+        permission: crate::ingredients::PermissionConfig::default(),
     })
 }
 
