@@ -19,6 +19,7 @@ pub mod approver;
 pub mod bash;
 pub mod compaction;
 pub mod config;
+mod containment;
 pub mod controls;
 pub mod delegate;
 pub mod discovery;

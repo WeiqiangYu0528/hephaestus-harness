@@ -71,13 +71,16 @@ impl SandboxedExec {
     /// Workspace cwd + TMPDIR at minimum — build tools write to TMPDIR constantly, and denying
     /// it turns `cargo test` into a confusing failure rather than a policy decision.
     ///
-    /// `std::env::temp_dir()` is the TMPDIR source (core spec §6.3's own
-    /// `SandboxPolicy::new([session_cwd.to_path_buf(), std::env::temp_dir()])`), not a direct
-    /// `std::env::var("TMPDIR")` read: `std::env::temp_dir()` already implements "read TMPDIR,
-    /// fall back to `/tmp` if absent/empty" on Unix, so this is the config-shaped, single
-    /// canonical way to ask "where does this platform put temp files" — not a `SystemTime::
-    /// now()`-style non-determinism `core`'s logic depends on (Global Constraint 14 is about
-    /// timestamps reaching an event or a rendered string; a policy's writable roots are neither).
+    /// The roots come from `containment::session_writable_roots` (auto-mode-plan.md Task 0b,
+    /// auto-mode.md §10.5 point 1) — the SAME two-element list `policy.rs`'s file-tool
+    /// containment check builds its own envelope from, so the bash sandbox and the write/edit
+    /// `Ask` boundary can never disagree. `std::env::temp_dir()` is the TMPDIR source, not a
+    /// direct `std::env::var("TMPDIR")` read: `std::env::temp_dir()` already implements "read
+    /// TMPDIR, fall back to `/tmp` if absent/empty" on Unix, so this is the config-shaped,
+    /// single canonical way to ask "where does this platform put temp files" — not a
+    /// `SystemTime::now()`-style non-determinism `core`'s logic depends on (Global Constraint 14
+    /// is about timestamps reaching an event or a rendered string; a policy's writable roots are
+    /// neither).
     ///
     /// Panics if `/bin/bash` does not exist (`LocalExecOperations::new()`'s own failure mode).
     /// This is deliberate, not an oversight: `hephaestus_tools::catalog`'s doc comment notes
@@ -94,7 +97,7 @@ impl SandboxedExec {
     /// Flagged for reviewer attention: a future task may want `SandboxedExec::new` to return a
     /// richer error type instead.
     pub fn new(cwd: &Path) -> Result<Self, PolicyError> {
-        let policy = SandboxPolicy::new([cwd.to_path_buf(), std::env::temp_dir()])?;
+        let policy = SandboxPolicy::new(crate::containment::session_writable_roots(cwd))?;
         let inner = LocalExecOperations::new().expect(
             "/bin/bash must exist: a missing shell breaks every tool call in the session \
              (tools spec §8.4), not just this one, so it is a fatal startup precondition here \
@@ -372,6 +375,32 @@ mod tests {
             assert!(expected_tmp.starts_with("/private/"));
             assert_ne!(expected_tmp, std::env::temp_dir());
         }
+    }
+
+    /// auto-mode-plan.md Task 0b, pure test: `containment::session_writable_roots(cwd)` builds
+    /// the SAME roots `SandboxedExec::new` does — placed here, not in `containment.rs`'s own
+    /// test module, because it is the one place with direct access to `SandboxedExec`'s private
+    /// `policy` field (the accessor `policy_includes_cwd_and_tmpdir` above already uses).
+    #[test]
+    fn envelope_roots_are_sandboxed_exec_roots() {
+        let dir = TempDir::new("envelope-roots-match");
+        let exec = SandboxedExec::new(dir.path()).unwrap();
+        let exec_roots: Vec<PathBuf> = exec
+            .policy
+            .writable_roots()
+            .iter()
+            .map(|r| r.as_path().to_path_buf())
+            .collect();
+
+        let via_containment =
+            SandboxPolicy::new(crate::containment::session_writable_roots(dir.path())).unwrap();
+        let containment_roots: Vec<PathBuf> = via_containment
+            .writable_roots()
+            .iter()
+            .map(|r| r.as_path().to_path_buf())
+            .collect();
+
+        assert_eq!(exec_roots, containment_roots);
     }
 
     /// Test 11. Seatbelt half (unchanged behavior, now routed through `Backend`): exit 64 and

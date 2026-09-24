@@ -17,6 +17,7 @@ use std::sync::Arc;
 use hephaestus_events::{PermissionMode, ToolCallRef};
 
 use crate::bash::{Command, commands_invoked};
+use crate::containment::{self, WriteTarget};
 use crate::mcp_approvals::{McpApproval, McpApprovals};
 
 /// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
@@ -75,6 +76,15 @@ pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search";
 
 /// `mcp_call`'s tool name (mcp.md §2.5, §6.2).
 pub const MCP_CALL_TOOL_NAME: &str = "mcp_call";
+
+/// `write`'s tool name (auto-mode-plan.md Task 0b, auto-mode.md §10.5). Also the literal used
+/// in `MUTATING_TOOLS` below — kept as its own constant here because `decide` (this module)
+/// compares it structurally, the same way `BASH_TOOL_NAME` is compared, rather than as a
+/// string embedded once in a slice literal.
+const WRITE_TOOL_NAME: &str = "write";
+
+/// `edit`'s tool name (auto-mode-plan.md Task 0b, auto-mode.md §10.5).
+const EDIT_TOOL_NAME: &str = "edit";
 
 /// The v1 allowlist policy: parses `bash` command lines against a small, structurally-checked
 /// allowlist; every other tool is allowed unconditionally — except `mcp_search`/`mcp_call`
@@ -287,13 +297,65 @@ impl AllowlistPolicy {
     }
 }
 
+/// The auto-mode-plan.md Task 0b check (auto-mode.md §10.5): `write`/`edit` are `Ask` when
+/// their target is outside the session's writable envelope or on the protected list, `Allow`
+/// otherwise. Returns `None` when `call` carries no string `path` argument — the tool itself
+/// refuses such a call and writes nothing, so there is nothing here to classify, and the caller
+/// falls through to the ordinary `Allow` every non-`bash` tool gets (this is what keeps
+/// `auto_edit_would_be_a_no_op`'s `{}` fixtures `Allow`).
+fn decide_write_or_edit(call: &ToolCallRef, cwd: &Path) -> Option<PolicyDecision> {
+    let path = call.args.get("path").and_then(|v| v.as_str())?;
+    let tool = call.name.as_str();
+    Some(match containment::classify_write(cwd, path) {
+        WriteTarget::Inside => PolicyDecision::Allow,
+        WriteTarget::Outside { lexical, canonical } => {
+            let display = hephaestus_tools::path::display_path(&lexical, cwd);
+            let resolves = if canonical == lexical {
+                String::new()
+            } else {
+                format!(" (it resolves to {})", canonical.display())
+            };
+            PolicyDecision::Ask {
+                summary: format!(
+                    "{tool} to {display} is outside the project{resolves}: file tools write \
+                     without asking only inside {} and the temp directory",
+                    cwd.display()
+                ),
+            }
+        }
+        WriteTarget::Protected { rel } => PolicyDecision::Ask {
+            summary: format!(
+                "{tool} to {rel} is a protected path: it can make git or hephaestus run code \
+                 or change where requests go, so it asks in every mode"
+            ),
+        },
+        WriteTarget::Unresolvable { lexical, detail } => {
+            let display = hephaestus_tools::path::display_path(&lexical, cwd);
+            PolicyDecision::Ask {
+                summary: format!(
+                    "{tool} to {display}: cannot resolve the path to check that it is inside \
+                     the project ({detail})"
+                ),
+            }
+        }
+    })
+}
+
 impl Policy for AllowlistPolicy {
-    fn decide(&self, call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+    fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision {
         if call.name == MCP_SEARCH_TOOL_NAME {
             return self.decide_mcp_search(call);
         }
         if call.name == MCP_CALL_TOOL_NAME {
             return self.decide_mcp_call(call);
+        }
+        if call.name == WRITE_TOOL_NAME || call.name == EDIT_TOOL_NAME {
+            // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below
+            // (auto-mode.md §10.5 point 6): a `None` here (no string `path` argument) falls
+            // through into that same early return, which is still `Allow`.
+            if let Some(decision) = decide_write_or_edit(call, cwd) {
+                return decision;
+            }
         }
         if call.name != BASH_TOOL_NAME {
             return PolicyDecision::Allow;
@@ -579,6 +641,14 @@ mod tests {
 
     fn bash_call(command: &str) -> ToolCallRef {
         call("bash", serde_json::json!({ "command": command }))
+    }
+
+    fn write_call(path: &str) -> ToolCallRef {
+        call(WRITE_TOOL_NAME, serde_json::json!({ "path": path }))
+    }
+
+    fn edit_call(path: &str) -> ToolCallRef {
+        call(EDIT_TOOL_NAME, serde_json::json!({ "path": path }))
     }
 
     fn cwd() -> PathBuf {
@@ -1403,13 +1473,17 @@ mod tests {
     }
 
     /// Test 3: §0.1 measurement (3), a standing alarm on a refusal, not a regression guard.
-    /// `AllowlistPolicy::v1()` already answers `Allow` unconditionally for `write` and `edit` —
-    /// an `AutoEdit` arm would change zero decisions over the whole catalog. **If this test ever
-    /// goes red, `AutoEdit`'s trigger has NOT fired** (review 1, finding H4): `PermissionMode`
-    /// is narrow-only by construction, and `acceptEdits` is a widening, so a red result here
-    /// means the `Permission policies` row now has something to say about writes, and an
-    /// auto-accept posture would need a seam that can widen — a policy, or an explicit
-    /// exception to narrow-only — never a third arm on this enum.
+    /// `AllowlistPolicy::v1()` already answers `Allow` unconditionally for `write` and `edit`
+    /// **inside the project** — an `AutoEdit` arm would change zero decisions over the whole
+    /// catalog there. **"Already `Allow`" now means inside the project** (auto-mode-plan.md
+    /// Task 0b, auto-mode.md §10.5): an `acceptEdits`-style arm would ask in the same
+    /// outside-the-project/protected cells claude-code's own `acceptEdits` does, so `AutoEdit`
+    /// still changes zero decisions and this refusal still stands. **If this test ever goes
+    /// red, `AutoEdit`'s trigger has NOT fired** (review 1, finding H4): `PermissionMode` is
+    /// narrow-only by construction, and `acceptEdits` is a widening, so a red result here means
+    /// the `Permission policies` row now has something to say about writes, and an auto-accept
+    /// posture would need a seam that can widen — a policy, or an explicit exception to
+    /// narrow-only — never a third arm on this enum.
     #[test]
     fn auto_edit_would_be_a_no_op() {
         let policy = AllowlistPolicy::v1();
@@ -1428,6 +1502,17 @@ mod tests {
              if this fails, AutoEdit's trigger has NOT fired — it means AllowlistPolicy now \
              asks about `edit`, which is a question for the Permission policies experiment or \
              an explicit repeal of PermissionMode's narrow-only property, never a new arm here."
+        );
+
+        // auto-mode-plan.md Task 0b's own two assertions: a real path INSIDE the project is
+        // still Allow for both tools, now that `decide` actually looks at `path` for write/edit.
+        assert_eq!(
+            policy.decide(&write_call("notes.txt"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&edit_call("notes.txt"), &cwd()),
+            PolicyDecision::Allow
         );
     }
 
@@ -1633,5 +1718,460 @@ mod tests {
             text.contains("write"),
             "plan_denial must name the refused tool: {text:?}"
         );
+    }
+
+    // ---- Task 0b: file-tool containment + protected paths (auto-mode-plan.md, auto-mode.md
+    // §10.5, ratified §12 Q6). Every test below calls `decide` (or a decorator over it) only,
+    // never writes the target — the pure `is_within`/`session_writable_roots` proofs live in
+    // `containment.rs` and `sandboxed.rs` instead. ----
+
+    /// A uniquely-named temporary directory, removed on drop — the same shape as
+    /// `sandboxed.rs`'s own private copy (that module's own comment on why this is not shared:
+    /// `#[cfg(test)]` items are never part of a crate's compiled API, and a second call site in
+    /// this crate is still below the "share it" threshold `sandbox::test_support` used at three).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("policy-test-tmp")
+                .join(format!("{label}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A `TempDir` with a real `.git/hooks` directory and a real `.git/config` file, for the
+    /// protected-list tests.
+    fn git_project(label: &str) -> TempDir {
+        let dir = TempDir::new(label);
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).expect("create .git/hooks");
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").expect("write .git/config");
+        dir
+    }
+
+    // ---- Pure/containment ----
+
+    /// `write_inside_project_is_allow`: a new, nested file under the cwd is `Allow`.
+    #[test]
+    fn write_inside_project_is_allow() {
+        let dir = TempDir::new("write-inside-project");
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call("a/b/c.txt"), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_with_no_path_arg_is_allow`: a call with no string `path` falls through to the
+    /// ordinary `Allow` every non-`bash` tool gets — the tool itself refuses the call.
+    #[test]
+    fn write_with_no_path_arg_is_allow() {
+        let dir = TempDir::new("write-no-path-arg");
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&call(WRITE_TOOL_NAME, serde_json::json!({})), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_to_temp_dir_outside_cwd_is_allow`: the temp dir does not ask, even though it is
+    /// outside the session's own cwd (auto-mode.md §10.5 point 1).
+    #[test]
+    fn write_to_temp_dir_outside_cwd_is_allow() {
+        let dir = TempDir::new("write-temp-dir-outside-cwd");
+        let target = std::env::temp_dir().join("heph-containment-temp-probe.txt");
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call(target.to_str().unwrap()), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_to_absolute_path_outside_project_asks`.
+    #[test]
+    fn write_to_absolute_path_outside_project_asks() {
+        let dir = TempDir::new("write-absolute-outside");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("/etc/hosts"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_dotdot_climb_out_of_project_asks`: enough `..` to reach `/`, then
+    /// `etc/heph-probe`.
+    #[test]
+    fn write_dotdot_climb_out_of_project_asks() {
+        let dir = TempDir::new("write-dotdot-climb");
+        let depth = dir.path().components().count() + 4;
+        let climb = "../".repeat(depth);
+        let path_arg = format!("{climb}etc/heph-probe");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(&path_arg), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_through_symlinked_file_pointing_outside_asks`: `link -> /etc/hosts`; the summary
+    /// contains "it resolves to".
+    #[test]
+    fn write_through_symlinked_file_pointing_outside_asks() {
+        let dir = TempDir::new("write-symlink-file-outside");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/etc/hosts", &link).unwrap();
+        let policy = AllowlistPolicy::v1();
+        match policy.decide(&write_call("link"), dir.path()) {
+            PolicyDecision::Ask { summary } => {
+                assert!(summary.contains("it resolves to"), "{summary}");
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
+    /// `write_new_file_under_symlinked_dir_pointing_outside_asks`: `out -> /usr`; target
+    /// `out/x`.
+    #[test]
+    fn write_new_file_under_symlinked_dir_pointing_outside_asks() {
+        let dir = TempDir::new("write-symlink-dir-outside");
+        let out = dir.path().join("out");
+        std::os::unix::fs::symlink("/usr", &out).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("out/x"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_over_dangling_symlink_is_judged_at_the_link`: `d -> /heph-absent/x`; `write d` is
+    /// `Allow` — the dangling link itself is inside the project, and the tool renames over the
+    /// link rather than writing through it (auto-mode.md §10.5 point 2).
+    #[test]
+    fn write_over_dangling_symlink_is_judged_at_the_link() {
+        let dir = TempDir::new("write-dangling-symlink");
+        let link = dir.path().join("d");
+        std::os::unix::fs::symlink("/heph-absent/x", &link).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call("d"), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_to_default_state_dir_hooks_json_asks`: `$HOME/.hephaestus/hooks.json` is outside
+    /// any session's project. Skipped, loudly, when `HOME` is unset.
+    #[test]
+    fn write_to_default_state_dir_hooks_json_asks() {
+        let Ok(home) = std::env::var("HOME") else {
+            eprintln!(
+                "skipping write_to_default_state_dir_hooks_json_asks: HOME is not set in this \
+                 environment"
+            );
+            return;
+        };
+        let dir = TempDir::new("write-default-state-dir-hooks-json");
+        let target = format!("{home}/.hephaestus/hooks.json");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(&target), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `edit_outside_project_asks`.
+    #[test]
+    fn edit_outside_project_asks() {
+        let dir = TempDir::new("edit-outside-project");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&edit_call("/etc/hosts"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `outside_ask_summary_names_path_and_project`: the verbatim template names the call's own
+    /// path and the project (cwd).
+    #[test]
+    fn outside_ask_summary_names_path_and_project() {
+        let dir = TempDir::new("outside-ask-summary");
+        let policy = AllowlistPolicy::v1();
+        match policy.decide(&write_call("/etc/hosts"), dir.path()) {
+            PolicyDecision::Ask { summary } => {
+                assert!(summary.contains("/etc/hosts"), "{summary}");
+                assert!(summary.contains("outside the project"), "{summary}");
+                assert!(
+                    summary.contains(&dir.path().display().to_string()),
+                    "{summary}"
+                );
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
+    /// `nonexistent_cwd_fails_closed_to_ask`: a session cwd that does not exist (deleted out
+    /// from under a running session) fails closed to `Ask`, never `Allow`.
+    #[test]
+    fn nonexistent_cwd_fails_closed_to_ask() {
+        let dir = TempDir::new("nonexistent-cwd-parent");
+        let missing_cwd = dir.path().join("does-not-exist");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("notes.txt"), &missing_cwd),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    // ---- Protected (Revision 3's names, kept) ----
+
+    /// `write_to_git_config_asks_in_every_mode`: Ask and Auto → `Ask`, Plan → `Deny`.
+    #[test]
+    fn write_to_git_config_asks_in_every_mode() {
+        let dir = git_project("git-config-every-mode");
+
+        let ask = ModePolicy::new(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            ask.decide(&write_call(".git/config"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let auto = ModePolicy::new(PermissionMode::Auto, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            auto.decide(&write_call(".git/config"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            plan.decide(&write_call(".git/config"), dir.path()),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    /// `write_to_git_hooks_asks_in_every_mode`: same shape, a file under `.git/hooks`.
+    #[test]
+    fn write_to_git_hooks_asks_in_every_mode() {
+        let dir = git_project("git-hooks-every-mode");
+        let target = ".git/hooks/pre-commit";
+
+        let ask = ModePolicy::new(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            ask.decide(&write_call(target), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let auto = ModePolicy::new(PermissionMode::Auto, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            auto.decide(&write_call(target), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            plan.decide(&write_call(target), dir.path()),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    /// `edit_to_git_config_asks`.
+    #[test]
+    fn edit_to_git_config_asks() {
+        let dir = git_project("edit-git-config");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&edit_call(".git/config"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_git_commondir_asks`.
+    #[test]
+    fn write_to_git_commondir_asks() {
+        let dir = git_project("git-commondir");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(".git/commondir"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_git_config_worktree_asks`.
+    #[test]
+    fn write_to_git_config_worktree_asks() {
+        let dir = git_project("git-config-worktree");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(".git/config.worktree"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_dot_git_file_asks`: `.git` itself, as a worktree's gitdir-pointer FILE rather
+    /// than a directory.
+    #[test]
+    fn write_to_dot_git_file_asks() {
+        let dir = TempDir::new("dot-git-file");
+        std::fs::write(dir.path().join(".git"), "gitdir: /elsewhere/.git\n").unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(".git"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_hephaestus_toml_asks`.
+    #[test]
+    fn write_to_hephaestus_toml_asks() {
+        let dir = TempDir::new("hephaestus-toml");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("hephaestus.toml"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_mcp_json_asks`.
+    #[test]
+    fn write_to_mcp_json_asks() {
+        let dir = TempDir::new("mcp-json");
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(".mcp.json"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_upper_case_git_config_asks`: `.GIT/CONFIG` asks on every OS — the protected
+    /// list is matched case-insensitively.
+    #[test]
+    fn write_to_upper_case_git_config_asks() {
+        let dir = TempDir::new("upper-case-git-config");
+        std::fs::create_dir_all(dir.path().join(".GIT")).unwrap();
+        std::fs::write(dir.path().join(".GIT/CONFIG"), "[core]\n").unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call(".GIT/CONFIG"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_through_symlink_to_git_config_asks`.
+    #[test]
+    fn write_through_symlink_to_git_config_asks() {
+        let dir = git_project("symlink-to-git-config");
+        let link = dir.path().join("link-to-config");
+        std::os::unix::fs::symlink(dir.path().join(".git/config"), &link).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("link-to-config"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_new_file_under_symlinked_dir_to_git_hooks_asks`.
+    #[test]
+    fn write_to_new_file_under_symlinked_dir_to_git_hooks_asks() {
+        let dir = git_project("symlink-dir-to-git-hooks");
+        let link = dir.path().join("hooks-link");
+        std::os::unix::fs::symlink(dir.path().join(".git/hooks"), &link).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert!(matches!(
+            policy.decide(&write_call("hooks-link/new-hook"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// `write_to_gitattributes_is_still_allow`: `.gitattributes` is deliberately NOT on the
+    /// protected list (auto-mode.md §10.5 point 4).
+    #[test]
+    fn write_to_gitattributes_is_still_allow() {
+        let dir = TempDir::new("gitattributes-allow");
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call(".gitattributes"), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_to_ordinary_file_is_still_allow`.
+    #[test]
+    fn write_to_ordinary_file_is_still_allow() {
+        let dir = TempDir::new("ordinary-file-allow");
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call("src/main.rs"), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// `write_to_subdir_hephaestus_toml_is_still_allow`: only a TOP-LEVEL `hephaestus.toml` is
+    /// protected — a nested one is an ordinary file.
+    #[test]
+    fn write_to_subdir_hephaestus_toml_is_still_allow() {
+        let dir = TempDir::new("subdir-hephaestus-toml-allow");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&write_call("sub/hephaestus.toml"), dir.path()),
+            PolicyDecision::Allow
+        );
+    }
+
+    // ---- Modes and stack ----
+
+    /// `outside_write_asks_in_ask_and_auto_and_is_denied_in_plan`.
+    #[test]
+    fn outside_write_asks_in_ask_and_auto_and_is_denied_in_plan() {
+        let dir = TempDir::new("outside-write-modes");
+
+        let ask = ModePolicy::new(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            ask.decide(&write_call("/etc/hosts"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let auto = ModePolicy::new(PermissionMode::Auto, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            auto.decide(&write_call("/etc/hosts"), dir.path()),
+            PolicyDecision::Ask { .. }
+        ));
+
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert!(matches!(
+            plan.decide(&write_call("/etc/hosts"), dir.path()),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    /// `outside_write_in_a_child_is_denied_with_the_summary`: `NoAsk(ModePolicy(Ask, v1))` —
+    /// `Deny` whose reason contains the outside summary verbatim.
+    #[test]
+    fn outside_write_in_a_child_is_denied_with_the_summary() {
+        let dir = TempDir::new("outside-write-child");
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Ask,
+            Box::new(AllowlistPolicy::v1()),
+        )));
+        match stack.decide(&write_call("/etc/hosts"), dir.path()) {
+            PolicyDecision::Deny { reason } => {
+                assert!(reason.contains("outside the project"), "{reason}");
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
     }
 }
