@@ -39,11 +39,13 @@
 //! routing an unconfined command through an extra shell layer.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use hephaestus_events::PermissionMode;
 use hephaestus_sandbox::{
-    Backend, ConfinedCommand, Enforcement, PolicyError, SandboxPolicy, confine,
+    Backend, ConfinedCommand, Enforcement, Network, PolicyError, ReadOnlyKind, SandboxPolicy,
+    confine,
 };
 use hephaestus_tools::ExecOperations;
 use hephaestus_tools::ops::{ExecOutcome, ExecRequest, ExecStatus, local::LocalExecOperations};
@@ -53,6 +55,93 @@ use hephaestus_tools::ops::{ExecOutcome, ExecRequest, ExecStatus, local::LocalEx
 /// `SandboxedExec::new` always constructs `inner` via `LocalExecOperations::new()`, never
 /// `::with_shell`, so this literal can never drift from what `inner` actually runs.
 const SHELL: &str = "/bin/bash";
+
+/// The sandbox a turn in `mode` runs `bash` under (auto-mode-plan.md Task 7,
+/// auto-mode.md §8.2). Roots, every mode: [`crate::containment::session_writable_roots`] — the
+/// SAME list [`SandboxedExec::new`] and `policy.rs`'s file-tool containment check build their
+/// own envelopes from (auto-mode.md §10.5 point 1), so the bash sandbox and the write/edit
+/// `Ask` boundary can never disagree.
+///
+/// `Ask` and `Plan` get exactly today's policy: the writable roots, nothing else — `Network`
+/// stays `Uncontrolled` and no read-only carve-out is added (Ruling A3).
+///
+/// `Auto` gets the same roots, `Network::Denied` (which also carries Task 1's
+/// `--tmpfs /run`/`--new-session` on Linux and the macOS `user-preference-write`/`file-ioctl`
+/// denies — both riding `with_network`, nothing extra to wire here), and the §7/§7.1 read-only
+/// carve-out set:
+/// - when `<cwd>/.git` exists: `<cwd>/.git` itself (a [`ReadOnlyKind::Literal`] — not
+///   renameable; a directory gets bwrap's writable self-bind, a gitdir-pointer file an
+///   ro-bind), `<cwd>/.git/config` (`Literal`) and `<cwd>/.git/hooks` (`Subpath`) — the latter
+///   two only when they themselves exist, since a `Subpath` carve-out over an absent path is
+///   rejected by [`SandboxPolicy::with_read_only`];
+/// - **always**, present or absent: `<cwd>/.mcp.json` and `<cwd>/hephaestus.toml`, both
+///   `Literal` — an absent one is enforced on Seatbelt and skipped on bwrap (Task 2; spec
+///   §7.1, §10 item 11).
+///
+/// Built fresh from whatever is on disk right now, so a file created between two turns is
+/// covered starting with the next turn built from this function, never retroactively.
+///
+/// Existence checks go through [`SandboxPolicy::new`] on the candidate path itself, never
+/// `std::fs` directly (auto-mode.md §10.5, `containment.rs`'s own rule, applied here too): a
+/// resolvable single-element root means the path exists, `PolicyError::RootUnresolvable` with
+/// `NotFound` means it does not, and any other resolve failure propagates rather than guessing.
+pub fn session_sandbox_policy(
+    cwd: &Path,
+    mode: PermissionMode,
+) -> Result<SandboxPolicy, PolicyError> {
+    let policy = SandboxPolicy::new(crate::containment::session_writable_roots(cwd))?;
+    match mode {
+        PermissionMode::Ask | PermissionMode::Plan => Ok(policy),
+        PermissionMode::Auto => auto_policy(cwd, policy),
+    }
+}
+
+/// The `Auto`-only half of [`session_sandbox_policy`]: network denial plus the `.git` /
+/// `.mcp.json` / `hephaestus.toml` carve-out set, applied to an already-built `policy` whose
+/// writable roots are `session_writable_roots(cwd)`.
+fn auto_policy(cwd: &Path, policy: SandboxPolicy) -> Result<SandboxPolicy, PolicyError> {
+    let policy = policy.with_network(Network::Denied);
+
+    let mut carve_outs: Vec<(PathBuf, ReadOnlyKind)> = Vec::new();
+
+    let git_dir = cwd.join(".git");
+    if path_exists(&git_dir)? {
+        carve_outs.push((git_dir.clone(), ReadOnlyKind::Literal));
+
+        let git_config = git_dir.join("config");
+        if path_exists(&git_config)? {
+            carve_outs.push((git_config, ReadOnlyKind::Literal));
+        }
+
+        let git_hooks = git_dir.join("hooks");
+        if path_exists(&git_hooks)? {
+            carve_outs.push((git_hooks, ReadOnlyKind::Subpath));
+        }
+    }
+
+    // Requested whether or not they exist: an absent `Literal` still resolves (through its
+    // parent) and is denied on Seatbelt; bwrap skips it (Task 2; spec §7.1, §10 item 11).
+    carve_outs.push((cwd.join(".mcp.json"), ReadOnlyKind::Literal));
+    carve_outs.push((cwd.join("hephaestus.toml"), ReadOnlyKind::Literal));
+
+    policy.with_read_only(carve_outs)
+}
+
+/// Whether `path` exists, without `core` naming `std::fs` directly: probes it as a
+/// single-element [`SandboxPolicy::new`] root, the same canonicalizing existence check
+/// `containment.rs`'s ancestor walk is built from. `NotFound` means absent; any other resolve
+/// failure (e.g. a non-directory ancestor component) propagates rather than being read as
+/// "absent".
+fn path_exists(path: &Path) -> Result<bool, PolicyError> {
+    match SandboxPolicy::new([path.to_path_buf()]) {
+        Ok(_) => Ok(true),
+        Err(PolicyError::RootUnresolvable {
+            kind: io::ErrorKind::NotFound,
+            ..
+        }) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
 
 /// Wraps `LocalExecOperations`. `confine()` rewrites the argv; the inner ops runs it. This is
 /// the only place a tool's child process acquires a sandbox, which is what makes design.md
@@ -96,18 +185,32 @@ impl SandboxedExec {
     /// so panicking here is consistent with that precedent rather than inventing a new one.
     /// Flagged for reviewer attention: a future task may want `SandboxedExec::new` to return a
     /// richer error type instead.
+    ///
+    /// Unchanged behavior (auto-mode-plan.md Task 7):
+    /// `Self::with_policy(session_sandbox_policy(cwd, PermissionMode::Ask)?)` — every existing
+    /// caller of `new` keeps getting today's Ask/Plan-shaped policy, byte-identical (Ruling A3).
     pub fn new(cwd: &Path) -> Result<Self, PolicyError> {
-        let policy = SandboxPolicy::new(crate::containment::session_writable_roots(cwd))?;
+        let policy = session_sandbox_policy(cwd, PermissionMode::Ask)?;
+        Ok(Self::with_policy(policy))
+    }
+
+    /// Builds a `SandboxedExec` that runs every `bash` call through `policy` (auto-mode-plan.md
+    /// Task 7). The one place a turn's sandbox is rebuilt for a mode change:
+    /// [`crate::turn::Agent::set_permission_sandbox`] calls this with a freshly built
+    /// [`session_sandbox_policy`] and replaces its `Agent`'s `SandboxedExec` outright, discarding
+    /// whatever `last_enforcement()` had recorded — a mode switch means the NEXT `bash` call is
+    /// what tells the truth about the new policy, not a stale label from before the switch.
+    pub fn with_policy(policy: SandboxPolicy) -> Self {
         let inner = LocalExecOperations::new().expect(
             "/bin/bash must exist: a missing shell breaks every tool call in the session \
              (tools spec §8.4), not just this one, so it is a fatal startup precondition here \
              rather than a policy decision this function's Result<_, PolicyError> can carry",
         );
-        Ok(Self {
+        Self {
             inner,
             policy,
             last_enforcement: Mutex::new(None),
-        })
+        }
     }
 
     /// The label from the most recent `confine()`, for `ToolCallDispatched` and
@@ -528,5 +631,372 @@ mod tests {
             .unwrap();
 
         assert_eq!(out.stdout, hostile);
+    }
+
+    // ---- auto-mode-plan.md Task 7: session_sandbox_policy ----
+
+    /// Ruling A3: `Ask` and `Plan` each build EXACTLY today's policy. Proven by comparing
+    /// `confine()`'s own output (cross-platform, unlike reaching for `seatbelt_profile`/
+    /// `bwrap_argv` directly — the latter is `pub(crate)` to `hephaestus_sandbox` and
+    /// unreachable from here anyway) between a policy built the old way,
+    /// `SandboxPolicy::new(session_writable_roots(cwd))`, and one built through
+    /// `session_sandbox_policy` for each of the two modes.
+    #[test]
+    fn ask_and_plan_policy_is_byte_identical_to_today() {
+        let dir = TempDir::new("ask-plan-byte-identical");
+        let today =
+            SandboxPolicy::new(crate::containment::session_writable_roots(dir.path())).unwrap();
+        let confined_today = confine(&[], &today);
+
+        for mode in [PermissionMode::Ask, PermissionMode::Plan] {
+            let policy = session_sandbox_policy(dir.path(), mode).unwrap();
+            assert_eq!(confine(&[], &policy), confined_today, "mode = {mode:?}");
+        }
+    }
+
+    /// `Auto` sets `Network::Denied` — which alone also carries Task 1's Linux `--tmpfs
+    /// /run`/`--new-session` and macOS `user-preference-write`/`file-ioctl` denies, since every
+    /// one of those rides `with_network` and none is wired separately here.
+    #[test]
+    fn auto_policy_denies_network() {
+        let dir = TempDir::new("auto-denies-network");
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        assert_eq!(policy.network, Network::Denied);
+    }
+
+    /// When `<cwd>/.git` exists with both `config` and `hooks` present, all three carve-outs
+    /// land: `.git` itself and `.git/config` as `Literal`, `.git/hooks` as `Subpath`.
+    #[test]
+    fn auto_policy_carves_out_git_hooks_config_and_literal_when_present() {
+        let dir = TempDir::new("auto-git-carve-outs");
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        let git_dir = std::fs::canonicalize(dir.path().join(".git")).unwrap();
+        let git_config = std::fs::canonicalize(dir.path().join(".git/config")).unwrap();
+        let git_hooks = std::fs::canonicalize(dir.path().join(".git/hooks")).unwrap();
+        let carve_outs = policy.read_only_paths();
+
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == git_dir.as_path() && c.kind() == ReadOnlyKind::Literal),
+            "missing .git Literal carve-out: {carve_outs:?}"
+        );
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == git_config.as_path() && c.kind() == ReadOnlyKind::Literal),
+            "missing .git/config Literal carve-out: {carve_outs:?}"
+        );
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == git_hooks.as_path() && c.kind() == ReadOnlyKind::Subpath),
+            "missing .git/hooks Subpath carve-out: {carve_outs:?}"
+        );
+    }
+
+    /// A present `.mcp.json` is carved out as a `Literal`.
+    #[test]
+    fn auto_policy_carves_out_mcp_json_when_present() {
+        let dir = TempDir::new("auto-mcp-json-present");
+        std::fs::write(dir.path().join(".mcp.json"), "{}").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let mcp_json = std::fs::canonicalize(dir.path().join(".mcp.json")).unwrap();
+
+        assert!(
+            policy
+                .read_only_paths()
+                .iter()
+                .any(|c| c.as_path() == mcp_json.as_path() && c.kind() == ReadOnlyKind::Literal)
+        );
+    }
+
+    /// spec §7.1, §10 item 11: `.mcp.json` and `hephaestus.toml` are requested whether or not
+    /// they exist — `with_read_only` resolves an absent `Literal` through its parent, so both
+    /// still get a canonical carve-out path even though neither is created here.
+    #[test]
+    fn auto_policy_requests_mcp_json_and_hephaestus_toml_even_when_absent() {
+        let dir = TempDir::new("auto-mcp-heph-absent");
+        assert!(!dir.path().join(".mcp.json").exists());
+        assert!(!dir.path().join("hephaestus.toml").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        let canonical_cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let expected_mcp = canonical_cwd.join(".mcp.json");
+        let expected_heph = canonical_cwd.join("hephaestus.toml");
+        let carve_outs = policy.read_only_paths();
+
+        assert!(
+            carve_outs
+                .iter()
+                .any(|c| c.as_path() == expected_mcp.as_path()
+                    && c.kind() == ReadOnlyKind::Literal),
+            "missing absent .mcp.json carve-out: {carve_outs:?}"
+        );
+        assert!(
+            carve_outs.iter().any(
+                |c| c.as_path() == expected_heph.as_path() && c.kind() == ReadOnlyKind::Literal
+            ),
+            "missing absent hephaestus.toml carve-out: {carve_outs:?}"
+        );
+    }
+
+    /// No `.git` at all: none of the three git-shaped carve-outs are added — only the two
+    /// unconditional ones (`.mcp.json`, `hephaestus.toml`) appear.
+    #[test]
+    fn auto_policy_without_git_has_no_git_carve_out() {
+        let dir = TempDir::new("auto-no-git");
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+
+        let git_shaped = policy.read_only_paths().iter().any(|c| {
+            matches!(
+                c.as_path().file_name().and_then(|n| n.to_str()),
+                Some(".git") | Some("config") | Some("hooks")
+            )
+        });
+        assert!(!git_shaped);
+        assert_eq!(policy.read_only_paths().len(), 2);
+    }
+
+    /// Initializes a minimal, real git repo at `dir` (a plain `git init` plus enough identity
+    /// config to commit) — test setup, so `std::process::Command` here is not the production
+    /// rule this crate holds itself to.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .expect("git must be on PATH for this test suite");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+    }
+
+    /// A confined `bash` under `Auto` cannot reach the host's own loopback listener — the
+    /// `Network::Denied` effect proper, not just the label (auto-mode.md §5).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_cannot_reach_host_loopback() {
+        let dir = TempDir::new("auto-no-loopback");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accepts in the background so this test cannot hang even if a connection somehow got
+        // through; never joined — the process ending at test exit is what reclaims it.
+        let _acceptor = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let command = format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected");
+        let out = exec.run(req(&command, dir.path())).unwrap();
+
+        assert!(
+            !out.stdout.contains("connected"),
+            "the connection must not have succeeded: stdout={:?} stderr={:?}",
+            out.stdout,
+            out.stderr
+        );
+    }
+
+    /// A confined `bash` under `Auto` cannot write `.git/hooks/*` or `.git/config` (auto-mode.md
+    /// §7 — this is the carve-out's whole point, not just the label).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_cannot_write_git_hooks_or_config() {
+        let dir = TempDir::new("auto-no-git-write");
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+
+        let hooks_out = exec.run(req("touch .git/hooks/x", dir.path())).unwrap();
+        assert!(!matches!(hooks_out.status, ExecStatus::Exited { code: 0 }));
+        assert!(!dir.path().join(".git/hooks/x").exists());
+
+        let config_out = exec.run(req("touch .git/config", dir.path())).unwrap();
+        assert!(!matches!(config_out.status, ExecStatus::Exited { code: 0 }));
+    }
+
+    /// The §7 measurement Q1's whole ruling rests on: `git commit` still works under `Auto`,
+    /// even though `.git/hooks` and `.git/config` are read-only.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_can_commit() {
+        let dir = TempDir::new("auto-can-commit");
+        init_git_repo(dir.path());
+        std::fs::write(dir.path().join("committed.txt"), "content\n").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec
+            .run(req("git add -A && git commit -m x", dir.path()))
+            .unwrap();
+        assert_eq!(
+            out.status,
+            ExecStatus::Exited { code: 0 },
+            "stdout: {}\nstderr: {}",
+            out.stdout,
+            out.stderr
+        );
+
+        let log = std::process::Command::new("git")
+            .args(["log", "--oneline"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&log.stdout).contains('x'),
+            "commit must be in the log: {:?}",
+            String::from_utf8_lossy(&log.stdout)
+        );
+    }
+
+    /// `.git` itself is not renameable under `Auto` (Task 2's `Literal` carve-out; measured
+    /// EBUSY on Linux — bwrap's writable self-bind makes `.git` a mount point, and moving a
+    /// mount point's source is refused).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_cannot_rename_dot_git() {
+        let dir = TempDir::new("auto-no-rename-git");
+        init_git_repo(dir.path());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec.run(req("mv .git .g", dir.path())).unwrap();
+
+        assert!(
+            !matches!(out.status, ExecStatus::Exited { code: 0 }),
+            "stderr: {}",
+            out.stderr
+        );
+        assert!(dir.path().join(".git").exists());
+        assert!(!dir.path().join(".g").exists());
+    }
+
+    /// Ordinary work in the tree — outside `.git` entirely — is unaffected by the carve-out set.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_can_write_worktree() {
+        let dir = TempDir::new("auto-can-write-worktree");
+        init_git_repo(dir.path());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec.run(req("echo hi > worktree.txt", dir.path())).unwrap();
+
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 }, "{}", out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("worktree.txt")).unwrap(),
+            "hi\n"
+        );
+    }
+
+    /// An ABSENT `hephaestus.toml` is still denied on Seatbelt (spec §7.1, measured): neither
+    /// the exact-case name nor a differently-cased one can be created, because macOS's default
+    /// case-insensitive filesystem resolves both to the same denied literal.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_exec_cannot_create_hephaestus_toml_on_macos() {
+        let dir = TempDir::new("auto-no-heph-toml-macos");
+        assert!(!dir.path().join("hephaestus.toml").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+
+        let lower = exec
+            .run(req("echo x > hephaestus.toml", dir.path()))
+            .unwrap();
+        assert!(!matches!(lower.status, ExecStatus::Exited { code: 0 }));
+        assert!(!dir.path().join("hephaestus.toml").exists());
+
+        let upper = exec
+            .run(req("echo x > HEPHAESTUS.TOML", dir.path()))
+            .unwrap();
+        assert!(!matches!(upper.status, ExecStatus::Exited { code: 0 }));
+        assert!(!dir.path().join("HEPHAESTUS.TOML").exists());
+    }
+
+    /// The named gap (spec §10 item 11): bwrap skips an absent `Literal` carve-out entirely, so
+    /// creating a `hephaestus.toml` that did not exist before succeeds on Linux, where the same
+    /// create is denied on Seatbelt (`auto_exec_cannot_create_hephaestus_toml_on_macos`). This
+    /// test DOCUMENTS the gap; it does not claim it is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_exec_can_create_absent_hephaestus_toml_on_linux() {
+        let dir = TempDir::new("auto-heph-toml-linux-gap");
+        assert!(!dir.path().join("hephaestus.toml").exists());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec
+            .run(req("echo x > hephaestus.toml", dir.path()))
+            .unwrap();
+
+        assert_eq!(out.status, ExecStatus::Exited { code: 0 }, "{}", out.stderr);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hephaestus.toml")).unwrap(),
+            "x\n"
+        );
+    }
+
+    /// A PRESENT `hephaestus.toml` is denied on both backends: presence is recorded when the
+    /// policy is built, and a present `Literal` is enforced on bwrap too (unlike an absent one).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_cannot_modify_present_hephaestus_toml() {
+        let dir = TempDir::new("auto-no-modify-present-heph-toml");
+        std::fs::write(dir.path().join("hephaestus.toml"), "[provider]\n").unwrap();
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let out = exec
+            .run(req("echo x > hephaestus.toml", dir.path()))
+            .unwrap();
+
+        assert!(!matches!(out.status, ExecStatus::Exited { code: 0 }));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("hephaestus.toml")).unwrap(),
+            "[provider]\n"
+        );
+    }
+
+    /// Documents Q5 (accepted, not defended, auto-mode-plan.md Revision 3): local git history is
+    /// destructible in `Auto`. After `rm -rf .git`, only the two protected entries — `config`
+    /// and `hooks` — survive; `.git` itself cannot be removed either (it is the `Literal`
+    /// carve-out), but everything else underneath it is ordinary, writable content and goes. A
+    /// later change to this behavior must update this test deliberately, not by accident.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn auto_exec_rm_rf_dot_git_is_not_prevented() {
+        let dir = TempDir::new("auto-rm-rf-git-gap");
+        init_git_repo(dir.path());
+
+        let policy = session_sandbox_policy(dir.path(), PermissionMode::Auto).unwrap();
+        let exec = SandboxedExec::with_policy(policy);
+        let _ = exec.run(req("rm -rf .git", dir.path())).unwrap();
+
+        let git_dir = dir.path().join(".git");
+        assert!(
+            git_dir.exists(),
+            "the .git Literal carve-out itself survives"
+        );
+        let mut remaining: Vec<String> = std::fs::read_dir(&git_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["config".to_string(), "hooks".to_string()]);
     }
 }

@@ -98,7 +98,7 @@ pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_p
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{
     AllowlistPolicy, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy, PolicyDecision,
-    plan_denial, plan_safe_bash,
+    auto_mode_enforcement, auto_mode_unavailable_reason, plan_denial, plan_safe_bash,
 };
 pub use prompt::{
     HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,
@@ -107,7 +107,7 @@ pub use prompt::{
 pub use recovery::{
     CONTEXT_OVERFLOW_ABORT_DETAIL, backoff, is_empty_response, recovery_for, void_batch,
 };
-pub use sandboxed::{SandboxedExec, is_runner_failure};
+pub use sandboxed::{SandboxedExec, is_runner_failure, session_sandbox_policy};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
 pub use skills::frontmatter::{Frontmatter, parse as parse_frontmatter};

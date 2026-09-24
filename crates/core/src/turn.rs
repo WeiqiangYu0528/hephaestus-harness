@@ -57,9 +57,9 @@
 use std::time::Duration;
 
 use hephaestus_events::{
-    ContentBlock, ErrorClass, EventBody, JournalEvent, LatencyPhase, MetricSample, Recovery, Seq,
-    SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, TurnEndReason, TurnId,
-    TurnTrigger, UserMessage, UserOrigin,
+    ContentBlock, ErrorClass, EventBody, JournalEvent, LatencyPhase, MetricSample, PermissionMode,
+    Recovery, Seq, SteerChannel, SteerItemId, StepId, StopReason, SurfaceEvent, TurnEndReason,
+    TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_providers::PrefixWitness;
 use hephaestus_providers::Provider;
@@ -76,7 +76,7 @@ use crate::delegate::Delegate;
 use crate::hooks::{NoToolHooks, ToolHooks};
 use crate::policy::Policy;
 use crate::recovery::{backoff, recovery_for, void_batch};
-use crate::sandboxed::SandboxedExec;
+use crate::sandboxed::{SandboxedExec, session_sandbox_policy};
 use crate::sink::{Clock, EventSink, SinkError};
 use crate::steering::SteeringQueues;
 use crate::step::{StepError, StepOutcome, run_step};
@@ -356,6 +356,22 @@ impl<'a> Agent<'a> {
     /// [`crate::hooks::NoToolHooks`].
     pub fn set_tool_hooks(&mut self, hooks: &'a mut dyn ToolHooks) {
         self.tool_hooks = Some(hooks);
+    }
+
+    /// Rebuilds this turn's `SandboxedExec` for `mode` (auto-mode.md §8.2, auto-mode-plan.md
+    /// Task 7). Called by the server right after `Agent::new`, with the SAME `mode` value it
+    /// wrapped this session's `Policy` with (auto-mode-plan.md Ruling A5) — never a re-read of
+    /// the fold in between, so a turn's sandbox and its policy answer for one, single, captured
+    /// mode (Global Constraint 17).
+    ///
+    /// `Agent::new` already built a `SandboxedExec` for `PermissionMode::Ask` (today's shape);
+    /// this replaces it outright rather than mutating it in place — `SandboxedExec` exposes no
+    /// setter for its own policy, deliberately, since a live `Enforcement` label recorded under
+    /// the OLD policy would otherwise survive the switch and misdescribe the next call.
+    pub fn set_permission_sandbox(&mut self, mode: PermissionMode) -> Result<(), PolicyError> {
+        let policy = session_sandbox_policy(&self.cfg.cwd, mode)?;
+        self.exec = SandboxedExec::with_policy(policy);
+        Ok(())
     }
 
     /// Runs one compaction pass in-line (compaction.md §4.7 site (a)): using the turn's own
@@ -3973,6 +3989,136 @@ mod tests {
                 .count(),
             1
         );
+
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- auto-mode-plan.md Task 7: set_permission_sandbox switches the exec ----
+
+    /// `Agent::set_permission_sandbox` replaces the turn's `SandboxedExec` outright — proven by
+    /// running a REAL `bash` call (the fake `NoOpTool`/`GatedTool` stand-ins other tests use
+    /// never reach `ctx.exec`, so only `hephaestus_tools::catalog()`'s real `Bash` observes this)
+    /// before and after the switch, and reading `last_enforcement()` off the private `exec`
+    /// field — legal from here, `tests` being a descendant of the module that defines `Agent`.
+    /// `Ask` (what `Agent::new` starts every session with, Ruling A3) leaves the network
+    /// `Uncontrolled`; after `set_permission_sandbox(Auto)`, the very next `bash` call reports
+    /// `Network::Denied` — the same `mode` value a caller would also have wrapped this session's
+    /// `Policy` with (Ruling A5), never re-read from anywhere else.
+    #[test]
+    fn set_permission_sandbox_switches_the_exec() {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        use hephaestus_sandbox::Network;
+
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("set-permission-sandbox");
+        let cfg = session_config(&dir);
+
+        /// Every call is `Allow` — this test is about the sandbox `bash` runs under, not about
+        /// approval, so no `Approver` decision is ever exercised.
+        struct AllowAll;
+        impl Policy for AllowAll {
+            fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn bash_call(id: &str) -> ToolCallRef {
+            ToolCallRef {
+                id: ToolCallId::new(id),
+                slot: 0,
+                name: "bash".to_string(),
+                args: serde_json::json!({"command": "true"}),
+            }
+        }
+
+        // Two turns' worth of steps: `SequencedProvider` pops one script per step regardless of
+        // which turn it belongs to, so a flat four-entry queue serves `run_turn` called twice on
+        // the same `Agent` (turn.rs test-fixture convention above; no test elsewhere in this
+        // module calls `run_turn` a second time on one `Agent`, so this is spelled out fully
+        // rather than assumed obvious).
+        let scripts = vec![
+            vec![
+                tool_call_parsed(0, bash_call("bash1")),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+            vec![
+                tool_call_parsed(0, bash_call("bash2")),
+                finished(StopReason::ToolUse, false),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+        ];
+        let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
+
+        let tools: Vec<Box<dyn Tool>> = hephaestus_tools::catalog();
+        let policy: Box<dyn Policy> = Box::new(AllowAll);
+        let approver: Box<dyn Approver> =
+            Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce));
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+
+        assert!(
+            agent.exec.last_enforcement().is_none(),
+            "nothing has run through the exec yet"
+        );
+
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert_eq!(
+                agent.exec.last_enforcement().unwrap().network(),
+                Some(Network::Uncontrolled),
+                "Ask is today's policy: the network stays uncontrolled"
+            );
+        }
+
+        agent.set_permission_sandbox(PermissionMode::Auto).unwrap();
+
+        // The switch discards whatever the OLD policy's `exec` had recorded: a stale label from
+        // before the switch must never survive it.
+        assert!(agent.exec.last_enforcement().is_none());
+
+        agent
+            .run_turn(
+                TurnId(1),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go again")],
+            )
+            .unwrap();
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            assert_eq!(
+                agent.exec.last_enforcement().unwrap().network(),
+                Some(Network::Denied),
+                "Auto denies the network, on the very next bash call after the switch"
+            );
+        }
 
         assert_turn_validates_clean(&sink);
     }

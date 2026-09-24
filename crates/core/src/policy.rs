@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hephaestus_events::{PermissionMode, ToolCallRef};
+use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine};
 
 use crate::bash::{Command, commands_invoked};
 use crate::containment::{self, WriteTarget};
@@ -547,12 +548,38 @@ pub fn plan_denial(tool_name: &str) -> String {
     )
 }
 
+/// The label Auto's sandbox would carry on this host (auto-mode.md §4.2, Ruling A1): the same
+/// pure `confine` [`crate::sandboxed::SandboxedExec`] calls, on an empty argv, with
+/// `Network::Denied`. No IO.
+pub fn auto_mode_enforcement() -> Enforcement {
+    let policy = SandboxPolicy::read_only().with_network(Network::Denied);
+    confine(&[], &policy).enforcement()
+}
+
+/// `None` when Auto may be entered on this host; `Some(label)` otherwise — the honest label
+/// `ConfinedCommand::label` would attach to an unenforced invocation, for
+/// `session/setMode { mode: "auto" }`'s refusal (auto-mode.md §4.2, Ruling A1) to name. A
+/// second, otherwise-identical `confine` call: still pure, still no IO.
+pub fn auto_mode_unavailable_reason() -> Option<String> {
+    if auto_mode_enforcement().is_enforced() {
+        return None;
+    }
+    let policy = SandboxPolicy::read_only().with_network(Network::Denied);
+    Some(confine(&[], &policy).label())
+}
+
 /// Applies a session's `PermissionMode` over any [`Policy`] (permission-modes.md §3.2, §4.2).
 ///
-/// **Narrow-only, as a property of this type and not of its caller.** No path through
-/// [`ModePolicy::decide`] can produce `Allow` from an inner decision that was not `Allow`, which
-/// is Global Constraint 18 restated one layer out: `GateOutcome::Proceed` stays the only signal
-/// that licenses dispatch, and nothing here manufactures one.
+/// **Narrow-only except for Ruling A0's one cell (auto-mode.md §4, §8.3).** In `Ask` and `Plan`,
+/// no path through [`ModePolicy::decide`] can produce `Allow` from an inner decision that was
+/// not `Allow`, which is Global Constraint 18 restated one layer out: `GateOutcome::Proceed`
+/// stays the only signal that licenses dispatch, and nothing here manufactures one. `Auto`
+/// widens exactly one cell: a `bash` call the inner policy would `Ask` about becomes `Allow`
+/// when this type's own `auto_sandbox` field reports `Enforcement::is_enforced()` true.
+/// `auto-mode-plan.md`'s `lattice_auto_widens_exactly_one_cell` counts and pins this at exactly
+/// one cell across the whole tool/decision/enforcement lattice — every other combination,
+/// `bash` included when `inner` is `Allow`, `Deny`, or the sandbox is `Unenforced` (defense in
+/// depth, §4.2), passes `inner` through unchanged.
 ///
 /// A decorator that composes with whatever it wraps, names no concrete implementor, and never
 /// inspects the wrapped policy's type — `NoAsk`'s exact shape (subagents.md §12.1 contract 2),
@@ -562,17 +589,37 @@ pub fn plan_denial(tool_name: &str) -> String {
 /// is the whole reason hooks.md §4.1's decorator refusal does not reach this type (§4.1): a
 /// speculatively-started call that `ToolBatchInvalidated` later voids sees the world left
 /// byte-identical, because reading a `Copy` enum field and comparing a `&str` against a sorted
-/// slice has no observable trace.
+/// slice has no observable trace. `auto_sandbox` is computed once, at construction, by the same
+/// pure `confine` (Ruling A1) — `decide` itself never calls `confine` again.
 pub struct ModePolicy {
     mode: PermissionMode,
     inner: Box<dyn Policy>,
+    /// Whether Auto's sandbox is actually enforced on this host, computed once at construction
+    /// (Ruling A1) and read — never recomputed — by every subsequent `decide` call.
+    auto_sandbox: Enforcement,
 }
 
 impl ModePolicy {
     /// Wraps `inner` with `mode`'s narrowing. Placed beside [`NoAsk::new`] — same shape, same
-    /// crate.
+    /// crate. Computes `auto_sandbox` via [`auto_mode_enforcement`] regardless of `mode`: the
+    /// call is pure and cheap (Ruling A1), so this constructor's cost does not depend on which
+    /// mode is passed.
     pub fn new(mode: PermissionMode, inner: Box<dyn Policy>) -> Self {
-        Self { mode, inner }
+        Self::with_enforcement(mode, inner, auto_mode_enforcement())
+    }
+
+    /// For tests, and for a caller that already holds the label (from its own earlier `confine`
+    /// call) and wants to hand it in rather than pay for a second one.
+    pub fn with_enforcement(
+        mode: PermissionMode,
+        inner: Box<dyn Policy>,
+        auto_sandbox: Enforcement,
+    ) -> Self {
+        Self {
+            mode,
+            inner,
+            auto_sandbox,
+        }
     }
 }
 
@@ -607,8 +654,20 @@ impl Policy for ModePolicy {
                     },
                 }
             }
-            // Identity until auto-mode-plan.md Task 6 lands the one widened cell (Ruling A0).
-            PermissionMode::Auto => inner,
+            // Ruling A0 (auto-mode.md §8.3), the ONE widened cell in this whole type: a `bash`
+            // call the inner policy would `Ask` about becomes `Allow` when the Auto sandbox is
+            // actually enforced on this host. Every other tool, and `bash` whenever `inner` is
+            // `Allow` or `Deny`, or whenever `auto_sandbox` is `Unenforced` (defense in depth —
+            // `session/setMode` already refuses to enter Auto on such a host, §4.2), falls
+            // through the `other => other` arm unchanged.
+            PermissionMode::Auto => match inner {
+                PolicyDecision::Ask { .. }
+                    if call.name == BASH_TOOL_NAME && self.auto_sandbox.is_enforced() =>
+                {
+                    PolicyDecision::Allow
+                }
+                other => other,
+            },
         }
     }
 
@@ -628,6 +687,7 @@ impl Policy for ModePolicy {
 mod tests {
     use super::*;
     use hephaestus_events::ToolCallId;
+    use hephaestus_sandbox::Unenforced;
     use std::path::PathBuf;
 
     fn call(name: &str, args: serde_json::Value) -> ToolCallRef {
@@ -1288,12 +1348,15 @@ mod tests {
 
     // ---- ModePolicy (permission-modes-plan.md Task 2) ----
 
-    /// Test 1: the lattice. `PermissionMode` (2) x `PolicyDecision` (3) x three representative
-    /// tool classes — a `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), and an
-    /// ordinary read-only tool untouched by either special rule (`read`). Asserts, for every
-    /// cell: `Ask` is the identity function (compared directly against the inner policy's own
-    /// answer); `Plan` never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell
-    /// anywhere produces `Allow` from a non-`Allow` inner decision (Global Constraint 6).
+    /// Test 1: the lattice, **scoped to `Ask` and `Plan` only** (auto-mode-plan.md Task 6 —
+    /// `Auto`'s own lattice, which DOES manufacture `Allow` from a non-`Allow` inner decision
+    /// for exactly one cell, is `lattice_auto_widens_exactly_one_cell` below, not this test).
+    /// `PermissionMode` x `PolicyDecision` (3) x three representative tool classes — a
+    /// `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), and an ordinary read-only
+    /// tool untouched by either special rule (`read`). Asserts, for every cell: `Ask` is the
+    /// identity function (compared directly against the inner policy's own answer); `Plan`
+    /// never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell anywhere
+    /// produces `Allow` from a non-`Allow` inner decision (Global Constraint 6).
     #[test]
     fn lattice_ask_is_identity_and_plan_never_asks_and_never_manufactures_allow() {
         let tool_classes = ["write", "bash", "read"];
@@ -1718,6 +1781,165 @@ mod tests {
             text.contains("write"),
             "plan_denial must name the refused tool: {text:?}"
         );
+    }
+
+    // ---- ModePolicy::Auto (auto-mode-plan.md Task 6, auto-mode.md §4, §8.3, Ruling A0) ----
+
+    /// Test 1 (Task 6): the widened lattice, over `[write, edit, memory, bash, read, grep,
+    /// glob, mcp_search, mcp_call, task, todo]` x inner `[Allow, Ask, Deny]` x enforcement
+    /// `[real auto_mode_enforcement() on this host, Unenforced::UnsupportedPlatform { os:
+    /// "test" }]` — 66 cells. Counts every cell where Auto's answer differs from the inner
+    /// policy's own answer and asserts the count is **exactly 1** (auto-mode-plan.md GC "A2.
+    /// Exactly one widened cell"), and that the one cell is `(bash, Ask, enforced)` — Ruling
+    /// A0's own words, made a test rather than left to review.
+    #[test]
+    fn lattice_auto_widens_exactly_one_cell() {
+        use crate::config::TASK_TOOL_NAME;
+
+        let tools = [
+            WRITE_TOOL_NAME,
+            EDIT_TOOL_NAME,
+            "memory",
+            BASH_TOOL_NAME,
+            "read",
+            "grep",
+            "glob",
+            MCP_SEARCH_TOOL_NAME,
+            MCP_CALL_TOOL_NAME,
+            TASK_TOOL_NAME,
+            "todo",
+        ];
+        let inner_decisions = [
+            PolicyDecision::Allow,
+            PolicyDecision::Ask {
+                summary: "would ask".to_string(),
+            },
+            PolicyDecision::Deny {
+                reason: "already denied".to_string(),
+            },
+        ];
+        let enforcements: [(&str, Enforcement); 2] = [
+            ("enforced", auto_mode_enforcement()),
+            (
+                "unenforced",
+                Enforcement::Unenforced {
+                    reason: Unenforced::UnsupportedPlatform { os: "test" },
+                },
+            ),
+        ];
+
+        let mut widened: Vec<(&str, PolicyDecision, &str)> = Vec::new();
+        for tool in tools {
+            for inner_decision in &inner_decisions {
+                for (enforcement_label, enforcement) in enforcements {
+                    let policy = ModePolicy::with_enforcement(
+                        PermissionMode::Auto,
+                        Box::new(StubPolicy(inner_decision.clone())),
+                        enforcement,
+                    );
+                    let call_for_tool = if tool == BASH_TOOL_NAME {
+                        bash_call("git status")
+                    } else {
+                        call(tool, serde_json::json!({}))
+                    };
+                    let decision = policy.decide(&call_for_tool, &cwd());
+                    if decision != *inner_decision {
+                        widened.push((tool, decision, enforcement_label));
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            widened,
+            vec![(BASH_TOOL_NAME, PolicyDecision::Allow, "enforced")],
+            "auto-mode-plan.md GC A2 requires Auto to widen exactly one cell, \
+             (bash, Ask -> Allow, enforced); got {widened:?}"
+        );
+    }
+
+    /// Test 2 (Task 6): `mcp_search`/`mcp_call` still `Ask` under Auto, even when the sandbox
+    /// is enforced — the widen condition names `bash` by tool name, and MCP servers run outside
+    /// the sandbox entirely (§4.1: "the sandbox contains nothing about them").
+    #[test]
+    fn auto_keeps_mcp_asking() {
+        let enforced = auto_mode_enforcement();
+        for name in [MCP_SEARCH_TOOL_NAME, MCP_CALL_TOOL_NAME] {
+            let policy = ModePolicy::with_enforcement(
+                PermissionMode::Auto,
+                Box::new(StubPolicy(PolicyDecision::Ask {
+                    summary: "mcp asks".to_string(),
+                })),
+                enforced,
+            );
+            assert!(
+                matches!(
+                    policy.decide(&call(name, serde_json::json!({})), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{name} must still Ask under Auto even when the sandbox is enforced"
+            );
+        }
+    }
+
+    /// Test 3 (Task 6): defense in depth (§4.2, Ruling A1). When the Auto sandbox is
+    /// `Unenforced`, `ModePolicy` falls back to the identity function for `bash` too — the
+    /// widen condition's `self.auto_sandbox.is_enforced()` guard is what this test pins.
+    #[test]
+    fn auto_is_identity_when_unenforced() {
+        let unenforced = Enforcement::Unenforced {
+            reason: Unenforced::UnsupportedPlatform { os: "test" },
+        };
+        let policy = ModePolicy::with_enforcement(
+            PermissionMode::Auto,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: "off-allowlist".to_string(),
+            })),
+            unenforced,
+        );
+        assert!(
+            matches!(
+                policy.decide(&bash_call("curl https://example.com"), &cwd()),
+                PolicyDecision::Ask { .. }
+            ),
+            "Auto must not widen bash's Ask when the sandbox reports Unenforced (defense in \
+             depth, §4.2)"
+        );
+    }
+
+    /// Test 4 (Task 6): `Deny` is never widened, not even for `bash` under an enforced sandbox
+    /// — the widen guard's pattern is `Ask { .. }` only.
+    #[test]
+    fn auto_passes_deny_through() {
+        let enforced = auto_mode_enforcement();
+        let policy = ModePolicy::with_enforcement(
+            PermissionMode::Auto,
+            Box::new(StubPolicy(PolicyDecision::Deny {
+                reason: "denied by inner".to_string(),
+            })),
+            enforced,
+        );
+        assert_eq!(
+            policy.decide(&bash_call("git status"), &cwd()),
+            PolicyDecision::Deny {
+                reason: "denied by inner".to_string()
+            },
+            "Auto must never turn a Deny into anything else, not even for bash"
+        );
+    }
+
+    /// Test 5 (Task 6): `auto_mode_enforcement` reports enforcement, with `Network::Denied`, on
+    /// both platforms this repo ships a real backend for (Ruling A1: "on macOS and Linux the
+    /// check always passes, because `confine` always reports `Partial` there").
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn auto_mode_enforcement_is_enforced_on_macos_and_linux() {
+        let enforcement = auto_mode_enforcement();
+        assert!(
+            enforcement.is_enforced(),
+            "Auto's sandbox must be enforced on macOS and Linux: {enforcement:?}"
+        );
+        assert_eq!(enforcement.network(), Some(Network::Denied));
     }
 
     // ---- Task 0b: file-tool containment + protected paths (auto-mode-plan.md, auto-mode.md
