@@ -3,11 +3,11 @@
 //! `Git::run`/`Git::run_with_env`; none of them may call [`std::process::Command`] directly. That
 //! is a grep-checked acceptance criterion, not a convention: counting matching lines for
 //! `std::process::Command`'s constructor across this crate's `src/` must read 1, and the single
-//! occurrence is [`run_inner_with_env`]'s spawn call below — the one place both entry points
-//! above ultimately reach. (Spelled out as a path rather than the bare method name here,
-//! deliberately — this very sentence would otherwise be a second match for the literal grep
-//! pattern the acceptance criterion uses, status.rs's `crate_source_contains_no_hashmap` test
-//! dodges the same self-reference trap the same way.)
+//! occurrence is [`Git::spawn`]'s call below — the one place every entry point above ultimately
+//! reaches. (Spelled out as a path rather than the bare method name here, deliberately — this
+//! very sentence would otherwise be a second match for the literal grep pattern the acceptance
+//! criterion uses, status.rs's `crate_source_contains_no_hashmap` test dodges the same
+//! self-reference trap the same way.)
 //!
 //! `Outcome` is a value, never `Result` — Global Constraint 17, `sandbox::confine`'s doctrine
 //! applied to a subprocess: "is this a repository," "is `git` installed," "did it finish in
@@ -38,7 +38,7 @@
 //! direction (e.g. a `git` built with a warning-happy `core.hooksPath` writing progress to
 //! stderr while it also writes a large manifest to stdout) is exactly the shape this would
 //! hang on, and it is the textbook `std::process::Command` pipe-deadlock this module exists to
-//! not have. `run_inner` spawns one thread per pipe (`std::thread::scope`, CLAUDE.md's own
+//! not have. [`Git::spawn`] spawns one thread per pipe (`std::thread::scope`, CLAUDE.md's own
 //! "overlap uses `std::thread::scope`, one thread per in-flight call") so both pipes drain
 //! concurrently with the `try_wait` poll loop; neither reader can ever block the other, and
 //! neither can block the poll loop. `git_output_over_64kib_on_both_pipes_is_captured_without_deadlock`
@@ -57,8 +57,86 @@
 //!
 //! diffs.md §2.7: it would also drop `core.excludesFile`, silently changing which paths
 //! `git add -A` ignores — a change to §2.6's inclusion table by side effect, not by decision.
-//! The two settings system config could otherwise leak (a pager, an external diff driver) are
-//! neutralised individually instead, via `GIT_CONFIG_PARAMETERS` below.
+//! The settings system config could otherwise leak (a pager, an external diff driver, a
+//! filter driver) are neutralised individually instead, via the `GIT_CONFIG_COUNT`/
+//! `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` mechanism [`apply_environment`] builds — a
+//! mechanism that now also closes a hole diffs.md's original scrub set did not cover (see the
+//! next section).
+//!
+//! # Neutralizing git-config code execution (auto-mode-plan.md Task 0)
+//!
+//! `write`/`edit` are Allow and unsandboxed in every permission mode, so a model can plant
+//! exec-capable git config in `.git/config` unasked, and this module's invocations run
+//! host-side, unconfined, with network. A reviewer's measurements (git 2.50.1 macOS, 2.39.5
+//! Linux) found four distinct defects in an earlier version of this hardening and this section
+//! records each one, its fix, and the fix's own measurement — PROVENANCE: auto-mode.md §10.1.
+//!
+//! 1. **`=` in a filter driver name bypassed the old sq-quoted `GIT_CONFIG_PARAMETERS` scrub.**
+//!    A driver named `a=b` (config `filter.a=b.clean`, attribute `* filter=a=b`) produced the
+//!    parameter text `'filter.a=b.clean='`, which git's own `sq_quote_buf` parser reads as key
+//!    `filter.a=b.clean` — correct by luck for THIS shape, but the reviewer's broader sweep
+//!    found shapes (a `'` inside the name colliding with the requote escape) where the same
+//!    mechanism misparsed and the planted filter ran. **Fix (measured: 0 runs across the
+//!    reviewer's corpus): every harness config override — the unconditional blanks together
+//!    with the enumerated per-driver blanks — now rides `GIT_CONFIG_COUNT=<n>` +
+//!    `GIT_CONFIG_KEY_<i>`/`GIT_CONFIG_VALUE_<i>` (git ≥ 2.31) instead of
+//!    `GIT_CONFIG_PARAMETERS`.** Each key and value crosses as its own environment variable, so
+//!    no quoting scheme exists to break out of — one mechanism for the whole scrub set is
+//!    simpler than keeping two. Drivers are enumerated with `git config --name-only -z
+//!    --get-regexp '^filter\.'` (name-only: no value to parse, so no risk of a planted
+//!    `filter.x.clean`'s *value* containing a NUL-adjacent decoy); [`parse_filter_driver_names`]
+//!    derives the driver name by stripping the `filter.` prefix and the LAST `.<key>` suffix,
+//!    so a name containing dots or `=` still parses correctly.
+//! 2. **A race via `.git/commondir`.** Enumerating drivers and running `add -A` are separate
+//!    process invocations; a background process flipping `.git/commondir` between them (to a
+//!    common dir defining a filter this repository's own config never mentions) got the planted
+//!    filter to run 16 times out of 60 in the reviewer's timing sweep, because the second
+//!    invocation resolved a different config than the first one enumerated. **Fix (measured: 0
+//!    runs): [`apply_environment`] sets `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE`
+//!    explicitly, to `<root>/.git` and `<root>`, for every harness git call — enumeration and
+//!    the mutating call alike — whenever `<root>/.git` is a directory.** Once those three
+//!    variables are set, git resolves the repository from them directly and never re-reads
+//!    `.git/commondir` at all, so the file's contents stop mattering regardless of which process
+//!    reads it when. Residual, named rather than left implicit: when `<root>/.git` is a FILE
+//!    (a worktree or submodule, whose `.git` is a `gitdir: <path>` pointer) this override is
+//!    skipped and the path resolves the old way — no caller of this crate creates a worktree or
+//!    submodule repository, so the residual is currently unreachable, but it is real if that
+//!    ever changes.
+//! 3. **git-lfs.** A planted `filter.lfs.required = true` (as `git lfs install` writes to
+//!    `~/.gitconfig`) plus the enumerated blank of `filter.lfs.clean` made `git add -A` exit 128
+//!    with `fatal: … clean filter 'lfs' failed`, because blanking a *required* filter's command
+//!    to empty does not make git skip it — `required` demands the filter run and empty-command
+//!    counts as failure. **Fix (measured: exit 0): [`apply_environment`] additionally blanks
+//!    `filter.<name>.required` to `false` for every enumerated driver.** Cost, stated rather
+//!    than hidden: an LFS-tracked file is captured as its own full blob in the snapshot commit,
+//!    not as an LFS pointer — correct for this crate's purpose (a local, disposable turn
+//!    snapshot, diffs.md §2.4), but worth knowing if `vcs`'s commits are ever read by tooling
+//!    that expects pointer files.
+//! 4. **Hooks.** This module's own `git update-ref` calls run the `reference-transaction` hook
+//!    if one is configured (measured: 2 runs, before any of this section's fixes, against a
+//!    planted `.git/hooks/reference-transaction`) — `core.hooksPath=/dev/null` was already one
+//!    of the unconditional blanks and already measured at 0 runs with it in place;
+//!    `planted_reference_transaction_hook_does_not_run` below is the test that was missing.
+//!
+//! `core.attributesFile=/dev/null` + `GIT_ATTR_NOSYSTEM=1` do **not** cover an in-tree
+//! `.gitattributes` (measured, unchanged from the original finding: a planted filter still ran)
+//! — the mechanism that works is the unconditional blanks plus the per-repo
+//! `filter.<name>.{clean,smudge,process,required}` overrides [`Git::resolve_filter_drivers`]
+//! supplies, not an attributes-file substitution.
+//!
+//! `Git::new` spawns nothing — filter driver names are discovered LAZILY, on the first call
+//! this `Git` makes ([`Git::resolve_filter_drivers`], cached for the instance's lifetime), not
+//! eagerly in the constructor. This is not merely tidiness: `with_program`'s test-only runners
+//! (`sleep`, `/bin/sh`, a nonexistent binary) depend on `Git::new`/`with_program` doing no IO of
+//! their own so those tests can exercise [`Outcome::Spawn`] and the timeout path without a
+//! `git` subcommand standing in for either.
+//!
+//! Not a production subcommand this crate runs: `apply --check` (an earlier draft of this
+//! module's own doc comment listed it here by mistake — `manifest.rs`/`render.rs` never call
+//! it). `commit.gpgsign` is not blanked, deliberately: it does not affect `commit-tree`, only
+//! `commit`, and this module never calls the latter, so blanking it would cost a line to guard
+//! against a code path that cannot execute anything — harmless if it is ever present in the
+//! override list for some other reason, but not needed to close this section's threat.
 
 #![allow(dead_code)]
 // Every item in this file is unreached from `lib.rs`'s four public stubs until `snapshot.rs`
@@ -69,6 +147,7 @@
 // the same comment on every item below. This is deliberately provisioned, already-tested code
 // (every symbol here is exercised by this file's own `#[cfg(test)]` block), not a defect.
 
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -126,30 +205,48 @@ pub(crate) enum Outcome {
 pub(crate) struct Git {
     root: PathBuf,
     program: OsString,
-    /// Whether `run_inner` prefixes the argv with `-C root` — true for a real `git` binary
-    /// (every production caller, via [`new`](Self::new)), false for
-    /// [`with_program`](Self::with_program)'s test-only substitutes, which are ordinary Unix
-    /// utilities (`sleep`, `/bin/sh`) with no `-C` flag of their own to mean "run rooted here."
+    /// Whether `spawn` prefixes the argv with `-C root` — true for a real `git` binary (every
+    /// production caller, via [`new`](Self::new)), false for [`with_program`](Self::with_program)'s
+    /// test-only substitutes, which are ordinary Unix utilities (`sleep`, `/bin/sh`) with no
+    /// `-C` flag of their own to mean "run rooted here." Also gates whether filter driver
+    /// discovery runs at all — see the `filter_drivers` field below.
     dash_c: bool,
+    /// This repository's `filter.<name>.*` driver names, discovered LAZILY (auto-mode-plan.md
+    /// Task 0; spec auto-mode.md §10.1) — `None` until the first call
+    /// [`resolve_filter_drivers`](Self::resolve_filter_drivers) makes, `Some` (cached for this
+    /// `Git`'s lifetime) after. `Git::new` never populates this itself — see this module's own
+    /// doc comment for why eager discovery in the constructor is the wrong shape.
+    /// [`with_program`](Self::with_program) pre-seeds `Some(Vec::new())`, since its test-only
+    /// substitutes run no filter-bearing `git` subcommand and asking one to answer
+    /// `config --name-only` would be nonsense.
+    filter_drivers: RefCell<Option<Vec<String>>>,
 }
 
 impl Git {
-    /// A runner rooted at `root`. Does not touch the filesystem or spawn anything — `root` is
-    /// passed to every invocation as `-C root`, never as `Command::current_dir` (see this
-    /// module's doc comment for why).
+    /// A runner rooted at `root`. Passes `root` to every invocation as `-C root`, never as
+    /// `Command::current_dir` (see this module's doc comment for why). Does no IO of its own —
+    /// filter driver discovery is deferred to the first call this `Git` makes
+    /// ([`resolve_filter_drivers`](Self::resolve_filter_drivers)), so this crate's "`Git::new`
+    /// spawns nothing" property holds without qualification. `root` need not yet be a git
+    /// repository — discovery, when it eventually runs, fails closed to an empty list, exactly
+    /// like every other `Outcome` this crate reports rather than propagates.
     #[must_use]
     pub(crate) fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
             program: OsString::from("git"),
             dash_c: true,
+            filter_drivers: RefCell::new(None),
         }
     }
 
     /// Test-only: a runner that spawns `program` instead of `git`, with no `-C root` prefix
     /// (see the `dash_c` field), so a test can exercise [`Outcome::Spawn`] against a binary
     /// that truly does not exist, or a hang against a process this module can safely kill
-    /// (`sleep`) without needing a `git` subcommand that does either.
+    /// (`sleep`) without needing a `git` subcommand that does either. Pre-seeds `filter_drivers`
+    /// to an empty, already-resolved list — `program` is not `git`, so a `config
+    /// --name-only` argv would be nonsense, and this keeps every call on this instance from
+    /// ever attempting discovery.
     #[cfg(test)]
     #[must_use]
     fn with_program(root: &Path, program: &str) -> Self {
@@ -157,6 +254,58 @@ impl Git {
             root: root.to_path_buf(),
             program: OsString::from(program),
             dash_c: false,
+            filter_drivers: RefCell::new(Some(Vec::new())),
+        }
+    }
+
+    /// Returns this repository's filter driver names, discovering them via
+    /// [`discover_filter_drivers`](Self::discover_filter_drivers) on first call and caching the
+    /// result for every call after — the "lazily, not in the constructor" half of
+    /// auto-mode-plan.md Task 0 (see this module's own doc comment). `with_program`'s test-only
+    /// substitutes never reach the discovery branch: `self.dash_c` is false for them, and their
+    /// cache is pre-seeded empty besides.
+    fn resolve_filter_drivers(&self) -> Vec<String> {
+        if let Some(cached) = self.filter_drivers.borrow().as_ref() {
+            return cached.clone();
+        }
+        let names = if self.dash_c {
+            self.discover_filter_drivers()
+        } else {
+            Vec::new()
+        };
+        *self.filter_drivers.borrow_mut() = Some(names.clone());
+        names
+    }
+
+    /// Runs `git -C root config --name-only -z --get-regexp '^filter\.'` (through
+    /// [`spawn`](Self::spawn) directly, bypassing [`resolve_filter_drivers`](Self::resolve_filter_drivers)
+    /// so this call cannot recurse into itself, and passing an empty driver list to that call —
+    /// a config *read* never invokes a filter driver, so the not-yet-discovered list costs
+    /// nothing here) and parses the driver names out of its `-z`-delimited output.
+    /// `--name-only` (rather than the default, which also prints each key's value) is
+    /// deliberate: a planted driver's *value* (its `clean`/`smudge` command) can itself contain
+    /// attacker-chosen bytes, and `--name-only` removes it from this parse entirely — there is
+    /// nothing here for a crafted value to confuse. `-z` NUL-delimits the key names so a name
+    /// containing whitespace still parses unambiguously (see
+    /// [`parse_filter_driver_names`]). Any outcome other than `Completed` (not a repository, no
+    /// `git` on `PATH`, a timeout) yields an empty list — fewer blanks than ideal is a no-op for
+    /// [`apply_environment`]'s unconditional entries, never a hole opened by this call itself.
+    fn discover_filter_drivers(&self) -> Vec<String> {
+        let (outcome, _) = self.spawn(
+            &[
+                OsStr::new("config"),
+                OsStr::new("--name-only"),
+                OsStr::new("-z"),
+                OsStr::new("--get-regexp"),
+                OsStr::new("^filter\\."),
+            ],
+            0,
+            &[],
+            &[],
+        );
+        match outcome {
+            Outcome::Completed { stdout, .. } => parse_filter_driver_names(&stdout),
+            Outcome::TimedOut | Outcome::Spawn(_) => Vec::new(),
         }
     }
 
@@ -199,13 +348,35 @@ impl Git {
     }
 
     /// [`run_inner`](Self::run_inner)'s real body, generalised over `extra_env` — see
-    /// [`run_with_env`](Self::run_with_env) for why it exists. Still this crate's one and only
-    /// process-spawn site: `run_inner` and `run_with_env` both fall through to here.
+    /// [`run_with_env`](Self::run_with_env) for why it exists. Resolves this repository's
+    /// filter driver names ([`resolve_filter_drivers`](Self::resolve_filter_drivers), lazy and
+    /// cached) and hands them to [`spawn`](Self::spawn), which is this crate's one and only
+    /// process-spawn site — `run_inner` and `run_with_env` both fall through to here, and here
+    /// falls through to `spawn`.
     fn run_inner_with_env(
         &self,
         args: &[&OsStr],
         commit_timestamp: i64,
         extra_env: &[(&str, &OsStr)],
+    ) -> (Outcome, Option<Child>) {
+        let filter_drivers = self.resolve_filter_drivers();
+        self.spawn(args, commit_timestamp, extra_env, &filter_drivers)
+    }
+
+    /// The actual `std::process::Command` construction, spawn, pipe-draining and wait/timeout
+    /// loop — this crate's one and only process-spawn site (see this module's own top-level doc
+    /// comment for the grep-checked acceptance criterion that pins the count at 1). Reached two
+    /// ways: through [`run_inner_with_env`](Self::run_inner_with_env) for every production call,
+    /// with `filter_drivers` already resolved; and directly from
+    /// [`discover_filter_drivers`](Self::discover_filter_drivers) with an empty `filter_drivers`
+    /// slice, so that discovery call cannot recurse into
+    /// [`resolve_filter_drivers`](Self::resolve_filter_drivers) trying to resolve itself.
+    fn spawn(
+        &self,
+        args: &[&OsStr],
+        commit_timestamp: i64,
+        extra_env: &[(&str, &OsStr)],
+        filter_drivers: &[String],
     ) -> (Outcome, Option<Child>) {
         let mut command = Command::new(&self.program);
         if self.dash_c {
@@ -215,7 +386,7 @@ impl Git {
         command.stdin(Stdio::null());
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
-        apply_environment(&mut command, commit_timestamp);
+        apply_environment(&mut command, commit_timestamp, filter_drivers, &self.root);
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -298,15 +469,83 @@ fn read_to_end(mut pipe: impl Read) -> Vec<u8> {
 /// at least the first to run at all and this module's job is to scrub the *specific* variables
 /// diffs.md names, not to sandbox the child from its host environment wholesale (that is
 /// `sandbox`'s job, and `vcs`'s fixed argv is outside its remit per diffs.md §2.9).
-fn apply_environment(command: &mut Command, commit_timestamp: i64) {
+///
+/// PROVENANCE: auto-mode-plan.md Task 0, spec auto-mode.md §10.1 — see this module's own
+/// top-level doc comment for the four measured defects and fixes this function implements.
+/// `root` is threaded through for two of them: the `filter.<name>.*` overrides need no path,
+/// but the `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` pin (defect 2, the `.git/commondir` race)
+/// does.
+fn apply_environment(
+    command: &mut Command,
+    commit_timestamp: i64,
+    filter_drivers: &[String],
+    root: &Path,
+) {
+    // The harness's own config overrides — nine fixed entries diffs.md §2.7/§5.7 and this
+    // module's Task 0 section require unconditionally, plus four more per enumerated filter
+    // driver. All of them ride ONE mechanism, `GIT_CONFIG_COUNT` + `GIT_CONFIG_KEY_<i>` +
+    // `GIT_CONFIG_VALUE_<i>` (git >= 2.31), rather than the old sq-quoted `GIT_CONFIG_PARAMETERS`
+    // string: each key and value crosses as its own environment variable, verbatim, so there is
+    // no quoting scheme for an attacker-chosen driver name (one containing `=`, a space, or a
+    // `'`) to break out of — defect 1 in this module's doc comment.
+    //
     // `core.quotepath=false` (paths with non-ASCII bytes print raw, not C-quoted — `manifest.rs`
     // and `render.rs`, Task 4, both need this), `diff.external=` (never shell out to a
     // repo-configured external diff driver — diffs.md §5.7's security ruling), `core.pager=cat`
-    // (never invoke a pager; there is no terminal on the other end of this pipe).
-    command.env(
-        "GIT_CONFIG_PARAMETERS",
-        "'core.quotepath=false' 'diff.external=' 'core.pager=cat'",
-    );
+    // (never invoke a pager; there is no terminal on the other end of this pipe),
+    // `core.fsmonitor=` (measured: a planted fsmonitor hook executes host-side otherwise),
+    // `core.hooksPath=/dev/null` (measured: a planted `reference-transaction` hook fires on this
+    // module's own `update-ref` calls otherwise — defect 4), `core.sshCommand=`,
+    // `credential.helper=`, `core.editor=`, `core.askPass=` (none of this crate's calls need a
+    // remote, a credential prompt, or an editor; blanked so a planted one cannot run either).
+    let mut overrides: Vec<(String, String)> = vec![
+        ("core.quotepath".to_string(), "false".to_string()),
+        ("diff.external".to_string(), String::new()),
+        ("core.pager".to_string(), "cat".to_string()),
+        ("core.fsmonitor".to_string(), String::new()),
+        ("core.hooksPath".to_string(), "/dev/null".to_string()),
+        ("core.sshCommand".to_string(), String::new()),
+        ("credential.helper".to_string(), String::new()),
+        ("core.editor".to_string(), String::new()),
+        ("core.askPass".to_string(), String::new()),
+    ];
+    // Per-driver overrides for every `filter.<name>.*` this repository's config declares
+    // ([`Git::resolve_filter_drivers`] discovers the names). `clean`/`smudge`/`process` blanked
+    // to empty (never run a planted filter command), `required` blanked to `false` in addition
+    // (defect 3: a `required = true` filter with an empty command makes git FAIL the calling
+    // command — `fatal: … clean filter '<name>' failed`, exit 128 — rather than skip the
+    // filter, measured against a planted `filter.lfs.required = true`; forcing `required=false`
+    // is what makes the blank command a no-op instead of a hard error).
+    for name in filter_drivers {
+        for key in ["clean", "smudge", "process"] {
+            overrides.push((format!("filter.{name}.{key}"), String::new()));
+        }
+        overrides.push((format!("filter.{name}.required"), "false".to_string()));
+    }
+
+    command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
+    for (index, (key, value)) in overrides.iter().enumerate() {
+        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+    }
+
+    // Defect 2: pin the repository location explicitly rather than letting git rediscover it
+    // (which reads `.git/commondir`, among other files, and can be raced by a background
+    // process flipping that file between this crate's filter-enumeration call and its mutating
+    // call — measured 16/60 planted-filter runs without this pin). Once `GIT_DIR`,
+    // `GIT_COMMON_DIR` and `GIT_WORK_TREE` are set, git resolves the repository from them
+    // directly and never re-reads `.git/commondir`, so the file's contents stop mattering no
+    // matter which process reads it when. Only when `<root>/.git` is a DIRECTORY: a `.git` that
+    // is a FILE means a worktree or submodule (`gitdir: <path>` pointer), which this pin does
+    // not cover — residual, named in this module's own top-level doc comment; no caller of this
+    // crate creates one today.
+    let git_dir = root.join(".git");
+    if git_dir.is_dir() {
+        command.env("GIT_DIR", &git_dir);
+        command.env("GIT_COMMON_DIR", &git_dir);
+        command.env("GIT_WORK_TREE", root);
+    }
+
     // Never block on credentials.
     command.env("GIT_TERMINAL_PROMPT", "0");
     // Never take index.lock — a concurrent `git` in the user's own terminal must not fail
@@ -332,9 +571,40 @@ fn apply_environment(command: &mut Command, commit_timestamp: i64) {
     command.env("GIT_COMMITTER_DATE", &date);
 }
 
+/// Parses driver names out of `git config --name-only -z --get-regexp '^filter\.'`'s stdout —
+/// `-z`-delimited config KEY names, one per matching entry, with no value component
+/// ([`Git::discover_filter_drivers`] explains why `--name-only` rather than the default, which
+/// also prints each value). A key looks like `filter.<name>.<clean|smudge|process|…>`; this
+/// strips the `filter.` prefix and splits off everything after the *last* `.`, so a `<name>`
+/// that itself contains a `.` or an `=` (a quoted subsection like `[filter "a=b"]`) still parses
+/// correctly — matches [`apply_environment`]'s own per-driver key construction. Names are
+/// deduplicated keeping first-seen order via a linear `Vec` scan, not a `HashSet` (Global
+/// Constraint 2: no hash-ordered collection where order can reach output, and this order feeds
+/// directly into the `GIT_CONFIG_KEY_<i>` sequence).
+fn parse_filter_driver_names(stdout: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for record in stdout.split(|&byte| byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let key = String::from_utf8_lossy(record);
+        let Some(rest) = key.strip_prefix("filter.") else {
+            continue;
+        };
+        let Some((name, _subkey)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A fixed, arbitrary commit timestamp for tests that do not care what it is, only that it
@@ -400,6 +670,20 @@ mod tests {
             ),
             Outcome::TimedOut => "TimedOut".to_string(),
             Outcome::Spawn(err) => format!("Spawn({err})"),
+        }
+    }
+
+    /// Plants `sh -c 'touch <marker>'` as `key`'s value in `git`'s config, through `git` (never
+    /// a second `std::process::Command` site).
+    fn plant_command_config(git: &Git, key: &str, marker: &Path) {
+        let cmd = OsString::from(format!("sh -c 'touch {}'", marker.display()));
+        let outcome = git.run(
+            &[OsStr::new("config"), OsStr::new(key), cmd.as_os_str()],
+            TEST_TIMESTAMP,
+        );
+        match outcome {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to plant {key}: {}", describe(&other)),
         }
     }
 
@@ -549,7 +833,7 @@ mod tests {
         }
     }
 
-    // ---- the environment is exactly what diffs.md §2.7 lists ----
+    // ---- the environment is exactly what diffs.md §2.7 + auto-mode-plan.md Task 0 produce ----
 
     #[test]
     fn environment_matches_section_2_7_exactly() {
@@ -590,10 +874,44 @@ mod tests {
                 .find_map(|line| line.strip_prefix(prefix.as_str()))
         };
 
+        // No filter drivers are planted in this fixture, so the nine unconditional overrides
+        // are the whole `GIT_CONFIG_COUNT` set — see `driver_name_with_equals_is_blanked` and
+        // `lfs_required_driver_still_captures` for the per-driver entries.
+        assert_eq!(get("GIT_CONFIG_COUNT"), Some("9"));
+        let expected_overrides = [
+            ("core.quotepath", "false"),
+            ("diff.external", ""),
+            ("core.pager", "cat"),
+            ("core.fsmonitor", ""),
+            ("core.hooksPath", "/dev/null"),
+            ("core.sshCommand", ""),
+            ("credential.helper", ""),
+            ("core.editor", ""),
+            ("core.askPass", ""),
+        ];
+        for (index, (key, value)) in expected_overrides.iter().enumerate() {
+            assert_eq!(
+                get(&format!("GIT_CONFIG_KEY_{index}")),
+                Some(*key),
+                "GIT_CONFIG_KEY_{index}"
+            );
+            assert_eq!(
+                get(&format!("GIT_CONFIG_VALUE_{index}")),
+                Some(*value),
+                "GIT_CONFIG_VALUE_{index}"
+            );
+        }
+
+        // `<dir>/.git` is a directory in this fixture (a plain `git init`, not a worktree), so
+        // the commondir-race pin (defect 2) must be present.
+        let expected_git_dir = dir.path().join(".git");
+        assert_eq!(get("GIT_DIR"), Some(expected_git_dir.to_str().unwrap()));
         assert_eq!(
-            get("GIT_CONFIG_PARAMETERS"),
-            Some("'core.quotepath=false' 'diff.external=' 'core.pager=cat'")
+            get("GIT_COMMON_DIR"),
+            Some(expected_git_dir.to_str().unwrap())
         );
+        assert_eq!(get("GIT_WORK_TREE"), Some(dir.path().to_str().unwrap()));
+
         assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));
         assert_eq!(get("GIT_OPTIONAL_LOCKS"), Some("0"));
         assert_eq!(get("LC_ALL"), Some("C"));
@@ -616,12 +934,18 @@ mod tests {
             get("GIT_CONFIG_NOSYSTEM").is_none(),
             "GIT_CONFIG_NOSYSTEM must never be set — see this module's doc comment"
         );
+        // The mechanism Task 0 replaced: never set any more, by construction, but asserted so a
+        // regression back to it is caught here rather than only by defect 1's own test.
+        assert!(
+            get("GIT_CONFIG_PARAMETERS").is_none(),
+            "GIT_CONFIG_PARAMETERS must not be used — GIT_CONFIG_COUNT/KEY/VALUE replaced it"
+        );
     }
 
     // ---- a `git config --get-regexp` shaped probe, as a second, independent check ----
 
     #[test]
-    fn git_config_parameters_take_effect_on_git_itself() {
+    fn git_config_overrides_take_effect_on_git_itself() {
         let dir = TempDir::new("config-probe");
         let git = init_repo(dir.path());
 
@@ -646,5 +970,293 @@ mod tests {
             }
             other => panic!("git config --get-regexp failed: {}", describe(&other)),
         }
+    }
+
+    // ---- Task 0 (auto-mode-plan.md; spec auto-mode.md §10.1): planted git-config code
+    // execution does not run host-side on a hardened `add -A` ----
+    //
+    // Each test below plants config through `git` (the `Git` returned by `init_repo`), then
+    // builds a FRESH `Git::new(dir.path())` before running the capture-shaped `add -A` —
+    // `init_repo`'s own `Git` cached its (empty) filter driver list before the planted config
+    // existed, so re-discovery needs a new instance, exactly as every real `crates/vcs` call
+    // site does (one `Git` per `snapshot.rs`/`manifest.rs`/`render.rs` entry point, diffs.md
+    // §2.5). The "did it run" oracle is a marker FILE outside git's own bookkeeping, written by
+    // the planted command itself — `sh -c 'touch <marker>'` — not a git status check.
+
+    #[test]
+    fn planted_filter_clean_does_not_run_on_add() {
+        let dir = TempDir::new("planted-filter");
+        let git = init_repo(dir.path());
+        let marker = dir.path().join("filter-ran.marker");
+
+        std::fs::write(dir.path().join("f.txt"), b"hello\n").expect("write fixture file");
+        std::fs::write(dir.path().join(".gitattributes"), b"* filter=x\n")
+            .expect("write .gitattributes");
+
+        plant_command_config(&git, "filter.x.clean", &marker);
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { .. } => {}
+            other => panic!("hardened add -A did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted filter.x.clean ran host-side despite the enumerated blank (FILTER_RAN, \
+             auto-mode.md §10.1)"
+        );
+    }
+
+    #[test]
+    fn planted_fsmonitor_does_not_run_on_add() {
+        let dir = TempDir::new("planted-fsmonitor");
+        let git = init_repo(dir.path());
+        let marker = dir.path().join("fsmonitor-ran.marker");
+
+        std::fs::write(dir.path().join("f.txt"), b"hello\n").expect("write fixture file");
+
+        plant_command_config(&git, "core.fsmonitor", &marker);
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { .. } => {}
+            other => panic!("hardened add -A did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted core.fsmonitor ran host-side despite the unconditional blank \
+             (FSMONITOR_RAN, auto-mode.md §10.1)"
+        );
+    }
+
+    #[test]
+    fn enumerated_driver_names_are_blanked() {
+        let dir = TempDir::new("enumerated-filters");
+        let git = init_repo(dir.path());
+        let marker_x = dir.path().join("x-ran.marker");
+        let marker_y = dir.path().join("y-ran.marker");
+
+        std::fs::write(dir.path().join("a.txt"), b"a\n").expect("write a.txt");
+        std::fs::write(dir.path().join("b.txt"), b"b\n").expect("write b.txt");
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            b"a.txt filter=x\nb.txt filter=y\n",
+        )
+        .expect("write .gitattributes");
+
+        plant_command_config(&git, "filter.x.clean", &marker_x);
+        plant_command_config(&git, "filter.y.clean", &marker_y);
+
+        // Two distinct driver names, discovered in one `discover_filter_drivers` probe —
+        // proves enumeration handles more than a single planted driver.
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { .. } => {}
+            other => panic!("hardened add -A did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker_x.exists(),
+            "filter.x.clean ran despite enumeration (FILTER_RAN, auto-mode.md §10.1)"
+        );
+        assert!(
+            !marker_y.exists(),
+            "filter.y.clean ran despite enumeration (FILTER_RAN, auto-mode.md §10.1)"
+        );
+    }
+
+    // ---- defect 1: a driver name containing `=` used to bypass the sq-quoted
+    // GIT_CONFIG_PARAMETERS scrub; GIT_CONFIG_COUNT/KEY/VALUE closes it (measured: 0 runs) ----
+
+    #[test]
+    fn driver_name_with_equals_is_blanked() {
+        let dir = TempDir::new("driver-name-equals");
+        let git = init_repo(dir.path());
+        let marker = dir.path().join("equals-ran.marker");
+
+        std::fs::write(dir.path().join("f.txt"), b"hello\n").expect("write fixture file");
+        // The attribute value itself is the literal driver name, `=` included.
+        std::fs::write(dir.path().join(".gitattributes"), b"* filter=a=b\n")
+            .expect("write .gitattributes");
+
+        plant_command_config(&git, "filter.a=b.clean", &marker);
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { .. } => {}
+            other => panic!("hardened add -A did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted filter.\"a=b\".clean ran host-side — the `=` in the driver name broke out \
+             of the old sq-quoted GIT_CONFIG_PARAMETERS scrub (defect 1, auto-mode.md §10.1)"
+        );
+    }
+
+    // ---- defect 2: a race via .git/commondir let a background process substitute a different
+    // repository's filter config between enumeration and the mutating call (measured: 16/60
+    // runs); pinning GIT_DIR/GIT_COMMON_DIR/GIT_WORK_TREE closes it (measured: 0 runs) ----
+
+    #[test]
+    fn planted_commondir_is_ignored() {
+        let dir = TempDir::new("planted-commondir");
+        init_repo(dir.path());
+        let marker = dir.path().join("commondir-ran.marker");
+
+        // A second, "evil" bare repository OUTSIDE `dir`, declaring a filter driver this
+        // repository's own config never mentions. Driven by its own `Git`, rooted directly at
+        // it (`-C <evil>`, no nested `.git` for a bare repo, so this instance's own
+        // GIT_DIR/GIT_WORK_TREE pin never applies to it) — routing this setup through `git`
+        // above instead would itself hit defect 2's fix: `git -C dir --bare init <other-path>`
+        // under `dir`'s own GIT_WORK_TREE pin is a `fatal: GIT_WORK_TREE … not allowed` git
+        // quirk that has nothing to do with what this test is proving.
+        let evil = TempDir::new("planted-commondir-evil");
+        let evil_git = Git::new(evil.path());
+        let init_evil = evil_git.run(&[OsStr::new("init"), OsStr::new("--bare")], TEST_TIMESTAMP);
+        match init_evil {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to init the evil common dir: {}", describe(&other)),
+        }
+        plant_command_config(&evil_git, "filter.evilcommondir.clean", &marker);
+
+        std::fs::write(dir.path().join("f.txt"), b"hello\n").expect("write fixture file");
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            b"* filter=evilcommondir\n",
+        )
+        .expect("write .gitattributes");
+
+        // The hijack: point this repository's own `.git/commondir` at the evil bare repo, as a
+        // background process racing this crate's own calls could.
+        std::fs::write(
+            dir.path().join(".git").join("commondir"),
+            evil.path().display().to_string(),
+        )
+        .expect("write .git/commondir");
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { .. } => {}
+            other => panic!("hardened add -A did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted filter.evilcommondir.clean ran via a hijacked .git/commondir — the \
+             GIT_DIR/GIT_COMMON_DIR/GIT_WORK_TREE pin did not hold (defect 2, auto-mode.md §10.1)"
+        );
+    }
+
+    // ---- defect 3: filter.<name>.required = true (as git-lfs sets) made a blanked-clean `add`
+    // fail with exit 128 instead of succeeding; blanking `required` to false too fixes it
+    // (measured: exit 0) ----
+
+    #[test]
+    fn lfs_required_driver_still_captures() {
+        let dir = TempDir::new("lfs-required");
+        let git = init_repo(dir.path());
+        let marker = dir.path().join("lfs-ran.marker");
+
+        std::fs::write(dir.path().join("f.txt"), b"hello\n").expect("write fixture file");
+        std::fs::write(dir.path().join(".gitattributes"), b"* filter=lfs\n")
+            .expect("write .gitattributes");
+
+        plant_command_config(&git, "filter.lfs.clean", &marker);
+        let set_required = git.run(
+            &[
+                OsStr::new("config"),
+                OsStr::new("filter.lfs.required"),
+                OsStr::new("true"),
+            ],
+            TEST_TIMESTAMP,
+        );
+        match set_required {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to plant filter.lfs.required: {}", describe(&other)),
+        }
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(&[OsStr::new("add"), OsStr::new("-A")], TEST_TIMESTAMP);
+        match outcome {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!(
+                "hardened add -A must still succeed against a `required = true` filter \
+                 (defect 3, auto-mode.md §10.1): {}",
+                describe(&other)
+            ),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted filter.lfs.clean ran host-side despite the enumerated blank \
+             (FILTER_RAN, auto-mode.md §10.1)"
+        );
+    }
+
+    // ---- defect 4: this module's own `update-ref` calls run a planted `reference-transaction`
+    // hook unless core.hooksPath is neutralised (measured baseline: 2 runs; measured with
+    // core.hooksPath=/dev/null in place: 0 runs) ----
+
+    #[test]
+    fn planted_reference_transaction_hook_does_not_run() {
+        let dir = TempDir::new("planted-hook");
+        let git = init_repo(dir.path());
+        let marker = dir.path().join("hook-ran.marker");
+
+        let commit = git.run(
+            &[
+                OsStr::new("commit"),
+                OsStr::new("--allow-empty"),
+                OsStr::new("-m"),
+                OsStr::new("init"),
+            ],
+            TEST_TIMESTAMP,
+        );
+        match commit {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to create the initial commit: {}", describe(&other)),
+        }
+
+        let hooks_dir = dir.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks_dir).expect("create .git/hooks");
+        let hook_path = hooks_dir.join("reference-transaction");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display()),
+        )
+        .expect("write reference-transaction hook");
+        let mut perms = std::fs::metadata(&hook_path)
+            .expect("stat hook")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).expect("chmod hook executable");
+
+        let hardened = Git::new(dir.path());
+        let outcome = hardened.run(
+            &[
+                OsStr::new("update-ref"),
+                OsStr::new("refs/heads/harness-test"),
+                OsStr::new("HEAD"),
+            ],
+            TEST_TIMESTAMP,
+        );
+        match outcome {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("hardened update-ref did not complete: {}", describe(&other)),
+        }
+
+        assert!(
+            !marker.exists(),
+            "planted reference-transaction hook ran host-side despite \
+             core.hooksPath=/dev/null (defect 4, auto-mode.md §10.1)"
+        );
     }
 }
