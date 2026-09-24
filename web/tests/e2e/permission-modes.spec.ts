@@ -13,9 +13,12 @@
 // One thing the first flow below does NOT assert, and why:
 //
 // - **No popover.** The plan's own original text ("click -> popover -> pick `plan`") predates
-//   Task 9's actual shape: `ui/ModeChip.tsx`'s own header doc explains that a two-arm enum needs
-//   no roster to pick FROM, so the chip is a plain toggle button -- a click (or Enter/Space)
-//   asks the reducer's `set_mode` case for the OTHER arm directly.
+//   Task 9's actual shape: `ui/ModeChip.tsx`'s own header doc explains that a fixed cycle needs
+//   no roster to pick FROM, so the chip is a plain cycle button -- a click (or Enter/Space) asks
+//   the reducer's `set_mode` case for the NEXT arm in the cycle directly. auto-mode-plan.md
+//   Task 9 later widened that cycle to three arms (`ask -> auto -> plan -> ask`) without
+//   changing this shape at all -- see this file's own "the chip cycles ask -> auto -> plan ->
+//   ask" test at the bottom for the Auto arm's own proof, including its tooltip text.
 //
 // The denial case IS asserted, in the second flow below: Task 6 (the server-side `ModePolicy`
 // composed into BOTH `dispatch_submit_turn` paths), Task 7 (child inheritance) and Task 11 (the
@@ -213,4 +216,40 @@ test("a write call is denied once the session is in Plan mode, with no approval 
   } finally {
     await daemon.stop();
   }
+});
+
+// auto-mode-plan.md Task 9's own "written here, run by the coordinator once per pipeline" line:
+// the three-arm cycle end to end, plus the Auto tooltip's exact honesty text. Reuses the shared
+// `daemon` fixture (`plans/echo.json`) exactly like this file's first flow -- `session/setMode`
+// needs no turn.
+test("the chip cycles ask -> auto -> plan -> ask on three clicks, and Auto's own tooltip names no network and the local-history gap", async ({
+  page,
+  daemon,
+}) => {
+  await page.goto(daemonUrl(daemon));
+  const root = page.locator("[data-conn]");
+  await expect(root).toHaveAttribute("data-conn", "connected");
+
+  const chip = page.locator("[data-mode-chip]");
+  await expect(chip).toHaveAttribute("data-mode", "ask");
+
+  // click #1: ask -> auto.
+  await chip.click();
+  await expect(chip).toHaveAttribute("data-mode", "auto");
+  await expect(chip).toHaveText("auto");
+
+  // The Auto tooltip (`ModeChip.tsx`'s `MODE_TITLE`, auto-mode.md §8.6): the sandbox summary and
+  // the one honesty statement this spec repeats at every surface that describes Auto.
+  await expect(chip).toHaveAttribute("title", /no network/);
+  await expect(chip).toHaveAttribute("title", /Pushed work is safe; local history is not protected/);
+
+  // click #2: auto -> plan.
+  await chip.click();
+  await expect(chip).toHaveAttribute("data-mode", "plan");
+  await expect(chip).toHaveText("plan");
+
+  // click #3: plan -> ask, closing the loop.
+  await chip.click();
+  await expect(chip).toHaveAttribute("data-mode", "ask");
+  await expect(chip).toHaveText("ask");
 });

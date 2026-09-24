@@ -364,7 +364,7 @@ export function hookReasonText(reason: string): string {
 }
 
 /** `PermissionMode` -> its label (permission-modes-plan.md Task 5/8, Global Constraint 22): a
- * total, mapped-type record over the two-arm wire enum, so a third `PermissionMode` arm is a
+ * total, mapped-type record over the three-arm wire enum, so a fourth `PermissionMode` arm is a
  * TYPE ERROR here, not a silently-wrong sentence -- the same compile-time guarantee `Renderers`
  * itself uses for `ChatItem["kind"]`, applied to a narrower closed set nested inside one row.
  * `ui/ModeChip.tsx` (permission-modes-plan.md Task 9) is a SEPARATE total record over the same
@@ -573,6 +573,23 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     tool: (item) => (
       <div role="listitem">
         <ToolCard card={item.card} onWatch={onWatch} />
+        {/* auto-mode-plan.md Task 9 (auto-mode.md §8.6's honesty item 6): the per-card "ran
+            unasked" tag -- fixed text, never server-authored prose (so no `sanitize` call, the
+            same "closed, client-authored vocabulary" reasoning `permission_mode_changed`'s own
+            comment above gives for `from`/`to`/`pending`), steel like the mode chip itself (a
+            STANDING fact about how this call ran, not something happening -- `ModeChip.tsx`'s
+            own header doc, the same rule). `projection/chat.ts`'s `ToolCard.ranUnaskedInAuto`
+            is the one field this reads; it is already scoped to `name === "bash"` and to the
+            mode folded at `tool_call_dispatched` time, so this component makes no decision of
+            its own beyond "render the tag when true." */}
+        {item.card.ranUnaskedInAuto ? (
+          <div
+            data-ran-unasked-auto="true"
+            className="mt-1.5 inline-flex w-fit items-center rounded-full border border-rule-strong bg-surface-card px-2 py-0.5 font-label text-[10px] tracking-[0.05em] text-steel uppercase"
+          >
+            auto · sandboxed · offline
+          </div>
+        ) : null}
       </div>
     ),
     session_start: (item) => (
@@ -682,7 +699,7 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     // the same quiet meta-row idiom as `turn_note`/`session_start` (`META`) -- no `sanitize`
     // call, mirroring `turn_note` immediately above rather than `hook_settled`/
     // `mcp_server_observed`: `from`/`to`/`pending` are all closed, client-authored vocabulary
-    // (a two-arm wire enum and a boolean), never server-supplied prose, so there is nothing here
+    // (a three-arm wire enum and a boolean), never server-supplied prose, so there is nothing here
     // for the sanitizer to catch. `data-pending` lets a test (or a future stylesheet) key off
     // the in-force-vs-deferred state without parsing the sentence.
     permission_mode_changed: (item) => (

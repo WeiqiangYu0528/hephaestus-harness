@@ -152,6 +152,19 @@ export interface ToolCard {
    * (never replaced) by `child_settled`. A card whose call is not `task` never acquires one:
    * nothing ever emits `ChildSpawned` naming a non-`task` call's id. */
   readonly child: ChildInfo | null;
+  /** The per-card "ran unasked" tag (auto-mode-plan.md Task 9, auto-mode.md §8.6): `true` only
+   * for a `name === "bash"` card whose own `tool_call_dispatched` fired while the mode IN FORCE
+   * (the fold below, `pending: false` only -- GC 17, mode captured at turn start) was `auto`.
+   * Set at `tool_call_dispatched` time -- the event this log already anchors `durationMs` to,
+   * and the one `JournalEvent` this call's own dispatch is guaranteed to produce whether or not
+   * it is later gated (`crates/core/src/step.rs`'s per-call flush runs BEFORE
+   * `orchestrator::gate`, so `ToolCallDispatched` precedes any `ApprovalRequested` for the same
+   * call, never the reverse) -- then corrected back to `false` if an `approval_requested` for
+   * the SAME call id follows it, which only happens for a bash call the Auto sandbox could not
+   * actually widen (spec's "exactly one widened cell," `auto_sandbox.is_enforced()` false).
+   * Starts `false` at card creation, never `true` by default: a call this log has not yet seen
+   * dispatched has not "run" at all, unasked or otherwise. */
+  readonly ranUnaskedInAuto: boolean;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -638,6 +651,18 @@ export class ChatLog {
    * (`../t3code/packages/client-runtime/src/state/threads.ts:342`). */
   private highWaterSeq: Seq | null = null;
 
+  /** The permission mode currently IN FORCE, for the per-card "ran unasked" tag alone
+   * (auto-mode-plan.md Task 9) -- a SEPARATE fold from `AppState.mode`
+   * (`runtime/reducer.ts`), which exists for the chip, not for this. Folded from
+   * `permission_mode_changed` rows with `pending === false` only, in stream order (GC 17: a
+   * `pending: true` change is not in force yet, so it must not tag a card dispatched before the
+   * matching turn boundary confirms it) -- see the `permission_mode_changed` case below.
+   * Seeded at construction from the session's own mode ({@link ChatLog.constructor}) rather than
+   * left to default `"ask"` and silently corrected by the first fold: a session resumed already
+   * in `auto`, with no `PermissionModeChanged` in its replay window, must still tag its bash
+   * cards correctly from the very first one. */
+  private currentMode: PermissionMode;
+
   /** The `Seq` of the event {@link ChatLog.pushEvent} is CURRENTLY projecting, `undefined` at
    * every other moment -- so a `push` from a projection arm is stamped with that event's own
    * coordinate (the seq rail's tick, see `ChatItem`'s own `seq` doc) and a `push` from
@@ -691,6 +716,19 @@ export class ChatLog {
    * on every bracket open/close so a stale index is never read across passes -- mirrors
    * `crates/tui/src/chat.rs`'s `open_compacted_index`. */
   private openCompactedIndex: number | null = null;
+
+  /** `initialMode` seeds {@link ChatLog.currentMode} -- the session's own `mode` at the moment
+   * this log is constructed (`runtime/reducer.ts`'s `installSessionForSwitch` passes
+   * `summary.mode`, which `Response::SessionCreated`/`SessionResumed` always carry `Some` for --
+   * `SessionSummary.mode`'s own doc -- though the wire type stays `PermissionMode | null` to
+   * cover the `Response::Sessions` row shape that same field also serves, hence the `| null`
+   * accepted here rather than threaded further). Defaults to `"ask"` both for `null` and for the
+   * ONE call site with no session yet at all (`initialState`'s own empty `ChatLog`, before any
+   * `tool_call_dispatched` could possibly reach it) -- never a claim about what a real session's
+   * mode actually is, just a value nothing observes before the real one is known. */
+  constructor(initialMode: PermissionMode | null = "ask") {
+    this.currentMode = initialMode ?? "ask";
+  }
 
   items(): readonly ChatItem[] {
     return this.itemsArr;
@@ -1115,6 +1153,7 @@ export class ChatLog {
               durationMs: null,
               exitCode: null,
               child: null,
+              ranUnaskedInAuto: false,
             },
           });
           // subagents.md §10.1 item 1: this call's own args are the only place `description`
@@ -1289,9 +1328,44 @@ export class ChatLog {
       // duration anchor the stat line needs, so it gets its own case instead of falling into the
       // shared no-op arm below. See `ToolCard.durationMs`'s own doc for why THIS event, not
       // `AssistantMessage`, is the anchor.
-      case "tool_call_dispatched":
+      case "tool_call_dispatched": {
         this.dispatchedAt.push({ call: journal.call, at });
+        // auto-mode-plan.md Task 9: the per-card "ran unasked" tag -- `bash` only, tentatively
+        // set from the mode IN FORCE right now (this fold's `currentMode`, never
+        // `AppState.mode`'s own copy). `approval_requested` below corrects this back to `false`
+        // for the one case where an Auto bash call still had to ask (the sandbox unenforced) --
+        // that event, when it comes, always follows THIS one for the same call
+        // (`crates/core/src/step.rs`'s per-call flush precedes `orchestrator::gate`), so setting
+        // it here first and letting that case override is the correct order, not a race.
+        if (journal.name === "bash") {
+          const cardIndex = this.findToolCard(journal.call);
+          if (cardIndex !== undefined) {
+            const item = this.itemsArr[cardIndex];
+            if (item !== undefined && item.kind === "tool") {
+              this.itemsArr[cardIndex] = { ...item, card: { ...item.card, ranUnaskedInAuto: this.currentMode === "auto" } };
+            }
+          }
+        }
         return;
+      }
+      // auto-mode-plan.md Task 9: still hidden from the chat view (no `ChatItem` renders for it,
+      // exactly like `tool_call_dispatched` above) -- but it is the correction half of the "ran
+      // unasked" tag: a bash call in Auto that still needed a human (the sandbox unenforced) DID
+      // ask, so its card's tag flips back to `false` here, undoing `tool_call_dispatched`'s own
+      // tentative `true`. No matching card is a defensive no-op, the same shape `child_settled`'s
+      // own doc names for "nothing here to correct."
+      case "approval_requested": {
+        const cardIndex = this.findToolCard(journal.call);
+        if (cardIndex === undefined) {
+          return;
+        }
+        const item = this.itemsArr[cardIndex];
+        if (item === undefined || item.kind !== "tool") {
+          return;
+        }
+        this.itemsArr[cardIndex] = { ...item, card: { ...item.card, ranUnaskedInAuto: false } };
+        return;
+      }
       // todo-plan.md Task 1 (docs/design/todo.md §6.2): a named no-op, beside
       // `tool_call_dispatched` above -- the transcript already shows the tool card for the
       // `todo` call itself, so a second item here would render the list twice. The web panel
@@ -1393,6 +1467,11 @@ export class ChatLog {
           this.push({ kind: "permission_mode_changed", from: journal.from, to: journal.to, pending: true });
           return;
         }
+        // auto-mode-plan.md Task 9: the mode-in-force fold for the "ran unasked" tag -- ONLY a
+        // `pending: false` row advances {@link ChatLog.currentMode}, on both branches below (a
+        // deferred change resolving now, or an ordinary between-turns change with nothing
+        // outstanding), mirroring GC 17's "mode captured at turn start."
+        this.currentMode = journal.to;
         const pendingIndex = this.findPendingModeChange();
         if (pendingIndex === undefined) {
           this.push({ kind: "permission_mode_changed", from: journal.from, to: journal.to, pending: false });
@@ -1446,7 +1525,6 @@ export class ChatLog {
       case "tool_call_skipped":
       case "tool_progress":
       case "tool_call_finished":
-      case "approval_requested":
       case "approval_decided":
       case "steering_enqueued":
       case "steering_drained":

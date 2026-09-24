@@ -77,3 +77,35 @@ describe("ModeChip -- the composer strip's own markup (permission-modes-plan.md 
     expect(markup).toMatch(/^<button /);
   });
 });
+
+describe("the chip's title tooltip (auto-mode-plan.md Task 9, auto-mode.md §8.6) -- a total record over the CURRENT mode, never pendingTo", () => {
+  it("every PermissionMode arm has a non-empty title ending in the click-to-change affordance", () => {
+    const modes: PermissionMode[] = ["ask", "plan", "auto"];
+    for (const mode of modes) {
+      const markup = renderChip({ mode, pendingTo: null, disabled: false, onToggle: () => {} });
+      expect(markup).toContain("click to change");
+    }
+  });
+
+  it("ask's title names the allowlist/approval behaviour", () => {
+    const markup = renderChip({ mode: "ask", pendingTo: null, disabled: false, onToggle: () => {} });
+    expect(markup).toContain("commands off the allowlist wait for your approval");
+  });
+
+  it("plan's title says read-only", () => {
+    const markup = renderChip({ mode: "plan", pendingTo: null, disabled: false, onToggle: () => {} });
+    expect(markup).toContain("permission mode: plan — read-only");
+  });
+
+  it("auto's title names the sandbox, no network, and the local-history honesty statement verbatim", () => {
+    const markup = renderChip({ mode: "auto", pendingTo: null, disabled: false, onToggle: () => {} });
+    expect(markup).toContain("no network");
+    expect(markup).toContain("Pushed work is safe; local history is not protected");
+  });
+
+  it("the tooltip tracks the CURRENT mode, not a pending target -- a chip mid-change to auto still shows ask's own title", () => {
+    const markup = renderChip({ mode: "ask", pendingTo: "auto", disabled: false, onToggle: () => {} });
+    expect(markup).toContain("permission mode: ask");
+    expect(markup).not.toContain("no network");
+  });
+});

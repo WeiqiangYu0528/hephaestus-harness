@@ -27,6 +27,7 @@ function baseCard(overrides: Partial<ToolCardModel> = {}): ToolCardModel {
     durationMs: null,
     exitCode: null,
     child: null,
+    ranUnaskedInAuto: false,
     ...overrides,
   };
 }

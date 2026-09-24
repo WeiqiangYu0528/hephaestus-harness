@@ -339,6 +339,7 @@ const runningCard = (seq?: number): ToolItem => ({
     durationMs: null,
     exitCode: null,
     child: null,
+    ranUnaskedInAuto: false,
   },
 });
 
@@ -567,5 +568,27 @@ describe("permission_mode_changed row's markup (permission-modes-plan.md Task 5/
   it("data-pending reflects the item's own pending flag", () => {
     const [row] = collectByAttr(tree(modeItem(true)), "data-chat-kind").filter((props) => props["data-chat-kind"] === "permission_mode_changed");
     expect(row?.["data-pending"]).toBe(true);
+  });
+});
+
+// auto-mode-plan.md Task 9 (auto-mode.md §8.6 item 6): the per-card "ran unasked" tag, tested the
+// same markup-walking way `permission_mode_changed`'s own row immediately above is.
+describe("the tool card's \"ran unasked\" tag (auto-mode-plan.md Task 9)", () => {
+  function toolItem(ranUnaskedInAuto: boolean): ToolItem {
+    return { ...runningCard(), card: { ...runningCard().card, ranUnaskedInAuto } };
+  }
+
+  function tree(item: ChatItem) {
+    return TranscriptList({ items: [item], imageContext: NO_IMAGES, diffContext: NO_DIFFS, onWatch: () => undefined });
+  }
+
+  it("renders the fixed steel tag when the card ran unasked", () => {
+    const [row] = collectByAttr(tree(toolItem(true)), "data-ran-unasked-auto");
+    expect(row).toBeDefined();
+  });
+
+  it("renders no tag at all when the card did not run unasked", () => {
+    const rows = collectByAttr(tree(toolItem(false)), "data-ran-unasked-auto");
+    expect(rows).toHaveLength(0);
   });
 });

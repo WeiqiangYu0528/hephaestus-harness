@@ -292,6 +292,13 @@ function permissionModeChanged(from: PermissionMode, to: PermissionMode, pending
   return evt({ journal: { type: "permission_mode_changed", from, to, pending } }, seqNum);
 }
 
+/** `JournalEvent::ApprovalRequested` -- hidden from the chat view, but auto-mode-plan.md Task
+ * 9's own correction half for the "ran unasked" tag (a bash call that still had to ask).
+ * `summary`/`policy` are irrelevant to every test below, so they default to fixed placeholders. */
+function approvalRequested(callId: string, seqNum = 0): Event {
+  return evt({ journal: { type: "approval_requested", call: callId as ToolCallId, summary: "run it", policy: "ask" } }, seqNum);
+}
+
 describe("ChatLog.pushEvent -- a canned turn burst", () => {
   it("test 1: yields user text, assistant text, and cards in declared order", () => {
     const log = new ChatLog();
@@ -305,11 +312,31 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
       { kind: "assistant", thinking: "", text: "sure, let me check", images: [] },
       {
         kind: "tool",
-        card: { call: "c1", name: "bash", summary: "", state: { kind: "running" }, index: 1, durationMs: null, exitCode: null, child: null },
+        card: {
+          call: "c1",
+          name: "bash",
+          summary: "",
+          state: { kind: "running" },
+          index: 1,
+          durationMs: null,
+          exitCode: null,
+          child: null,
+          ranUnaskedInAuto: false,
+        },
       },
       {
         kind: "tool",
-        card: { call: "c2", name: "read", summary: "", state: { kind: "running" }, index: 2, durationMs: null, exitCode: null, child: null },
+        card: {
+          call: "c2",
+          name: "read",
+          summary: "",
+          state: { kind: "running" },
+          index: 2,
+          durationMs: null,
+          exitCode: null,
+          child: null,
+          ranUnaskedInAuto: false,
+        },
       },
     ]);
   });
@@ -1195,6 +1222,47 @@ describe("PermissionModeChanged projection (permission-modes-plan.md Task 5/8, p
     const modeItems = log.items().filter((item) => item.kind === "permission_mode_changed");
     expect(modeItems).toHaveLength(1);
     expect(modeItems[0]).toMatchObject({ pending: false });
+  });
+});
+
+describe("the per-card \"ran unasked\" tag (auto-mode-plan.md Task 9, auto-mode.md §8.6)", () => {
+  it("bash_in_auto_without_approval_is_tagged", () => {
+    const log = new ChatLog("auto");
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1));
+    expect(log.items()[0]).toMatchObject({ card: { ranUnaskedInAuto: true } });
+  });
+
+  it("bash_in_ask_is_not_tagged", () => {
+    const log = new ChatLog("ask");
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1));
+    expect(log.items()[0]).toMatchObject({ card: { ranUnaskedInAuto: false } });
+  });
+
+  it("bash_in_auto_with_approval_is_not_tagged", () => {
+    // The sandbox unenforced: Auto's own bash call still had to ask -- `ToolCallDispatched`
+    // fires first regardless (`crates/core/src/step.rs`'s per-call flush precedes
+    // `orchestrator::gate`), tentatively tagging the card, and the `ApprovalRequested` that
+    // follows for the SAME call corrects it back to `false`.
+    const log = new ChatLog("auto");
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 1));
+    expect(log.items()[0]).toMatchObject({ card: { ranUnaskedInAuto: true } });
+    log.pushEvent(approvalRequested("c1", 2));
+    expect(log.items()[0]).toMatchObject({ card: { ranUnaskedInAuto: false } });
+  });
+
+  it("pending_auto_does_not_tag_the_current_turn", () => {
+    // GC 17 (mode captured at turn start): a `pending: true` change requested mid-turn is not IN
+    // FORCE yet, so a bash call dispatched before its matching `pending: false` twin lands must
+    // not be tagged -- the fold only advances `currentMode` on `pending: false` (chat.ts's own
+    // `permission_mode_changed` case doc).
+    const log = new ChatLog("ask");
+    log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
+    log.pushEvent(permissionModeChanged("ask", "auto", true, 1));
+    log.pushEvent(toolCallDispatched("c1", step(0, 0), 2));
+    expect(log.items()[0]).toMatchObject({ card: { ranUnaskedInAuto: false } });
   });
 });
 

@@ -73,6 +73,7 @@ function taskCard(session: string, description: string, status: "running" | "com
       durationMs: null,
       exitCode: null,
       child: { session: session as SessionId, description, status },
+      ranUnaskedInAuto: false,
     },
   };
 }

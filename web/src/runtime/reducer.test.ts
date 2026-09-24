@@ -3328,29 +3328,45 @@ describe("compact (compaction.md §9.1 item 2, compaction-plan.md Task 12)", () 
 // reply against).
 // ---------------------------------------------------------------------------------------
 
-describe("set_mode (permission-modes-plan.md Task 9, permission-modes.md §12.1)", () => {
-  it("sends session/setMode with the OPPOSITE of the current mode, and installs the pendingIntent", () => {
+describe("set_mode (permission-modes-plan.md Task 9, auto-mode-plan.md Task 9, permission-modes.md §12.1)", () => {
+  it("sends session/setMode with the NEXT mode in the fixed cycle (ask -> auto)", () => {
     const [state, effects] = update(readyStateWithMode("ask"), { type: "set_mode" });
     expect(effects).toEqual([
-      { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "plan" } } },
+      { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "auto" } } },
     ]);
     expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
   });
 
-  it("toggles the other direction too -- plan asks for ask", () => {
+  it("cycles onward too -- plan asks for ask, closing the loop", () => {
     const [, effects] = update(readyStateWithMode("plan"), { type: "set_mode" });
     expect(effects).toEqual([
       { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "ask" } } },
     ]);
   });
 
-  // auto's own row (auto-mode-plan.md Task 5): `auto: "plan"` -- Task 9 sets the final cycle
-  // order later, this is only TOGGLE_TARGET's placeholder arm for the new mode.
-  it("auto's own row -- toggling from auto asks for plan", () => {
+  // auto-mode-plan.md Task 9: the cycle's third leg -- auto asks for plan, so three clicks from
+  // any starting mode return to that same mode (`ask -> auto -> plan -> ask`).
+  it("auto's own row -- cycling from auto asks for plan", () => {
     const [, effects] = update(readyStateWithMode("auto"), { type: "set_mode" });
     expect(effects).toEqual([
       { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode: "plan" } } },
     ]);
+  });
+
+  it("three clicks cycle back to the starting mode, from any starting mode", () => {
+    const modes: PermissionMode[] = ["ask", "auto", "plan"];
+    for (const start of modes) {
+      let state = readyStateWithMode(start);
+      for (let i = 0; i < 3; i++) {
+        const [next, effects] = update(state, { type: "set_mode" });
+        const request = effects[0];
+        if (request === undefined || request.type !== "send_request" || request.body.method !== "session/setMode") {
+          throw new Error("expected a session/setMode request");
+        }
+        state = { ...next, pendingIntent: null, mode: (request.body.params as { mode: PermissionMode }).mode };
+      }
+      expect(state.mode).toBe(start);
+    }
   });
 
   it("refuses while the ordinary slot is busy (a turn running), without sending session/setMode", () => {

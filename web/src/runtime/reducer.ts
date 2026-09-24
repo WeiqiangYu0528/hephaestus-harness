@@ -804,14 +804,15 @@ export type AppEvent =
    * exactly what a `/compact` command sends per that ruling. Carries no argument: the harness
    * owns the cut, so there is nothing for a human to type. */
   | { readonly type: "compact" }
-  /** The mode chip's own click/keyboard toggle (permission-modes-plan.md Task 9, permission-
-   * modes.md §12.1): issues `session/setMode` on the ordinary slot with the OPPOSITE of
-   * {@link AppState.mode} -- a plain two-arm toggle, not a menu of choices (there are only ever
-   * two `PermissionMode` arms, Global Constraint's own two-arm enum), resolved HERE rather than
-   * by the caller so `ui/ModeChip.tsx` stays a dumb render of whatever `AppState.mode` already
-   * says, exactly the split `switch_model`'s own resolution-in-the-reducer already uses. A silent
-   * no-op with no session yet, or with {@link AppState.mode} still `null` (nothing loaded to
-   * toggle against, Ruling P7) -- there is nothing to send. */
+  /** The mode chip's own click/keyboard cycle (permission-modes-plan.md Task 9, auto-mode-
+   * plan.md Task 9, permission-modes.md §12.1): issues `session/setMode` on the ordinary slot
+   * with {@link NEXT_MODE}'s entry for {@link AppState.mode} -- `ask -> auto -> plan -> ask`, a
+   * fixed three-arm cycle, not a menu of choices and not a plain "the other one" toggle now that
+   * a third `PermissionMode` arm exists -- resolved HERE rather than by the caller so
+   * `ui/ModeChip.tsx` stays a dumb render of whatever `AppState.mode` already says, exactly the
+   * split `switch_model`'s own resolution-in-the-reducer already uses. A silent no-op with no
+   * session yet, or with {@link AppState.mode} still `null` (nothing loaded to cycle from,
+   * Ruling P7) -- there is nothing to send. */
   | { readonly type: "set_mode" }
   /** The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): dispatched by
    * `ui/Composer.tsx` every time the menu transitions from closed to open (the first time the
@@ -1227,7 +1228,11 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     awaitingTurnStart: null,
     queuedSubmit: null,
     queuedBeforeReady: null,
-    chat: new ChatLog(),
+    // auto-mode-plan.md Task 9: seeded from the fresh session's own `summary.mode` (set two
+    // fields below), never left at the constructor's own `"ask"` fallback -- a session resumed
+    // already in `auto` must tag its first bash card correctly even before any
+    // `permission_mode_changed` event of its own streams back.
+    chat: new ChatLog(summary.mode),
     trace: new TraceLog(),
     seqHigh: null,
     steersInFlight: [],
@@ -1315,17 +1320,21 @@ export function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent
   return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
 }
 
-/** PROVENANCE: NONE -- not a measured value, the only possible total mapping over a two-arm
- * enum. `ui/ModeChip.tsx`'s own toggle click/keyboard dispatches `set_mode` with no payload
- * (`AppEvent`'s own doc: resolved HERE, not by the caller); this is what resolves it against
- * {@link AppState.mode}. A mapped-type `Record`, not a ternary, so a third `PermissionMode` arm
- * (refused today, permission-modes.md §3.1) would be a TYPE ERROR here rather than a silently
- * wrong toggle target -- the same Global Constraint 22 discipline `ui/Transcript.tsx`'s own
- * `PERMISSION_MODE_LABEL` and `ui/ModeChip.tsx`'s own label record already apply. */
-const TOGGLE_TARGET: { readonly [K in PermissionMode]: PermissionMode } = {
-  ask: "plan",
-  plan: "ask",
+/** The mode chip's fixed cycle (auto-mode-plan.md Task 9): `ask -> auto -> plan -> ask`, ratified
+ * as this exact order, not "the only possible total mapping" the way a two-arm toggle's own
+ * opposite-of-the-current-value was -- a three-arm cycle has other total mappings, and this one
+ * is the one this plan chose. `ui/ModeChip.tsx`'s own click/keyboard dispatches `set_mode` with
+ * no payload (`AppEvent`'s own doc: resolved HERE, not by the caller); this is what resolves it
+ * against {@link AppState.mode}. A mapped-type `Record`, not a ternary/chain of `if`s, so a
+ * fourth `PermissionMode` arm would be a TYPE ERROR here rather than a silently wrong cycle step
+ * -- the same Global Constraint 22 discipline `ui/Transcript.tsx`'s own `PERMISSION_MODE_LABEL`
+ * and `ui/ModeChip.tsx`'s own label record already apply. Renamed from the two-arm era's
+ * `TOGGLE_TARGET`: "toggle" implied a single OTHER value, which stopped being true the moment a
+ * third arm existed. */
+const NEXT_MODE: { readonly [K in PermissionMode]: PermissionMode } = {
+  ask: "auto",
   auto: "plan",
+  plan: "ask",
 };
 
 /** UI fix-up (2026-09-03, items 1+2): whether it is actually safe to append a NEW
@@ -3313,13 +3322,13 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       return [{ ...applied, pendingIntent: { kind: "awaiting_compact" } }, effects];
     }
 
-    // The mode chip's own toggle (permission-modes-plan.md Task 9, permission-modes.md §12.1):
-    // `session/setMode` on the ordinary slot, refused (never queued) when it is busy -- the same
-    // stance `compact`/`open_skill_menu` above already take, since `session/setMode` is bucketed
-    // `SLOT_BOUND` too (`runtime/methods.ts`), not `CONTROL` (nothing on the server blocks
-    // waiting for a client's answer to a mode change, that file's own doc). A silent no-op with
-    // no session yet, or with {@link AppState.mode} still `null` (Ruling P7's brief
-    // not-yet-loaded window) -- there is nothing to toggle against.
+    // The mode chip's own cycle (permission-modes-plan.md Task 9, auto-mode-plan.md Task 9,
+    // permission-modes.md §12.1): `session/setMode` on the ordinary slot, refused (never queued)
+    // when it is busy -- the same stance `compact`/`open_skill_menu` above already take, since
+    // `session/setMode` is bucketed `SLOT_BOUND` too (`runtime/methods.ts`), not `CONTROL`
+    // (nothing on the server blocks waiting for a client's answer to a mode change, that file's
+    // own doc). A silent no-op with no session yet, or with {@link AppState.mode} still `null`
+    // (Ruling P7's brief not-yet-loaded window) -- there is nothing to cycle from.
     case "set_mode": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       if (state.entry.kind !== "ready" || state.mode === null) {
@@ -3333,7 +3342,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       const session = state.entry.summary.id;
-      const target = TOGGLE_TARGET[state.mode];
+      const target = NEXT_MODE[state.mode];
       const effects = requestEffects([{ method: "session/setMode", params: { session, mode: target } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_set_mode" } }, effects];
     }
