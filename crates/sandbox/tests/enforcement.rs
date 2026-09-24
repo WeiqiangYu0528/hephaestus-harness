@@ -20,7 +20,9 @@
 
 #[cfg(target_os = "linux")]
 use hephaestus_sandbox::BWRAP;
-use hephaestus_sandbox::{Backend, Caveat, Enforcement, Network, SandboxPolicy, confine};
+use hephaestus_sandbox::{
+    Backend, Caveat, Enforcement, Network, ReadOnlyKind, SandboxPolicy, confine,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -806,4 +808,200 @@ fn defaults_read_still_works_in_auto_on_macos() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Task 2 test. A `Subpath` carve-out (`.git/hooks` in miniature): a write of a new file inside
+/// it fails, and `rm -rf` of the whole carve-out directory fails too — it and the file already
+/// inside it both survive.
+#[test]
+fn subpath_carve_out_blocks_write_and_delete() {
+    let root = TempDir::new("subpath-carve-out-root");
+    let hooks = root.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let existing = hooks.join("pre-commit");
+    std::fs::write(&existing, "original\n").unwrap();
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(hooks.clone(), ReadOnlyKind::Subpath)])
+        .unwrap();
+
+    let write_output = spawn_confined(
+        &sh(&format!("echo BAD > {}", hooks.join("new-hook").display())),
+        &policy,
+    );
+    assert!(!write_output.status.success());
+    assert!(!hooks.join("new-hook").exists());
+
+    let rm_output = spawn_confined(&sh(&format!("rm -rf {}", hooks.display())), &policy);
+    assert!(!rm_output.status.success());
+    assert!(hooks.exists());
+    assert!(existing.exists());
+}
+
+/// Task 2 test. A `Literal` carve-out on a file (`.git/config` in miniature): a write to it
+/// fails and its contents are unchanged, and `mv` of it fails too.
+#[test]
+fn literal_carve_out_blocks_write_and_rename() {
+    let root = TempDir::new("literal-carve-out-root");
+    let config = root.path().join("config");
+    std::fs::write(&config, "original\n").unwrap();
+    let renamed = root.path().join("config.bak");
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(config.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let write_output = spawn_confined(&sh(&format!("echo BAD > {}", config.display())), &policy);
+    assert!(!write_output.status.success());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "original\n");
+
+    let mv_output = spawn_confined(
+        &sh(&format!("mv {} {}", config.display(), renamed.display())),
+        &policy,
+    );
+    assert!(!mv_output.status.success());
+    assert!(config.exists());
+    assert!(!renamed.exists());
+}
+
+/// Task 2 test — the §7 `.git` shape in miniature: a directory `Literal` (`.git`) plus a
+/// ro-bound file `Literal` inside it (`.git/config`). Creating a new file inside the directory
+/// still succeeds (its contents stay writable), a write to the ro child still fails, and
+/// renaming the directory itself fails on both backends (`EBUSY` on Linux, from the self-bind
+/// mountpoint; `Operation not permitted` on macOS, from the literal deny).
+#[test]
+fn directory_literal_blocks_rename_but_keeps_contents_writable() {
+    let root = TempDir::new("directory-literal-root");
+    let git_dir = root.path().join(".git");
+    std::fs::create_dir(&git_dir).unwrap();
+    let config = git_dir.join("config");
+    std::fs::write(&config, "original\n").unwrap();
+    let renamed = root.path().join(".g");
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([
+            (git_dir.clone(), ReadOnlyKind::Literal),
+            (config.clone(), ReadOnlyKind::Literal),
+        ])
+        .unwrap();
+
+    let new_file = git_dir.join("HEAD");
+    let create_output = spawn_confined(&sh(&format!("echo ref > {}", new_file.display())), &policy);
+    assert!(
+        create_output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&create_output.stderr)
+    );
+    assert!(new_file.exists());
+
+    let write_config = spawn_confined(&sh(&format!("echo BAD > {}", config.display())), &policy);
+    assert!(!write_config.status.success());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "original\n");
+
+    let mv_output = spawn_confined(
+        &sh(&format!("mv {} {}", git_dir.display(), renamed.display())),
+        &policy,
+    );
+    assert!(!mv_output.status.success());
+    assert!(git_dir.exists());
+    assert!(!renamed.exists());
+}
+
+/// Task 2 test, macOS only. An absent `Literal` carve-out (`hephaestus.toml` before it exists)
+/// blocks every creation route: `touch`, `mv`-over, and `ln -s` all fail, and nothing is ever
+/// created at the path (spec §7.1, measured).
+#[cfg(target_os = "macos")]
+#[test]
+fn absent_literal_blocks_creation_on_macos() {
+    let root = TempDir::new("absent-literal-macos");
+    let absent = root.path().join("hephaestus.toml");
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(absent.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let touch_output = spawn_confined(&["/usr/bin/touch", absent.to_str().unwrap()], &policy);
+    assert!(!touch_output.status.success());
+    assert!(!absent.exists());
+
+    let elsewhere = root.path().join("elsewhere.txt");
+    std::fs::write(&elsewhere, "x").unwrap();
+    let mv_output = spawn_confined(
+        &sh(&format!("mv {} {}", elsewhere.display(), absent.display())),
+        &policy,
+    );
+    assert!(!mv_output.status.success());
+    assert!(!absent.exists());
+
+    let link_target = root.path().join("link-target.txt");
+    std::fs::write(&link_target, "x").unwrap();
+    let ln_output = spawn_confined(
+        &sh(&format!(
+            "ln -s {} {}",
+            link_target.display(),
+            absent.display()
+        )),
+        &policy,
+    );
+    assert!(!ln_output.status.success());
+    assert!(!absent.exists());
+}
+
+/// Task 2 test, Linux only. The named gap (spec §7.1): bwrap skips an absent `Literal` rather
+/// than mounting over it, so creation at that path succeeds — asserting the gap exists, not
+/// that the sandbox is broken, in the same spirit as `hard_link_out_of_root_is_not_blocked`.
+/// First checks the companion claim that matters most: a command that touches nothing at all
+/// leaves no host file at the absent path — `with_read_only`/`bwrap_argv` do not themselves
+/// create one merely by naming it.
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_literal_is_not_enforced_on_linux() {
+    let root = TempDir::new("absent-literal-linux");
+    let absent = root.path().join("hephaestus.toml");
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([(absent.clone(), ReadOnlyKind::Literal)])
+        .unwrap();
+
+    let noop_output = spawn_confined(&sh("true"), &policy);
+    assert!(noop_output.status.success());
+    assert!(!absent.exists());
+
+    let touch_output = spawn_confined(&sh(&format!("touch {}", absent.display())), &policy);
+    assert!(touch_output.status.success());
+    assert!(absent.exists());
+}
+
+/// Task 2 test. A sibling path in the same writable root, outside every carve-out, stays
+/// ordinarily writable — the carve-out narrows the root, it does not replace it.
+#[test]
+fn write_beside_carve_out_succeeds() {
+    let root = TempDir::new("beside-carve-out");
+    let git_dir = root.path().join(".git");
+    std::fs::create_dir(&git_dir).unwrap();
+    let hooks = git_dir.join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+
+    let policy = SandboxPolicy::new([root.path().to_path_buf()])
+        .unwrap()
+        .with_read_only([
+            (git_dir.clone(), ReadOnlyKind::Literal),
+            (hooks.clone(), ReadOnlyKind::Subpath),
+        ])
+        .unwrap();
+
+    let sibling = root.path().join("README.md");
+    let output = spawn_confined(&sh(&format!("echo ok > {}", sibling.display())), &policy);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "ok\n");
 }

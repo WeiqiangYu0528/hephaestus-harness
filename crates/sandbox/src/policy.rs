@@ -13,6 +13,10 @@ pub struct SandboxPolicy {
     /// Canonical, absolute, sorted, de-duplicated, non-nested. Private because those
     /// invariants are established in `new` and must not be edited away.
     writable_roots: Vec<WritableRoot>,
+    /// Canonical, sorted, de-duplicated read-only carve-outs inside `writable_roots`
+    /// (auto-mode-plan.md Task 2). Private for the same reason `writable_roots` is: the
+    /// invariants are established in `with_read_only` and must not be edited away.
+    read_only_paths: Vec<ReadOnlyPath>,
     /// Not a setting. See [`Network`].
     pub network: Network,
     /// Not a setting. See [`Reads`].
@@ -58,6 +62,7 @@ impl SandboxPolicy {
 
         Ok(Self {
             writable_roots: roots,
+            read_only_paths: Vec::new(),
             network: Network::Uncontrolled,
             reads: Reads::Unrestricted,
         })
@@ -68,6 +73,7 @@ impl SandboxPolicy {
     pub fn read_only() -> Self {
         Self {
             writable_roots: Vec::new(),
+            read_only_paths: Vec::new(),
             network: Network::Uncontrolled,
             reads: Reads::Unrestricted,
         }
@@ -82,6 +88,175 @@ impl SandboxPolicy {
     /// (auto-mode-plan.md Task 1).
     pub fn with_network(self, network: Network) -> Self {
         Self { network, ..self }
+    }
+
+    /// Paths under a writable root that stay read-only (auto-mode.md §7, §7.1, Ruling A4).
+    ///
+    /// A [`ReadOnlyKind::Subpath`] must exist and is canonicalized (same rules and errors as
+    /// `new`'s roots: `PolicyError::RootNotAbsolute` / `RootUnresolvable`). A
+    /// [`ReadOnlyKind::Literal`] MAY be absent: its parent is canonicalized and the file name
+    /// re-appended, so an absent `hephaestus.toml` can still be denied on Seatbelt (spec §7.1,
+    /// measured) — bwrap has no equivalent and skips it instead (`bwrap.rs`). A path that
+    /// canonicalizes outside every writable root is `PolicyError::CarveOutOutsideRoots`: it is
+    /// already read-only, so a carve-out line for it would say nothing. The result is sorted by
+    /// path and de-duplicated on path.
+    ///
+    /// Records, at build time, whether each path was absent, a file, or a directory — one
+    /// `canonicalize`/`symlink_metadata` pair per entry, the same order of IO `new` already
+    /// performs for a root — so `confine` stays IO-free (Global Constraint 14) and the backends
+    /// read the recorded fact instead of re-`stat`ing.
+    pub fn with_read_only(
+        mut self,
+        paths: impl IntoIterator<Item = (PathBuf, ReadOnlyKind)>,
+    ) -> Result<Self, PolicyError> {
+        let mut built = Vec::new();
+        for (path, kind) in paths {
+            if !path.is_absolute() {
+                return Err(PolicyError::RootNotAbsolute { root: path });
+            }
+
+            let (canonical, presence) = match kind {
+                ReadOnlyKind::Subpath => {
+                    let canonical = std::fs::canonicalize(&path).map_err(|e| {
+                        PolicyError::RootUnresolvable {
+                            root: path,
+                            kind: e.kind(),
+                        }
+                    })?;
+                    let presence = presence_of(&canonical)?;
+                    (canonical, presence)
+                }
+                ReadOnlyKind::Literal => canonicalize_literal(&path)?,
+            };
+
+            if !self
+                .writable_roots
+                .iter()
+                .any(|root| canonical.starts_with(root.as_path()))
+            {
+                return Err(PolicyError::CarveOutOutsideRoots { path: canonical });
+            }
+
+            built.push(ReadOnlyPath {
+                path: canonical,
+                kind,
+                presence,
+            });
+        }
+
+        built.sort_by(|a, b| a.path.cmp(&b.path));
+        built.dedup_by(|a, b| a.path == b.path);
+        self.read_only_paths = built;
+        Ok(self)
+    }
+
+    /// The read-only carve-outs inside the writable roots: canonical, sorted by path,
+    /// de-duplicated. Empty unless `with_read_only` was called.
+    pub fn read_only_paths(&self) -> &[ReadOnlyPath] {
+        &self.read_only_paths
+    }
+}
+
+/// `symlink_metadata` on an already-canonical path (no symlink component remains to resolve),
+/// used to record a carve-out's presence at build time.
+fn presence_of(canonical: &Path) -> Result<Presence, PolicyError> {
+    let meta = std::fs::symlink_metadata(canonical).map_err(|e| PolicyError::RootUnresolvable {
+        root: canonical.to_path_buf(),
+        kind: e.kind(),
+    })?;
+    Ok(if meta.is_dir() {
+        Presence::Directory
+    } else {
+        Presence::File
+    })
+}
+
+/// Canonicalizes a [`ReadOnlyKind::Literal`] carve-out that may not exist: if `path` itself
+/// canonicalizes, that is the answer, present as a file or directory. If it does not exist
+/// (`NotFound`), its *parent* is canonicalized instead and the file name re-appended — so an
+/// absent `hephaestus.toml`/`.mcp.json` still gets a canonical path to deny on Seatbelt (spec
+/// §7.1). Any other canonicalize failure (including the parent's) is `RootUnresolvable`.
+fn canonicalize_literal(path: &Path) -> Result<(PathBuf, Presence), PolicyError> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            let presence = presence_of(&canonical)?;
+            Ok((canonical, presence))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or(PolicyError::RootUnresolvable {
+                root: path.to_path_buf(),
+                kind: std::io::ErrorKind::NotFound,
+            })?;
+            let file_name = path.file_name().ok_or(PolicyError::RootUnresolvable {
+                root: path.to_path_buf(),
+                kind: std::io::ErrorKind::NotFound,
+            })?;
+            let canonical_parent =
+                std::fs::canonicalize(parent).map_err(|e| PolicyError::RootUnresolvable {
+                    root: path.to_path_buf(),
+                    kind: e.kind(),
+                })?;
+            Ok((canonical_parent.join(file_name), Presence::Absent))
+        }
+        Err(e) => Err(PolicyError::RootUnresolvable {
+            root: path.to_path_buf(),
+            kind: e.kind(),
+        }),
+    }
+}
+
+/// Whether a read-only carve-out denies writes to a whole subtree or to a single path
+/// (auto-mode.md §7: `.git/hooks` is a `Subpath`; `.git/config`, the `.git` path itself,
+/// `.mcp.json` and `hephaestus.toml` are each a `Literal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadOnlyKind {
+    /// Denies writes anywhere under the path: `(subpath …)` on Seatbelt, `--ro-bind` on bwrap.
+    Subpath,
+    /// Denies writes to exactly that path: `(literal …)` on Seatbelt; on bwrap a directory
+    /// literal gets a writable self-bind and a file literal gets `--ro-bind` (`bwrap.rs`).
+    Literal,
+}
+
+/// Whether a carve-out path existed at build time, and if so what it was. Recorded once, at
+/// `with_read_only` time, so `confine` stays IO-free and the backends read a fact rather than
+/// re-`stat`ing. Crate-private: no new public type beyond [`ReadOnlyKind`] (plan Task 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// Nothing existed at this path when the policy was built (`ReadOnlyKind::Literal` only —
+    /// a `Subpath` that does not exist is rejected instead).
+    Absent,
+    /// A regular file (or a non-directory of some other kind) existed at this path.
+    File,
+    /// A directory existed at this path.
+    Directory,
+}
+
+/// A canonical path inside a writable root that stays read-only. Built only by
+/// [`SandboxPolicy::with_read_only`], so a value of this type is a promise that
+/// canonicalization and root-containment already happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyPath {
+    path: PathBuf,
+    kind: ReadOnlyKind,
+    presence: Presence,
+}
+
+impl ReadOnlyPath {
+    /// The canonical, absolute path this carve-out names.
+    pub fn as_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether this carve-out denies a whole subtree or a single path.
+    pub fn kind(&self) -> ReadOnlyKind {
+        self.kind
+    }
+
+    /// Whether the path existed at build time, and if so what it was. `pub(crate)`: only
+    /// `bwrap.rs` (self-bind vs. ro-bind vs. skip) and `lib.rs` (the emitted-carve-out count
+    /// `ConfinedCommand::label` reports) need it; no wider consumer is specced (plan Task 2).
+    pub(crate) fn presence(&self) -> Presence {
+        self.presence
     }
 }
 
@@ -148,6 +323,12 @@ pub enum PolicyError {
         /// The underlying `io::Error`'s kind.
         kind: std::io::ErrorKind,
     },
+    /// A read-only carve-out's canonical path is not under any writable root (plan Task 2). It
+    /// is already read-only, so a carve-out line for it would say nothing.
+    CarveOutOutsideRoots {
+        /// The canonicalized path that was outside every writable root.
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for PolicyError {
@@ -165,6 +346,13 @@ impl std::fmt::Display for PolicyError {
                     f,
                     "writable root could not be resolved: {} ({kind})",
                     root.display()
+                )
+            }
+            PolicyError::CarveOutOutsideRoots { path } => {
+                write!(
+                    f,
+                    "read-only carve-out is not under any writable root: {}",
+                    path.display()
                 )
             }
         }
@@ -339,5 +527,102 @@ mod tests {
         let a = SandboxPolicy::new([PathBuf::from("relative/dir")]).unwrap_err();
         let b = SandboxPolicy::new([PathBuf::from("relative/dir")]).unwrap_err();
         assert_eq!(a, b);
+    }
+
+    /// Task 2 test. A carve-out whose canonical path is not under any writable root is
+    /// rejected, naming the canonicalized path.
+    #[test]
+    fn with_read_only_rejects_path_outside_roots() {
+        let tmp = TempDir::new("carve-out-outside");
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let policy = SandboxPolicy::new([root]).unwrap();
+
+        let err = policy
+            .with_read_only([(outside.clone(), ReadOnlyKind::Subpath)])
+            .unwrap_err();
+
+        match err {
+            PolicyError::CarveOutOutsideRoots { path } => {
+                assert_eq!(path, std::fs::canonicalize(&outside).unwrap());
+            }
+            other => panic!("expected CarveOutOutsideRoots, got {other:?}"),
+        }
+    }
+
+    /// Task 2 test. Three carve-outs supplied out of sorted order come back canonicalized and
+    /// sorted by path.
+    #[test]
+    fn with_read_only_canonicalizes_and_sorts() {
+        let tmp = TempDir::new("carve-out-sort");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let hooks = git_dir.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let config = git_dir.join("config");
+        std::fs::write(&config, "").unwrap();
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([
+                (config.clone(), ReadOnlyKind::Literal),
+                (git_dir.clone(), ReadOnlyKind::Literal),
+                (hooks.clone(), ReadOnlyKind::Subpath),
+            ])
+            .unwrap();
+
+        let mut expected: Vec<PathBuf> = vec![
+            std::fs::canonicalize(&config).unwrap(),
+            std::fs::canonicalize(&git_dir).unwrap(),
+            std::fs::canonicalize(&hooks).unwrap(),
+        ];
+        expected.sort();
+
+        let actual: Vec<PathBuf> = policy
+            .read_only_paths()
+            .iter()
+            .map(|p| p.as_path().to_path_buf())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    /// Task 2 test. A `Literal` carve-out on an absent path is accepted, canonicalized through
+    /// its parent, and recorded `Presence::Absent`; the same absent path as a `Subpath` is
+    /// rejected `RootUnresolvable` — a `Subpath` must exist.
+    #[test]
+    fn with_read_only_accepts_absent_literal_and_rejects_absent_subpath() {
+        let tmp = TempDir::new("carve-out-absent");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let absent_literal = root.join("hephaestus.toml");
+        let absent_subpath = root.join("missing-dir");
+        let policy = SandboxPolicy::new([root.clone()]).unwrap();
+
+        let with_literal = policy
+            .clone()
+            .with_read_only([(absent_literal.clone(), ReadOnlyKind::Literal)])
+            .unwrap();
+        let carve_out = &with_literal.read_only_paths()[0];
+        let expected_literal = std::fs::canonicalize(&root)
+            .unwrap()
+            .join("hephaestus.toml");
+        assert_eq!(carve_out.as_path(), expected_literal.as_path());
+        assert_eq!(carve_out.kind(), ReadOnlyKind::Literal);
+        assert_eq!(carve_out.presence(), Presence::Absent);
+
+        let err = policy
+            .with_read_only([(absent_subpath.clone(), ReadOnlyKind::Subpath)])
+            .unwrap_err();
+        match err {
+            PolicyError::RootUnresolvable { root: bad, kind } => {
+                assert_eq!(bad, absent_subpath);
+                assert_eq!(kind, std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected RootUnresolvable, got {other:?}"),
+        }
     }
 }

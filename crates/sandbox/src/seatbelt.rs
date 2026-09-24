@@ -4,7 +4,7 @@
 //! Pure string generation, gated on nothing (Global Constraint 14; spec §8, layer 1). The
 //! platform branch that decides *whether* to call these functions belongs to Task 4, not here.
 
-use crate::policy::{Network, SandboxPolicy};
+use crate::policy::{Network, ReadOnlyKind, SandboxPolicy};
 
 /// The Seatbelt interpreter, pinned absolutely and never resolved through `PATH`.
 ///
@@ -64,6 +64,15 @@ const PROFILE_PREAMBLE: &str = "(version 1)
 /// than a field of their own, because Auto is the only policy that sets `Denied` and they are
 /// all part of the same "unasked + contained" posture (see the note beside this function's
 /// caller in the plan). `Network::Uncontrolled` output stays byte-identical to before this task.
+///
+/// After the root lines and the network/hardening lines, one line per read-only carve-out
+/// (auto-mode-plan.md Task 2, auto-mode.md §7): `(deny file-write* (subpath (param
+/// "READ_ONLY_n")))` for [`ReadOnlyKind::Subpath`], `(deny file-write* (literal (param
+/// "READ_ONLY_n")))` for [`ReadOnlyKind::Literal`] — **including an absent literal**, whose
+/// canonical path (its parent, plus the file name) is supplied out of band exactly like a
+/// present one's. Order is load-bearing: Seatbelt's later rule wins, so the deny must come
+/// *after* the root allow it narrows (spec §7, measured) — a carve-out placed before the root
+/// allow would be overridden by it and enforce nothing.
 pub fn seatbelt_profile(policy: &SandboxPolicy) -> String {
     let mut profile = String::from(PROFILE_PREAMBLE);
     for index in 0..policy.writable_roots().len() {
@@ -75,6 +84,17 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> String {
         profile.push_str("(deny network-outbound)\n");
         profile.push_str("(deny user-preference-write)\n");
         profile.push_str("(deny file-ioctl (literal \"/dev/tty\"))\n");
+    }
+    for (index, carve_out) in policy.read_only_paths().iter().enumerate() {
+        let filter = match carve_out.kind() {
+            ReadOnlyKind::Subpath => "subpath",
+            ReadOnlyKind::Literal => "literal",
+        };
+        profile.push_str("(deny file-write* (");
+        profile.push_str(filter);
+        profile.push_str(" (param \"");
+        profile.push_str(&read_only_param(index));
+        profile.push_str("\")))\n");
     }
     profile
 }
@@ -96,7 +116,12 @@ pub fn seatbelt_profile(policy: &SandboxPolicy) -> String {
 /// back to `pub` undoes the constraint this comment names, so do not "fix" a caller elsewhere
 /// in the crate needing it by re-exporting — route through `confine` instead.
 pub(crate) fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
-    let mut argv = Vec::with_capacity(3 + policy.writable_roots().len() * 2 + 1 + command.len());
+    let mut argv = Vec::with_capacity(
+        3 + policy.writable_roots().len() * 2
+            + policy.read_only_paths().len() * 2
+            + 1
+            + command.len(),
+    );
     argv.push(SANDBOX_EXEC.to_string());
     argv.push("-p".to_string());
     argv.push(seatbelt_profile(policy));
@@ -108,6 +133,18 @@ pub(crate) fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<S
             root.as_path().display()
         ));
     }
+    // After every root `-D` pair (auto-mode-plan.md Task 2): one `-D READ_ONLY_n=<path>` per
+    // carve-out, in the same order the profile references `READ_ONLY_n`. An absent literal's
+    // path is supplied the same way as a present one's — the profile denies it regardless of
+    // whether it exists (spec §7.1, measured).
+    for (index, carve_out) in policy.read_only_paths().iter().enumerate() {
+        argv.push("-D".to_string());
+        argv.push(format!(
+            "{}={}",
+            read_only_param(index),
+            carve_out.as_path().display()
+        ));
+    }
     argv.push("--".to_string());
     argv.extend(command.iter().cloned());
     argv
@@ -116,6 +153,12 @@ pub(crate) fn seatbelt_argv(command: &[String], policy: &SandboxPolicy) -> Vec<S
 /// `"WRITABLE_ROOT_0"`, `"WRITABLE_ROOT_1"`, …
 pub(crate) fn writable_root_param(index: usize) -> String {
     format!("WRITABLE_ROOT_{index}")
+}
+
+/// `"READ_ONLY_0"`, `"READ_ONLY_1"`, … — beside `writable_root_param` (auto-mode-plan.md Task
+/// 2).
+pub(crate) fn read_only_param(index: usize) -> String {
+    format!("READ_ONLY_{index}")
 }
 
 #[cfg(test)]
@@ -397,5 +440,145 @@ mod tests {
             !profile.contains(canonical.to_str().unwrap()),
             "hostile root leaked into the profile text: {profile}"
         );
+    }
+
+    /// Task 2 test. Full-text `assert_eq!` for a `Subpath` carve-out: the deny line is
+    /// `(deny file-write* (subpath (param "READ_ONLY_0")))`, emitted after the root allow.
+    #[test]
+    fn profile_with_subpath_carve_out_matches_expected_text() {
+        let tmp = TempDir::new("subpath-carve-out");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([(hooks, crate::policy::ReadOnlyKind::Subpath)])
+            .unwrap();
+
+        let expected = concat!(
+            "(version 1)\n",
+            ";; Generated by hephaestus-sandbox. Do not edit; edit the policy.\n",
+            ";; Vocabulary: file writes only. Reads are unrestricted and the network is\n",
+            ";; uncontrolled, by construction, not by omission (docs/design/sandbox-crate.md §3).\n",
+            "(allow default)\n",
+            "(deny file-write*)\n",
+            "(allow file-write*\n",
+            "  (literal \"/dev/null\")\n",
+            "  (literal \"/dev/zero\")\n",
+            "  (literal \"/dev/random\")\n",
+            "  (literal \"/dev/urandom\")\n",
+            "  (literal \"/dev/stdin\")\n",
+            "  (literal \"/dev/stdout\")\n",
+            "  (literal \"/dev/stderr\")\n",
+            "  (literal \"/dev/tty\")\n",
+            "  (subpath \"/dev/fd\"))\n",
+            "(allow file-write* (subpath (param \"WRITABLE_ROOT_0\")))\n",
+            "(deny file-write* (subpath (param \"READ_ONLY_0\")))\n",
+        );
+
+        assert_eq!(seatbelt_profile(&policy), expected);
+    }
+
+    /// Task 2 test. Full-text `assert_eq!` for a `Literal` carve-out: the deny line is
+    /// `(deny file-write* (literal (param "READ_ONLY_0")))`.
+    #[test]
+    fn profile_with_literal_carve_out_matches_expected_text() {
+        let tmp = TempDir::new("literal-carve-out");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let config = root.join("config");
+        std::fs::write(&config, "").unwrap();
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([(config, crate::policy::ReadOnlyKind::Literal)])
+            .unwrap();
+
+        let expected = concat!(
+            "(version 1)\n",
+            ";; Generated by hephaestus-sandbox. Do not edit; edit the policy.\n",
+            ";; Vocabulary: file writes only. Reads are unrestricted and the network is\n",
+            ";; uncontrolled, by construction, not by omission (docs/design/sandbox-crate.md §3).\n",
+            "(allow default)\n",
+            "(deny file-write*)\n",
+            "(allow file-write*\n",
+            "  (literal \"/dev/null\")\n",
+            "  (literal \"/dev/zero\")\n",
+            "  (literal \"/dev/random\")\n",
+            "  (literal \"/dev/urandom\")\n",
+            "  (literal \"/dev/stdin\")\n",
+            "  (literal \"/dev/stdout\")\n",
+            "  (literal \"/dev/stderr\")\n",
+            "  (literal \"/dev/tty\")\n",
+            "  (subpath \"/dev/fd\"))\n",
+            "(allow file-write* (subpath (param \"WRITABLE_ROOT_0\")))\n",
+            "(deny file-write* (literal (param \"READ_ONLY_0\")))\n",
+        );
+
+        assert_eq!(seatbelt_profile(&policy), expected);
+    }
+
+    /// Task 2 test. An absent `Literal` carve-out still gets a deny line in the profile —
+    /// Seatbelt can deny writes to a path that does not exist yet (spec §7.1, measured), unlike
+    /// bwrap (`bwrap.rs`'s `argv_skips_absent_literal`).
+    #[test]
+    fn profile_emits_absent_literal() {
+        let tmp = TempDir::new("absent-literal-profile");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let absent = root.join("hephaestus.toml");
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([(absent, crate::policy::ReadOnlyKind::Literal)])
+            .unwrap();
+
+        let profile = seatbelt_profile(&policy);
+        assert!(
+            profile.contains("(deny file-write* (literal (param \"READ_ONLY_0\")))\n"),
+            "profile was: {profile}"
+        );
+    }
+
+    /// Task 2 test (unnamed by the plan, added for coverage of the argv half of the same
+    /// claim). `-D READ_ONLY_n=<path>` appears once per carve-out, after every root `-D` pair.
+    #[test]
+    fn argv_includes_read_only_params_after_root_params() {
+        let tmp = TempDir::new("argv-read-only-params");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let config = root.join("config");
+        std::fs::write(&config, "").unwrap();
+
+        let policy = SandboxPolicy::new([root.clone()])
+            .unwrap()
+            .with_read_only([
+                (hooks.clone(), crate::policy::ReadOnlyKind::Subpath),
+                (config.clone(), crate::policy::ReadOnlyKind::Literal),
+            ])
+            .unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = seatbelt_argv(&command, &policy);
+
+        let root_d = argv
+            .iter()
+            .position(|a| a.starts_with("WRITABLE_ROOT_0="))
+            .expect("root -D value present");
+        let first_read_only_d = argv
+            .iter()
+            .position(|a| a.starts_with("READ_ONLY_"))
+            .expect("a READ_ONLY -D value present");
+        assert!(first_read_only_d > root_d);
+
+        let read_only_values: Vec<&String> = argv
+            .iter()
+            .filter(|a| a.starts_with("READ_ONLY_"))
+            .collect();
+        assert_eq!(read_only_values.len(), 2);
     }
 }

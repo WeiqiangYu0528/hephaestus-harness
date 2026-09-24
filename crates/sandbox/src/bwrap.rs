@@ -6,7 +6,7 @@
 //! that decides *whether* to call this function belongs to `confine` in `lib.rs` (Task 3), not
 //! here. The mirror of `seatbelt.rs`, one module over (sandbox-linux.md §3).
 
-use crate::policy::{Network, SandboxPolicy};
+use crate::policy::{Network, Presence, ReadOnlyKind, SandboxPolicy};
 
 /// The bubblewrap interpreter, pinned absolutely and never resolved through `PATH`.
 ///
@@ -73,13 +73,29 @@ pub const BWRAP: &str = "/usr/bin/bwrap";
 /// a spawnable argv with no `Enforcement` beside it, and being ungated it would hand a macOS
 /// caller a `/usr/bin/bwrap …` argv for a binary that is not there. `confine` is the only
 /// sanctioned caller.
+///
+/// **Read-only carve-outs, after every `--bind R R` (auto-mode-plan.md Task 2, auto-mode.md
+/// §7):** in this order, load-bearing, measured —
+/// 1. one writable **self-bind** `--bind P P` per [`ReadOnlyKind::Literal`] whose recorded
+///    [`Presence`] is `Directory` (`.git`). This makes `P` a mountpoint: `mv`/`rm` of it fail
+///    `EBUSY`, while its contents stay writable underneath (so `git commit` still works).
+/// 2. then one `--ro-bind P P` per [`ReadOnlyKind::Subpath`] and per `Literal` whose `Presence`
+///    is `File`.
+///
+/// A self-bind emitted *after* the ro-binds masks them — hook/config writes then succeed — so
+/// the two passes below are not reorderable (measured, spec §7). A `Literal` whose `Presence`
+/// is `Absent` is **skipped**: bwrap can only protect a path by mounting over it, and every way
+/// to mount over an absent path creates a host file/dir that outlives the command (spec §7.1) —
+/// the caveat this leaves is named there, not hidden here.
 pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<String> {
     let denied = policy.network == Network::Denied;
+    let read_only = policy.read_only_paths();
     let mut argv = Vec::with_capacity(
         4 + 1
             + 2
             + if denied { 4 } else { 0 }
             + policy.writable_roots().len() * 2
+            + read_only.len() * 2
             + 1
             + command.len(),
     );
@@ -102,6 +118,29 @@ pub(crate) fn bwrap_argv(command: &[String], policy: &SandboxPolicy) -> Vec<Stri
         argv.push("--bind".to_string());
         argv.push(root.as_path().display().to_string());
         argv.push(root.as_path().display().to_string());
+    }
+    // Pass 1: directory-literal self-binds.
+    for carve_out in read_only {
+        if carve_out.kind() == ReadOnlyKind::Literal && carve_out.presence() == Presence::Directory
+        {
+            let path = carve_out.as_path().display().to_string();
+            argv.push("--bind".to_string());
+            argv.push(path.clone());
+            argv.push(path);
+        }
+    }
+    // Pass 2: ro-binds — every Subpath, and a file Literal. An absent Literal is skipped.
+    for carve_out in read_only {
+        let ro_bind = match carve_out.kind() {
+            ReadOnlyKind::Subpath => true,
+            ReadOnlyKind::Literal => carve_out.presence() == Presence::File,
+        };
+        if ro_bind {
+            let path = carve_out.as_path().display().to_string();
+            argv.push("--ro-bind".to_string());
+            argv.push(path.clone());
+            argv.push(path);
+        }
     }
     argv.push("--".to_string());
     argv.extend(command.iter().cloned());
@@ -346,5 +385,139 @@ mod tests {
 
         assert_eq!(argv[0], BWRAP);
         assert!(Path::new(BWRAP).is_absolute());
+    }
+
+    /// Task 2 test. Full-text `assert_eq!` pinning the whole order: the writable root, then the
+    /// directory-literal self-bind, then the ro-binds (subpath, then file literal) — in that
+    /// order because the input carve-outs sort to `[.git, .git/config, .git/hooks]`.
+    #[test]
+    fn argv_with_carve_out_matches_expected_text() {
+        let tmp = TempDir::new("carve-out-argv");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let hooks = git_dir.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let config = git_dir.join("config");
+        std::fs::write(&config, "").unwrap();
+
+        let policy = SandboxPolicy::new([root.clone()])
+            .unwrap()
+            .with_read_only([
+                (hooks.clone(), ReadOnlyKind::Subpath),
+                (config.clone(), ReadOnlyKind::Literal),
+                (git_dir.clone(), ReadOnlyKind::Literal),
+            ])
+            .unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let canonical_git = std::fs::canonicalize(&git_dir).unwrap();
+        let canonical_config = std::fs::canonicalize(&config).unwrap();
+        let canonical_hooks = std::fs::canonicalize(&hooks).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = bwrap_argv(&command, &policy);
+
+        assert_eq!(
+            argv,
+            vec![
+                BWRAP.to_string(),
+                "--unshare-user".to_string(),
+                "--ro-bind".to_string(),
+                "/".to_string(),
+                "/".to_string(),
+                "--dev".to_string(),
+                "/dev".to_string(),
+                "--bind".to_string(),
+                canonical_root.display().to_string(),
+                canonical_root.display().to_string(),
+                "--bind".to_string(),
+                canonical_git.display().to_string(),
+                canonical_git.display().to_string(),
+                "--ro-bind".to_string(),
+                canonical_config.display().to_string(),
+                canonical_config.display().to_string(),
+                "--ro-bind".to_string(),
+                canonical_hooks.display().to_string(),
+                canonical_hooks.display().to_string(),
+                "--".to_string(),
+                "/bin/echo".to_string(),
+            ]
+        );
+    }
+
+    /// Task 2 test. An absent `Literal` carve-out leaves no trace in the argv at all — no
+    /// self-bind, no ro-bind — because bwrap cannot cover an absent path without creating a
+    /// host file (spec §7.1). The macOS twin, `profile_emits_absent_literal` (`seatbelt.rs`),
+    /// asserts the opposite.
+    #[test]
+    fn argv_skips_absent_literal() {
+        let tmp = TempDir::new("absent-literal-argv");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let absent = root.join("hephaestus.toml");
+
+        let policy = SandboxPolicy::new([root.clone()])
+            .unwrap()
+            .with_read_only([(absent, ReadOnlyKind::Literal)])
+            .unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = bwrap_argv(&command, &policy);
+
+        assert!(
+            !argv.iter().any(|a| a.contains("hephaestus.toml")),
+            "an absent literal must leave no trace in the argv: {argv:?}"
+        );
+        let ro_bind_count = argv.iter().filter(|a| *a == "--ro-bind").count();
+        assert_eq!(
+            ro_bind_count, 1,
+            "only the base `--ro-bind / /` should remain: {argv:?}"
+        );
+        let bind_count = argv.iter().filter(|a| *a == "--bind").count();
+        assert_eq!(
+            bind_count, 1,
+            "only the root bind should remain, no self-bind: {argv:?}"
+        );
+    }
+
+    /// Task 2 test. A `Literal` carve-out that is a **file** (`.git/config`) gets `--ro-bind`,
+    /// never a self-bind — the writable self-bind is reserved for a directory literal (`.git`
+    /// itself), because only a directory needs to stay a mountpoint to resist rename/remove
+    /// while its contents stay writable.
+    #[test]
+    fn argv_file_literal_is_ro_bind() {
+        let tmp = TempDir::new("file-literal-argv");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("hephaestus.toml");
+        std::fs::write(&file, "").unwrap();
+
+        let policy = SandboxPolicy::new([root.clone()])
+            .unwrap()
+            .with_read_only([(file.clone(), ReadOnlyKind::Literal)])
+            .unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let argv = bwrap_argv(&command, &policy);
+
+        let ro_bind_index = argv
+            .iter()
+            .rposition(|a| a == "--ro-bind")
+            .expect("a ro-bind for the file literal");
+        assert_eq!(
+            argv[ro_bind_index + 1],
+            canonical_file.display().to_string()
+        );
+        assert_eq!(
+            argv[ro_bind_index + 2],
+            canonical_file.display().to_string()
+        );
+        let bind_count = argv.iter().filter(|a| *a == "--bind").count();
+        assert_eq!(
+            bind_count, 1,
+            "only the root bind, no self-bind for a file literal: {argv:?}"
+        );
     }
 }

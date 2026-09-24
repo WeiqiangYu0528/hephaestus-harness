@@ -16,7 +16,9 @@ mod test_support;
 
 pub use bwrap::BWRAP;
 pub use honesty::{Backend, Caveat, Enforcement, Unenforced};
-pub use policy::{Network, PolicyError, Reads, SandboxPolicy, WritableRoot};
+pub use policy::{
+    Network, PolicyError, ReadOnlyKind, ReadOnlyPath, Reads, SandboxPolicy, WritableRoot,
+};
 // `seatbelt_argv` is deliberately not re-exported: see its doc comment in `seatbelt.rs` and
 // Task 5 Step 0 item 2 (Global Constraint 7a, spec §5.3). `seatbelt_profile`, `SANDBOX_EXEC`,
 // and `RUNNER_ERROR_PREFIX` carry no `Enforcement` and stay public. `bwrap_argv` is not
@@ -60,6 +62,9 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             },
             profile: Some(seatbelt::seatbelt_profile(policy)),
             writable_root_count: policy.writable_roots().len(),
+            // Seatbelt emits a deny line for every carve-out, present or absent (spec §7.1,
+            // seatbelt.rs) — the count `label()` reports is simply all of them.
+            read_only_emitted_count: policy.read_only_paths().len(),
         }
     } else if cfg!(target_os = "linux") {
         // bwrap enforces the file-write policy as written, with one measured gap: hard links
@@ -81,6 +86,16 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             // it *is* the argv, which `core` can already log (spec §3.4).
             profile: None,
             writable_root_count: policy.writable_roots().len(),
+            // bwrap skips an absent `Literal` (spec §7.1, bwrap.rs) — the count `label()`
+            // reports is what this backend actually emitted, not what the policy asked for.
+            read_only_emitted_count: policy
+                .read_only_paths()
+                .iter()
+                .filter(|carve_out| {
+                    !(carve_out.kind() == crate::policy::ReadOnlyKind::Literal
+                        && carve_out.presence() == crate::policy::Presence::Absent)
+                })
+                .count(),
         }
     } else {
         // No stub backend, by design (spec §6): a `landlock_confine` that returns its input is
@@ -96,6 +111,9 @@ pub fn confine(command: &[String], policy: &SandboxPolicy) -> ConfinedCommand {
             },
             profile: None,
             writable_root_count: policy.writable_roots().len(),
+            // Nothing was confined, so nothing was emitted; `label()` never reads this field
+            // for an unenforced invocation anyway (see its own doc).
+            read_only_emitted_count: 0,
         }
     }
 }
@@ -109,6 +127,10 @@ pub struct ConfinedCommand {
     enforcement: Enforcement,
     profile: Option<String>,
     writable_root_count: usize,
+    /// The number of read-only carve-outs this **backend actually emitted** (auto-mode-plan.md
+    /// Task 2) — not `policy.read_only_paths().len()`: on bwrap an absent `Literal` is skipped
+    /// (`bwrap.rs`), so the two can differ. `label()` is the only reader.
+    read_only_emitted_count: usize,
 }
 
 impl ConfinedCommand {
@@ -140,7 +162,8 @@ impl ConfinedCommand {
     /// a denial, following codex's rule that denials go to the model.
     ///
     /// e.g. `partial (macos-seatbelt): reads unrestricted; network uncontrolled; hard links
-    /// out of a writable root are not blocked; file writes confined to 2 roots`
+    /// out of a writable root are not blocked; file writes confined to 2 roots, 3 read-only
+    /// paths inside them`
     ///
     /// Two rules, both load-bearing (spec §5.4):
     /// - **Append, never splice.** `format!("{enforcement}; {clause}")`. Inserting the clause
@@ -149,15 +172,28 @@ impl ConfinedCommand {
     ///   the policy *asked for*; on an unenforced line nothing was confined, so
     ///   `unenforced (…); file writes confined to 2 roots` would contradict itself inside one
     ///   sentence. `Display`'s reason clause is already the complete statement.
+    ///
+    /// **When carve-outs were emitted** (auto-mode-plan.md Task 2), the root clause gains a
+    /// second part, singular/plural exactly as the root clause itself is: `, 1 read-only path
+    /// inside them` / `, N read-only paths inside them`. `read_only_emitted_count` is what
+    /// **this backend actually emitted**, not `policy.read_only_paths().len()` — on bwrap an
+    /// absent `Literal` is skipped, so a carve-out the policy asked for may not be counted here
+    /// (`bwrap.rs`). Unchanged (no `, … read-only path(s)` clause at all) when nothing was
+    /// emitted.
     pub fn label(&self) -> String {
         let enforcement = self.enforcement;
         if !enforcement.is_enforced() {
             return enforcement.to_string();
         }
-        let clause = match self.writable_root_count {
+        let root_clause = match self.writable_root_count {
             0 => "all file writes denied".to_string(),
             1 => "file writes confined to 1 root".to_string(),
             n => format!("file writes confined to {n} roots"),
+        };
+        let clause = match self.read_only_emitted_count {
+            0 => root_clause,
+            1 => format!("{root_clause}, 1 read-only path inside them"),
+            n => format!("{root_clause}, {n} read-only paths inside them"),
         };
         format!("{enforcement}; {clause}")
     }
@@ -479,9 +515,76 @@ mod tests {
             },
             profile: None,
             writable_root_count: 3,
+            read_only_emitted_count: 0,
         };
 
         let label = confined.label();
         assert!(!label.contains("confined to"), "label was: {label}");
+    }
+
+    /// Task 2 test. Three present carve-outs (a directory literal, a file literal, a subpath)
+    /// all get emitted on both backends, so the label names all three.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn label_names_read_only_paths() {
+        let tmp = TempDir::new("label-read-only");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let hooks = git_dir.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let config = git_dir.join("config");
+        std::fs::write(&config, "").unwrap();
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([
+                (hooks, ReadOnlyKind::Subpath),
+                (config, ReadOnlyKind::Literal),
+                (git_dir, ReadOnlyKind::Literal),
+            ])
+            .unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let label = confine(&command, &policy).label();
+        assert!(
+            label.ends_with("; file writes confined to 1 root, 3 read-only paths inside them"),
+            "label was: {label}"
+        );
+    }
+
+    /// Task 2 test, Linux only. An absent `Literal` is not counted — bwrap skips it, so `M` is
+    /// what this backend actually emitted (2: the directory-literal self-bind and the subpath
+    /// ro-bind), not the 3 carve-outs the policy asked for. The macOS twin would count all 3
+    /// (Seatbelt emits every carve-out, present or absent), which is exactly why this test is
+    /// backend-specific rather than shared with `label_names_read_only_paths` above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn label_counts_only_emitted_carve_outs_on_linux() {
+        let tmp = TempDir::new("label-linux-absent");
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let git_dir = root.join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let hooks = git_dir.join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let absent = root.join("hephaestus.toml");
+
+        let policy = SandboxPolicy::new([root])
+            .unwrap()
+            .with_read_only([
+                (git_dir, ReadOnlyKind::Literal),
+                (hooks, ReadOnlyKind::Subpath),
+                (absent, ReadOnlyKind::Literal),
+            ])
+            .unwrap();
+        let command = vec!["/bin/echo".to_string()];
+
+        let label = confine(&command, &policy).label();
+        assert!(
+            label.ends_with("; file writes confined to 1 root, 2 read-only paths inside them"),
+            "label was: {label}"
+        );
     }
 }
