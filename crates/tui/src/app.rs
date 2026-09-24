@@ -1111,10 +1111,10 @@ impl<W: Write> App<W> {
         vec![Effect::SendControl(Request::Interrupt { session })]
     }
 
-    /// `Shift+Tab` (permission-modes.md §12.2 Ruling P14): cycle the active session's
-    /// permission mode, `Ask` <-> `Plan`, via `session/setMode` — the two-arm cycle §12.2
-    /// argues needs no `/mode` slash command (this enum stays two arms; a third would make
-    /// cycling ambiguous, its own named trigger for revisiting that).
+    /// `Shift+Tab` (permission-modes.md §12.2 Ruling P14, order finalized by
+    /// auto-mode-plan.md Task 10): cycle the active session's permission mode,
+    /// `Ask -> Auto -> Plan -> Ask`, via `session/setMode` — the same order the web chip
+    /// cycles in (auto-mode.md §8.6).
     ///
     /// The toggle reads [`App::session`]'s own `mode` field — the DECLARED value
     /// [`App::project_event`]'s fold keeps current, which already IS the latest `to` this
@@ -1130,10 +1130,9 @@ impl<W: Write> App<W> {
         };
         let session = summary.id.clone();
         let next = match summary.mode.unwrap_or_default() {
-            PermissionMode::Ask => PermissionMode::Plan,
-            PermissionMode::Plan => PermissionMode::Ask,
-            // auto-mode-plan.md Task 4: placeholder order — Task 10 sets the final cycle.
+            PermissionMode::Ask => PermissionMode::Auto,
             PermissionMode::Auto => PermissionMode::Plan,
+            PermissionMode::Plan => PermissionMode::Ask,
         };
         self.issue_request(Request::SetMode { session, mode: next })
     }

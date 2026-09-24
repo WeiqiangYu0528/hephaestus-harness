@@ -2108,11 +2108,32 @@ mod tests {
 
     // --- Shift+Tab: the permission-mode keybinding (permission-modes.md §12.2 Ruling P14) --
 
-    /// `BackTab` sends `session/setMode`, toggling away from the session's current mode — the
-    /// fresh-session default `Ask` toggles to `Plan`.
+    /// `BackTab` sends `session/setMode`, cycling the session's current mode through the full
+    /// three-arm order (auto-mode-plan.md Task 10): the fresh-session default `Ask` toggles to
+    /// `Auto`, `Auto` toggles to `Plan`, and `Plan` closes the loop back to `Ask` — the same
+    /// order the web chip cycles in (auto-mode.md §8.6). Each step is driven by folding the
+    /// mode directly into the session summary (as `shift_tab_toggles_plan_back_to_ask` used
+    /// to), rather than round-tripping a `ModeSet` reply, so this test only exercises
+    /// `cycle_mode`'s own arm order.
     #[test]
-    fn shift_tab_sends_setmode_toggling_ask_to_plan() {
+    fn backtab_cycles_ask_auto_plan_ask() {
         let mut app = app();
+
+        // Ask -> Auto.
+        let effects = app.update(key(KeyCode::BackTab));
+        assert_eq!(
+            effects,
+            vec![Effect::Send(Request::SetMode {
+                session: SessionId::new("s1"),
+                mode: PermissionMode::Auto,
+            })],
+            "{effects:?}"
+        );
+
+        // Auto -> Plan.
+        let mut auto_summary = summary();
+        auto_summary.mode = Some(PermissionMode::Auto);
+        app.set_session(auto_summary);
         let effects = app.update(key(KeyCode::BackTab));
         assert_eq!(
             effects,
@@ -2122,15 +2143,11 @@ mod tests {
             })],
             "{effects:?}"
         );
-    }
 
-    /// The toggle is a real cycle: `Plan` back to `Ask`.
-    #[test]
-    fn shift_tab_toggles_plan_back_to_ask() {
-        let mut app = app();
-        let mut summary = summary();
-        summary.mode = Some(PermissionMode::Plan);
-        app.set_session(summary);
+        // Plan -> Ask, closing the cycle.
+        let mut plan_summary = summary();
+        plan_summary.mode = Some(PermissionMode::Plan);
+        app.set_session(plan_summary);
         let effects = app.update(key(KeyCode::BackTab));
         assert_eq!(
             effects,

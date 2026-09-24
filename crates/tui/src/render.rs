@@ -2909,6 +2909,42 @@ mod tests {
         assert!(text.contains("plan · next turn"), "{text}");
     }
 
+    /// `Auto`, applied and not pending: the segment carries the standing "sandboxed" fact
+    /// (auto-mode-plan.md Task 10, Task 4's placeholder verified rather than duplicated) —
+    /// `auto · sandboxed`, not the bare `auto` text `Plan`'s non-pending arm renders.
+    #[test]
+    fn status_line_shows_auto_sandboxed() {
+        let session = SessionId::new("01JD8TEST");
+        let line = status_line(
+            &TurnStatus::Idle,
+            Some("echo"),
+            Some(&session),
+            None,
+            no_gauge(),
+            Some((PermissionMode::Auto, false)),
+        );
+        let text = line_text(&line);
+        assert!(text.contains("idle · auto · sandboxed · heat ["), "{text}");
+        assert!(!text.contains("next turn"), "{text}");
+    }
+
+    /// A mid-turn `session/setMode` into `Auto` still awaiting the next turn renders the same
+    /// pending shape `Plan` does — `auto · next turn`, not `auto · sandboxed · next turn`.
+    #[test]
+    fn status_line_shows_auto_next_turn_while_pending() {
+        let line = status_line(
+            &TurnStatus::Idle,
+            None,
+            None,
+            None,
+            no_gauge(),
+            Some((PermissionMode::Auto, true)),
+        );
+        let text = line_text(&line);
+        assert!(text.contains("auto · next turn"), "{text}");
+        assert!(!text.contains("sandboxed"), "{text}");
+    }
+
     // --- Chat items (spec §5 (v2)) ----------------------------------------------------
 
     #[test]
