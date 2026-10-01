@@ -171,7 +171,9 @@ impl TraceStatsFold {
         match surface {
             SurfaceEvent::Preamble(_) => {}
             SurfaceEvent::UserMessage(_) => {}
-            SurfaceEvent::AssistantMessage(_) => self.close_current_request_on_assistant_message(at),
+            SurfaceEvent::AssistantMessage(_) => {
+                self.close_current_request_on_assistant_message(at)
+            }
             SurfaceEvent::ToolResult(result) => self.resolve_tool_call(&result.call, at),
             SurfaceEvent::Shadow(_) => {}
         }
@@ -413,12 +415,14 @@ impl TraceStatsFold {
                 // no such figure), so an attributed sample simply changes nothing further —
                 // the attribution check itself is the fact worth keeping.
                 if !self.open_turn {
-                    self.stats.unattributed_metric = self.stats.unattributed_metric.saturating_add(1);
+                    self.stats.unattributed_metric =
+                        self.stats.unattributed_metric.saturating_add(1);
                 }
             }
             LatencyPhase::TimeToFirstToken => {
                 if !self.open_step {
-                    self.stats.unattributed_metric = self.stats.unattributed_metric.saturating_add(1);
+                    self.stats.unattributed_metric =
+                        self.stats.unattributed_metric.saturating_add(1);
                 } else {
                     self.stats.ttft_ms = self.stats.ttft_ms.saturating_add(ms);
                     self.stats.ttft_samples = self.stats.ttft_samples.saturating_add(1);
@@ -427,7 +431,8 @@ impl TraceStatsFold {
             LatencyPhase::Request => {
                 // The STEP figure (§0.1 exception 2), never the model one.
                 if !self.open_step {
-                    self.stats.unattributed_metric = self.stats.unattributed_metric.saturating_add(1);
+                    self.stats.unattributed_metric =
+                        self.stats.unattributed_metric.saturating_add(1);
                 } else {
                     self.stats.step_ms = self.stats.step_ms.saturating_add(ms);
                 }
@@ -469,7 +474,8 @@ impl TraceStatsFold {
                 if p.hit {
                     self.stats.cache_read = self.stats.cache_read.saturating_add(cache_read);
                 }
-                self.stats.cache_denominator = self.stats.cache_denominator.saturating_add(denominator);
+                self.stats.cache_denominator =
+                    self.stats.cache_denominator.saturating_add(denominator);
                 self.stats.cache_reported = true;
             }
         }
@@ -598,13 +604,20 @@ pub fn trace_stats_line(stats: &TraceStats, tokens: Option<(u64, u64)>) -> Optio
     }
 
     let mut speed: Vec<String> = Vec::new();
-    if let Some(half_up) = stats.ttft_ms.saturating_add(stats.ttft_samples / 2).checked_div(stats.ttft_samples) {
+    if let Some(half_up) = stats
+        .ttft_ms
+        .saturating_add(stats.ttft_samples / 2)
+        .checked_div(stats.ttft_samples)
+    {
         // Round-half-up integer average (mirrors `Math.round(ttftMs / ttftSamples)`).
         speed.push(format!("first token {} avg", format_duration(half_up)));
     }
     if stats.decode_ms > 0 {
         let tokens_per_second = stats.decode_tokens as f64 / (stats.decode_ms as f64 / 1000.0);
-        speed.push(format!("{} tok/s", format_tokens_per_second(tokens_per_second)));
+        speed.push(format!(
+            "{} tok/s",
+            format_tokens_per_second(tokens_per_second)
+        ));
     }
     if !speed.is_empty() {
         groups.push(speed.join(" · "));
@@ -689,11 +702,17 @@ mod tests {
     }
 
     fn step_started(s: StepId, at_ms: u64) -> Event {
-        evt(EventBody::Journal(JournalEvent::StepStarted { step: s }), at_ms)
+        evt(
+            EventBody::Journal(JournalEvent::StepStarted { step: s }),
+            at_ms,
+        )
     }
 
     fn step_ended(s: StepId, at_ms: u64) -> Event {
-        evt(EventBody::Journal(JournalEvent::StepEnded { step: s }), at_ms)
+        evt(
+            EventBody::Journal(JournalEvent::StepEnded { step: s }),
+            at_ms,
+        )
     }
 
     fn request_started(s: StepId, at_ms: u64) -> Event {
@@ -816,7 +835,13 @@ mod tests {
         )
     }
 
-    fn metric_tokens(input: u64, output: u64, cache_read: u64, cache_write: u64, at_ms: u64) -> Event {
+    fn metric_tokens(
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        at_ms: u64,
+    ) -> Event {
         evt(
             EventBody::Journal(JournalEvent::Metric {
                 sample: MetricSample::Tokens {
@@ -937,7 +962,10 @@ mod tests {
     fn step_time_never_labelled_llm_and_differs_from_llm_time_on_a_fixture_with_a_tool_call() {
         let stats = build_fixture().stats();
         assert_eq!(stats.step_ms, 140);
-        assert_ne!(stats.step_ms, stats.llm_ms, "the fixture's own tool call makes these differ");
+        assert_ne!(
+            stats.step_ms, stats.llm_ms,
+            "the fixture's own tool call makes these differ"
+        );
     }
 
     #[test]
@@ -956,7 +984,10 @@ mod tests {
     fn tok_per_second() {
         let stats = build_fixture().stats();
         // decodeTokens / (decodeMs / 1000) = 50 / (100 / 1000) = 500.
-        assert_eq!(stats.decode_tokens as f64 / (stats.decode_ms as f64 / 1000.0), 500.0);
+        assert_eq!(
+            stats.decode_tokens as f64 / (stats.decode_ms as f64 / 1000.0),
+            500.0
+        );
     }
 
     #[test]
@@ -974,7 +1005,14 @@ mod tests {
     fn llm_time_excludes_a_failed_request() {
         let s = step(1, 1);
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[step_started(s, 0), request_started(s, 0), request_failed(s, 10)]);
+        feed(
+            &mut fold,
+            &[
+                step_started(s, 0),
+                request_started(s, 0),
+                request_failed(s, 10),
+            ],
+        );
         assert_eq!(fold.stats().llm_ms, 0);
     }
 
@@ -1024,7 +1062,10 @@ mod tests {
     fn a_skipped_call_contributes_no_tool_time() {
         let s = step(1, 1);
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[tool_call_skipped("c1", s, SyntheticReason::Denied, 0)]);
+        feed(
+            &mut fold,
+            &[tool_call_skipped("c1", s, SyntheticReason::Denied, 0)],
+        );
         let stats = fold.stats();
         assert_eq!(stats.tool_sum_ms, 0);
         assert_eq!(stats.tool_union_ms, 0);
@@ -1037,7 +1078,13 @@ mod tests {
     #[test]
     fn cache_a_hit_bearing_session() {
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[metric_cache_prefix(true, None, 0), metric_tokens(100, 10, 50, 0, 1)]);
+        feed(
+            &mut fold,
+            &[
+                metric_cache_prefix(true, None, 0),
+                metric_tokens(100, 10, 50, 0, 1),
+            ],
+        );
         let stats = fold.stats();
         assert!(stats.cache_reported);
         assert_eq!(stats.cache_read, 50);
@@ -1067,7 +1114,13 @@ mod tests {
     #[test]
     fn cache_an_all_unreported_session_reads_not_reported() {
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[metric_cache_prefix(false, None, 0), metric_tokens(100, 10, 0, 0, 1)]);
+        feed(
+            &mut fold,
+            &[
+                metric_cache_prefix(false, None, 0),
+                metric_tokens(100, 10, 0, 0, 1),
+            ],
+        );
         let stats = fold.stats();
         assert!(!stats.cache_reported);
         assert_eq!(stats.unreported_requests, 1);
@@ -1107,7 +1160,14 @@ mod tests {
     #[test]
     fn turn_total_after_turn_ended_is_attributed_and_unattributed_metric_stays_zero() {
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[turn_started(1, 0), turn_ended(1, 10), metric_latency(LatencyPhase::TurnTotal, 42, 11)]);
+        feed(
+            &mut fold,
+            &[
+                turn_started(1, 0),
+                turn_ended(1, 10),
+                metric_latency(LatencyPhase::TurnTotal, 42, 11),
+            ],
+        );
         assert_eq!(fold.stats().unattributed_metric, 0);
     }
 
@@ -1116,7 +1176,11 @@ mod tests {
         let mut fold = TraceStatsFold::default();
         feed(
             &mut fold,
-            &[turn_started(1, 0), metric_cache_prefix(false, None, 1), metric_tokens(100, 10, 0, 0, 2)],
+            &[
+                turn_started(1, 0),
+                metric_cache_prefix(false, None, 1),
+                metric_tokens(100, 10, 0, 0, 2),
+            ],
         );
         let stats = fold.stats();
         assert_eq!(stats.session_level_token_samples, 1);
@@ -1126,7 +1190,13 @@ mod tests {
     #[test]
     fn a_tokens_sample_with_no_turn_open_at_all_does_the_same() {
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[metric_cache_prefix(false, None, 0), metric_tokens(100, 10, 0, 0, 1)]);
+        feed(
+            &mut fold,
+            &[
+                metric_cache_prefix(false, None, 0),
+                metric_tokens(100, 10, 0, 0, 1),
+            ],
+        );
         assert_eq!(fold.stats().session_level_token_samples, 1);
     }
 
@@ -1159,7 +1229,8 @@ mod tests {
     }
 
     #[test]
-    fn negative_a_request_latency_with_no_open_step_increments_unattributed_and_changes_no_figure() {
+    fn negative_a_request_latency_with_no_open_step_increments_unattributed_and_changes_no_figure()
+    {
         let mut fold = TraceStatsFold::default();
         feed(&mut fold, &[metric_latency(LatencyPhase::Request, 999, 0)]);
         let stats = fold.stats();
@@ -1176,7 +1247,14 @@ mod tests {
         let s = step(1, 1);
         let mut fold = TraceStatsFold::default();
         // AssistantMessage.at < RequestStarted.at.
-        feed(&mut fold, &[step_started(s, 100), request_started(s, 100), assistant_message(s, 50)]);
+        feed(
+            &mut fold,
+            &[
+                step_started(s, 100),
+                request_started(s, 100),
+                assistant_message(s, 50),
+            ],
+        );
         let stats = fold.stats();
         assert_eq!(stats.llm_ms, 0);
         assert!(stats.clock_skew >= 1);
@@ -1186,7 +1264,13 @@ mod tests {
     fn backwards_clock_clamps_a_tool_interval_to_zero_and_counts_clock_skew() {
         let s = step(1, 1);
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[tool_call_dispatched("c1", s, "bash", 100), tool_result_ok("c1", s, 50)]);
+        feed(
+            &mut fold,
+            &[
+                tool_call_dispatched("c1", s, "bash", 100),
+                tool_result_ok("c1", s, 50),
+            ],
+        );
         let stats = fold.stats();
         assert_eq!(stats.tool_sum_ms, 0);
         assert!(stats.clock_skew >= 1);
@@ -1200,7 +1284,14 @@ mod tests {
     fn an_in_flight_request_contributes_to_no_figure_until_it_closes() {
         let s = step(1, 1);
         let mut fold = TraceStatsFold::default();
-        feed(&mut fold, &[step_started(s, 0), request_started(s, 0), stream_delta(s, 5)]);
+        feed(
+            &mut fold,
+            &[
+                step_started(s, 0),
+                request_started(s, 0),
+                stream_delta(s, 5),
+            ],
+        );
         let stats = fold.stats();
         assert_eq!(stats.llm_ms, 0);
         assert_eq!(stats.ttft_samples, 0);

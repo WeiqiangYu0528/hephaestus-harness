@@ -4591,9 +4591,7 @@ mod tests {
 
         let parent_events = store.get_events(&parent, Seq(0), 100, None).unwrap();
         let settled_outcome = parent_events.iter().find_map(|e| match &e.body {
-            EventBody::Journal(JournalEvent::ChildSettled { child: c, outcome })
-                if c == &child =>
-            {
+            EventBody::Journal(JournalEvent::ChildSettled { child: c, outcome }) if c == &child => {
                 Some(*outcome)
             }
             _ => None,

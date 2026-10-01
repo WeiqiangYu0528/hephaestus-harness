@@ -725,8 +725,11 @@ fn auto_bash_cannot_write_git_hooks_or_config() {
                 // permitted", bwrap says "Read-only file system"; "Permission denied" covers a
                 // plain POSIX EACCES if a backend is ever unenforced) so this can't pass
                 // vacuously.
-                let expected_denial =
-                    ["Operation not permitted", "Read-only file system", "Permission denied"];
+                let expected_denial = [
+                    "Operation not permitted",
+                    "Read-only file system",
+                    "Permission denied",
+                ];
                 assert!(
                     expected_denial.iter().any(|m| text.contains(m)),
                     "{id}: exit {code} but the text doesn't look like a sandbox denial \

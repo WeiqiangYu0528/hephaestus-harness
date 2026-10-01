@@ -213,7 +213,10 @@ pub fn unpaired_children(log: &EventLog) -> Vec<SessionId> {
             _ => {}
         }
     }
-    spawned.into_iter().filter(|c| !settled.contains(c)).collect()
+    spawned
+        .into_iter()
+        .filter(|c| !settled.contains(c))
+        .collect()
 }
 
 /// concurrent-turns-plan.md Task 6 (docs/design/concurrent-turns.md §8.2, subagents.md §13
@@ -260,7 +263,11 @@ pub fn dangling_last_turn(log: &EventLog) -> Option<TurnId> {
             EventBody::Journal(JournalEvent::TurnEnded { turn, .. }) if *turn == last_started
         )
     });
-    if already_ended { None } else { Some(last_started) }
+    if already_ended {
+        None
+    } else {
+        Some(last_started)
+    }
 }
 
 /// The synthetic `ToolResult` body shared by both repair cases.

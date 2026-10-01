@@ -190,10 +190,7 @@ fn full_session_over_real_pipes() {
     }
 
     // Only now — the turn durably over — does asking for its context/seq/export mean anything.
-    let script = format!(
-        "context\nseq 4\nexport {}\nquit\n",
-        export_path.display()
-    );
+    let script = format!("context\nseq 4\nexport {}\nquit\n", export_path.display());
     let result = run_step(&mut harness, &mut state, &clock, &script, &mut output);
     assert!(result.is_ok(), "{result:?}");
 

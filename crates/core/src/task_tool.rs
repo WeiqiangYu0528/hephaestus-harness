@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn input_schema_matches_subagents_md_section_7_2_as_amended_by_concurrent_turns_md_section_6_1()
-     {
+    {
         let schema = TaskTool.input_schema();
         assert_eq!(
             schema,

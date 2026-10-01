@@ -296,13 +296,7 @@ mod tests {
         );
         assert!(
             hooks
-                .on_approval_decided(
-                    &mut sink,
-                    &clock,
-                    &call,
-                    ApprovalDecision::AllowOnce,
-                    step,
-                )
+                .on_approval_decided(&mut sink, &clock, &call, ApprovalDecision::AllowOnce, step,)
                 .is_ok()
         );
         let child = SessionId::new("child");

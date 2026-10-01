@@ -65,11 +65,11 @@ pub use discovery::{
     DiscoveredSource, Discovery, OLLAMA_BASE_URL, discover, discover_config, discovery_transport,
 };
 pub use eviction::{estimate_tokens, record_result};
-pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 pub use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
     RequestParams, ShapedRequest, ShapingDiagnostics, Transport, Usage,
 };
+pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // mcp-plan.md Task 11 (subagents.md §8.4(a), Global Constraint 24): `catalog_with`/
 // `CatalogFeatures` join `catalog` on this line rather than staying tools-internal — the ONE
 // read site for a session's tool list is `AgentIngredients::catalog()` (`server`), and that

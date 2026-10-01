@@ -23,7 +23,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use hephaestus_core::{Agent, Delegate, DelegateRefusal, DelegateRequest, DelegateResult, EventSink};
+use hephaestus_core::{
+    Agent, Delegate, DelegateRefusal, DelegateRequest, DelegateResult, EventSink,
+};
 use hephaestus_events::{
     ChildOutcome, ContentBlock, ModelContext, NodeBody, ParentLink, PermissionMode, SessionId,
     TurnEndReason, TurnId, TurnTrigger,
@@ -397,7 +399,11 @@ impl Delegate for TurnDelegate<'_, '_> {
     /// own `std::mem::replace` dance (`ops`'s own field doc). `child` must already exist — this
     /// only starts its first turn, through `Server::dispatch_submit_turn`, the identical entry
     /// point an ordinary `turn/submit` reaches (Constraint 16: no second spawn path).
-    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+    fn detach(
+        &mut self,
+        child: &SessionId,
+        brief: Vec<ContentBlock>,
+    ) -> Result<(), DelegateRefusal> {
         send_start_child_turn(&self.ops, child.clone(), brief)
     }
 
@@ -918,7 +924,11 @@ impl Delegate for ChannelTurnDelegate {
     /// `Server::dispatch_submit_turn` path `TurnDelegate::detach` uses, not a second one — the
     /// two delegates differ only in HOW they already reach dispatch, which is the same difference
     /// `begin`/`run` already have between them.
-    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+    fn detach(
+        &mut self,
+        child: &SessionId,
+        brief: Vec<ContentBlock>,
+    ) -> Result<(), DelegateRefusal> {
         send_start_child_turn(&self.ops, child.clone(), brief)
     }
 
@@ -1543,7 +1553,10 @@ mod tests {
         let child = delegate.begin(&request(None)).expect("begin succeeds");
         let brief = vec![ContentBlock::text("go do it in the background")];
         let result = delegate.detach(&child, brief.clone());
-        assert!(result.is_ok(), "detach must succeed when dispatch is reachable: {result:?}");
+        assert!(
+            result.is_ok(),
+            "detach must succeed when dispatch is reachable: {result:?}"
+        );
 
         match ops_rx.try_recv() {
             Ok(crate::controls::Inbound::Store(
@@ -1553,10 +1566,18 @@ mod tests {
                 },
                 _reply,
             )) => {
-                assert_eq!(sent_child, child, "StartChildTurn must name the same child begin() created");
-                assert_eq!(sent_brief, brief, "StartChildTurn must carry the brief verbatim");
+                assert_eq!(
+                    sent_child, child,
+                    "StartChildTurn must name the same child begin() created"
+                );
+                assert_eq!(
+                    sent_brief, brief,
+                    "StartChildTurn must carry the brief verbatim"
+                );
             }
-            _other => panic!("expected Inbound::Store(StoreOp::StartChildTurn, ..), got something else"),
+            _other => {
+                panic!("expected Inbound::Store(StoreOp::StartChildTurn, ..), got something else")
+            }
         }
     }
 
@@ -1696,7 +1717,11 @@ mod tests {
         let child = delegate
             .begin(&background_request(None))
             .expect("the first background child is within budget");
-        assert!(delegate.detach(&child, vec![ContentBlock::text("go")]).is_ok());
+        assert!(
+            delegate
+                .detach(&child, vec![ContentBlock::text("go")])
+                .is_ok()
+        );
 
         match delegate.begin(&background_request(None)) {
             Err(DelegateRefusal::BudgetExceeded { spawned, max }) => {
@@ -1708,10 +1733,15 @@ mod tests {
 
         match ops_rx.try_recv() {
             Ok(crate::controls::Inbound::Store(
-                crate::turnsink::StoreOp::StartChildTurn { child: sent_child, .. },
+                crate::turnsink::StoreOp::StartChildTurn {
+                    child: sent_child, ..
+                },
                 _reply,
             )) => {
-                assert_eq!(sent_child, child, "the ONE message on `ops` is the first child's own detach");
+                assert_eq!(
+                    sent_child, child,
+                    "the ONE message on `ops` is the first child's own detach"
+                );
             }
             _other => panic!("expected exactly one StartChildTurn"),
         }
@@ -1778,7 +1808,10 @@ mod tests {
 
         match delegate.begin(&background_request(None)) {
             Err(DelegateRefusal::DepthExceeded { depth, max }) => {
-                assert_eq!(depth, 2, "a depth-1 detached child's own child sits at depth 2");
+                assert_eq!(
+                    depth, 2,
+                    "a depth-1 detached child's own child sits at depth 2"
+                );
                 assert_eq!(max, 1);
             }
             other => panic!("expected DepthExceeded, got {other:?}"),
@@ -1859,7 +1892,7 @@ mod tests {
     /// merely names the method.
     #[test]
     fn channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap()
-     {
+    {
         let src = include_str!("delegate.rs");
         let production = src.split("\nmod tests").next().unwrap_or(src);
         let impl_body = production
@@ -1939,7 +1972,9 @@ mod tests {
                      before NoAsk ever sees it), not NoAsk's generic fold: {reason}"
                 );
             }
-            other => panic!("expected Deny (the stack must never let this Ask escape), got {other:?}"),
+            other => {
+                panic!("expected Deny (the stack must never let this Ask escape), got {other:?}")
+            }
         }
     }
 
@@ -1968,11 +2003,11 @@ mod tests {
             },
         ];
         for call in &calls {
-            let before =
-                hephaestus_core::policy::NoAsk::new(Box::new(AllowlistPolicy::v1()))
-                    .decide(call, &cwd);
-            let after = wrap_child_mode_policy(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()))
+            let before = hephaestus_core::policy::NoAsk::new(Box::new(AllowlistPolicy::v1()))
                 .decide(call, &cwd);
+            let after =
+                wrap_child_mode_policy(PermissionMode::Ask, Box::new(AllowlistPolicy::v1()))
+                    .decide(call, &cwd);
             assert_eq!(
                 before, after,
                 "call {:?}: Ask-mode wrapping must decide identically to the bare NoAsk stack",
@@ -1988,9 +2023,8 @@ mod tests {
     /// test below needs.
     struct WriteThenDoneProvider {
         witness: PrefixWitness,
-        scripts: std::sync::Mutex<
-            std::collections::VecDeque<Vec<Result<ProviderEvent, ProviderError>>>,
-        >,
+        scripts:
+            std::sync::Mutex<std::collections::VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
     }
 
     impl WriteThenDoneProvider {
@@ -2164,7 +2198,8 @@ mod tests {
                     enabled: true,
                     max_depth: 5,
                     max_children_per_turn: 5,
-                    max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
+                    max_concurrent_children:
+                        hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
                 },
             },
             hephaestus_core::FixedClock::new(0),

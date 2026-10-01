@@ -659,14 +659,12 @@ fn interrupt_during_a_child_ends_child_then_parent_in_pinned_order() {
     // durable `TurnEnded` (the ordinary journal-event label this suite already has), the one
     // frame that still genuinely waits on the whole pinned sequence below.
     let mut out = Vec::new();
-    read_until(
-        &mut harness,
-        &mut out,
-        |m| matches!(m, ServerMessage::Notification(n) if matches!(
+    read_until(&mut harness, &mut out, |m| {
+        matches!(m, ServerMessage::Notification(n) if matches!(
             &n.notification,
             Notification::Event { event, .. } if event.kind() == "turn_ended"
-        )),
-    );
+        ))
+    });
     let labels: Vec<String> = out.iter().map(label).collect();
 
     // The pinned frame sequence (subagents.md §9's table), now led by the acceptance-time
@@ -791,14 +789,12 @@ fn steer_during_a_child_never_reaches_the_child_and_lands_on_the_parent() {
     // comment — `turn/submit`'s response (id 4) now answers at ACCEPTANCE, so the stop
     // condition moves to the parent's own durable `TurnEnded`.
     let mut out = Vec::new();
-    read_until(
-        &mut harness,
-        &mut out,
-        |m| matches!(m, ServerMessage::Notification(n) if matches!(
+    read_until(&mut harness, &mut out, |m| {
+        matches!(m, ServerMessage::Notification(n) if matches!(
             &n.notification,
             Notification::Event { event, .. } if event.kind() == "turn_ended"
-        )),
-    );
+        ))
+    });
     let labels: Vec<String> = out.iter().map(label).collect();
 
     let submitted = position(&labels, "resp:turn_submitted:4");

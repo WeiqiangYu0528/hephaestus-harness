@@ -4432,10 +4432,7 @@ mod tests {
                         "expected turn/submit's own acceptance-time response (id 3), got \
                          {resp:?}"
                     );
-                    assert!(
-                        !turn_submitted_seen,
-                        "turn/submit answered twice: {resp:?}"
-                    );
+                    assert!(!turn_submitted_seen, "turn/submit answered twice: {resp:?}");
                     turn_submitted_seen = true;
                 }
                 Err(_) => panic!(

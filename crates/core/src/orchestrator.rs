@@ -630,7 +630,10 @@ mod tests {
     /// §4.2's fold, hooks-plan.md Task 5's nine-case table). `approver_always_allows_once` is
     /// `RecordingApprover::new(AllowOnce)` throughout, so "the approver was consulted" is
     /// observable directly from `approval_requested_count` regardless of what it answers.
-    fn run_lattice_cell(policy_decision: PolicyDecision, narrowing: HookNarrowing) -> (GateOutcome, usize) {
+    fn run_lattice_cell(
+        policy_decision: PolicyDecision,
+        narrowing: HookNarrowing,
+    ) -> (GateOutcome, usize) {
         let step = StepId::new(0, 0);
         let call = call();
         let mut sink = sink_with_dispatched_call(step, &call);
@@ -704,7 +707,8 @@ mod tests {
             // `ApprovalRequested` can only have come from a bare `Allow` — never from a hook.
             if outcome == GateOutcome::Proceed && asked == 0 {
                 assert!(
-                    matches!(policy_decision, PolicyDecision::Allow) && narrowing == HookNarrowing::Unchanged,
+                    matches!(policy_decision, PolicyDecision::Allow)
+                        && narrowing == HookNarrowing::Unchanged,
                     "an unasked Proceed must be an unnarrowed bare Allow"
                 );
             }

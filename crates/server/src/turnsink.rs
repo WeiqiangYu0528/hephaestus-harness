@@ -47,7 +47,7 @@ use std::sync::mpsc::Sender;
 
 use hephaestus_core::{EventSink, SinkError, StorageFailure};
 use hephaestus_events::{
-    BlobBytes, BlobHash, BlobSource, ContentBlock, EventBody, ModelContext, SessionId, Seq,
+    BlobBytes, BlobHash, BlobSource, ContentBlock, EventBody, ModelContext, Seq, SessionId,
     SteerChannel, SteerItemId, SurfaceRange, SystemPrompt, Timestamp,
 };
 use hephaestus_protocol::{ApprovalId, RequestId};
@@ -386,7 +386,11 @@ impl TurnSink {
     /// reply).
     pub(crate) fn new(ops: Sender<Inbound>, session: SessionId) -> Self {
         let blobs = ChannelBlobs::new(ops.clone());
-        TurnSink { ops, blobs, session }
+        TurnSink {
+            ops,
+            blobs,
+            session,
+        }
     }
 
     /// One `StoreOp` round trip: send on the SAME `Inbound` channel reader threads use, block on
@@ -444,9 +448,9 @@ impl EventSink for TurnSink {
             | StoreReply::ChildBegun(_)
             | StoreReply::SessionSummary(_)
             | StoreReply::TodoReinjection(_)
-            | StoreReply::Ack => unreachable!(
-                "dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch"
-            ),
+            | StoreReply::Ack => {
+                unreachable!("dispatch answers StoreOp::AppendBatch with StoreReply::AppendedBatch")
+            }
         }
     }
 
@@ -529,9 +533,10 @@ impl ChannelBlobs {
 impl BlobSource for ChannelBlobs {
     fn get(&self, hash: &BlobHash) -> Option<BlobBytes> {
         let (reply_tx, replies) = std::sync::mpsc::channel();
-        let sent = self
-            .ops
-            .send(Inbound::Store(StoreOp::Blob { hash: hash.clone() }, reply_tx));
+        let sent = self.ops.send(Inbound::Store(
+            StoreOp::Blob { hash: hash.clone() },
+            reply_tx,
+        ));
         if sent.is_err() {
             // `BlobSource::get` has no `Result` to carry `dispatch_gone()`'s `SinkError` in —
             // the honest answer here is the same "nothing resolved" an unresolvable hash
@@ -608,7 +613,9 @@ mod tests {
                 step: hephaestus_events::StepId::new(1, 0),
             }),
         );
-        dispatch.join().expect("the dispatch stand-in thread should not panic");
+        dispatch
+            .join()
+            .expect("the dispatch stand-in thread should not panic");
 
         match result {
             Err(SinkError::Storage {

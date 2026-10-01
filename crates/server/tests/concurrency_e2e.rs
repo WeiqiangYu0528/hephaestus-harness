@@ -443,58 +443,63 @@ fn a_threaded_turn_completes_and_appends_workspace_snapshotted() {
 fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
     let gate = TurnGate::new();
     let gate_for_harness = std::sync::Arc::clone(&gate);
-    with_harness_ingredients(None, Box::new(GatedIngredients(gate_for_harness)), |client, cwd| {
-        client.initialize(1);
-        let session = client.create_session(2, &cwd.to_string_lossy());
-        client.send(
-            3,
-            Request::SubmitTurn {
-                session: session.clone(),
-                content: vec![ContentBlock::text("first")],
-                skills: vec![],
-            },
-        );
-        // Read the FIRST turn's acceptance response before sending the second — proof the
-        // registry entry is already visible: acceptance itself only happens after the entry
-        // was inserted (`dispatch_submit_turn_threaded`'s own numbered steps 2 then 4). The
-        // first turn's own provider is still parked on `gate` at this point — it CANNOT have
-        // reached `Inbound::TurnFinished` yet, so the registry entry `SubmitTurn` #2 sees below
-        // is real, not a timing assumption.
-        match client.read_response(3) {
-            Response::TurnSubmitted { .. } => {}
-            other => panic!("expected TurnSubmitted for the first submit, got {other:?}"),
-        }
-        client.send(
-            4,
-            Request::SubmitTurn {
-                session: session.clone(),
-                content: vec![ContentBlock::text("second, while busy")],
-                skills: vec![],
-            },
-        );
-        let error = client.read_error(4);
-        assert!(
-            error.message.contains("TurnInFlight") || format!("{error:?}").contains("TurnInFlight"),
-            "expected the Phase A TurnInFlight stand-in, got {error:?}"
-        );
-
-        // Only now released — the busy refusal above is already durably asserted, so letting
-        // the first turn actually finish can no longer race it.
-        gate.release();
-
-        // Drain until the first turn's own tail lands, then confirm the SECOND submission
-        // appended nothing: every event on the log traces to turn 0 (the first submit), never
-        // a turn 1 the refused second submission would have opened.
-        let events = client.wait_for_workspace_snapshotted(1000, &session);
-        for event in &events {
-            if let EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) = &event.body {
-                assert_eq!(
-                    turn.0, 0,
-                    "the refused second submission must never have opened turn 1"
-                );
+    with_harness_ingredients(
+        None,
+        Box::new(GatedIngredients(gate_for_harness)),
+        |client, cwd| {
+            client.initialize(1);
+            let session = client.create_session(2, &cwd.to_string_lossy());
+            client.send(
+                3,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("first")],
+                    skills: vec![],
+                },
+            );
+            // Read the FIRST turn's acceptance response before sending the second — proof the
+            // registry entry is already visible: acceptance itself only happens after the entry
+            // was inserted (`dispatch_submit_turn_threaded`'s own numbered steps 2 then 4). The
+            // first turn's own provider is still parked on `gate` at this point — it CANNOT have
+            // reached `Inbound::TurnFinished` yet, so the registry entry `SubmitTurn` #2 sees below
+            // is real, not a timing assumption.
+            match client.read_response(3) {
+                Response::TurnSubmitted { .. } => {}
+                other => panic!("expected TurnSubmitted for the first submit, got {other:?}"),
             }
-        }
-    });
+            client.send(
+                4,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("second, while busy")],
+                    skills: vec![],
+                },
+            );
+            let error = client.read_error(4);
+            assert!(
+                error.message.contains("TurnInFlight")
+                    || format!("{error:?}").contains("TurnInFlight"),
+                "expected the Phase A TurnInFlight stand-in, got {error:?}"
+            );
+
+            // Only now released — the busy refusal above is already durably asserted, so letting
+            // the first turn actually finish can no longer race it.
+            gate.release();
+
+            // Drain until the first turn's own tail lands, then confirm the SECOND submission
+            // appended nothing: every event on the log traces to turn 0 (the first submit), never
+            // a turn 1 the refused second submission would have opened.
+            let events = client.wait_for_workspace_snapshotted(1000, &session);
+            for event in &events {
+                if let EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) = &event.body {
+                    assert_eq!(
+                        turn.0, 0,
+                        "the refused second submission must never have opened turn 1"
+                    );
+                }
+            }
+        },
+    );
 }
 
 /// concurrent-turns-plan.md Task 3's own test list (folded into Task 3 rather than deferred to
@@ -765,8 +770,14 @@ fn two_sessions_submitted_back_to_back_both_complete_without_cross_contamination
     let ingredients = TimedQueueIngredients::new(
         std::time::Duration::from_millis(20),
         vec![
-            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
-            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+            (
+                dir_a.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from A")],
+            ),
+            (
+                dir_b.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from B")],
+            ),
         ],
     );
 
@@ -794,9 +805,10 @@ fn two_sessions_submitted_back_to_back_both_complete_without_cross_contamination
 
         for events in [&events_a, &events_b] {
             assert!(
-                events
-                    .iter()
-                    .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. }))),
+                events.iter().any(|e| matches!(
+                    e.body,
+                    EventBody::Journal(JournalEvent::TurnStarted { .. })
+                )),
                 "each session must have logged its own TurnStarted: {events:?}"
             );
             assert!(
@@ -826,7 +838,10 @@ fn a_sessions_own_replay_is_byte_identical_whether_or_not_a_peer_session_runs_co
         let dir_a = unique_session_dir("t3b-baseline-a");
         let ingredients = TimedQueueIngredients::new(
             delay,
-            vec![(dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")])],
+            vec![(
+                dir_a.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from A")],
+            )],
         );
         let mut kinds = Vec::new();
         with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
@@ -845,10 +860,15 @@ fn a_sessions_own_replay_is_byte_identical_whether_or_not_a_peer_session_runs_co
         let ingredients = TimedQueueIngredients::new(
             delay,
             vec![
-                (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
+                (
+                    dir_a.clone(),
+                    vec![TimedQueueIngredients::plain_turn("hello from A")],
+                ),
                 (
                     dir_b.clone(),
-                    vec![TimedQueueIngredients::plain_turn("hello from B, a different script")],
+                    vec![TimedQueueIngredients::plain_turn(
+                        "hello from B, a different script",
+                    )],
                 ),
             ],
         );
@@ -861,7 +881,10 @@ fn a_sessions_own_replay_is_byte_identical_whether_or_not_a_peer_session_runs_co
             client.submit_turn_and_expect_accepted(5, &session_b, "go");
             let events_a = client.wait_for_workspace_snapshotted(1000, &session_a);
             let _events_b = client.wait_for_workspace_snapshotted(2000, &session_b);
-            kinds = events_a.iter().map(hephaestus_events::Event::kind).collect();
+            kinds = events_a
+                .iter()
+                .map(hephaestus_events::Event::kind)
+                .collect();
         });
         kinds
     };
@@ -888,8 +911,14 @@ fn two_turns_submitted_back_to_back_are_simultaneously_in_flight() {
     let ingredients = TimedQueueIngredients::new(
         delay,
         vec![
-            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("hello from A")]),
-            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+            (
+                dir_a.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from A")],
+            ),
+            (
+                dir_b.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from B")],
+            ),
         ],
     );
 
@@ -961,8 +990,16 @@ fn two_turns_submitted_back_to_back_are_simultaneously_in_flight() {
              would (total {total:?}, 2*delay {:?})",
             delay * 2
         );
-        assert!(events_a.iter().any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))));
-        assert!(events_b.iter().any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. }))));
+        assert!(
+            events_a
+                .iter()
+                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. })))
+        );
+        assert!(
+            events_b
+                .iter()
+                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::TurnEnded { .. })))
+        );
     });
 }
 
@@ -1031,9 +1068,10 @@ fn a_second_sessions_submit_past_max_turns_is_refused_globally_and_appends_nothi
             );
             match client.read_response(6) {
                 Response::Events { events, .. } => assert!(
-                    events
-                        .iter()
-                        .all(|e| !matches!(e.body, EventBody::Journal(JournalEvent::TurnStarted { .. }))),
+                    events.iter().all(|e| !matches!(
+                        e.body,
+                        EventBody::Journal(JournalEvent::TurnStarted { .. })
+                    )),
                     "the refused submission on session B must never have opened a turn: {events:?}"
                 ),
                 other => panic!("expected Events, got {other:?}"),
@@ -1061,8 +1099,14 @@ fn an_approval_pending_in_one_session_does_not_block_another_sessions_turn() {
     let ingredients = TimedQueueIngredients::new(
         std::time::Duration::from_millis(20),
         vec![
-            (dir_a.clone(), vec![TimedQueueIngredients::asking_turn("t3b-bash-a")]),
-            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("hello from B")]),
+            (
+                dir_a.clone(),
+                vec![TimedQueueIngredients::asking_turn("t3b-bash-a")],
+            ),
+            (
+                dir_b.clone(),
+                vec![TimedQueueIngredients::plain_turn("hello from B")],
+            ),
         ],
     );
 
@@ -1150,8 +1194,7 @@ fn turn_interrupt_cascades_to_a_two_deep_lineage() {
     with_harness_ingredients(None, Box::new(ingredients), |client, _cwd| {
         client.initialize(1);
         let root = client.create_session(2, &dir_root.to_string_lossy());
-        let child =
-            client.create_child_session(3, &dir_child.to_string_lossy(), root.clone());
+        let child = client.create_child_session(3, &dir_child.to_string_lossy(), root.clone());
         let grandchild =
             client.create_child_session(4, &dir_grandchild.to_string_lossy(), child.clone());
 
@@ -1183,8 +1226,11 @@ fn turn_interrupt_cascades_to_a_two_deep_lineage() {
 
         // All three end Aborted — the cascade reached the grandchild and the child on their
         // own, not only the session named on the wire.
-        for (label, session) in [("root", &root), ("child", &child), ("grandchild", &grandchild)]
-        {
+        for (label, session) in [
+            ("root", &root),
+            ("child", &child),
+            ("grandchild", &grandchild),
+        ] {
             let events = client.wait_for_workspace_snapshotted(2000, session);
             assert!(
                 events.iter().any(|e| matches!(
@@ -1242,8 +1288,14 @@ fn measure_two_concurrent_turns(delay: std::time::Duration) -> std::time::Durati
     let ingredients = TimedQueueIngredients::new(
         delay,
         vec![
-            (dir_a.clone(), vec![TimedQueueIngredients::plain_turn("solo-a")]),
-            (dir_b.clone(), vec![TimedQueueIngredients::plain_turn("solo-b")]),
+            (
+                dir_a.clone(),
+                vec![TimedQueueIngredients::plain_turn("solo-a")],
+            ),
+            (
+                dir_b.clone(),
+                vec![TimedQueueIngredients::plain_turn("solo-b")],
+            ),
         ],
     );
     let mut elapsed = std::time::Duration::ZERO;

@@ -27,8 +27,8 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -251,12 +251,10 @@ impl AgentIngredients for SubagentQueueIngredients {
         let provider: Box<dyn Provider> = match &self.hang {
             Some((n, gate)) if *n == call => Box::new(HangingProvider(Arc::clone(gate))),
             _ => {
-                let steps = self
-                    .turns
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("SubagentQueueIngredients exhausted: more build() calls than scripted");
+                let steps =
+                    self.turns.lock().unwrap().pop_front().expect(
+                        "SubagentQueueIngredients exhausted: more build() calls than scripted",
+                    );
                 Box::new(ScriptedProvider {
                     steps: Mutex::new(steps.into_iter().collect()),
                 })
@@ -1066,7 +1064,10 @@ fn background_task_call_gets_an_immediate_receipt_and_later_rewakes_the_parent_w
                 .iter()
                 .position(|j| matches!(j, JournalEvent::ChildDetached { .. }))
                 .expect("ChildDetached");
-            assert!(pos_spawned < pos_detached, "ChildSpawned must precede ChildDetached");
+            assert!(
+                pos_spawned < pos_detached,
+                "ChildSpawned must precede ChildDetached"
+            );
             assert!(
                 !parent_journal
                     .iter()
@@ -1079,7 +1080,10 @@ fn background_task_call_gets_an_immediate_receipt_and_later_rewakes_the_parent_w
                 .into_iter()
                 .find(|r| r.call == ToolCallId::new(task_call_id))
                 .expect("the parent's task call has a ToolResult");
-            assert!(!receipt.is_error(), "concurrent-turns.md §6.2: the receipt is ToolOutcome::Ok");
+            assert!(
+                !receipt.is_error(),
+                "concurrent-turns.md §6.2: the receipt is ToolOutcome::Ok"
+            );
             let receipt_body = match &receipt.outcome {
                 hephaestus_events::ToolOutcome::Ok { content } => text_body(content),
                 other => panic!("expected Ok, got {other:?}"),
@@ -1103,9 +1107,11 @@ fn background_task_call_gets_an_immediate_receipt_and_later_rewakes_the_parent_w
                     _ => None,
                 })
                 .expect("ChildSpawned names the child");
-            let parent_events = client.wait_for_journal_event(100, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                100,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let settled = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1227,10 +1233,9 @@ fn a_detached_child_interrupted_directly_aborts_alone_and_the_parent_gets_child_
             // (`5`, `Interrupt`, right below) so a retried poll can never reuse it, even though
             // reuse would be functionally harmless here (this client never has more than one
             // request outstanding at a time).
-            let parent_events =
-                client.wait_for_journal_event(10, &parent, |j| {
-                    matches!(j, JournalEvent::ChildSpawned { .. })
-                });
+            let parent_events = client.wait_for_journal_event(10, &parent, |j| {
+                matches!(j, JournalEvent::ChildSpawned { .. })
+            });
             let child = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1242,7 +1247,12 @@ fn a_detached_child_interrupted_directly_aborts_alone_and_the_parent_gets_child_
             // "A detached child is an ordinary session with an ordinary running turn and an
             // ordinary id" (concurrent-turns.md §6.4) — `turn/interrupt` addresses it directly,
             // with zero new code, the same way it addresses any other session.
-            client.send(5, Request::Interrupt { session: child.clone() });
+            client.send(
+                5,
+                Request::Interrupt {
+                    session: child.clone(),
+                },
+            );
             match client.read_response(5) {
                 Response::Interrupted { .. } => {}
                 other => panic!("expected Interrupted, got {other:?}"),
@@ -1264,9 +1274,11 @@ fn a_detached_child_interrupted_directly_aborts_alone_and_the_parent_gets_child_
                 "only the child itself aborts — nothing here spawned a grandchild to settle"
             );
 
-            let parent_events = client.wait_for_journal_event(200, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                200,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let settled = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1379,7 +1391,10 @@ fn three_background_children_settle_and_the_fourth_is_refused_by_max_concurrent_
                     .iter()
                     .find(|r| r.call == ToolCallId::new(*id))
                     .unwrap_or_else(|| panic!("no ToolResult for {id}"));
-                assert!(!receipt.is_error(), "the first three background calls must succeed: {id}");
+                assert!(
+                    !receipt.is_error(),
+                    "the first three background calls must succeed: {id}"
+                );
             }
             let refusal = results
                 .iter()
@@ -1415,9 +1430,11 @@ fn three_background_children_settle_and_the_fourth_is_refused_by_max_concurrent_
             // this file's own `Client::wait_for_event` doc on why a bare read races the
             // settlement.
             for child in &spawned {
-                client.wait_for_journal_event(200, &parent, |j| {
-                    matches!(j, JournalEvent::ChildSettled { child: c, .. } if c == child)
-                });
+                client.wait_for_journal_event(
+                    200,
+                    &parent,
+                    |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if c == child),
+                );
             }
         },
     );
@@ -1488,9 +1505,11 @@ fn a_detached_child_that_would_exceed_max_turns_settles_failed_and_names_the_bou
                 })
                 .expect("ChildSpawned");
 
-            let parent_events = client.wait_for_journal_event(100, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                100,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let outcome = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1634,9 +1653,11 @@ fn a_detached_childs_ask_needing_tool_call_is_denied_synthetically_with_no_appro
             // The parent's own settlement carries the fact that the child ran to completion
             // regardless (a Deny is not a crash) — the SAME `ChildSettled`/follow-up mechanism
             // every other detached child's outcome reaches the parent through.
-            let parent_events = client.wait_for_journal_event(200, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                200,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let outcome = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1729,7 +1750,12 @@ fn parent_interrupted_while_a_detached_child_runs_cascades_to_the_child() {
             // Interrupting the PARENT, not the child directly — this is the cascade case
             // (concurrent-turns.md §6.4's table), the sibling of section (3)'s own "detached
             // child interrupted DIRECTLY" test.
-            client.send(5, Request::Interrupt { session: parent.clone() });
+            client.send(
+                5,
+                Request::Interrupt {
+                    session: parent.clone(),
+                },
+            );
             match client.read_response(5) {
                 Response::Interrupted { .. } => {}
                 other => panic!("expected Interrupted, got {other:?}"),
@@ -1757,9 +1783,11 @@ fn parent_interrupted_while_a_detached_child_runs_cascades_to_the_child() {
             });
             // And the parent's log gains a `ChildSettled { Aborted }` for the cascaded child —
             // the SAME settlement path a directly-interrupted child produces (§6.4's table).
-            let parent_events = client.wait_for_journal_event(300, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                300,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let outcome = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {
@@ -1833,7 +1861,12 @@ fn session_close_against_a_parent_with_a_live_detached_child_is_refused_turn_in_
             // §6.4) to end before retrying — `turn_in_flight_for_lineage` checks descendants
             // too, so retrying against a child that has not yet finished aborting would just be
             // refused a second time, a race rather than a defect.
-            client.send(6, Request::Interrupt { session: parent.clone() });
+            client.send(
+                6,
+                Request::Interrupt {
+                    session: parent.clone(),
+                },
+            );
             match client.read_response(6) {
                 Response::Interrupted { .. } => {}
                 other => panic!("expected Interrupted, got {other:?}"),
@@ -1858,7 +1891,9 @@ fn session_close_against_a_parent_with_a_live_detached_child_is_refused_turn_in_
             );
             match client.read_response(7) {
                 Response::SessionClosed { .. } => {}
-                other => panic!("expected the idle path to succeed once the turn is gone, got {other:?}"),
+                other => {
+                    panic!("expected the idle path to succeed once the turn is gone, got {other:?}")
+                }
             }
         },
     );
@@ -1925,7 +1960,12 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
             // an ordinary session with an ordinary running turn and an ordinary id") — this
             // request must return promptly even though the child's own thread is parked deep
             // inside `HangingProvider::stream`, never having reached a step boundary yet.
-            client.send(5, Request::Interrupt { session: child.clone() });
+            client.send(
+                5,
+                Request::Interrupt {
+                    session: child.clone(),
+                },
+            );
             match client.read_response(5) {
                 Response::Interrupted { .. } => {}
                 other => panic!("expected Interrupted, got {other:?}"),
@@ -1944,9 +1984,9 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
                  {child_events_before_release:?}"
             );
             assert!(
-                !journal_events(&client.get_events(7, &parent))
-                    .iter()
-                    .any(|j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)),
+                !journal_events(&client.get_events(7, &parent)).iter().any(
+                    |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
+                ),
                 "the parent must not have a ChildSettled yet either — nothing has released the \
                  gate"
             );
@@ -1956,9 +1996,11 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
             // its next poll point (`HangingProvider::stream`'s own doc).
             gate.release();
 
-            let parent_events = client.wait_for_journal_event(100, &parent, |j| {
-                matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child)
-            });
+            let parent_events = client.wait_for_journal_event(
+                100,
+                &parent,
+                |j| matches!(j, JournalEvent::ChildSettled { child: c, .. } if *c == child),
+            );
             let outcome = journal_events(&parent_events)
                 .into_iter()
                 .find_map(|j| match j {

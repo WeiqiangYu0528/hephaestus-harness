@@ -44,14 +44,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hephaestus_core::ingredients::SubagentConfig;
 use hephaestus_core::{
     AllowlistPolicy, Approver, CacheObservation, DenyingApprover, HookNarrowing, ModePolicy,
-    Policy, PolicyDecision, PrefixWitness, Provider, ProviderError, ProviderEvent,
-    ProviderStream, RecordingApprover, RequestParams, SessionConfig, ShapedRequest,
-    ShapingDiagnostics, Tool, Usage, plan_denial, plan_safe_bash,
+    Policy, PolicyDecision, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
+    RecordingApprover, RequestParams, SessionConfig, ShapedRequest, ShapingDiagnostics, Tool,
+    Usage, plan_denial, plan_safe_bash,
 };
 use hephaestus_events::{
     ApprovalDecision, ChildOutcome, ContentBlock, DrainMode, Event, EventBody, JournalEvent,
-    PermissionMode, Seq, SessionId, StopReason, SurfaceEvent, SyntheticReason,
-    ToolCallId, ToolCallRef, ToolOutcome, TurnEndReason,
+    PermissionMode, Seq, SessionId, StopReason, SurfaceEvent, SyntheticReason, ToolCallId,
+    ToolCallRef, ToolOutcome, TurnEndReason,
 };
 use hephaestus_protocol::{
     ApprovalId, ClientMessage, JsonRpcVersion, Notification, Outcome, PROTOCOL_VERSION, Request,
@@ -78,13 +78,19 @@ fn unique_suffix() -> String {
 }
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("heph-permission-modes-e2e-{tag}-{}", unique_suffix()));
+    let dir = std::env::temp_dir().join(format!(
+        "heph-permission-modes-e2e-{tag}-{}",
+        unique_suffix()
+    ));
     std::fs::create_dir_all(&dir).expect("create fixture dir");
     dir
 }
 
 fn unique_temp_db_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("heph-permission-modes-e2e-{tag}-{}.db", unique_suffix()))
+    std::env::temp_dir().join(format!(
+        "heph-permission-modes-e2e-{tag}-{}.db",
+        unique_suffix()
+    ))
 }
 
 /// `git init`s `dir` — Global Constraint 21 (diffs_e2e.rs's/subagents_e2e.rs's own): required,
@@ -154,7 +160,10 @@ fn end_turn_step(text: &str) -> StepScript {
 }
 
 fn sleep_turn_script(call_id: &str) -> TurnScript {
-    vec![tool_use_step(bash_call(call_id, "sleep 0")), end_turn_step("done")]
+    vec![
+        tool_use_step(bash_call(call_id, "sleep 0")),
+        end_turn_step("done"),
+    ]
 }
 
 /// A per-turn scripted provider: each `stream()` call pops the next step's event script —
@@ -409,7 +418,12 @@ fn set_mode(server: &mut Server, id: u64, session: &SessionId, mode: PermissionM
     }
 }
 
-fn submit_turn(server: &mut Server, id: u64, session: &SessionId, text: &str) -> Vec<ServerMessage> {
+fn submit_turn(
+    server: &mut Server,
+    id: u64,
+    session: &SessionId,
+    text: &str,
+) -> Vec<ServerMessage> {
     server.handle(msg(
         id,
         Request::SubmitTurn {
@@ -622,7 +636,12 @@ fn claude_code_plan_mode_bash_regression_table_denies_every_row_by_the_labeled_m
             .unwrap_or_else(|| panic!("no ToolResult for row {i} ({:?})", row.command));
         match &result.outcome {
             ToolOutcome::Synthetic { reason, message } => {
-                assert_eq!(*reason, SyntheticReason::Denied, "row {i} ({:?})", row.command);
+                assert_eq!(
+                    *reason,
+                    SyntheticReason::Denied,
+                    "row {i} ({:?})",
+                    row.command
+                );
                 assert_eq!(
                     *message,
                     plan_denial("bash"),
@@ -719,7 +738,12 @@ fn permission_mode_survives_session_close_then_resume_in_a_fresh_session_store()
             .expect("reopen store"),
     );
     server.handle(initialize_msg(1));
-    let out = server.handle(msg(2, Request::ResumeSession { session: session.clone() }));
+    let out = server.handle(msg(
+        2,
+        Request::ResumeSession {
+            session: session.clone(),
+        },
+    ));
     match expect_response(&out) {
         Response::SessionResumed { summary, .. } => {
             assert_eq!(
@@ -755,10 +779,18 @@ fn fixture_hook_path(name: &str) -> PathBuf {
         let status = std::process::Command::new(&cargo)
             .args(["build", "--example", name, "-p", "hephaestus-hooks"])
             .status()
-            .unwrap_or_else(|e| panic!("cargo build --example {name} -p hephaestus-hooks must run: {e}"));
-        assert!(status.success(), "cargo build --example {name} -p hephaestus-hooks failed");
+            .unwrap_or_else(|e| {
+                panic!("cargo build --example {name} -p hephaestus-hooks must run: {e}")
+            });
+        assert!(
+            status.success(),
+            "cargo build --example {name} -p hephaestus-hooks failed"
+        );
     }
-    assert!(path.is_file(), "fixture hook `{name}` must exist at {path:?}");
+    assert!(
+        path.is_file(),
+        "fixture hook `{name}` must exist at {path:?}"
+    );
     path
 }
 
@@ -794,7 +826,11 @@ fn hook_to_ask_over_a_plan_allowed_read_still_reaches_the_approver() {
         load_hooks_config(&hooks_path).unwrap_or_else(|e| panic!("hooks.json failed to load: {e}"));
 
     let turn: TurnScript = vec![
-        tool_use_step(call("r1", "read", serde_json::json!({ "path": "notes.txt" }))),
+        tool_use_step(call(
+            "r1",
+            "read",
+            serde_json::json!({ "path": "notes.txt" }),
+        )),
         end_turn_step("read done"),
     ];
     let ingredients = Ingredients::new(vec![turn], allow_policy, || {
@@ -941,16 +977,16 @@ fn mode_and_hook_narrowing_commute_across_the_lattice() {
             for narrowing in &narrowings {
                 // Real order: `gate` computes `policy.decide(..)` first (mode already inside
                 // the wrapped policy) THEN folds the hook narrowing over the result.
-                let mode_first =
-                    ModePolicy::new(mode, Box::new(FixedPolicy(base.clone()))).decide(&read_call, &cwd);
+                let mode_first = ModePolicy::new(mode, Box::new(FixedPolicy(base.clone())))
+                    .decide(&read_call, &cwd);
                 let real_order = fold_hook_narrowing(mode_first, narrowing.clone());
 
                 // Counterfactual order: the hook narrows the BARE inner decision first, and
                 // mode narrows THAT result second — never shipped, but a legal composition of
                 // the same two real functions in the other order.
                 let hook_first = fold_hook_narrowing(base.clone(), narrowing.clone());
-                let counterfactual_order =
-                    ModePolicy::new(mode, Box::new(FixedPolicy(hook_first))).decide(&read_call, &cwd);
+                let counterfactual_order = ModePolicy::new(mode, Box::new(FixedPolicy(hook_first)))
+                    .decide(&read_call, &cwd);
 
                 // The one documented exception (§9's M6 asymmetry, spelled out in the trailing
                 // block below): mode=Plan, base=Allow, narrowing=ToAsk is the single cell where
@@ -984,10 +1020,16 @@ fn mode_and_hook_narrowing_commute_across_the_lattice() {
     // The asymmetry review 1 makes explicit (M6, §9's hooks row): `ModePolicy` alone never
     // asks under `Plan` (§3.2, "Plan denies, never asks"), but a hook's `ToAsk` over a call
     // `Plan` allowed DOES produce `Ask`.
-    let plan_allowed =
-        ModePolicy::new(PermissionMode::Plan, Box::new(FixedPolicy(PolicyDecision::Allow)))
-            .decide(&read_call, &cwd);
-    assert_eq!(plan_allowed, PolicyDecision::Allow, "read is not a MUTATING_TOOLS member");
+    let plan_allowed = ModePolicy::new(
+        PermissionMode::Plan,
+        Box::new(FixedPolicy(PolicyDecision::Allow)),
+    )
+    .decide(&read_call, &cwd);
+    assert_eq!(
+        plan_allowed,
+        PolicyDecision::Allow,
+        "read is not a MUTATING_TOOLS member"
+    );
     let asked = fold_hook_narrowing(
         plan_allowed,
         HookNarrowing::ToAsk {
@@ -1065,9 +1107,10 @@ fn drain_until(harness: &mut Harness, predicate: impl Fn(&ServerMessage) -> bool
 }
 
 fn response_for(harness: &mut Harness, id: u64) -> Response {
-    let frame = drain_until(harness, |m| {
-        matches!(m, ServerMessage::Response(r) if r.id == Some(RequestId::Number(id)))
-    });
+    let frame = drain_until(
+        harness,
+        |m| matches!(m, ServerMessage::Response(r) if r.id == Some(RequestId::Number(id))),
+    );
     match frame {
         ServerMessage::Response(r) => match r.outcome {
             Outcome::Result(resp) => resp,
@@ -1209,7 +1252,10 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
     let db_path = unique_temp_db_path("mid-turn-pending");
     let dir = unique_temp_dir("mid-turn-pending");
     let ingredients = Ingredients::new(
-        vec![sleep_turn_script("s1"), vec![end_turn_step("second turn done")]],
+        vec![
+            sleep_turn_script("s1"),
+            vec![end_turn_step("second turn done")],
+        ],
         allow_policy,
         denying_approver,
     );
@@ -1322,7 +1368,10 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
         JournalEvent::PermissionModeChanged { from, to, pending } => {
             assert_eq!(*from, PermissionMode::Ask);
             assert_eq!(*to, PermissionMode::Plan);
-            assert!(!*pending, "the SECOND event, appended at turn 2's capture, applies it");
+            assert!(
+                !*pending,
+                "the SECOND event, appended at turn 2's capture, applies it"
+            );
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -1358,7 +1407,11 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
     let events_baseline = {
         let db_path = unique_temp_db_path("outlive-baseline");
         let dir = unique_temp_dir("outlive-baseline");
-        let ingredients = Ingredients::new(vec![sleep_turn_script("s1")], allow_policy, denying_approver);
+        let ingredients = Ingredients::new(
+            vec![sleep_turn_script("s1")],
+            allow_policy,
+            denying_approver,
+        );
         let mut harness = start_server(&db_path, ingredients);
         let session = handshake_create_subscribe(&mut harness, &dir);
 
@@ -1397,7 +1450,11 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
     let events_with_mode_change = {
         let db_path = unique_temp_db_path("outlive-mode-change");
         let dir = unique_temp_dir("outlive-mode-change");
-        let ingredients = Ingredients::new(vec![sleep_turn_script("s1")], allow_policy, denying_approver);
+        let ingredients = Ingredients::new(
+            vec![sleep_turn_script("s1")],
+            allow_policy,
+            denying_approver,
+        );
         let mut harness = start_server(&db_path, ingredients);
         let session = handshake_create_subscribe(&mut harness, &dir);
 
@@ -1441,7 +1498,10 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
 
     let baseline_gate = gate_relevant_bodies(&events_baseline, &call_id);
     let mode_change_gate = gate_relevant_bodies(&events_with_mode_change, &call_id);
-    assert!(!baseline_gate.is_empty(), "the filter must actually have matched something");
+    assert!(
+        !baseline_gate.is_empty(),
+        "the filter must actually have matched something"
+    );
     assert_eq!(
         baseline_gate, mode_change_gate,
         "Ruling P11 (§7.2): a mode change never touches an outstanding ApprovalRequested — the \
@@ -1522,7 +1582,10 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
     match response_for(&mut harness, 6) {
         Response::ModeSet { mode, pending, .. } => {
             assert_eq!(mode, PermissionMode::Ask);
-            assert!(pending, "Ruling P9a: cancelling an outstanding change is still pending until the next turn resolves it");
+            assert!(
+                pending,
+                "Ruling P9a: cancelling an outstanding change is still pending until the next turn resolves it"
+            );
         }
         other => panic!("expected ModeSet, got {other:?}"),
     }

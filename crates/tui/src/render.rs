@@ -1375,7 +1375,9 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
                     format!("{} thinking…", SPINNER_FRAMES[0]),
                     dim(),
                 ))),
-                Some(last) => last.spans.push(Span::styled("▌".to_string(), theme::heat())),
+                Some(last) => last
+                    .spans
+                    .push(Span::styled("▌".to_string(), theme::heat())),
             }
             lines
         }
@@ -2959,7 +2961,11 @@ mod tests {
         assert_eq!(line_text(&lines[1]), "  then run clippy");
         // The key styling facts (spec §5 (v2)): the gutter carries steel, the text
         // is bold, and a confirmed item carries no echo marker.
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme::STEEL), "steel ❯ gutter");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(theme::STEEL),
+            "steel ❯ gutter"
+        );
         assert!(
             lines[0].spans[1]
                 .style
@@ -3019,7 +3025,11 @@ mod tests {
         let lines = render_chat_item(&failed, None);
         assert_eq!(line_text(&lines[0]), "❯ run the tests ✗ not delivered");
         let marker = lines[0].spans.last().expect("marker span");
-        assert_eq!(marker.style.fg, Some(theme::BAD), "the failure marker is bad-red");
+        assert_eq!(
+            marker.style.fg,
+            Some(theme::BAD),
+            "the failure marker is bad-red"
+        );
     }
 
     #[test]
@@ -3158,7 +3168,11 @@ mod tests {
             None,
         );
         assert_eq!(block_text(&lines), "✓ bash cargo test\n  ok. 97 passed");
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme::GOOD), "the ✓ cell is good-green");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(theme::GOOD),
+            "the ✓ cell is good-green"
+        );
         assert!(lines[1].spans[0].style.add_modifier.contains(Modifier::DIM));
 
         // Failed: red ✗, the message red and indented under the header.
@@ -3169,8 +3183,16 @@ mod tests {
             None,
         );
         assert_eq!(block_text(&lines), "✗ bash cargo test\n  exit 101");
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme::BAD), "the ✗ cell is bad-red");
-        assert_eq!(lines[1].spans[0].style.fg, Some(theme::BAD), "the message is bad-red");
+        assert_eq!(
+            lines[0].spans[0].style.fg,
+            Some(theme::BAD),
+            "the ✗ cell is bad-red"
+        );
+        assert_eq!(
+            lines[1].spans[0].style.fg,
+            Some(theme::BAD),
+            "the message is bad-red"
+        );
 
         // Skipped (the denied-by-approver case the user actually hit with `date`):
         // muted ⊘ plus the reason — neutral, not a warning ("did not run" is not a failure,
@@ -3212,7 +3234,11 @@ mod tests {
             .iter()
             .find(|s| s.content == "cargo test")
             .expect("code span");
-        assert_eq!(code.style.fg, Some(theme::STEEL), "inline code carries steel");
+        assert_eq!(
+            code.style.fg,
+            Some(theme::STEEL),
+            "inline code carries steel"
+        );
         assert_eq!(line_text(&lines[2]), "this is important work");
         let bold = lines[2]
             .spans

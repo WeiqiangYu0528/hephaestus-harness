@@ -39,8 +39,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hephaestus_core::ingredients::SubagentConfig;
@@ -55,8 +55,8 @@ use hephaestus_events::{
     TurnEndReason, UserOrigin,
 };
 use hephaestus_protocol::{
-    ClientMessage, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId,
-    Response, ServerMessage,
+    ClientMessage, JsonRpcVersion, Outcome, PROTOCOL_VERSION, Request, RequestId, Response,
+    ServerMessage,
 };
 use hephaestus_server::{AgentIngredients, HookConfig, Server, SessionStore, load_hooks_config};
 
@@ -251,7 +251,11 @@ struct Ingredients {
 }
 
 impl Ingredients {
-    fn new(turns: Vec<TurnScript>, policy: fn() -> Box<dyn Policy>, approver: fn() -> Box<dyn Approver>) -> Self {
+    fn new(
+        turns: Vec<TurnScript>,
+        policy: fn() -> Box<dyn Policy>,
+        approver: fn() -> Box<dyn Approver>,
+    ) -> Self {
         Ingredients {
             turns: Mutex::new(turns.into_iter().collect()),
             policy,
@@ -428,7 +432,12 @@ fn create_session_at(server: &mut Server, id: u64, cwd: &Path) -> SessionId {
     }
 }
 
-fn submit_turn(server: &mut Server, id: u64, session: &SessionId, text: &str) -> Vec<ServerMessage> {
+fn submit_turn(
+    server: &mut Server,
+    id: u64,
+    session: &SessionId,
+    text: &str,
+) -> Vec<ServerMessage> {
     server.handle(msg(
         id,
         Request::SubmitTurn {
@@ -504,10 +513,14 @@ fn user_messages(events: &[Event]) -> Vec<&hephaestus_events::UserMessage> {
 /// `HookSettled` with the same `(point, handler)` — empty means the pairing invariant holds
 /// (hooks.md §7.1: "Paired with exactly one `HookSettled` carrying the same `handler`").
 fn unpaired_hook_events(journal: &[&JournalEvent]) -> Vec<String> {
-    let mut invoked: Vec<(hephaestus_events::HookPoint, hephaestus_events::HookHandlerId)> =
-        Vec::new();
-    let mut settled: Vec<(hephaestus_events::HookPoint, hephaestus_events::HookHandlerId)> =
-        Vec::new();
+    let mut invoked: Vec<(
+        hephaestus_events::HookPoint,
+        hephaestus_events::HookHandlerId,
+    )> = Vec::new();
+    let mut settled: Vec<(
+        hephaestus_events::HookPoint,
+        hephaestus_events::HookHandlerId,
+    )> = Vec::new();
     for j in journal {
         match j {
             JournalEvent::HookInvoked { point, handler, .. } => {
@@ -585,13 +598,18 @@ fn fixture_hook_path(name: &str) -> PathBuf {
         let status = std::process::Command::new(&cargo)
             .args(["build", "--example", name, "-p", "hephaestus-hooks"])
             .status()
-            .unwrap_or_else(|e| panic!("cargo build --example {name} -p hephaestus-hooks must run: {e}"));
+            .unwrap_or_else(|e| {
+                panic!("cargo build --example {name} -p hephaestus-hooks must run: {e}")
+            });
         assert!(
             status.success(),
             "cargo build --example {name} -p hephaestus-hooks failed"
         );
     }
-    assert!(path.is_file(), "fixture hook `{name}` must exist at {path:?}");
+    assert!(
+        path.is_file(),
+        "fixture hook `{name}` must exist at {path:?}"
+    );
     path
 }
 
@@ -660,7 +678,11 @@ fn bash_command_validator_blocks_grep_via_a_wired_hooks_json() {
     );
 
     let turn: TurnScript = vec![
-        tool_use_step(call("grep-1", "bash", serde_json::json!({ "command": "grep TODO src" }))),
+        tool_use_step(call(
+            "grep-1",
+            "bash",
+            serde_json::json!({ "command": "grep TODO src" }),
+        )),
         end_turn_step("acknowledged"),
     ];
     let ingredients = Ingredients::new(vec![turn], allow_policy, denying_approver);
@@ -814,8 +836,8 @@ fn hookify_hooks_json_parses_four_handlers_registers_zero_and_warns_on_the_unsup
     );
 }
 
-fn hephaestus_hooks_all_points() -> [hephaestus_events::HookPoint; hephaestus_events::HookPoint::VARIANTS]
-{
+fn hephaestus_hooks_all_points()
+-> [hephaestus_events::HookPoint; hephaestus_events::HookPoint::VARIANTS] {
     use hephaestus_events::HookPoint::*;
     [
         PreToolUse,
@@ -937,7 +959,11 @@ fn hook_to_ask_on_a_policy_deny_stays_deny() {
     let (config, _notices) = load_hooks(&hooks_path);
 
     let turn: TurnScript = vec![
-        tool_use_step(call("bash-1", "bash", serde_json::json!({ "command": "date" }))),
+        tool_use_step(call(
+            "bash-1",
+            "bash",
+            serde_json::json!({ "command": "date" }),
+        )),
         end_turn_step("done"),
     ];
     // DenyPolicy: the gate's OWN decision is already Deny before any hook runs. `crash` exits 1
@@ -972,8 +998,10 @@ fn hook_to_ask_on_a_policy_deny_stays_deny() {
                  loss): {message:?}"
             );
         }
-        other => panic!("expected Synthetic {{ Denied }}, got {other:?} — a hook Ask must NEVER \
-                          turn a Policy Deny into anything else (Global Constraint 9)"),
+        other => panic!(
+            "expected Synthetic {{ Denied }}, got {other:?} — a hook Ask must NEVER \
+                          turn a Policy Deny into anything else (Global Constraint 9)"
+        ),
     }
 
     // No `ApprovalRequested` was ever appended: the call was Denied at the gate, never routed
@@ -1046,7 +1074,11 @@ fn post_tool_use_context_lands_as_exactly_one_synthetic_user_message() {
     // FIRST step is where the injection actually lands (hooks.md §4.2.1: the next step that
     // opens, not the step that ran the hook).
     let turn1: TurnScript = vec![
-        tool_use_step(call("read-1", "read", serde_json::json!({ "path": "note.txt" }))),
+        tool_use_step(call(
+            "read-1",
+            "read",
+            serde_json::json!({ "path": "note.txt" }),
+        )),
         end_turn_step("read it"),
     ];
     let turn2: TurnScript = vec![end_turn_step("second turn")];
@@ -1130,7 +1162,9 @@ fn stop_block_reopens_the_same_turn_and_the_ninth_block_ends_it() {
     // 9 steps: the first is the turn's own script; each of the next 8 is the follow-up the
     // Stop block re-opens the turn with (HOOK_STOP_BLOCK_CAP = 8 reopenings honored, the 9th
     // Stop check ends the turn instead).
-    let turn: TurnScript = (0..9).map(|i| end_turn_step(&format!("step {i}"))).collect();
+    let turn: TurnScript = (0..9)
+        .map(|i| end_turn_step(&format!("step {i}")))
+        .collect();
     let ingredients = Ingredients::new(vec![turn], allow_policy, denying_approver);
     let mut server = server_with(ingredients, config);
     server.handle(initialize_msg(1));
@@ -1232,11 +1266,22 @@ fn every_hook_invoked_has_exactly_one_hook_settled_across_all_eleven_points() {
     }
     let hooks_path = write_hooks_json(&dir, &serde_json::json!({ "hooks": hooks_obj }));
     let (config, notices) = load_hooks(&hooks_path);
-    assert!(notices.is_empty(), "a clean 11-point config should load with no notices: {notices:?}");
+    assert!(
+        notices.is_empty(),
+        "a clean 11-point config should load with no notices: {notices:?}"
+    );
 
     let parent_turn: TurnScript = vec![
-        tool_use_step(call("read-1", "read", serde_json::json!({ "path": "note.txt" }))),
-        tool_use_step(call("date-1", "bash", serde_json::json!({ "command": "date" }))),
+        tool_use_step(call(
+            "read-1",
+            "read",
+            serde_json::json!({ "path": "note.txt" }),
+        )),
+        tool_use_step(call(
+            "date-1",
+            "bash",
+            serde_json::json!({ "command": "date" }),
+        )),
         tool_use_step(call(
             "task-1",
             "task",
@@ -1329,7 +1374,10 @@ fn hephaestus_hooks_all_points_kind() -> [&'static str; hephaestus_events::HookP
 //     no-shared-test-support-crate convention.
 // =========================================================================================
 
-fn finished_with_usage(stop_reason: StopReason, input: u64) -> Result<ProviderEvent, ProviderError> {
+fn finished_with_usage(
+    stop_reason: StopReason,
+    input: u64,
+) -> Result<ProviderEvent, ProviderError> {
     Ok(ProviderEvent::Finished {
         stop_reason,
         usage: Some(Usage {
@@ -1352,7 +1400,11 @@ fn scripted_growth_turn(fixture_path: &str, input_for: impl Fn(u32) -> u64) -> T
         scripts.push(vec![
             Ok(ProviderEvent::ToolCallParsed {
                 block: 0,
-                call: call(&format!("t{k}"), "read", serde_json::json!({ "path": fixture_path })),
+                call: call(
+                    &format!("t{k}"),
+                    "read",
+                    serde_json::json!({ "path": fixture_path }),
+                ),
             }),
             finished_with_usage(StopReason::ToolUse, input_for(k)),
         ]);
@@ -1517,7 +1569,11 @@ fn automatic_compaction_within_a_turn_fires_post_compact() {
 fn a_session_with_no_hooks_json_produces_a_log_byte_identical_to_one_built_without_the_feature() {
     fn run(dir: &Path, set_hooks_explicitly: bool) -> Vec<String> {
         let turn: TurnScript = vec![
-            tool_use_step(call("read-1", "read", serde_json::json!({ "path": "note.txt" }))),
+            tool_use_step(call(
+                "read-1",
+                "read",
+                serde_json::json!({ "path": "note.txt" }),
+            )),
             end_turn_step("done"),
         ];
         std::fs::write(dir.join("note.txt"), "hello").unwrap();
@@ -1603,12 +1659,18 @@ fn pre_tool_use_configured_read_does_not_start_before_the_assistant_message_land
     );
     let (config, _notices) = load_hooks(&hooks_path);
     assert!(
-        !config.handlers_for(hephaestus_events::HookPoint::PreToolUse).is_empty(),
+        !config
+            .handlers_for(hephaestus_events::HookPoint::PreToolUse)
+            .is_empty(),
         "a PreToolUse handler must be configured for gates_pre_tool_use() to be true"
     );
 
     let turn: TurnScript = vec![
-        tool_use_step(call("read-1", "read", serde_json::json!({ "path": "note.txt" }))),
+        tool_use_step(call(
+            "read-1",
+            "read",
+            serde_json::json!({ "path": "note.txt" }),
+        )),
         end_turn_step("done"),
     ];
     let ingredients = Ingredients::new(vec![turn], allow_policy, denying_approver);
@@ -1629,7 +1691,9 @@ fn pre_tool_use_configured_read_does_not_start_before_the_assistant_message_land
     let result_at = events
         .iter()
         .find_map(|e| match &e.body {
-            EventBody::Surface(SurfaceEvent::ToolResult(r)) if r.call == ToolCallId::new("read-1") => {
+            EventBody::Surface(SurfaceEvent::ToolResult(r))
+                if r.call == ToolCallId::new("read-1") =>
+            {
                 Some(e.at.0)
             }
             _ => None,
@@ -1687,7 +1751,10 @@ fn unique_sleep_marker() -> (String, String) {
         .unwrap()
         .as_nanos();
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dur = format!("4242.{}", (nanos as u64 ^ u64::from(std::process::id()) ^ count) % 900_000 + 100_000);
+    let dur = format!(
+        "4242.{}",
+        (nanos as u64 ^ u64::from(std::process::id()) ^ count) % 900_000 + 100_000
+    );
     (format!("sleep {dur}"), dur)
 }
 
@@ -1751,7 +1818,11 @@ fn hook_printing_allow_against_a_policy_deny_stays_denied_and_never_spawns_the_p
     let (config, _notices) = load_hooks(&hooks_path);
 
     let turn: TurnScript = vec![
-        tool_use_step(call("sleep-1", "bash", serde_json::json!({ "command": command }))),
+        tool_use_step(call(
+            "sleep-1",
+            "bash",
+            serde_json::json!({ "command": command }),
+        )),
         end_turn_step("done"),
     ];
     let ingredients = Ingredients::new(vec![turn], deny_policy, denying_approver);
@@ -1842,9 +1913,14 @@ fn session_end_hook_appends_before_close_session_seals_the_log() {
         }),
     );
     let (config, notices) = load_hooks(&hooks_path);
-    assert!(notices.is_empty(), "a bare SessionEnd config should load with no notices: {notices:?}");
+    assert!(
+        notices.is_empty(),
+        "a bare SessionEnd config should load with no notices: {notices:?}"
+    );
     assert_eq!(
-        config.handlers_for(hephaestus_events::HookPoint::SessionEnd).len(),
+        config
+            .handlers_for(hephaestus_events::HookPoint::SessionEnd)
+            .len(),
         1,
         "the handler really is configured"
     );
@@ -1869,7 +1945,10 @@ fn session_end_hook_appends_before_close_session_seals_the_log() {
     let events = all_events(&mut server, 4, &session);
     let journal = journal_events(&events);
     assert!(
-        matches!(events.last().map(|e| &e.body), Some(EventBody::Journal(JournalEvent::SessionEnded { .. }))),
+        matches!(
+            events.last().map(|e| &e.body),
+            Some(EventBody::Journal(JournalEvent::SessionEnded { .. }))
+        ),
         "SessionEnded must still be the last event: {events:?}"
     );
 

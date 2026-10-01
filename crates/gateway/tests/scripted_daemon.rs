@@ -718,9 +718,10 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
             Frame::Notification(Notification::Event { event, .. })
                 if event.kind() == "turn_ended" =>
             {
-                let EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) = &event.body
-                else {
-                    panic!("a \"turn_ended\"-kind event must carry JournalEvent::TurnEnded: {event:?}");
+                let EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) = &event.body else {
+                    panic!(
+                        "a \"turn_ended\"-kind event must carry JournalEvent::TurnEnded: {event:?}"
+                    );
                 };
                 turn_ended_reason = Some(*reason);
             }

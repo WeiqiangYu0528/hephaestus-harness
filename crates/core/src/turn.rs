@@ -673,8 +673,7 @@ impl<'a> Agent<'a> {
             // same way it already picks up an operator's own follow-up. No new mechanism, no
             // new event.
             if stop_reason == TurnEndReason::Completed {
-                let block =
-                    self.run_stop_hook(turn, consecutive_stop_blocks > 0)?;
+                let block = self.run_stop_hook(turn, consecutive_stop_blocks > 0)?;
                 if let Some(content) = block {
                     if consecutive_stop_blocks < HOOK_STOP_BLOCK_CAP {
                         consecutive_stop_blocks += 1;
@@ -759,8 +758,10 @@ impl<'a> Agent<'a> {
             // `Agent::run_compaction_pass` uses for `compaction_hooks` — `run_step` and `gate`
             // beneath it never see an `Option`.
             let mut fallback_hooks = NoToolHooks;
-            let hooks: &mut dyn ToolHooks =
-                self.tool_hooks.as_deref_mut().unwrap_or(&mut fallback_hooks);
+            let hooks: &mut dyn ToolHooks = self
+                .tool_hooks
+                .as_deref_mut()
+                .unwrap_or(&mut fallback_hooks);
             let result = run_step(
                 self.sink,
                 self.clock,
@@ -3459,12 +3460,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(stop_hook_active);
-            let block = self
-                .script
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("ScriptedStopHooks exhausted: the turn called stop() more times than scripted");
+            let block = self.script.lock().unwrap().pop_front().expect(
+                "ScriptedStopHooks exhausted: the turn called stop() more times than scripted",
+            );
             Ok(if block {
                 Some(self.block_content.clone())
             } else {
@@ -3648,7 +3646,10 @@ mod tests {
         // `PostToolUse` context is produced, but the OUTER loop (not the inner one) is what
         // opens step 1, driven by the pre-queued follow-up below.
         let scripts = vec![
-            vec![tool_call_parsed(0, call), finished(StopReason::EndTurn, true)],
+            vec![
+                tool_call_parsed(0, call),
+                finished(StopReason::EndTurn, true),
+            ],
             vec![
                 content_finished_event(),
                 finished(StopReason::EndTurn, true),
@@ -3792,8 +3793,14 @@ mod tests {
         let cfg = session_config(&dir);
         let tools: Vec<Box<dyn Tool>> = vec![];
         let scripts = vec![
-            vec![content_finished_event(), finished(StopReason::EndTurn, true)],
-            vec![content_finished_event(), finished(StopReason::EndTurn, true)],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
+            vec![
+                content_finished_event(),
+                finished(StopReason::EndTurn, true),
+            ],
         ];
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
@@ -3825,7 +3832,11 @@ mod tests {
             .unwrap();
         assert_eq!(reason, TurnEndReason::Completed);
         assert_eq!(step_started_count(&sink), 2, "the block reopened once");
-        assert_eq!(turn_started_count(&sink), 1, "the SAME TurnId, not a new turn");
+        assert_eq!(
+            turn_started_count(&sink),
+            1,
+            "the SAME TurnId, not a new turn"
+        );
         assert_eq!(turn_ended_count(&sink), 1);
 
         let step1_user_msgs: Vec<&UserMessage> = sink
@@ -3872,7 +3883,12 @@ mod tests {
         // 12 steps: block, block, non-block, then 9 more blocks (the last of which is refused
         // by the cap rather than honored).
         let scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>> = (0..12)
-            .map(|_| vec![content_finished_event(), finished(StopReason::EndTurn, true)])
+            .map(|_| {
+                vec![
+                    content_finished_event(),
+                    finished(StopReason::EndTurn, true),
+                ]
+            })
             .collect();
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());
@@ -3945,7 +3961,12 @@ mod tests {
         let tools: Vec<Box<dyn Tool>> = vec![];
 
         let scripts: Vec<Vec<Result<ProviderEvent, ProviderError>>> = (0..9)
-            .map(|_| vec![content_finished_event(), finished(StopReason::EndTurn, true)])
+            .map(|_| {
+                vec![
+                    content_finished_event(),
+                    finished(StopReason::EndTurn, true),
+                ]
+            })
             .collect();
         let provider: Box<dyn Provider> = Box::new(SequencedProvider::new(witness(), scripts));
         let policy: Box<dyn Policy> = Box::new(AllowlistPolicy::v1());

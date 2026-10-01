@@ -524,16 +524,16 @@ fn command_is_plan_safe(cmd: &Command) -> bool {
     let Some(name) = &cmd.name else {
         return false;
     };
-    PLAN_SAFE_COMMANDS
-        .iter()
-        .any(|(program, subcommand)| match (*program == name.as_str(), subcommand) {
+    PLAN_SAFE_COMMANDS.iter().any(|(program, subcommand)| {
+        match (*program == name.as_str(), subcommand) {
             (false, _) => false,
             (true, None) => true,
             (true, Some(sub)) => matches!(
                 cmd.args.first(),
                 Some(first) if !first.starts_with('-') && first == sub
             ),
-        })
+        }
+    })
 }
 
 /// The reason a `Plan`-mode call was denied (§3.2, §4.2) — one function, not a format string at
@@ -1753,31 +1753,49 @@ mod tests {
 
     impl hephaestus_tools::FsOperations for RecordingOperations {
         fn read_file(&self, _path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+            self.fs_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
 
         fn write_file_atomic(&self, _path: &std::path::Path, _bytes: &[u8]) -> std::io::Result<()> {
-            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+            self.fs_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
 
         fn create_dir_all(&self, _path: &std::path::Path) -> std::io::Result<()> {
-            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+            self.fs_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
 
-        fn stat(&self, _path: &std::path::Path) -> std::io::Result<hephaestus_tools::ops::FileMeta> {
-            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+        fn stat(
+            &self,
+            _path: &std::path::Path,
+        ) -> std::io::Result<hephaestus_tools::ops::FileMeta> {
+            self.fs_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
 
         fn read_dir(
             &self,
             _path: &std::path::Path,
         ) -> std::io::Result<Vec<hephaestus_tools::ops::DirEntry>> {
-            self.fs_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+            self.fs_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
     }
 
@@ -1786,8 +1804,11 @@ mod tests {
             &self,
             _req: hephaestus_tools::ops::ExecRequest<'_>,
         ) -> std::io::Result<hephaestus_tools::ops::ExecOutcome> {
-            self.exec_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(std::io::Error::other("RecordingOperations: unexpectedly called"))
+            self.exec_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(std::io::Error::other(
+                "RecordingOperations: unexpectedly called",
+            ))
         }
     }
 

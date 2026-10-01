@@ -64,7 +64,11 @@ pub trait Delegate {
     /// `server` on the dispatch thread. `child` must already exist (a prior, successful
     /// [`Delegate::begin`] call) — this method only starts its first turn; it does not create the
     /// session or author its `Preamble`.
-    fn detach(&mut self, child: &SessionId, brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal>;
+    fn detach(
+        &mut self,
+        child: &SessionId,
+        brief: Vec<ContentBlock>,
+    ) -> Result<(), DelegateRefusal>;
 }
 
 /// What `core` asks a [`Delegate`] to begin. `call` is the parent's `task` tool call id, carried
@@ -229,7 +233,11 @@ impl Delegate for NoDelegate {
     /// Never reachable, for the identical reason [`NoDelegate::run`] is not: `begin` always
     /// refuses, and `core::dispatch::run_delegated` only ever calls `detach` after a successful
     /// `begin` (concurrent-turns.md §6.2's own step order).
-    fn detach(&mut self, _child: &SessionId, _brief: Vec<ContentBlock>) -> Result<(), DelegateRefusal> {
+    fn detach(
+        &mut self,
+        _child: &SessionId,
+        _brief: Vec<ContentBlock>,
+    ) -> Result<(), DelegateRefusal> {
         unreachable!(
             "NoDelegate::detach is never called: NoDelegate::begin always refuses, and core only \
              calls detach() after a successful begin() (concurrent-turns.md §6.2)"

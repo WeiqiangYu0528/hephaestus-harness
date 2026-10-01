@@ -26,8 +26,8 @@ use std::time::Instant;
 use hephaestus_core::sink::{Clock, EventSink, SinkError};
 use hephaestus_core::{HookNarrowing, ToolHooks};
 use hephaestus_events::{
-    ApprovalDecision, ChildOutcome, ContentBlock, EventBody, HookDecision, HookPoint,
-    JournalEvent, SessionId, StepId, ToolCallId, ToolCallRef, ToolOutcome, TurnId,
+    ApprovalDecision, ChildOutcome, ContentBlock, EventBody, HookDecision, HookPoint, JournalEvent,
+    SessionId, StepId, ToolCallId, ToolCallRef, ToolOutcome, TurnId,
 };
 use hephaestus_hooks::config::HookConfig;
 use hephaestus_hooks::constants::HOOK_TIMEOUT_DEFAULT;
@@ -64,7 +64,8 @@ impl ToolHooks for ServerToolHooks {
         step: StepId,
     ) -> Result<HookNarrowing, SinkError> {
         let wire_name = names::wire_tool_name(&call.name);
-        let payload = payload::pre_tool_use(self.session.as_str(), &self.cwd, wire_name, &call.args);
+        let payload =
+            payload::pre_tool_use(self.session.as_str(), &self.cwd, wire_name, &call.args);
         let verdicts = dispatch_awaited(
             sink,
             clock,
@@ -93,8 +94,7 @@ impl ToolHooks for ServerToolHooks {
         // `ToolOutcome` derives `Serialize` (events-crate.md's wire-type discipline); this is
         // the one place that serialization is read as a plain JSON value rather than framed on
         // the wire, and it never fails for a type with no non-serializable field.
-        let tool_response =
-            serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null);
+        let tool_response = serde_json::to_value(outcome).unwrap_or(serde_json::Value::Null);
         let payload = payload::post_tool_use(
             self.session.as_str(),
             &self.cwd,
@@ -141,7 +141,11 @@ impl ToolHooks for ServerToolHooks {
         Ok(verdicts
             .into_iter()
             .find(|v| v.decision == HookDecision::Halt)
-            .map(|v| vec![ContentBlock::Text { text: v.stderr_summary }]))
+            .map(|v| {
+                vec![ContentBlock::Text {
+                    text: v.stderr_summary,
+                }]
+            }))
     }
 
     fn on_approval_requested(
@@ -248,7 +252,9 @@ fn context_blocks(verdicts: Vec<HookVerdict>) -> Vec<ContentBlock> {
     verdicts
         .into_iter()
         .filter(|v| v.decision == HookDecision::Context)
-        .map(|v| ContentBlock::Text { text: v.stderr_summary })
+        .map(|v| ContentBlock::Text {
+            text: v.stderr_summary,
+        })
         .collect()
 }
 
@@ -488,7 +494,11 @@ mod tests {
         let before = texts.len();
         texts.sort_unstable();
         texts.dedup();
-        assert_eq!(texts.len(), before, "every ApprovalDecision must map to a distinct string");
+        assert_eq!(
+            texts.len(),
+            before,
+            "every ApprovalDecision must map to a distinct string"
+        );
     }
 
     #[test]
@@ -502,7 +512,11 @@ mod tests {
         let before = texts.len();
         texts.sort_unstable();
         texts.dedup();
-        assert_eq!(texts.len(), before, "every ChildOutcome must map to a distinct string");
+        assert_eq!(
+            texts.len(),
+            before,
+            "every ChildOutcome must map to a distinct string"
+        );
     }
 
     // ---- concurrent-turns-plan.md Task 1, audit #3: the `hook_reaper` guard-scope discipline
@@ -551,7 +565,10 @@ mod tests {
         let hooks_path = write_notification_hooks_json(&dir, "0.6");
         let (config, notices) =
             hephaestus_hooks::config::load(&hooks_path).expect("hooks.json fixture must load");
-        assert!(notices.is_empty(), "a clean one-handler config loads with no notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "a clean one-handler config loads with no notices: {notices:?}"
+        );
 
         let reaper: Arc<Mutex<DetachedReaper>> = Arc::new(Mutex::new(DetachedReaper::new()));
         let mut sink = hephaestus_core::MemorySink::new(SessionId::new("s1"));

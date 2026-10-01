@@ -790,7 +790,10 @@ fn non_git_cwd_produces_todays_prompt_shape_and_memory_add_still_writes_cwd_heph
         other => panic!("expected TurnSubmitted, got {other:?}"),
     }
     let events_after = all_events(&mut server, 5, &session);
-    assert_eq!(last_turn_ended_reason(&events_after), TurnEndReason::Completed);
+    assert_eq!(
+        last_turn_ended_reason(&events_after),
+        TurnEndReason::Completed
+    );
     expect_tool_ok(&events_after, "call-1");
 
     let memory_path = dir.join(".hephaestus").join("MEMORY.md");

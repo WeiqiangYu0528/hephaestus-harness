@@ -2872,7 +2872,10 @@ mod tests {
             Some(&cfg),
             Some(PermissionMode::Auto)
         ));
-        assert!(!config_names_auto_mode(Some(&cfg), Some(PermissionMode::Ask)));
+        assert!(!config_names_auto_mode(
+            Some(&cfg),
+            Some(PermissionMode::Ask)
+        ));
     }
 
     #[test]
@@ -4282,7 +4285,10 @@ mod tests {
 
         let (_config, notices) = config::load_hooks_with_env(&dir, &|_| None)
             .expect("a missing hooks.json must not error");
-        assert!(notices.is_empty(), "a missing file must produce no notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "a missing file must produce no notices: {notices:?}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

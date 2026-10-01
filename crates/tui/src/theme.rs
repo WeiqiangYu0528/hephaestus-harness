@@ -326,7 +326,8 @@ pub fn heat_label(reading: HeatReading) -> String {
 #[must_use]
 pub fn heat_gradient_step(t: f64) -> Color {
     let t = t.clamp(0.0, 1.0);
-    let mix = |from: u8, to: u8| (f64::from(from) + (f64::from(to) - f64::from(from)) * t).round() as u8;
+    let mix =
+        |from: u8, to: u8| (f64::from(from) + (f64::from(to) - f64::from(from)) * t).round() as u8;
     let (Color::Rgb(fr, fg, fb), Color::Rgb(tr, tg, tb)) = (HEAT, HEAT_CORE) else {
         unreachable!("HEAT and HEAT_CORE are both Color::Rgb literals defined above")
     };

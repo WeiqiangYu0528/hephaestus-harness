@@ -1011,7 +1011,10 @@ mod tests {
     fn context_window_defaults_to_none_when_key_is_absent_from_json() {
         let mut json = serde_json::to_value(sample_session_summary()).unwrap();
         json.as_object_mut().unwrap().remove("context_window");
-        assert!(json.get("context_window").is_none(), "key must be absent: {json}");
+        assert!(
+            json.get("context_window").is_none(),
+            "key must be absent: {json}"
+        );
 
         let summary: SessionSummary = serde_json::from_value(json).unwrap();
         assert_eq!(summary.context_window, None);

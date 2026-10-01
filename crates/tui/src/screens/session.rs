@@ -1105,19 +1105,35 @@ mod tests {
     /// (the "Restyle" amendment): the theme is pinned by asserting BUFFER cells, not
     /// eyeballed. `ratatui::buffer::Cell` carries `fg`/`bg`/`modifier` as plain public
     /// fields, not a combined `Style` — `fg` is all these tests need.
-    fn cell_fg(app: &mut App<Vec<u8>>, width: u16, height: u16, x: u16, y: u16) -> ratatui::style::Color {
+    fn cell_fg(
+        app: &mut App<Vec<u8>>,
+        width: u16,
+        height: u16,
+        x: u16,
+        y: u16,
+    ) -> ratatui::style::Color {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| crate::screens::draw(frame, app))
             .expect("draw");
-        terminal.backend().buffer().cell((x, y)).expect("cell inside area").fg
+        terminal
+            .backend()
+            .buffer()
+            .cell((x, y))
+            .expect("cell inside area")
+            .fg
     }
 
     /// The `(x, y)` of the first cell in a freshly drawn full screen whose symbol is `glyph`,
     /// or `None` — a layout-independent way to find "the ✓ cell" without hard-coding
     /// coordinates a future copy change would silently stale out.
-    fn find_cell(app: &mut App<Vec<u8>>, width: u16, height: u16, glyph: &str) -> Option<(u16, u16)> {
+    fn find_cell(
+        app: &mut App<Vec<u8>>,
+        width: u16,
+        height: u16,
+        glyph: &str,
+    ) -> Option<(u16, u16)> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal

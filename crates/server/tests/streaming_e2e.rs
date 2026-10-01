@@ -561,7 +561,10 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
     let mut last = 0;
     for (i, needle) in prelude.iter().enumerate() {
         let at = position(&pre_labels, needle);
-        assert!(at > 0, "{needle} must follow the acceptance response: {pre_labels:?}");
+        assert!(
+            at > 0,
+            "{needle} must follow the acceptance response: {pre_labels:?}"
+        );
         if i > 0 {
             assert!(at > last, "{needle} out of order: {pre_labels:?}");
         }
@@ -682,7 +685,10 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             skills: vec![],
         },
     );
-    match pre2.last().expect("the acceptance response was just pushed") {
+    match pre2
+        .last()
+        .expect("the acceptance response was just pushed")
+    {
         ServerMessage::Response(r) => {
             assert_eq!(r.id, Some(RequestId::Number(7)), "{pre2:?}");
             match &r.outcome {

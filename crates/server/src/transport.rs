@@ -2212,7 +2212,9 @@ mod tests {
             SharedWriter(Arc::clone(&sink)),
         )
         .unwrap();
-        writer_thread.join().expect("the writer thread must not panic");
+        writer_thread
+            .join()
+            .expect("the writer thread must not panic");
 
         assert!(
             saw_prelude.load(Ordering::SeqCst),
@@ -2996,7 +2998,12 @@ mod tests {
             crate::store::SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap(),
         );
         let mut input = initialize_line(1);
-        input.push_str(&line(2, Request::ResumeSession { session: session.clone() }));
+        input.push_str(&line(
+            2,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
         // Routing debug fix: read the durable log directly (`log/events`) rather than relying
         // on the disconnected connection's own dead stream (this test's own doc, above) to
         // prove `TurnEnded{Completed}` actually landed.
@@ -3480,7 +3487,10 @@ mod tests {
         // even called `AgentIngredients::build`, let alone enqueued a steer or ended. This
         // test's own top-of-function doc ("the turn completes normally with the response
         // last") is amended by this same edit: the response is now first, not last.
-        assert!(submitted_at < enqueued_at, "§4.3: response first (acceptance)");
+        assert!(
+            submitted_at < enqueued_at,
+            "§4.3: response first (acceptance)"
+        );
     }
 
     /// Task 1b test 3: the version probe precedes the known-method lookup — a line that is
@@ -3737,7 +3747,9 @@ mod tests {
             SharedWriter(Arc::clone(&sink)),
         )
         .unwrap();
-        writer_thread.join().expect("the writer thread must not panic");
+        writer_thread
+            .join()
+            .expect("the writer thread must not panic");
         let messages = parse_output(&sink.contents());
         let last = messages.last().expect("at least the final response");
         match &response_of(last).outcome {

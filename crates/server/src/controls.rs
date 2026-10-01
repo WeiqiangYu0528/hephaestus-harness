@@ -110,7 +110,10 @@ pub enum Inbound {
     /// `ControlInbox::classify_mid_turn` both already answer it, honestly, ahead of having a
     /// real caller.
     #[allow(dead_code)]
-    Store(crate::turnsink::StoreOp, Sender<crate::turnsink::StoreReply>),
+    Store(
+        crate::turnsink::StoreOp,
+        Sender<crate::turnsink::StoreReply>,
+    ),
     /// A turn-runner thread ended (concurrent-turns-plan.md Task 3, concurrent-turns.md §2.2:
     /// "the thread ends by sending `Inbound::TurnFinished`"). Rides the SAME channel every
     /// other `Inbound` variant does, for the identical `std::sync::mpsc`-has-no-`select`
@@ -878,11 +881,7 @@ impl ControlInbox {
                 let decision = match decision {
                     Ok(decision) => decision,
                     Err(e) => {
-                        self.send_to(
-                            connection,
-                            store_error(Some(id), e, Some(&session)),
-                            shares,
-                        );
+                        self.send_to(connection, store_error(Some(id), e, Some(&session)), shares);
                         return;
                     }
                 };
@@ -916,11 +915,7 @@ impl ControlInbox {
                 let seqs = match append_result {
                     Ok(seqs) => seqs,
                     Err(e) => {
-                        self.send_to(
-                            connection,
-                            store_error(Some(id), e, Some(&session)),
-                            shares,
-                        );
+                        self.send_to(connection, store_error(Some(id), e, Some(&session)), shares);
                         return;
                     }
                 };
@@ -1559,8 +1554,16 @@ pub(crate) struct ThreadedControls {
 }
 
 impl ThreadedControls {
-    pub(crate) fn new(inbox: Rc<RefCell<RoutedInbox>>, ops: Sender<Inbound>, session: SessionId) -> Self {
-        ThreadedControls { inbox, ops, session }
+    pub(crate) fn new(
+        inbox: Rc<RefCell<RoutedInbox>>,
+        ops: Sender<Inbound>,
+        session: SessionId,
+    ) -> Self {
+        ThreadedControls {
+            inbox,
+            ops,
+            session,
+        }
     }
 }
 
@@ -1694,7 +1697,10 @@ impl Approver for ThreadedApprover {
                     // Latched for the NEXT boundary poll — `core`'s own step loop still needs
                     // to see this and end the turn there (spec §6.4.5a step 4: the gate denies
                     // THIS call as `Aborted`; the latched event ends the turn next).
-                    self.inbox.borrow_mut().latched.push(ControlEvent::Interrupt);
+                    self.inbox
+                        .borrow_mut()
+                        .latched
+                        .push(ControlEvent::Interrupt);
                     break ApprovalDecision::Cancelled;
                 }
                 Ok(RoutedControl::Steer {

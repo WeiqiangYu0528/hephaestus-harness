@@ -268,7 +268,9 @@ pub trait AgentIngredients: Send + Sync {
     /// `context_window` deliberately (often `None`, sometimes `Some(N)` for the compaction/
     /// windowed-echo fixtures).
     fn context_window(&self, cwd: &Path, model: &str) -> Option<u32> {
-        self.build(cwd, model).ok().and_then(|(.., cfg)| cfg.context_window)
+        self.build(cwd, model)
+            .ok()
+            .and_then(|(.., cfg)| cfg.context_window)
     }
 }
 
@@ -642,7 +644,10 @@ impl TurnGate {
     /// cannot serve that shape, since its `build()` always answers `GatedProvider`, with no seam
     /// for a caller-supplied parent turn.
     pub fn wait(&self) {
-        let mut ready = self.ready.lock().expect("TurnGate mutex must not be poisoned");
+        let mut ready = self
+            .ready
+            .lock()
+            .expect("TurnGate mutex must not be poisoned");
         while !*ready {
             ready = self
                 .cvar
@@ -655,7 +660,10 @@ impl TurnGate {
     /// it — idempotent, so a test may call this once, after it has already asserted whatever it
     /// needed the turn to still be "live" for.
     pub fn release(&self) {
-        *self.ready.lock().expect("TurnGate mutex must not be poisoned") = true;
+        *self
+            .ready
+            .lock()
+            .expect("TurnGate mutex must not be poisoned") = true;
         self.cvar.notify_all();
     }
 }
@@ -2529,7 +2537,9 @@ impl Server {
         let out = match op {
             StoreOp::Append { session, at, body } => {
                 let draft = EventDraft { at, body };
-                let result = self.store_mut().append(&session, std::slice::from_ref(&draft));
+                let result = self
+                    .store_mut()
+                    .append(&session, std::slice::from_ref(&draft));
                 if let Ok(seqs) = &result {
                     self.notify_subscribers(&session, seqs, &mut |_| {});
                 }
@@ -2578,9 +2588,9 @@ impl Server {
             // for a THREADED turn (`CompactionLogReader::Routed`). `todo_reinjection` is a pure
             // fold over events already in memory — no IO beyond the `SessionStore::log` read
             // every other arm here already performs — and only the owned answer crosses back.
-            StoreOp::TodoReinjection { session } => StoreReply::TodoReinjection(
-                self.store().log(&session).map(todo_reinjection),
-            ),
+            StoreOp::TodoReinjection { session } => {
+                StoreReply::TodoReinjection(self.store().log(&session).map(todo_reinjection))
+            }
             // concurrent-turns-plan.md Task 4c: a threaded turn's own post-turn MCP
             // observations, appended through the SAME function the inline path calls
             // (`Server::append_mcp_observations` — its own doc has the dedupe rule). No fan-out
@@ -2829,7 +2839,11 @@ impl Server {
     /// `author_preamble` — for [`StoreOp::BeginChild`], factored out of
     /// [`Server::handle_store_op`] so its own `?`-heavy body doesn't have to share a `match`
     /// arm's expression position with the five siblings around it.
-    fn handle_begin_child(&mut self, parent: &SessionId, req: ChildSpec) -> Result<SessionId, SinkError> {
+    fn handle_begin_child(
+        &mut self,
+        parent: &SessionId,
+        req: ChildSpec,
+    ) -> Result<SessionId, SinkError> {
         let (child, _child_seq) = self
             .store_mut()
             .create_session(
@@ -3197,81 +3211,83 @@ impl Server {
                 // is `stream/subscribe`, which replays from its own cursor either way.
                 let live_turn = self.turn_in_flight_for(&session).is_some();
                 let resumed = if live_turn {
-                    self.store_mut().attach(&session).map(|seq| (seq, Vec::new()))
+                    self.store_mut()
+                        .attach(&session)
+                        .map(|seq| (seq, Vec::new()))
                 } else {
                     self.store_mut().resume(&session)
                 };
                 match resumed {
-                Ok((_next_seq, repaired)) => {
-                    // Every repair mints real seqs (crash-recovery events actually appended to
-                    // the log), so a watching subscriber must see them — same streaming
-                    // contract `log/append` honors (spec amendment 39f6d6e).
-                    let repaired_seqs: Vec<Seq> =
-                        repaired.iter().flat_map(repair_action_seqs).collect();
-                    self.notify_subscribers(&session, &repaired_seqs, emit);
-                    // Fix 1: this used to `.expect(...)`, reasoning the summary "cannot
-                    // plausibly fail" right after `resume` succeeded. That reasoning was wrong:
-                    // `load` (which `resume` calls first) never reads `parent_session`/
-                    // `parent_seq`, so a session with a half-written lineage row loads and
-                    // repairs cleanly — only `session_summary`'s lineage-pairing check catches
-                    // it, and it is designed to return `StoreError::Inconsistent`, not panic
-                    // the single-writer server. The repair notifications above already reflect
-                    // real, committed work, so they stay emitted even if the summary read
-                    // that follows fails.
-                    match self.store_mut().session_summary(&session) {
-                        Ok(mut summary) => {
-                            // ctx-window-plan.md Task 2: same enrichment as
-                            // `finish_create_session`, `cwd` read back off the summary itself
-                            // (this call has no request-supplied `cwd` — `ResumeSession` only
-                            // carries the session id) since a session's `cwd` never changes
-                            // after creation.
-                            summary.context_window = self
-                                .ingredients
-                                .context_window(Path::new(&summary.cwd), &summary.model);
-                            // permission-modes-plan.md Task 4 (docs/design/permission-modes.md
-                            // §5.2, Ruling P7): `Response::SessionResumed` always carries
-                            // `Some`, the same standing `finish_create_session` gives
-                            // `SessionCreated` — the resumed log (just replayed in full by
-                            // `resume`, above) is exactly "a loaded log" in the field's own
-                            // sense, so the fold sees every `PermissionModeChanged` this
-                            // session has ever logged.
-                            summary.mode = Some(permission_mode_in_force(
-                                self.store()
-                                    .log(&session)
-                                    .expect("resident: resume just succeeded against it")
-                                    .events(),
-                            ));
-                            // hooks-plan.md Task 10 (hooks.md §3.1): SessionStart on
-                            // `session/resume` too — after `resume` (and its repair) has
-                            // succeeded, before the response, mirroring `session/create`'s own
-                            // ordering (`finish_create_session`).
-                            //
-                            // concurrent-turns-plan.md Task 4c: **not** when this resume
-                            // attached to a LIVE turn. Two reasons, both load-bearing. (1) The
-                            // session did not start: a tab reconnecting mid-turn, or a roster
-                            // click onto a session that is working, is a reader arriving, and
-                            // hooks.md §3.1's `SessionStart` is about a session becoming
-                            // available to work in — firing it per reattach would also mean N
-                            // firings for N reconnects of one session. (2) `dispatch_session_
-                            // start_hook` APPENDS (`HookInvoked`/`HookSettled`) from the
-                            // DISPATCH thread, and concurrent-turns.md §4.2.1 refuses
-                            // `log/append` against a live turn for exactly that reason — a
-                            // second writer interleaving into a log a turn thread is mid-step
-                            // on. Skipping it keeps the "dispatch appends nothing to a session
-                            // with a live turn" property this whole pipeline rests on.
-                            if !live_turn {
-                                self.dispatch_session_start_hook(
-                                    &session,
-                                    &summary.cwd,
-                                    hephaestus_hooks::payload::SessionStartSource::Resume,
-                                    emit,
-                                );
+                    Ok((_next_seq, repaired)) => {
+                        // Every repair mints real seqs (crash-recovery events actually appended to
+                        // the log), so a watching subscriber must see them — same streaming
+                        // contract `log/append` honors (spec amendment 39f6d6e).
+                        let repaired_seqs: Vec<Seq> =
+                            repaired.iter().flat_map(repair_action_seqs).collect();
+                        self.notify_subscribers(&session, &repaired_seqs, emit);
+                        // Fix 1: this used to `.expect(...)`, reasoning the summary "cannot
+                        // plausibly fail" right after `resume` succeeded. That reasoning was wrong:
+                        // `load` (which `resume` calls first) never reads `parent_session`/
+                        // `parent_seq`, so a session with a half-written lineage row loads and
+                        // repairs cleanly — only `session_summary`'s lineage-pairing check catches
+                        // it, and it is designed to return `StoreError::Inconsistent`, not panic
+                        // the single-writer server. The repair notifications above already reflect
+                        // real, committed work, so they stay emitted even if the summary read
+                        // that follows fails.
+                        match self.store_mut().session_summary(&session) {
+                            Ok(mut summary) => {
+                                // ctx-window-plan.md Task 2: same enrichment as
+                                // `finish_create_session`, `cwd` read back off the summary itself
+                                // (this call has no request-supplied `cwd` — `ResumeSession` only
+                                // carries the session id) since a session's `cwd` never changes
+                                // after creation.
+                                summary.context_window = self
+                                    .ingredients
+                                    .context_window(Path::new(&summary.cwd), &summary.model);
+                                // permission-modes-plan.md Task 4 (docs/design/permission-modes.md
+                                // §5.2, Ruling P7): `Response::SessionResumed` always carries
+                                // `Some`, the same standing `finish_create_session` gives
+                                // `SessionCreated` — the resumed log (just replayed in full by
+                                // `resume`, above) is exactly "a loaded log" in the field's own
+                                // sense, so the fold sees every `PermissionModeChanged` this
+                                // session has ever logged.
+                                summary.mode = Some(permission_mode_in_force(
+                                    self.store()
+                                        .log(&session)
+                                        .expect("resident: resume just succeeded against it")
+                                        .events(),
+                                ));
+                                // hooks-plan.md Task 10 (hooks.md §3.1): SessionStart on
+                                // `session/resume` too — after `resume` (and its repair) has
+                                // succeeded, before the response, mirroring `session/create`'s own
+                                // ordering (`finish_create_session`).
+                                //
+                                // concurrent-turns-plan.md Task 4c: **not** when this resume
+                                // attached to a LIVE turn. Two reasons, both load-bearing. (1) The
+                                // session did not start: a tab reconnecting mid-turn, or a roster
+                                // click onto a session that is working, is a reader arriving, and
+                                // hooks.md §3.1's `SessionStart` is about a session becoming
+                                // available to work in — firing it per reattach would also mean N
+                                // firings for N reconnects of one session. (2) `dispatch_session_
+                                // start_hook` APPENDS (`HookInvoked`/`HookSettled`) from the
+                                // DISPATCH thread, and concurrent-turns.md §4.2.1 refuses
+                                // `log/append` against a live turn for exactly that reason — a
+                                // second writer interleaving into a log a turn thread is mid-step
+                                // on. Skipping it keeps the "dispatch appends nothing to a session
+                                // with a live turn" property this whole pipeline rests on.
+                                if !live_turn {
+                                    self.dispatch_session_start_hook(
+                                        &session,
+                                        &summary.cwd,
+                                        hephaestus_hooks::payload::SessionStartSource::Resume,
+                                        emit,
+                                    );
+                                }
+                                emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
                             }
-                            emit(ok(Some(id), Response::SessionResumed { summary, repaired }));
+                            Err(e) => emit(store_error(Some(id), e, Some(&session))),
                         }
-                        Err(e) => emit(store_error(Some(id), e, Some(&session))),
                     }
-                }
                     Err(e) => emit(store_error(Some(id), e, Some(&session))),
                 }
             }
@@ -3488,8 +3504,7 @@ impl Server {
                 if self.turn_threads
                     && let Some(live) = self.turns.get_mut(&session)
                 {
-                    if !self.capabilities.serves(Capability::Blobs) && content_has_image(&content)
-                    {
+                    if !self.capabilities.serves(Capability::Blobs) && content_has_image(&content) {
                         return emit(image_blocks_refusal(Some(id)));
                     }
                     if drain != live.drain_mode {
@@ -3589,10 +3604,9 @@ impl Server {
                 if let Some(session) = self.turn_approvals.remove(&approval)
                     && let Some(live) = self.turns.get(&session)
                 {
-                    let _ = live.controls.send(RoutedControl::ApprovalDecision {
-                        approval,
-                        decision,
-                    });
+                    let _ = live
+                        .controls
+                        .send(RoutedControl::ApprovalDecision { approval, decision });
                     return emit(ok(Some(id), Response::ApprovalRecorded { approval }));
                 }
                 // No approval is pending — either genuinely idle (the wait-loop registry is
@@ -3968,7 +3982,9 @@ impl Server {
                 // (`SessionStore` holds no `AgentIngredients`), so the field it cannot answer
                 // is filled in here, on `Server`, which does — `context_window` is derived
                 // from the session's own `model` at response-build time, never persisted.
-                summary.context_window = self.ingredients.context_window(Path::new(cwd), &summary.model);
+                summary.context_window = self
+                    .ingredients
+                    .context_window(Path::new(cwd), &summary.model);
                 // permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2,
                 // Ruling P7): `Response::SessionCreated` always carries `Some` — this summary
                 // IS built from a loaded log (the session `session_summary` just read back is
@@ -4198,7 +4214,9 @@ impl Server {
         let context: Vec<ContentBlock> = verdicts
             .into_iter()
             .filter(|v| v.decision == HookDecision::Context)
-            .map(|v| ContentBlock::Text { text: v.stderr_summary })
+            .map(|v| ContentBlock::Text {
+                text: v.stderr_summary,
+            })
             .collect();
         Ok(if context.is_empty() {
             None
@@ -4955,9 +4973,12 @@ impl Server {
         // threaded turn appended no `McpServerObserved` at all.
         if let Some((_, pins)) = &seams.mcp {
             let observed = collect_mcp_observations(pins, observing_mcp.as_ref());
-            if let Err(e) =
-                self.append_mcp_observations(&session, Timestamp(commit_timestamp_ms), observed, emit)
-            {
+            if let Err(e) = self.append_mcp_observations(
+                &session,
+                Timestamp(commit_timestamp_ms),
+                observed,
+                emit,
+            ) {
                 return emit(store_error(Some(id), e, Some(&session)));
             }
         }
@@ -5695,7 +5716,11 @@ impl Server {
             // thread only exists because dispatch answered its `TurnFinished` send, so dispatch
             // is demonstrably alive and reachable; nothing further needs synthesizing).
             TurnOutcome::ConstructFailed(_) | TurnOutcome::Panicked => {
-                self.synthesize_turn_ended_on_failure(&session, live.turn, live.commit_timestamp_ms);
+                self.synthesize_turn_ended_on_failure(
+                    &session,
+                    live.turn,
+                    live.commit_timestamp_ms,
+                );
             }
             TurnOutcome::SinkFailed(_) => {}
         }
@@ -5764,7 +5789,12 @@ impl Server {
     /// is on the parent's stack at this point, `Server::handle_turn_finished` runs entirely on
     /// the dispatch thread), then delivers the framed follow-up by reading ONE map:
     /// `self.turns.contains_key(&parent)`.
-    fn settle_detached_child(&mut self, child: SessionId, parent: SessionId, outcome: ChildOutcome) {
+    fn settle_detached_child(
+        &mut self,
+        child: SessionId,
+        parent: SessionId,
+        outcome: ChildOutcome,
+    ) {
         let final_message = self
             .store()
             .context(&child)
@@ -5912,7 +5942,10 @@ impl Server {
             // refused response would be.
             Err(_) => return,
         };
-        let turn = summary.last_turn.map(|t| TurnId(t.0 + 1)).unwrap_or(TurnId(0));
+        let turn = summary
+            .last_turn
+            .map(|t| TurnId(t.0 + 1))
+            .unwrap_or(TurnId(0));
         // The session's OWN currently-in-force mode (never `outstanding` — there is no client
         // request here to resolve a pending change against, and this synthetic turn does not
         // itself change what mode is in force) so a `Plan`-mode session's wake-up turn runs under
@@ -5990,9 +6023,9 @@ impl Server {
                 }
                 TurnEndReason::Aborted => ChildOutcome::Aborted,
             },
-            TurnOutcome::ConstructFailed(_) | TurnOutcome::Panicked | TurnOutcome::SinkFailed(_) => {
-                ChildOutcome::Failed
-            }
+            TurnOutcome::ConstructFailed(_)
+            | TurnOutcome::Panicked
+            | TurnOutcome::SinkFailed(_) => ChildOutcome::Failed,
         }
     }
 
@@ -7027,7 +7060,8 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
 
         // skills.md §11.2: the second consumer of this same `after`, composing at whatever
         // slot todo's own append left free.
-        let slot_after_skills = reappend_skills_catalog(&self.catalog, sink, clock, at, slot_after_todo)?;
+        let slot_after_skills =
+            reappend_skills_catalog(&self.catalog, sink, clock, at, slot_after_todo)?;
 
         // hooks-plan.md Task 10 (hooks.md §3.1, §5.2): `PostCompact`, the third consumer of
         // this same `after` — no new implementor of `CompactionHooks` (compaction.md:1198-1200,
@@ -7053,7 +7087,9 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
         let context: Vec<ContentBlock> = verdicts
             .into_iter()
             .filter(|v| v.decision == HookDecision::Context)
-            .map(|v| ContentBlock::Text { text: v.stderr_summary })
+            .map(|v| ContentBlock::Text {
+                text: v.stderr_summary,
+            })
             .collect();
         if context.is_empty() {
             return Ok(slot_after_skills);
@@ -8874,10 +8910,9 @@ mod tests {
             server.turns_idle(),
             "a fresh Server, with no registry entry, must report idle"
         );
-        server.turns.insert(
-            SessionId::new("s1"),
-            live_turn_for_test(TurnId(0)).0,
-        );
+        server
+            .turns
+            .insert(SessionId::new("s1"), live_turn_for_test(TurnId(0)).0);
         assert!(
             !server.turns_idle(),
             "a registry entry must make turns_idle() false, with no connection of any kind \
@@ -8907,10 +8942,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(
-            session.clone(),
-            live_turn_for_test(TurnId(0)).0,
-        );
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
         let before = server
             .store()
             .get_events(&session, Seq(0), 100, None)
@@ -9065,9 +9099,7 @@ mod tests {
     /// `route` sends on it unconditionally for a session it finds in `self.turns`), and the
     /// steer/interrupt routing tests below need the matching `Receiver` to observe what was
     /// actually sent. Callers that don't care bind `(live_turn, _rx)`.
-    fn live_turn_for_test(
-        turn: TurnId,
-    ) -> (LiveTurn, std::sync::mpsc::Receiver<RoutedControl>) {
+    fn live_turn_for_test(turn: TurnId) -> (LiveTurn, std::sync::mpsc::Receiver<RoutedControl>) {
         let (controls_tx, controls_rx) = std::sync::mpsc::channel();
         (
             LiveTurn {
@@ -9124,7 +9156,10 @@ mod tests {
                 |e| matches!(&e.body, EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) if *reason == TurnEndReason::Error),
             )
             .count();
-        assert_eq!(started, 1, "exactly one synthesized TurnStarted: {events:?}");
+        assert_eq!(
+            started, 1,
+            "exactly one synthesized TurnStarted: {events:?}"
+        );
         assert_eq!(
             ended, 1,
             "exactly one synthesized TurnEnded{{Error}}: {events:?}"
@@ -9206,22 +9241,28 @@ mod tests {
             .turns
             .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
-        server.handle_turn_finished(session.clone(), TurnId(0), TurnOutcome::Ended(TurnEndReason::Completed));
+        server.handle_turn_finished(
+            session.clone(),
+            TurnId(0),
+            TurnOutcome::Ended(TurnEndReason::Completed),
+        );
 
         let events = server
             .store()
             .get_events(&session, Seq(0), 100, None)
             .expect("session exists");
         assert!(
-            events
-                .iter()
-                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::WorkspaceSnapshotted { .. }))),
+            events.iter().any(|e| matches!(
+                e.body,
+                EventBody::Journal(JournalEvent::WorkspaceSnapshotted { .. })
+            )),
             "the threaded tail must still append WorkspaceSnapshotted: {events:?}"
         );
         assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e.body, EventBody::Journal(JournalEvent::McpServerObserved { .. }))),
+            !events.iter().any(|e| matches!(
+                e.body,
+                EventBody::Journal(JournalEvent::McpServerObserved { .. })
+            )),
             "handle_turn_finished must not append McpServerObserved: a threaded turn's own \
              thread already did (Task 4c, StoreOp::ObserveMcp), and this call site has no \
              observations of its own to append: {events:?}"
@@ -9421,17 +9462,20 @@ mod tests {
         // `parent_rx` is never drained.
         assert!(matches!(
             parent_rx.try_recv(),
-            Ok(RoutedControl::Steer { channel: SteerChannel::FollowUp, .. })
+            Ok(RoutedControl::Steer {
+                channel: SteerChannel::FollowUp,
+                ..
+            })
         ));
         assert!(matches!(
             parent_rx.try_recv(),
-            Ok(RoutedControl::Steer { channel: SteerChannel::FollowUp, .. })
+            Ok(RoutedControl::Steer {
+                channel: SteerChannel::FollowUp,
+                ..
+            })
         ));
         assert_eq!(
-            server
-                .pending_child_follow_ups
-                .get(&parent)
-                .map(Vec::len),
+            server.pending_child_follow_ups.get(&parent).map(Vec::len),
             Some(2),
             "both children's settlements are booked as undelivered before the parent's own turn \
              ends"
@@ -9609,7 +9653,9 @@ mod tests {
         }
         match controls_rx.try_recv() {
             Ok(RoutedControl::Interrupt) => {}
-            other => panic!("expected RoutedControl::Interrupt on the turn's own channel, got {other:?}"),
+            other => {
+                panic!("expected RoutedControl::Interrupt on the turn's own channel, got {other:?}")
+            }
         }
     }
 
@@ -9622,7 +9668,12 @@ mod tests {
     /// `ErrorData::Storage` is gone) came back naming the busy session, and asserts the
     /// session's own event log is BYTE-IDENTICAL before and after — the refusal appended
     /// nothing, not even a partial write.
-    fn assert_turn_in_flight_and_appends_nothing(server: &mut Server, session: &SessionId, id: u64, request: Request) {
+    fn assert_turn_in_flight_and_appends_nothing(
+        server: &mut Server,
+        session: &SessionId,
+        id: u64,
+        request: Request,
+    ) {
         let before = server
             .store()
             .get_events(session, Seq(0), 1000, None)
@@ -9654,7 +9705,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         // A legal minimal sequence (`TurnStarted` -> `StepStarted` -> `UserMessage`, the same
         // three helpers `store_op_append_mints_the_next_seq_in_the_same_gap_free_sequence_as_a_
@@ -9666,7 +9719,11 @@ mod tests {
             3,
             Request::Append {
                 session: session.clone(),
-                events: vec![turn_started_draft(0), step_started_draft(1), user_message_draft(2)],
+                events: vec![
+                    turn_started_draft(0),
+                    step_started_draft(1),
+                    user_message_draft(2),
+                ],
             },
         );
 
@@ -9676,7 +9733,11 @@ mod tests {
             4,
             Request::Append {
                 session: session.clone(),
-                events: vec![turn_started_draft(0), step_started_draft(1), user_message_draft(2)],
+                events: vec![
+                    turn_started_draft(0),
+                    step_started_draft(1),
+                    user_message_draft(2),
+                ],
             },
         ));
         match expect_result(&out) {
@@ -9695,7 +9756,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         assert_turn_in_flight_and_appends_nothing(
             &mut server,
@@ -9721,7 +9784,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         assert_turn_in_flight_and_appends_nothing(
             &mut server,
@@ -9765,7 +9830,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         let before = server
             .store()
@@ -9779,7 +9846,10 @@ mod tests {
         ));
         match expect_result(&out) {
             Response::SessionResumed { summary, repaired } => {
-                assert_eq!(summary.id, session, "the summary must name the resumed session");
+                assert_eq!(
+                    summary.id, session,
+                    "the summary must name the resumed session"
+                );
                 assert!(
                     repaired.is_empty(),
                     "attaching to a live turn runs no recovery ladder: {repaired:?}"
@@ -9876,7 +9946,9 @@ mod tests {
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         assert_turn_in_flight_and_appends_nothing(
             &mut server,
@@ -9928,7 +10000,9 @@ mod tests {
             )
             .unwrap();
         server.turn_threads = true;
-        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(child.clone(), live_turn_for_test(TurnId(0)).0);
 
         assert_turn_in_flight_and_appends_nothing(
             &mut server,
@@ -9977,7 +10051,9 @@ mod tests {
             )
             .unwrap();
         server.turn_threads = true;
-        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(child.clone(), live_turn_for_test(TurnId(0)).0);
 
         assert_turn_in_flight_and_appends_nothing(
             &mut server,
@@ -10037,8 +10113,12 @@ mod tests {
             )
             .unwrap();
         server.turn_threads = true;
-        server.turns.insert(root.clone(), live_turn_for_test(TurnId(0)).0);
-        server.turns.insert(child.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(root.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(child.clone(), live_turn_for_test(TurnId(0)).0);
         server
             .turns
             .insert(grandchild.clone(), live_turn_for_test(TurnId(0)).0);
@@ -10263,7 +10343,9 @@ mod tests {
         // routing/registry side of the mint, not session bookkeeping.
         let session = SessionId::new("detached-session");
         server.turn_threads = true;
-        server.turns.insert(session.clone(), live_turn_for_test(TurnId(0)).0);
+        server
+            .turns
+            .insert(session.clone(), live_turn_for_test(TurnId(0)).0);
 
         let reply = server.handle_mint_approval(
             session.clone(),
@@ -20316,7 +20398,10 @@ mod tests {
         );
         let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
             .expect("hooks.json must load");
-        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "expected no load-time notices: {notices:?}"
+        );
 
         let path = temp_db_path();
         let mut server = hook_narrows_server(&path);
@@ -20399,7 +20484,10 @@ mod tests {
         );
         let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
             .expect("hooks.json must load");
-        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "expected no load-time notices: {notices:?}"
+        );
 
         let path = temp_db_path();
         let mut server = skill_server(&path);
@@ -20478,7 +20566,10 @@ mod tests {
         );
         let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
             .expect("hooks.json must load");
-        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "expected no load-time notices: {notices:?}"
+        );
 
         let path = temp_db_path();
         // `ask_denies_server` (above): a real, non-allowlisted `curl` call, so the policy
@@ -20510,7 +20601,11 @@ mod tests {
         // mirrors `crates/hooks/src/runner.rs`'s own `reaper_drops_an_already_exited_child`.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            server.hook_reaper.lock().expect("hook reaper mutex poisoned").reap();
+            server
+                .hook_reaper
+                .lock()
+                .expect("hook reaper mutex poisoned")
+                .reap();
             if server
                 .hook_reaper
                 .lock()
@@ -20609,7 +20704,10 @@ mod tests {
         );
         let (config, notices) = hephaestus_hooks::config::load(&dir.path.join("hooks.json"))
             .expect("hooks.json must load");
-        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "expected no load-time notices: {notices:?}"
+        );
 
         let mut store =
             SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap();
@@ -21008,7 +21106,12 @@ mod tests {
     /// `last_declared_mode`) can be tested directly against a crafted `Seq` order, including
     /// shapes `dispatch_set_mode`/`classify_mid_turn` would never themselves produce (out-of-
     /// order `pending` runs), which is exactly what a pure-function unit test is for.
-    fn mode_changed_event(seq: u64, from: PermissionMode, to: PermissionMode, pending: bool) -> Event {
+    fn mode_changed_event(
+        seq: u64,
+        from: PermissionMode,
+        to: PermissionMode,
+        pending: bool,
+    ) -> Event {
         Event {
             seq: Seq(seq),
             session: SessionId::new("s1"),
@@ -21067,7 +21170,10 @@ mod tests {
             PermissionMode::Plan,
             true,
         )];
-        assert_eq!(permission_mode_outstanding(&one_pending), Some(PermissionMode::Plan));
+        assert_eq!(
+            permission_mode_outstanding(&one_pending),
+            Some(PermissionMode::Plan)
+        );
         let resolved = vec![
             mode_changed_event(1, PermissionMode::Ask, PermissionMode::Plan, true),
             mode_changed_event(2, PermissionMode::Ask, PermissionMode::Ask, false),
@@ -21086,7 +21192,12 @@ mod tests {
     /// make `mode_prelude_needed` answer `false` forever, and the model would never be told.
     #[test]
     fn last_declared_mode_commits_only_at_turn_started_not_at_the_change_itself() {
-        let events = vec![mode_changed_event(1, PermissionMode::Ask, PermissionMode::Plan, false)];
+        let events = vec![mode_changed_event(
+            1,
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            false,
+        )];
         assert_eq!(
             permission_mode_in_force(&events),
             PermissionMode::Plan,
@@ -21109,14 +21220,22 @@ mod tests {
         // A SECOND change, still before any further TurnStarted, must not move `last_declared`
         // again until ITS OWN TurnStarted commits.
         let mut second_change = with_turn.clone();
-        second_change.push(mode_changed_event(3, PermissionMode::Plan, PermissionMode::Ask, false));
+        second_change.push(mode_changed_event(
+            3,
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            false,
+        ));
         assert_eq!(
             last_declared_mode(&second_change),
             Some(PermissionMode::Plan),
             "still Plan — the Ask-return has not been declared yet"
         );
         second_change.push(turn_started_event(4, 1));
-        assert_eq!(last_declared_mode(&second_change), Some(PermissionMode::Ask));
+        assert_eq!(
+            last_declared_mode(&second_change),
+            Some(PermissionMode::Ask)
+        );
     }
 
     /// Spec §7.3's five named `pending` cases, against [`decide_set_mode`] directly — case 1:
@@ -21175,7 +21294,11 @@ mod tests {
         );
         match decision.append {
             Some(JournalEvent::PermissionModeChanged { from, to, pending }) => {
-                assert_eq!(from, PermissionMode::Ask, "the in-force mode, unchanged by this call");
+                assert_eq!(
+                    from,
+                    PermissionMode::Ask,
+                    "the in-force mode, unchanged by this call"
+                );
                 assert_eq!(to, PermissionMode::Ask, "cancelling the outstanding Plan");
                 assert!(pending);
             }
@@ -21221,7 +21344,10 @@ mod tests {
         assert!(same.pending);
         // Off-turn, naming the in-force mode instead: still a cancellation, still pending.
         let cancel = decide_set_mode(&outstanding, PermissionMode::Ask, false);
-        assert!(cancel.pending, "a dangling outstanding change is not resolved by being off-turn");
+        assert!(
+            cancel.pending,
+            "a dangling outstanding change is not resolved by being off-turn"
+        );
         assert!(cancel.append.is_some());
     }
 
@@ -21514,16 +21640,14 @@ mod tests {
             .events()
             .iter()
             .filter_map(|e| match (&e.body, e.turn()) {
-                (
-                    EventBody::Surface(SurfaceEvent::UserMessage(m)),
-                    Some(turn),
-                ) if m.origin == UserOrigin::Synthetic
-                    && matches!(
-                        m.content.as_slice(),
-                        [ContentBlock::Text { text }]
-                            if text == hephaestus_core::MODE_PRELUDE_PLAN
-                                || text == hephaestus_core::MODE_PRELUDE_ASK
-                    ) =>
+                (EventBody::Surface(SurfaceEvent::UserMessage(m)), Some(turn))
+                    if m.origin == UserOrigin::Synthetic
+                        && matches!(
+                            m.content.as_slice(),
+                            [ContentBlock::Text { text }]
+                                if text == hephaestus_core::MODE_PRELUDE_PLAN
+                                    || text == hephaestus_core::MODE_PRELUDE_ASK
+                        ) =>
                 {
                     Some((turn, m))
                 }
@@ -21537,10 +21661,21 @@ mod tests {
             "expected exactly two mode-prelude lines across three turns \
              (present, absent, present again), got {mode_messages:?}"
         );
-        assert_eq!(mode_messages[0].0, TurnId(0), "the Plan prelude on the FIRST turn");
+        assert_eq!(
+            mode_messages[0].0,
+            TurnId(0),
+            "the Plan prelude on the FIRST turn"
+        );
         assert_eq!(mode_messages[0].1.slot, 0, "first prelude slot of its turn");
-        assert_eq!(mode_messages[0].1.content, vec![ContentBlock::text(hephaestus_core::MODE_PRELUDE_PLAN)]);
-        assert_eq!(mode_messages[1].0, TurnId(2), "the Ask-return prelude on the THIRD turn");
+        assert_eq!(
+            mode_messages[0].1.content,
+            vec![ContentBlock::text(hephaestus_core::MODE_PRELUDE_PLAN)]
+        );
+        assert_eq!(
+            mode_messages[1].0,
+            TurnId(2),
+            "the Ask-return prelude on the THIRD turn"
+        );
         assert_eq!(mode_messages[1].1.slot, 0);
     }
 
@@ -21633,7 +21768,10 @@ mod tests {
         );
         let (config, notices) = hephaestus_hooks::config::load(&repo.path.join("hooks.json"))
             .expect("hooks.json must load");
-        assert!(notices.is_empty(), "expected no load-time notices: {notices:?}");
+        assert!(
+            notices.is_empty(),
+            "expected no load-time notices: {notices:?}"
+        );
 
         let path = temp_db_path();
         let mut server = hook_narrows_server(&path);
@@ -21871,9 +22009,8 @@ mod tests {
         let ops = server.inbound_sender();
         let session_for_thread = session.clone();
         let from_channel = std::thread::scope(|scope| {
-            let handle = scope.spawn(move || {
-                run_after(CompactionLogReader::Routed(ops), session_for_thread)
-            });
+            let handle = scope
+                .spawn(move || run_after(CompactionLogReader::Routed(ops), session_for_thread));
             // Exactly one round trip: `after`'s own `StoreOp::TodoReinjection`.
             let inbound = server
                 .next_inbound()
@@ -21925,7 +22062,10 @@ mod tests {
         let src = include_str!("dispatch.rs");
         let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (name, marker) in [
-            ("dispatch_submit_turn_inline", "fn dispatch_submit_turn_inline("),
+            (
+                "dispatch_submit_turn_inline",
+                "fn dispatch_submit_turn_inline(",
+            ),
             ("spawn_turn_thread", "fn spawn_turn_thread("),
         ] {
             let body = production
@@ -21972,8 +22112,10 @@ mod tests {
             args: serde_json::json!({}),
         };
         let cwd = std::env::temp_dir();
-        let from_inline_site = wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
-        let from_threaded_site = wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        let from_inline_site =
+            wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        let from_threaded_site =
+            wrap_mode_policy(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
         assert_eq!(
             from_inline_site.decide(&call, &cwd),
             from_threaded_site.decide(&call, &cwd),

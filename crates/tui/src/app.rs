@@ -1134,7 +1134,10 @@ impl<W: Write> App<W> {
             PermissionMode::Auto => PermissionMode::Plan,
             PermissionMode::Plan => PermissionMode::Ask,
         };
-        self.issue_request(Request::SetMode { session, mode: next })
+        self.issue_request(Request::SetMode {
+            session,
+            mode: next,
+        })
     }
 
     /// Remember the decision sent for `approval`, so the `ApprovalRecorded` reply — which
@@ -2408,8 +2411,8 @@ mod tests {
     // no longer carries: a client that wants the detail reads it back off the stream/log
     // instead (the response's own docstring), which this not-subscribed fixture has none of.
     #[test]
-    fn turn_submitted_leaves_running_intact_and_turn_ended_returns_idle_with_no_fabricated_notice(
-    ) {
+    fn turn_submitted_leaves_running_intact_and_turn_ended_returns_idle_with_no_fabricated_notice()
+    {
         let mut app = app();
         app.set_session(summary(Some(3)));
 
@@ -2456,7 +2459,11 @@ mod tests {
                 "seq": 10, "session": "s1", "at": 0,
                 "body": {"journal": {"type": "turn_ended", "turn": 4, "reason": "completed"}}}}
         })));
-        assert_eq!(app.turn(), TurnState::Idle, "TurnEnded is what closes the turn now");
+        assert_eq!(
+            app.turn(),
+            TurnState::Idle,
+            "TurnEnded is what closes the turn now"
+        );
     }
 
     // Plan Task 4 test (2): a `stream/event` notification appends exactly one raw block AND
@@ -3361,7 +3368,10 @@ mod tests {
 
         let stats = app.trace_stats();
         assert_eq!(stats.steps, 1);
-        assert_eq!(stats.llm_ms, 100, "[RequestStarted.at, AssistantMessage.at] = [0, 100]");
+        assert_eq!(
+            stats.llm_ms, 100,
+            "[RequestStarted.at, AssistantMessage.at] = [0, 100]"
+        );
         assert_ne!(stats, crate::trace_stats::TraceStats::default());
     }
 

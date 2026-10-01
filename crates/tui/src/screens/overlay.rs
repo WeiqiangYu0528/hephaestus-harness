@@ -457,17 +457,33 @@ mod tests {
     /// The foreground color of the cell at `(x, y)` in a freshly drawn full screen — the
     /// styled counterpart of [`snapshot`] (which keeps only symbols), for deliverable 4's
     /// "the picker" render test.
-    fn cell_fg(app: &mut App<Vec<u8>>, width: u16, height: u16, x: u16, y: u16) -> ratatui::style::Color {
+    fn cell_fg(
+        app: &mut App<Vec<u8>>,
+        width: u16,
+        height: u16,
+        x: u16,
+        y: u16,
+    ) -> ratatui::style::Color {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
             .draw(|frame| crate::screens::draw(frame, app))
             .expect("draw");
-        terminal.backend().buffer().cell((x, y)).expect("cell inside area").fg
+        terminal
+            .backend()
+            .buffer()
+            .cell((x, y))
+            .expect("cell inside area")
+            .fg
     }
 
     /// The `(x, y)` of the first cell in a freshly drawn full screen whose symbol is `glyph`.
-    fn find_cell(app: &mut App<Vec<u8>>, width: u16, height: u16, glyph: &str) -> Option<(u16, u16)> {
+    fn find_cell(
+        app: &mut App<Vec<u8>>,
+        width: u16,
+        height: u16,
+        glyph: &str,
+    ) -> Option<(u16, u16)> {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         terminal
@@ -529,8 +545,7 @@ mod tests {
         let all = snapshot(&mut app, 70, 12).join("\n");
         assert!(all.contains("the ledger"), "{all}");
 
-        let (x, y) =
-            find_cell(&mut app, 70, 12, "▸").expect("the selection marker is on screen");
+        let (x, y) = find_cell(&mut app, 70, 12, "▸").expect("the selection marker is on screen");
         assert_eq!(
             cell_fg(&mut app, 70, 12, x, y),
             crate::theme::STEEL,
@@ -579,7 +594,13 @@ mod tests {
         })));
         assert!(effects.is_empty());
         assert!(
-            matches!(app.turn(), TurnState::Running { turn: TurnId(3), .. }),
+            matches!(
+                app.turn(),
+                TurnState::Running {
+                    turn: TurnId(3),
+                    ..
+                }
+            ),
             "TurnStarted opened the running state: {:?}",
             app.turn()
         );

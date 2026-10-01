@@ -163,7 +163,12 @@ impl std::error::Error for StepError {}
 /// path; every call `record_result` itself ever logs is `Ok` or `Failed`, never `Synthetic`.
 fn tool_outcome_for(ctx: &ModelContext, step: StepId, slot: u16) -> ToolOutcome {
     let key = SurfaceKey::node(step, Lane::Results, slot);
-    match ctx.nodes().iter().find(|node| node.key() == key).map(|node| node.body()) {
+    match ctx
+        .nodes()
+        .iter()
+        .find(|node| node.key() == key)
+        .map(|node| node.body())
+    {
         Some(NodeBody::ToolResult {
             content, is_error, ..
         }) => {
@@ -2966,7 +2971,9 @@ mod tests {
                              later, as a follow-up (concurrent-turns.md §6.2)"
                         );
                     }
-                    other => panic!("expected Ok (concurrent-turns.md §6.2: Ok, not Synthetic), got {other:?}"),
+                    other => panic!(
+                        "expected Ok (concurrent-turns.md §6.2: Ok, not Synthetic), got {other:?}"
+                    ),
                 }
             }
             other => panic!("expected ToolResult, got {other:?}"),
