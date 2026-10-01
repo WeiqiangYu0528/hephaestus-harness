@@ -1,22 +1,13 @@
-// Tool-card stat-line formatting (docs/design/ui-redesign-mockups/ClaudeDark.dc.html: the
-// eyebrow "01 — bash", the status line "✓ exit 0 · 2 m 21 s"). Pure functions of the projection's
-// own `ToolCard` fields (`web/src/projection/chat.ts`) -- no React, no wire types, no IO. Lives in
-// `ui/`, not `projection/`: `projection/chat.ts`'s own header states its purpose is presentation
-// STATE, not display strings, and `ui/Transcript.tsx`'s header names `ui/` as "the one place a
-// `ChatItem[]` becomes JSX" -- turning a millisecond count into `"2m21s"` is exactly that kind of
-// display concern, not a fact about the log.
+// Tool-card duration formatting. A pure function of the projection's own `ToolCard.durationMs`
+// (`web/src/projection/chat.ts`) -- no React, no wire types, no IO. Lives in `ui/`, not
+// `projection/`: `projection/chat.ts`'s own header states its purpose is presentation STATE, not
+// display strings, and `ui/Transcript.tsx`'s header names `ui/` as "the one place a `ChatItem[]`
+// becomes JSX" -- turning a millisecond count into `"2m21s"` is exactly that kind of display
+// concern, not a fact about the log.
 //
-// `web/src/ui/ToolCard.tsx` imports these two functions and nothing else from this module.
+// `ui/ToolCard.tsx` and the trace view's `ui/traceFormat.ts` both import `formatDuration`.
 
-/** Two-digit (or wider, past 99) zero-padded index plus the tool name, joined by an em dash --
- * the mockup's `01 — bash` eyebrow. `card.index` is already 1-based, per-turn, dispatch-order
- * (see `projection/chat.ts`'s `ToolCard.index` doc); this function only formats it, never
- * recomputes it. */
-export function eyebrowFor(index: number, name: string): string {
-  return `${String(index).padStart(2, "0")} — ${name}`;
-}
-
-/** `123ms`, `45s`, `2m21s`, `1h01m` -- the mockup's duration figure, tabular-figure friendly
+/** `123ms`, `45s`, `2m21s`, `1h01m` -- a compact duration figure, tabular-figure friendly
  * (every segment is a fixed-width zero-padded run past the leading one). Boundaries, all pinned
  * by `toolStats.test.ts`:
  *   - under 1000ms: plain milliseconds (`999` -> `"999ms"`)

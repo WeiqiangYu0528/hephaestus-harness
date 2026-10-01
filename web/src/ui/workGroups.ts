@@ -1,0 +1,217 @@
+// Work groups: the transcript's collapse of consecutive tool calls into ONE row such as "Read
+// files, Ran commands" (docs/plans/ui-mac-native-plan.md D6, following t3code's work groups --
+// `t3code/apps/web/src/components/chat/MessagesTimeline.logic.ts` ~665-770). Pure functions over
+// `ChatItem[]`: no React, no DOM, no IO. `ui/Transcript.tsx` renders what these decide, and
+// `workGroups.test.ts` pins every decision directly (Global Constraint 13: this project's vitest
+// runs in node with no DOM, so logic worth testing lives in a module like this one).
+//
+// What a group is NOT: it never replaces the tool cards. `Transcript.tsx` keeps every card
+// mounted inside the group (collapsed with the `hidden` attribute, never conditional rendering),
+// so each card's `data-chat-kind`, `data-tool-name` and `data-tool-state` stay in the DOM for the
+// e2e suite and for anything else that reads them.
+import type { ChatItem, ToolCard } from "../runtime/store";
+
+/** A `tool` row of the chat projection -- the only kind a work group holds. */
+export type ToolItem = Extract<ChatItem, { kind: "tool" }>;
+
+/** What `Transcript` draws, in order: a lone item, or a work group holding a run of tool rows.
+ * `id` is the first tool row's own call id (see {@link groupWork} for why not its `seq`). */
+export type RenderUnit =
+  | { readonly kind: "item"; readonly item: ChatItem }
+  | { readonly kind: "work"; readonly id: string; readonly items: readonly ToolItem[] };
+
+/** The `task` tool's name. PROVENANCE: `crates/core/src/config.rs::TASK_TOOL_NAME` -- a Rust
+ * `core` constant, not reachable from `web/` as a shared value, so it is restated here exactly as
+ * `projection/chat.ts` restates it where it stashes a `task` call's description. */
+const TASK_TOOL_NAME = "task";
+
+/** Whether a tool card is a `task` (subagent) card, which is never grouped and renders as its own
+ * compact card. Matches on the tool NAME as well as on `child`: `child` stays `null` from the
+ * moment the call is dispatched until its `ChildSpawned` lands (and for good when the spawn was
+ * refused, so a `task` call that never spawned anything still reads as a `task` card), and a card
+ * that was grouped one render and ungrouped the next, when its child arrived, would jump on
+ * screen. A non-null `child` only ever belongs to a `task` call (`ToolCard.child`'s own doc), so
+ * the name test subsumes it; both are checked so a card carrying a child can never be grouped
+ * whatever its name says. */
+export function isTaskCard(card: ToolCard): boolean {
+  return card.name === TASK_TOOL_NAME || card.child !== null;
+}
+
+function isGroupable(item: ChatItem): item is ToolItem {
+  return item.kind === "tool" && !isTaskCard(item.card);
+}
+
+/** Collapses `items` into render units. A RUN is a maximal sequence of consecutive groupable
+ * `tool` items; every other item -- a `task` card, `workspace_snapshotted`, `hook_settled`, a
+ * skill note, a message, a notice, anything -- ends the run and stands alone. A run of length 1 is
+ * still a group, so the transcript looks the same whether the agent ran one command or ten.
+ *
+ * The group's `id` is its first tool's CALL id, not its `seq`: `seq` is the `Seq` of the journal
+ * event that put the row there, and every call one `AssistantMessage` declares is projected from
+ * that ONE event, so `[bash, task, bash]` declared together would give both runs the same `seq`
+ * -- two groups with one id, two React keys that collide, and one open state shared between
+ * them. A call id is unique per call and does not change while the run grows at its tail, which
+ * is what keeps a group's open state attached to the same group. */
+export function groupWork(items: readonly ChatItem[]): RenderUnit[] {
+  const units: RenderUnit[] = [];
+  let run: ToolItem[] = [];
+  const flush = (): void => {
+    const first = run[0];
+    if (first !== undefined) {
+      units.push({ kind: "work", id: first.card.call, items: run });
+      run = [];
+    }
+  };
+  for (const item of items) {
+    if (isGroupable(item)) {
+      run.push(item);
+      continue;
+    }
+    flush();
+    units.push({ kind: "item", item });
+  }
+  flush();
+  return units;
+}
+
+type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "other";
+
+/** Tool name -> the bucket whose phrase names it. A `Map`, not an object: a tool name is
+ * model-chosen text, and `"constructor"` must not resolve to `Object`'s own property. */
+const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
+  ["read", "read"],
+  ["write", "edit"],
+  ["edit", "edit"],
+  ["bash", "bash"],
+  ["grep", "search"],
+  ["glob", "search"],
+  ["todo", "todo"],
+  ["memory", "memory"],
+  ["mcp_search", "mcp"],
+  ["mcp_call", "mcp"],
+]);
+
+/** `[one, many]` per bucket, chosen by how many calls fell in it. A bucket whose two forms are
+ * equal (`Searched`, `Updated the plan`, `Updated memory`) has no plural. `other` is not here: its
+ * singular names the tool and its plural cannot, see {@link workLabel}. */
+const PHRASES: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } = {
+  read: ["Read a file", "Read files"],
+  edit: ["Edited a file", "Edited files"],
+  bash: ["Ran a command", "Ran commands"],
+  search: ["Searched", "Searched"],
+  todo: ["Updated the plan", "Updated the plan"],
+  memory: ["Updated memory", "Updated memory"],
+  mcp: ["Used an MCP tool", "Used MCP tools"],
+};
+
+/** The group header's label: one verb phrase per kind of work, in order of first appearance,
+ * joined with ", " (`Read files, Ran commands`). Singular vs plural is decided per phrase by how
+ * many calls share it, so `write` and `edit` count together (`Edited files`), as do `grep` and
+ * `glob` (`Searched`) and `mcp_search` and `mcp_call` (`Used MCP tools`).
+ *
+ * Every tool name this catalog does not know falls in ONE `other` bucket: `Used <name>` while it
+ * is a single call, `Used tools` once there are several -- a plural cannot carry a name, so the
+ * bucket spans names. The returned text can hold a model-chosen tool name; the caller sanitizes
+ * it before rendering, as it does every other string a model wrote. */
+export function workLabel(items: readonly ToolItem[]): string {
+  const buckets = new Map<Bucket, { count: number; firstName: string }>();
+  for (const { card } of items) {
+    const bucket = BUCKET_OF.get(card.name) ?? "other";
+    const seen = buckets.get(bucket);
+    if (seen === undefined) {
+      buckets.set(bucket, { count: 1, firstName: card.name });
+    } else {
+      seen.count += 1;
+    }
+  }
+  const phrases: string[] = [];
+  for (const [bucket, { count, firstName }] of buckets) {
+    if (bucket === "other") {
+      phrases.push(count === 1 ? `Used ${firstName}` : "Used tools");
+    } else {
+      const [one, many] = PHRASES[bucket];
+      phrases.push(count === 1 ? one : many);
+    }
+  }
+  return phrases.join(", ");
+}
+
+/** What a group's cards add up to. `failed` and `skipped` are counts (the header says `· 2
+ * failed`); `running` is a flag. There is no `awaitingApproval`: the projection has no such
+ * state -- a call waiting on a human decision is still `running` (its `ToolCardState` does not
+ * change until the decision lands, and `ApprovalRequested` is a hidden journal event that touches
+ * only `ranUnaskedInAuto`) -- so `running` already covers "waiting on approval". */
+export interface WorkState {
+  readonly running: boolean;
+  readonly failed: number;
+  readonly skipped: number;
+}
+
+/** Folds the group's cards' own `state.kind` -- the field `data-tool-state` is written from. */
+export function workState(items: readonly ToolItem[]): WorkState {
+  let running = false;
+  let failed = 0;
+  let skipped = 0;
+  for (const { card } of items) {
+    switch (card.state.kind) {
+      case "running":
+        running = true;
+        break;
+      case "failed":
+        failed += 1;
+        break;
+      case "skipped":
+        skipped += 1;
+        break;
+      case "ok":
+        break;
+    }
+  }
+  return { running, failed, skipped };
+}
+
+/** Whether a group opens on its own: while any call is running (which includes one waiting on
+ * approval), and whenever something failed or was skipped, because those are the cards a person
+ * has to read. An all-`ok` group stays collapsed to its one line. */
+export function autoOpen(state: WorkState): boolean {
+  return state.running || state.failed > 0 || state.skipped > 0;
+}
+
+/** The open state a group renders: the person's own choice once they have toggled it, the
+ * automatic rule until then. `null` is "never toggled". After a toggle the person's choice wins
+ * for good -- a later failure does not reopen a group they closed. */
+export function resolveOpen(userChoice: boolean | null, state: WorkState): boolean {
+  return userChoice ?? autoOpen(state);
+}
+
+/** The header's failure suffix, `" · 2 failed"`, or `""` when nothing failed. */
+export function failedSuffix(failed: number): string {
+  return failed > 0 ? ` · ${failed} failed` : "";
+}
+
+/** Whether the muted "Thinking…" line shows at the end of the transcript: the turn is running
+ * but nothing on screen already says what it is doing. The newest item decides --
+ *   - streaming reply text, or streamed thinking (which draws its own "Thinking…" row), says it;
+ *   - a running tool call says it (the group's spinner);
+ *   - a `compacting` placeholder says it, in words ("compacting context…"): this line would be a
+ *     second, vaguer spinner under the honest one, which is the lying spinner `ChatItem`'s own
+ *     `compacting` doc rules out.
+ * Anything else -- a finished tool call, a finished message, a pending user echo, an empty
+ * streaming placeholder -- is the gap between one model request and the next, and the line fills
+ * it. */
+export function showThinkingIndicator(items: readonly ChatItem[], running: boolean): boolean {
+  if (!running) {
+    return false;
+  }
+  const newest = items[items.length - 1];
+  if (newest === undefined) {
+    return true;
+  }
+  if (newest.kind === "streaming") {
+    return newest.text.length === 0 && newest.thinking.length === 0;
+  }
+  if (newest.kind === "tool") {
+    return newest.card.state.kind !== "running";
+  }
+  return newest.kind !== "compacting";
+}

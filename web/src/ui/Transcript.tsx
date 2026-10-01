@@ -5,29 +5,31 @@
 // layer to importing `wire/`/`projection/` for TYPES only, and `wire/assertNever` is a VALUE --
 // so the exhaustiveness mechanism here is Global Constraint 16(a) alone (a total, mapped-type
 // record over `ChatItem["kind"]`), which is already a stronger compile-time guarantee than a
-// switch's residual `default` arm: a twelfth `ChatItem` kind is a TYPE ERROR on this object
+// switch's residual `default` arm: a seventeenth `ChatItem` kind is a TYPE ERROR on this object
 // literal, not merely an unreachable `assertNever` call.
 //
-// Done criterion (tui-crate-plan.md Task 11, ported), AMENDED by U3: this component renders no
-// lane/slot coordinate and no literal "origin" label -- `OriginNote` shows the origin's own
-// value (`"steer"`, `"follow_up"`, ...), which is what the reader needs, never the wire field
-// name that carries it. The `seq` half of that criterion is deliberately lifted
-// (docs/plans/ui-product-pass.md §Signature item 1): the seq rail exists precisely BECAUSE this
-// client's transcript is an event log, and the number is now the thing that says so. It is
-// still never prose -- it is a `data-seq` attribute and a hover figure in the rail's own gutter,
-// outside every `[data-chat-kind]` element, so no reader (and no `innerText` assertion) meets a
-// bare integer in the middle of a sentence.
+// Done criterion (tui-crate-plan.md Task 11, ported): this component renders no lane/slot
+// coordinate and never the wire field name `origin` as a label -- a note says what it is in
+// plain words (`follow up`, `synthetic`, ...), which is what the reader needs. A row's `seq` is
+// not prose either: it is the `data-seq` attribute (the trace view and the e2e suite read it),
+// never a figure a reader meets in a sentence.
 //
-// Visual language (docs/plans/ui-product-pass.md, "The Ledger and the Forge"): a centered ~700px
-// column hanging off THE SEQ RAIL -- a spine at the column's left edge where every item is a
-// tick at its own journal coordinate, the in-flight tick alone carrying `data-live="true"` and
-// the rail's 2 s heat glow. Heat is rationed to that tick and to a running tool card; steel carries
-// the rail itself, its figures and every idle affordance (`web/src/ui/README.md`'s heat/steel
-// rule, binding). User turns are right-aligned raised cards; agent prose rides `--font-body`
-// with `text-align: var(--prose-align)`; thinking is a mono eyebrow over a muted preview;
-// system/meta rows are quiet mono micro-lines; a compaction is the strata band. Semantic
-// utilities only -- no raw hex, no forge/ember legacy classes (see `web/src/ui/README.md`).
-import type { ReactElement, Ref } from "react";
+// Layout (docs/plans/ui-mac-native-plan.md, the macOS-native restyle): one centred 800px column
+// of rows.
+//   - Assistant text is plain prose; the user's own message is a right-aligned blue pill.
+//   - A run of consecutive tool calls collapses into ONE grey work row ("Read files, Ran
+//     commands", `workGroups.ts`) that opens to the tool cards. The cards stay mounted -- the
+//     `hidden` attribute, never conditional rendering -- so every card's `data-chat-kind`,
+//     `data-tool-name` and `data-tool-state` are in the DOM whether the row is open or not.
+//   - A background agent's result arrives as a `follow_up` message; `agentMessage.ts` recognizes
+//     it and this file draws it as a red "Agent message" card under a red label.
+//   - Every system or meta row -- turn note, notice, compaction, hook, skill note -- is one muted
+//     12px line.
+//   - While a turn runs and nothing on screen says what it is doing, a muted "Thinking…" closes
+//     the column.
+// Every row keeps `data-seq` (its journal coordinate) and `data-live` (the one in-flight row).
+// Semantic utilities only -- no raw hex (`web/src/ui/README.md`).
+import type { ReactElement, ReactNode, Ref } from "react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import type { AnsiLine, ChatImage, ChatItem, DiffFetchState } from "../runtime/store";
@@ -37,14 +39,17 @@ import type { HookDecision } from "../wire/generated/HookDecision";
 import type { HookOutcome } from "../wire/generated/HookOutcome";
 import type { McpStatus } from "../wire/generated/McpStatus";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
-import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
+import { agentMessageLabel, outcomeSuffix, parseChildResults } from "./agentMessage";
 import { DiffPanel } from "./DiffPanel";
+import { ICON_SIZE, ICON_STROKE, IconAgents, IconChevronDown, IconChevronRight, IconClose, IconSpinner, IconWarning, IconWork } from "./icons";
 import { Markdown } from "./Markdown";
 import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
 import { ToolCard } from "./ToolCard";
+import { failedSuffix, groupWork, resolveOpen, showThinkingIndicator, workLabel, workState } from "./workGroups";
+import type { WorkState } from "./workGroups";
 
 /** Task 12 (spec §7.3): assistant/user message text is `prose` -- S1/S3(-ZWJ) still apply (a
  * bidi override or a covert zero-width channel is exactly as much a lie in a chat message as in
@@ -70,9 +75,10 @@ function ProseText({ text }: { readonly text: string }): ReactElement {
 }
 
 /** Markdown rendering (web-client.md §11.2, reopened 2026-08-30) is ASSISTANT-ONLY: this is the
- * one caller of `Markdown.tsx`, used for `assistant`/`streaming` text and (`ThinkingBlock` below)
- * the thinking preview -- never for `user`/`origin_note`, which keep the plain `ProseText` above
- * verbatim, on purpose ("what you typed is what you see" -- `Markdown.tsx`'s own header doc).
+ * one caller of `Markdown.tsx`, used for `assistant`/`streaming` text and for the expanded
+ * thinking text (`ThinkingRowView` below) -- never for `user`/`origin_note`, which keep the plain
+ * `ProseText` above verbatim, on purpose ("what you typed is what you see" -- `Markdown.tsx`'s
+ * own header doc).
  *
  * ANSI/markdown routing: `sanitize`'s `prose` profile leaves `ESC` (U+001B) untouched (this
  * file's own `ProseText` doc, and `sanitize.ts`'s header doc on why -- `renderAnsi` owns `ESC`
@@ -99,25 +105,26 @@ function AssistantProseText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
-/** The tiny mono eyebrow over user/origin cards and thinking blocks -- the redesign's one
- * micro-label treatment (plan §Design grammar: `--font-label`, uppercase, tracked). */
-const EYEBROW = "font-label text-[11px] tracking-[0.05em] uppercase text-muted";
+/** Assistant prose (assistant + streaming): plain text on the page, no card -- the 13px/18px body
+ * type of docs/plans/ui-mac-native-plan.md, start-aligned (`--prose-align`). */
+const PROSE = "text-[13px] leading-[18px] text-body [text-align:var(--prose-align)]";
 
-/** Agent prose (assistant + streaming): body face, start-aligned under "iron at night" (dark),
- * justified under "workbench daylight" (light) -- the `--prose-align` token carries the
- * difference (ui-product-pass.md's palette table names the two identities). */
-const PROSE = "font-body text-[15px] leading-[1.7] text-body [text-align:var(--prose-align)]";
+/** One system or meta row (session start, turn note, notice, compaction, hook, mode change, MCP
+ * server): a fact, not speech -- one muted 12px line, tabular figures (`tnum`, the named utility
+ * `index.css` defines for exactly this) so counts read as figures. */
+const NOTE = "text-[12px] leading-[18px] text-muted tnum";
 
-/** Quiet mono meta rows (session_start / turn_note / mcp): system facts, not speech -- tabular
- * figures (`tnum`, the named utility U1 added for exactly this) so counts read as figures. */
-const META = "font-label text-[12px] text-muted tnum";
+/** The user's own message: a blue pill, right-aligned, white text (`--on-accent`). The text is
+ * what was typed, so it wraps exactly as typed. */
+const USER_BUBBLE = "ml-auto max-w-[75%] rounded-bubble bg-accent px-[14px] py-[5px] text-on-accent whitespace-pre-wrap";
 
-/** The strata band's own sentence -- NOT `META`. A compaction row is a signature element, not a
- * quiet fact: it sits on the pleated `--surface-well` band, where muted ink would fall under
- * 4.5:1 in both themes, and what it says (how many outputs went, which model summarized them,
- * the token delta) is the one line a reader scrolling back actually needs. Body ink, mono face,
- * tabular figures. */
-const STRATA_TEXT = "font-label text-[12px] text-body tnum";
+/** Icon sizes beside the transcript's text. PROVENANCE: chosen at the macOS-native restyle's T5,
+ * not measured -- 12 beside a 12px note, 13 beside the 11px agent-message label, 14 for the work
+ * row's hover chevron; the work row's own icon is `ICON_SIZE` (16), the restyle's default for an
+ * icon beside 13px type. */
+const NOTE_ICON_SIZE = 12;
+const AGENT_ICON_SIZE = 13;
+const CHEVRON_SIZE = 14;
 
 /** What `Transcript` needs to decide, per image, whether to render a real `<img>` or the
  * inert placeholder (gui.md §8 item 7, batch G2, extending Task 10/11's original placeholder-only
@@ -139,12 +146,20 @@ export interface ImageRenderContext {
  * own reason for carrying them on the wire at all). Every other case -- unserved, or served but
  * still in flight / failed -- keeps Task 10/11's original inert placeholder line: name/dimensions
  * only, no `<img>`, and (unserved only) no fetch was ever attempted for it in the first place. */
-function ChatImages({ images, context }: { readonly images: readonly ChatImage[]; readonly context: ImageRenderContext }): ReactElement | null {
+function ChatImages({
+  images,
+  context,
+  className,
+}: {
+  readonly images: readonly ChatImage[];
+  readonly context: ImageRenderContext;
+  readonly className?: string;
+}): ReactElement | null {
   if (images.length === 0) {
     return null;
   }
   return (
-    <>
+    <div className={`flex flex-wrap gap-1.5 ${className ?? ""}`}>
       {images.map((image, i) => {
         const objectUrl = context.served ? context.getObjectUrl(image.hash) : undefined;
         if (objectUrl !== undefined) {
@@ -157,40 +172,48 @@ function ChatImages({ images, context }: { readonly images: readonly ChatImage[]
               width={image.width}
               height={image.height}
               alt={`${image.mime} image, ${image.width}x${image.height}`}
-              className="mt-1.5 max-w-xs rounded-chip border border-rule"
+              className="max-w-xs rounded-[10px] border border-rule"
             />
           );
         }
         return (
-          <p key={i} data-chat-image="placeholder" className="mt-1 font-label text-xs text-muted">
+          <p key={i} data-chat-image="placeholder" className="text-[12px] text-muted">
             [image {image.width}x{image.height} {image.mime}]
           </p>
         );
       })}
-    </>
+    </div>
   );
 }
 
-function AnsiText({ text }: { readonly text: string }): ReactElement {
+/** Text as lines, one `<div>` each, ANSI colour as inline style. An empty line has no segments
+ * (`renderAnsi` drops empty ones), and an empty `<div>` has no height -- so a blank line a person
+ * typed, or a child agent's paragraph break, would vanish. It draws a `<br>`, which gives the
+ * line its height back. Exported so `Transcript.test.ts` can walk its (hook-free) output. */
+export function AnsiText({ text }: { readonly text: string }): ReactElement {
   const { lines } = renderAnsi(text);
   return (
     <>
       {lines.map((line: AnsiLine, i) => (
         // Lines have no other stable identity than their position.
         <div key={i}>
-          {line.segments.map((segment, j) => (
-            <span
-              // Segments have no other stable identity than their position.
-              key={j}
-              className={segment.decorations.map((d) => `ansi-${d}`).join(" ")}
-              style={{
-                color: segment.fg ? `rgb(${segment.fg})` : undefined,
-                backgroundColor: segment.bg ? `rgb(${segment.bg})` : undefined,
-              }}
-            >
-              {segment.text}
-            </span>
-          ))}
+          {line.segments.length === 0 ? (
+            <br />
+          ) : (
+            line.segments.map((segment, j) => (
+              <span
+                // Segments have no other stable identity than their position.
+                key={j}
+                className={segment.decorations.map((d) => `ansi-${d}`).join(" ")}
+                style={{
+                  color: segment.fg ? `rgb(${segment.fg})` : undefined,
+                  backgroundColor: segment.bg ? `rgb(${segment.bg})` : undefined,
+                }}
+              >
+                {segment.text}
+              </span>
+            ))
+          )}
         </div>
       ))}
     </>
@@ -420,17 +443,158 @@ export function skillNoteLabel(text: string): string {
   return name !== null ? `skill: ${name} (${size})` : `skill catalog (${size})`;
 }
 
+/** The header both kinds of work-row-style line share (a group of tool calls, a thinking block):
+ * one full-width button -- an icon, the label, and a chevron on the right that shows on hover or
+ * keyboard focus and turns a quarter when the row is open. The focus ring is the global
+ * `:focus-visible` outline in `index.css`; nothing here suppresses it. A plain function, called
+ * directly: its element joins the caller's own tree, so a test that walks that tree sees it. */
+function workRowHeader({
+  open,
+  onToggle,
+  icon,
+  label,
+}: {
+  readonly open: boolean;
+  readonly onToggle: () => void;
+  readonly icon: ReactElement;
+  readonly label: ReactNode;
+}): ReactElement {
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={onToggle}
+      className="group flex w-full items-center gap-2 rounded-chip px-1 py-1 text-left text-[13px] leading-[18px] text-muted"
+    >
+      {icon}
+      <span className="min-w-0 truncate">{label}</span>
+      <IconChevronRight
+        size={CHEVRON_SIZE}
+        strokeWidth={ICON_STROKE}
+        aria-hidden="true"
+        className={`ml-auto shrink-0 opacity-0 transition duration-(--dur-fast) ease-(--ease) group-hover:opacity-100 group-focus-visible:opacity-100 ${
+          open ? "rotate-90" : ""
+        }`}
+      />
+    </button>
+  );
+}
+
+/** The spinner a running group or a streaming thought shows in place of its document icon:
+ * `--live`, "something happening right now". `motion-safe:` because an infinite animation under
+ * `prefers-reduced-motion` would only be shortened by `index.css`'s global rule, not stopped. */
+function runningIcon(): ReactElement {
+  return <IconSpinner size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-live motion-safe:animate-spin" />;
+}
+
+function workIcon(): ReactElement {
+  return <IconWork size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />;
+}
+
+export interface WorkGroupViewProps {
+  /** The group's id (`workGroups.ts`'s `groupWork`): the first tool's call id. */
+  readonly id: string;
+  /** The header text, already sanitized (`workLabel` can name a model-chosen tool). */
+  readonly label: string;
+  readonly state: WorkState;
+  readonly open: boolean;
+  readonly onToggle: () => void;
+  /** Every tool row of the group. ALWAYS rendered -- see {@link WorkGroupView}. */
+  readonly children: ReactNode;
+}
+
+/** A work group's markup, hook-free so `Transcript.test.ts` can call it directly. The wrapper
+ * carries `data-work-group` and `data-work-open` and NEVER a `data-chat-kind`:
+ * `permission-modes.spec.ts` reads the transcript's row order through `[data-chat-kind]`, and a
+ * wrapper carrying one would be a row of its own. The tool rows sit in a `<div hidden>` --
+ * mounted whether the group is open or not, so each card's `data-*` stays in the DOM -- and the
+ * wrapper is itself ONE `listitem` of the transcript's list holding a nested list of the tool
+ * rows, which keeps the list/listitem ownership the transcript's `role="list"` promises.
+ *
+ * The header is a `<button aria-expanded>`: a document icon (a spinner while any call is
+ * running), the label, and ` · N failed` in the danger colour when something failed. */
+export function WorkGroupView({ id, label, state, open, onToggle, children }: WorkGroupViewProps): ReactElement {
+  return (
+    <div role="listitem" data-work-group={id} data-work-open={open}>
+      {workRowHeader({
+        open,
+        onToggle,
+        icon: state.running ? runningIcon() : workIcon(),
+        label: (
+          <>
+            {label}
+            {state.failed > 0 ? <span className="text-danger">{failedSuffix(state.failed)}</span> : null}
+          </>
+        ),
+      })}
+      <div role="list" hidden={!open} className="mt-1 flex flex-col gap-1.5 pl-7">
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** A work group with its open state: the person's own toggle once they have made one, the
+ * automatic rule (`workGroups.ts`'s `autoOpen`) until then. The state is local to this instance,
+ * and `TranscriptList` keys each group by its id, so a group keeps its toggle while it grows. */
+function WorkGroup({ id, label, state, children }: Omit<WorkGroupViewProps, "open" | "onToggle">): ReactElement {
+  const [userChoice, setUserChoice] = useState<boolean | null>(null);
+  const open = resolveOpen(userChoice, state);
+  return (
+    <WorkGroupView id={id} label={label} state={state} open={open} onToggle={() => setUserChoice(!open)}>
+      {children}
+    </WorkGroupView>
+  );
+}
+
+export interface ThinkingRowViewProps {
+  readonly text: string;
+  /** True while the thought is still arriving: the line reads "Thinking…" with a spinner. Once
+   * the answer has begun or the message has landed it reads "Thought". */
+  readonly streaming: boolean;
+  readonly open: boolean;
+  readonly onToggle: () => void;
+}
+
+/** A thinking block as a work-row-style line: "Thinking…" while it streams, "Thought" when done,
+ * opening to the thinking text at 12px in muted ink. Unlike a work group's cards, the text is
+ * rendered only while open -- it is Markdown, and nothing reads a collapsed thought from the DOM.
+ *
+ * Nothing on the wire carries a thinking DURATION (`ChatItem`'s `assistant`/`streaming` variants
+ * hold `thinking` text and nothing else, and there is no per-block timestamp pair to subtract),
+ * so the label says "Thought", not "Thought for 12s": it degrades to what is true rather than
+ * inventing the figure. */
+export function ThinkingRowView({ text, streaming, open, onToggle }: ThinkingRowViewProps): ReactElement {
+  return (
+    <div data-thinking-block={streaming ? "streaming" : "done"} data-thinking-open={open}>
+      {workRowHeader({ open, onToggle, icon: streaming ? runningIcon() : workIcon(), label: streaming ? "Thinking…" : "Thought" })}
+      {open ? (
+        <div className="mt-1 pl-7 text-[12px] leading-[18px] text-muted">
+          <AssistantProseText text={text} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ThinkingRow({ text, streaming }: Pick<ThinkingRowViewProps, "text" | "streaming">): ReactElement {
+  const [open, setOpen] = useState(false);
+  return <ThinkingRowView text={text} streaming={streaming} open={open} onToggle={() => setOpen((prev) => !prev)} />;
+}
+
 /** A `UserOrigin::Skill` origin note (skills.md §10.1, §10.2, skills-plan.md Task 16): renders
- * COLLAPSED by default -- `▸ skill: <name> (<size>)` -- with the full, SANITIZED body reachable
- * by a click, `data-origin="skill"` naming the kind for a test. The TUI's own `OriginNote` arm
- * (`crates/tui/src/render.rs`) collapses identically but has no expand affordance at all (a
- * terminal has no click); this is the web-only enhancement web-client.md §7.3/skills.md §10.2
- * both anticipate -- a catalog or an expanded body can run to hundreds of tokens, so showing it
- * unconditionally would bury the transcript, but a GUI can offer to show it on demand where a
- * TUI cannot. The body reuses `ProseText` (the same sanitizer profile every other user-authored
- * transcript surface gets, `"prose"`) -- skill bodies are untrusted repository-controlled input
- * reaching a render surface (skills.md §10.2's own words), so S1/S3(-ZWJ) apply exactly as they
- * do to a typed message; `dangerouslySetInnerHTML` is never reached (Global Constraint 22). */
+ * COLLAPSED by default -- a muted line `> skill: <name> (<size>)` -- with the full, SANITIZED body
+ * reachable by a click, `data-origin="skill"` naming the kind for a test. The TUI's own
+ * `OriginNote` arm (`crates/tui/src/render.rs`) collapses identically but has no expand
+ * affordance at all (a terminal has no click); this is the web-only enhancement
+ * web-client.md §7.3/skills.md §10.2 both anticipate -- a catalog or an expanded body can run to
+ * hundreds of tokens, so showing it unconditionally would bury the transcript, but a GUI can
+ * offer to show it on demand where a TUI cannot. The body reuses `ProseText` (the same sanitizer
+ * profile every other user-authored transcript surface gets, `"prose"`) -- skill bodies are
+ * untrusted repository-controlled input reaching a render surface (skills.md §10.2's own words),
+ * so S1/S3(-ZWJ) apply exactly as they do to a typed message; `dangerouslySetInnerHTML` is never
+ * reached (Global Constraint 22). The body is rendered only while open, so a collapsed note's
+ * text is not in the DOM (`skills.spec.ts` asserts exactly that). */
 function SkillOriginNote({
   text,
   images,
@@ -443,24 +607,26 @@ function SkillOriginNote({
   const [expanded, setExpanded] = useState(false);
   const label = skillNoteLabel(text);
   return (
-    <div role="listitem" data-chat-kind="origin_note" data-origin="skill" className="flex flex-col items-end gap-1">
+    <div role="listitem" data-chat-kind="origin_note" data-origin="skill" className="flex flex-col items-start gap-1">
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
         aria-label={`toggle ${label}`}
-        className={`${EYEBROW} cursor-pointer rounded-chip hover:text-body`}
+        className={`flex items-center gap-1.5 rounded-chip text-left hover:text-body ${NOTE}`}
       >
-        {/* Steel, not heat: an expand/collapse control is an idle affordance -- "where/what",
-            the exact half of the rule `--steel` owns (`web/src/ui/README.md`). The focus ring is
-            the global `:focus-visible` outline in `index.css`; nothing here suppresses it. */}
-        <span aria-hidden="true" className="text-steel">
-          {expanded ? "▾" : "▸"}
-        </span>{" "}
+        {/* The focus ring is the global `:focus-visible` outline in `index.css`; nothing here
+            suppresses it. */}
+        <IconChevronRight
+          size={NOTE_ICON_SIZE}
+          strokeWidth={ICON_STROKE}
+          aria-hidden="true"
+          className={`shrink-0 transition-transform duration-(--dur-fast) ease-(--ease) ${expanded ? "rotate-90" : ""}`}
+        />
         {label}
       </button>
       {expanded ? (
-        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
+        <div className="rounded-card bg-surface-card px-3 py-2 text-[12px] leading-[18px] text-muted">
           <ProseText text={text} />
           <ChatImages images={images} context={context} />
         </div>
@@ -469,42 +635,35 @@ function SkillOriginNote({
   );
 }
 
-/** The thinking block shared by `assistant` and `streaming`: a mono `⌄ thought` eyebrow over a
- * muted, smaller preview.
- *
- * U3 asks for `⌄ thought for Ns` and this still renders `⌄ thought`, unchanged, for the reason
- * the pre-U1 comment here already gave: NOTHING on the wire carries a thinking duration.
- * `ChatItem`'s `assistant`/`streaming` variants hold `thinking` text and nothing else, and there
- * is no per-block timestamp pair to subtract (unlike a tool card's, which has a real
- * `ToolCallDispatched` -> `ToolResult` anchor). Printing a figure here would mean timing the
- * client's own render, which is not what the label would be claiming. Same rule as
- * `ToolCard.exitCode`: the label degrades to what is true rather than inventing the segment. */
-function ThinkingBlock({ text }: { readonly text: string }): ReactElement {
-  return (
-    <div className="flex flex-col gap-1">
-      <span className={EYEBROW} aria-hidden="true">
-        ⌄ thought
-      </span>
-      <div className="text-[13px] leading-[1.7] text-muted">
-        <AssistantProseText text={text} />
-      </div>
-    </div>
-  );
+/** What the agent-message card needs to name whose message it is (`agentMessage.ts`'s
+ * `agentMessageLabel`): the transcript's own items, to find the `task` card that spawned the
+ * child, and `ui/App.tsx`'s roster lookup for its title. */
+interface AgentLabelContext {
+  readonly items: readonly ChatItem[];
+  readonly titleFor: ((id: SessionId) => string | null) | undefined;
+}
+
+/** What a child-result block says when the child left no final text. */
+const NO_FINAL_MESSAGE = "(no final message)";
+
+/** A wire origin as words: `follow_up` -> `follow up`. */
+function originLabel(origin: string): string {
+  return origin.replaceAll("_", " ");
 }
 
 type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { kind: K }>) => ReactElement };
 
 /** Builds the per-item render table fresh for each `Transcript` render, closing over `context`
  * (gui.md §8 item 7, batch G2) -- the same total, mapped-type shape `RENDER` always was
- * (Global Constraint 16(a) stays intact: a twelfth `ChatItem` kind is still a compile error on
+ * (Global Constraint 16(a) stays intact: a seventeenth `ChatItem` kind is still a compile error on
  * this object literal), just no longer a MODULE-level constant, since the three image-bearing
  * kinds now need `context` to decide `<img>` vs placeholder. Rebuilding a handful of closures
  * once per render is the same cost every other inline JSX callback in this file already pays.
  *
- * (The forge-era uniform left-gutter rule -- `ROW_GUTTER`/`rowClass` -- is gone with the
- * redesign: "who said this" now reads from the row's own shape, per the mockups: user turns sit
- * right as cards, agent prose sits left full-width, meta rows are quiet mono lines. Kind
- * exhaustiveness never depended on it; this mapped type is the compile-time guarantee.)
+ * "Who said this" reads from the row's own shape: the user's turns are right-aligned blue pills,
+ * agent prose is plain text on the page, a background agent's result is a red card, and meta rows
+ * are quiet muted lines. Kind exhaustiveness never depended on that; this mapped type is the
+ * compile-time guarantee.
  *
  * `diffContext` (Task 12) is the same shape one field over: `workspace_snapshotted` is the only
  * kind that needs it, mirroring how the three image-bearing kinds are the only ones that need
@@ -512,62 +671,118 @@ type Renderers = { readonly [K in ChatItem["kind"]]: (item: Extract<ChatItem, { 
  * only `tool` needs it, and unlike the two contexts above it is a bare callback, not a lookup --
  * `ui/App.tsx` already has one shape of it (`ui/Sidebar.tsx`'s own `onSwitch`, both wired to the
  * identical `switch_session` `AppEvent`), so this is that same function passed one layer deeper
- * rather than a new context object invented for a single field. */
-function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderContext, onWatch: (session: SessionId) => void): Renderers {
+ * rather than a new context object invented for a single field. `agent` serves only the
+ * agent-message card's label. */
+function buildRenderers(
+  context: ImageRenderContext,
+  diffContext: DiffRenderContext,
+  onWatch: (session: SessionId) => void,
+  agent: AgentLabelContext,
+): Renderers {
   return {
     user: (item) => (
-      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1">
-        <span className={EYEBROW}>you</span>
-        <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[15px] leading-[1.6] text-body">
-          <ProseText text={item.text} />
-          {item.echo === "pending" ? <span aria-hidden="true"> …</span> : null}
-          {item.echo === "failed" ? (
-            <span role="alert" className="text-bad">
-              {" "}
-              (not delivered)
-            </span>
-          ) : null}
-          <ChatImages images={item.images} context={context} />
+      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1.5">
+        <ChatImages images={item.images} context={context} className="justify-end" />
+        {/* A pending echo trails an ellipsis at the pill's bottom edge: `ProseText` draws block
+            lines, so a bare span after them would sit alone on a line of its own. */}
+        <div className={item.echo === "pending" ? `${USER_BUBBLE} flex items-end gap-1` : USER_BUBBLE}>
+          <div className="min-w-0">
+            <ProseText text={item.text} />
+          </div>
+          {item.echo === "pending" ? <span aria-hidden="true">…</span> : null}
         </div>
+        {item.echo === "failed" ? (
+          <span role="alert" className="text-[11px] text-danger">
+            (not delivered)
+          </span>
+        ) : null}
       </div>
     ),
-    origin_note: (item) =>
+    origin_note: (item) => {
       // skills.md §10.1/§10.2 (skills-plan.md Task 16): `UserOrigin::Skill` renders collapsed,
-      // through its own component -- every OTHER origin (`project_instructions`/`synthetic`/
-      // `follow_up`) keeps the generic always-expanded treatment below, unchanged.
-      item.origin === "skill" ? (
-        <SkillOriginNote text={item.text} images={item.images} context={context} />
-      ) : (
-        <div role="listitem" data-chat-kind="origin_note" className="flex flex-col items-end gap-1">
-          <span className={EYEBROW}>{item.origin}</span>
-          <div className="max-w-[76%] rounded-card border border-rule bg-surface-card px-4 py-2.5 text-[14px] leading-[1.6] text-muted italic">
+      // through its own component.
+      if (item.origin === "skill") {
+        return <SkillOriginNote text={item.text} images={item.images} context={context} />;
+      }
+      // A steer is the person's own typed line, so it is the same blue pill, captioned.
+      // (`projection/chat.ts` folds `Steer` into the ordinary `user` item -- see
+      // `confirmOrPushUser` -- so this arm is the one place a note could carry that origin.)
+      if (item.origin === "steer") {
+        return (
+          <div role="listitem" data-chat-kind="origin_note" data-origin="steer" className="flex flex-col items-end gap-1.5">
+            <ChatImages images={item.images} context={context} className="justify-end" />
+            <div className={USER_BUBBLE}>
+              <ProseText text={item.text} />
+            </div>
+            <span className="text-[11px] text-faint">steered</span>
+          </div>
+        );
+      }
+      // A background child's result arrives as a follow-up whose text begins with a child-result
+      // header (`agentMessage.ts`): one card per child block, each under its own red label. A
+      // follow-up that does not parse falls through to the muted note below, as today.
+      const results = item.origin === "follow_up" ? parseChildResults(item.text) : null;
+      if (results !== null) {
+        return (
+          <div role="listitem" data-chat-kind="origin_note" data-origin="follow_up" className="flex flex-col gap-3">
+            {results.map((result, i) => {
+              // The label is text a model wrote (a task description, or a title derived from the
+              // prompt a model wrote for the child), so it crosses the sanitizer like every other
+              // model-written string on this surface.
+              const label = sanitize(agentMessageLabel(result.session, agent.items, agent.titleFor), "strict").text;
+              const suffix = outcomeSuffix(result.outcome);
+              return (
+                // Blocks have no other stable identity than their position within one message.
+                <div key={i} data-agent-message={result.session} data-agent-outcome={result.outcome} className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-danger">
+                    <IconAgents size={AGENT_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
+                    <span className="min-w-0 truncate">
+                      Agent message · {label}
+                      {suffix.length > 0 ? <span className="font-normal">{suffix}</span> : null}
+                    </span>
+                  </div>
+                  <div className="max-w-[88%] rounded-[14px] bg-danger px-[14px] py-[10px] text-on-accent whitespace-pre-wrap">
+                    <ProseText text={result.body.length > 0 ? result.body : NO_FINAL_MESSAGE} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      }
+      // Every other origin (`synthetic`, `project_instructions`, an unparsed `follow_up`): one
+      // muted line, led by what kind of message it is in plain words. No eyebrow.
+      return (
+        <div role="listitem" data-chat-kind="origin_note" data-origin={item.origin} className={`flex items-start gap-1.5 ${NOTE}`}>
+          <span className="shrink-0 text-faint">{originLabel(item.origin)} ·</span>
+          <div className="min-w-0">
             <ProseText text={item.text} />
             <ChatImages images={item.images} context={context} />
           </div>
         </div>
-      ),
+      );
+    },
     assistant: (item) => (
-      <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2.5">
-        {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
-        <div className={PROSE}>
-          <AssistantProseText text={item.text} />
-        </div>
-        <ChatImages images={item.images} context={context} />
-      </div>
-    ),
-    streaming: (item) => (
-      <div role="listitem" data-chat-kind="streaming" aria-busy="true" className="flex flex-col gap-2.5">
-        {item.thinking.length > 0 ? <ThinkingBlock text={item.thinking} /> : null}
+      <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2">
+        {item.thinking.length > 0 ? <ThinkingRow text={item.thinking} streaming={false} /> : null}
         {item.text.length > 0 ? (
           <div className={PROSE}>
             <AssistantProseText text={item.text} />
           </div>
-        ) : (
-          // The streaming cursor: a plain accent block, breathing via opacity only -- the
-          // state-is-tint grammar has no glow and no gradient (plan §Design grammar), and
-          // `prefers-reduced-motion` collapses the pulse via index.css's global rule.
-          <span aria-hidden="true" className="inline-block h-[1em] w-2 animate-pulse rounded-[1px] bg-heat align-middle" />
-        )}
+        ) : null}
+        <ChatImages images={item.images} context={context} />
+      </div>
+    ),
+    streaming: (item) => (
+      // An empty placeholder (no thinking, no text yet) is hidden by its row wrapper
+      // (`isEmptyStreaming`); once thinking or text arrives it becomes a real row.
+      <div role="listitem" data-chat-kind="streaming" aria-busy="true" className="flex flex-col gap-2">
+        {item.thinking.length > 0 ? <ThinkingRow text={item.thinking} streaming={item.text.length === 0} /> : null}
+        {item.text.length > 0 ? (
+          <div className={PROSE}>
+            <AssistantProseText text={item.text} />
+          </div>
+        ) : null}
       </div>
     ),
     tool: (item) => (
@@ -576,16 +791,15 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
         {/* auto-mode-plan.md Task 9 (auto-mode.md §8.6's honesty item 6): the per-card "ran
             unasked" tag -- fixed text, never server-authored prose (so no `sanitize` call, the
             same "closed, client-authored vocabulary" reasoning `permission_mode_changed`'s own
-            comment above gives for `from`/`to`/`pending`), steel like the mode chip itself (a
-            STANDING fact about how this call ran, not something happening -- `ModeChip.tsx`'s
-            own header doc, the same rule). `projection/chat.ts`'s `ToolCard.ranUnaskedInAuto`
-            is the one field this reads; it is already scoped to `name === "bash"` and to the
-            mode folded at `tool_call_dispatched` time, so this component makes no decision of
-            its own beyond "render the tag when true." */}
+            comment below gives for `from`/`to`/`pending`), a STANDING fact about how this call
+            ran rather than something happening. `projection/chat.ts`'s
+            `ToolCard.ranUnaskedInAuto` is the one field this reads; it is already scoped to
+            `name === "bash"` and to the mode folded at `tool_call_dispatched` time, so this
+            component makes no decision of its own beyond "render the tag when true." */}
         {item.card.ranUnaskedInAuto ? (
           <div
             data-ran-unasked-auto="true"
-            className="mt-1.5 inline-flex w-fit items-center rounded-full border border-rule-strong bg-surface-card px-2 py-0.5 font-label text-[10px] tracking-[0.05em] text-steel uppercase"
+            className="mt-1.5 inline-flex w-fit items-center rounded-full border border-rule px-2 py-0.5 text-[11px] text-muted"
           >
             auto · sandboxed · offline
           </div>
@@ -593,7 +807,7 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       </div>
     ),
     session_start: (item) => (
-      <div role="listitem" data-chat-kind="session_start" className={META}>
+      <div role="listitem" data-chat-kind="session_start" className={NOTE}>
         session started · {item.tools} tools
       </div>
     ),
@@ -603,45 +817,27 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       //
       // compaction-plan.md Task 12: `data-strategy` names which tier ran ("prune"/"summarize"),
       // or "none" for the pre-existing, unrelated `oversized_output` eviction cause (`strategyOf`'s
-      // own doc, `projection/chat.ts`) -- a compact, readable divider-style row, matching this
-      // component's existing quiet-meta-row idiom (`session_start`/`turn_note`, same `META`
-      // class) rather than inventing a second visual language for one more row kind. The
-      // strategy no longer prints in the visible sentence (defect fix, 2026-09-02: `causeText`
-      // already says what happened in plain words, so a trailing "(prune)"/"(summarize)" was
-      // log-vocabulary redundant with it) -- it stays a `data-strategy` attribute only, for a
-      // test or a stylesheet to key off of.
-      //
-      // U3 (plan §Signature item 1): this row IS the strata band -- the one place the transcript
-      // shows history compressing rather than scrolling away. The pleats and the 300 ms fold are
-      // `.strata-band` (`index.css`, beside the other things a utility cannot express); the box
-      // is ordinary utilities. Every word of the sentence, its `data-chat-kind` and its
-      // `data-strategy` are unchanged from the quiet row this replaces -- the band is a
-      // treatment, not a new message.
-      <div
-        role="listitem"
-        data-chat-kind="compacted"
-        data-strategy={item.strategy ?? "none"}
-        className="strata-band overflow-hidden rounded-chip border border-rule px-3 py-2"
-      >
-        <span className={STRATA_TEXT}>context compacted — {sanitize(causeText(item.cause), "strict").text}</span>
+      // own doc, `projection/chat.ts`) -- one muted line like every other meta row. The strategy
+      // does not print in the visible sentence (`causeText` already says what happened in plain
+      // words, so a trailing "(prune)"/"(summarize)" would be log vocabulary redundant with it);
+      // it stays a `data-strategy` attribute only, for a test or a stylesheet to key off of.
+      <div role="listitem" data-chat-kind="compacted" data-strategy={item.strategy ?? "none"} className={NOTE}>
+        context compacted — {sanitize(causeText(item.cause), "strict").text}
       </div>
     ),
     // compaction-plan.md Task 12 (compaction.md §9.1 item 3): the quiet, honest in-progress
-    // status a `CompactionStarted` with no terminator yet projects to -- the same subdued
-    // meta-row idiom as `compacted`/`session_start` (`META`), plus the app's existing
-    // spinner/pulse idiom for an in-flight state (`streaming`'s own cursor, just above: a plain
-    // accent block breathing via opacity only, no glow, no gradient -- the state-is-tint grammar
-    // this file's own header doc names; `prefers-reduced-motion` collapses it via `index.css`'s
-    // global rule, same as `streaming`'s). "No lying spinner" (t3code's own ruling, `ChatItem`'s
-    // own `"compacting"` doc): this row says what is happening, not a generic busy indicator.
+    // status a `CompactionStarted` with no terminator yet projects to -- the same muted-line idiom
+    // as `compacted`/`session_start`, plus the app's spinner for an in-flight state. "No lying
+    // spinner" (t3code's own ruling, `ChatItem`'s own `"compacting"` doc): this row says what is
+    // happening, not a generic busy indicator.
     compacting: () => (
-      <div role="listitem" data-chat-kind="compacting" aria-busy="true" className={`${META} flex items-center gap-1.5`}>
-        <span aria-hidden="true" className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-heat" />
+      <div role="listitem" data-chat-kind="compacting" aria-busy="true" className={`${NOTE} flex items-center gap-1.5`}>
+        <IconSpinner size={NOTE_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-live motion-safe:animate-spin" />
         compacting context…
       </div>
     ),
     turn_note: (item) => (
-      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason} className={META}>
+      <div role="listitem" data-chat-kind="turn_note" data-turn-end-reason={item.reason} className={NOTE}>
         {turnNoteText(item.reason)}
       </div>
     ),
@@ -650,32 +846,30 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
         <DiffPanel item={item} diffState={diffContext.diffFor(item.turn)} onViewDiff={() => diffContext.onFetchDiff(item.turn)} />
       </div>
     ),
-    // mcp-plan.md Task 15 (mcp.md §5.3, §8.3, Constraint 20): the same quiet meta-row idiom as
-    // `session_start`/`compacted`/`turn_note` (`META`) -- a system fact about a configured
+    // mcp-plan.md Task 15 (mcp.md §5.3, §8.3, Constraint 20): the same muted-line idiom as
+    // `session_start`/`compacted`/`turn_note` (`NOTE`) -- a system fact about a configured
     // server, not speech. `sanitize(..., "strict")` runs on BOTH lines: the first line embeds
     // `server_name`/`server_version`/`reason`/`detail` (`mcpStatusText`, all server- or config-
     // authored), and `mcpDefinitionChangedText` embeds `toolNames` -- the exact field list
     // Constraint 20 names, so every one of those crosses the sanitizer at this render surface
     // before it ever reaches markup; `dangerouslySetInnerHTML` is never reached (Constraint 20's
     // ban, unconditionally true of this whole file). The second line renders only when
-    // `definitionChanged` is `true` (§2.7's re-ask evidence) -- `role="alert"` and the ⚠ glyph
-    // match `warning`'s own treatment below, since a definition drift is exactly that: a fact
-    // worth a person's attention, not a passive status line.
+    // `definitionChanged` is `true` (§2.7's re-ask evidence) -- `role="alert"` and the warning
+    // icon match `warning`'s own treatment below, since a definition drift is exactly that: a
+    // fact worth a person's attention, not a passive status line.
     mcp_server_observed: (item) => (
-      <div role="listitem" data-chat-kind="mcp_server_observed" data-mcp-status={item.status.status} className={META}>
+      <div role="listitem" data-chat-kind="mcp_server_observed" data-mcp-status={item.status.status} className={NOTE}>
         <div>{sanitize(`${item.server}: ${mcpStatusText(item.status)}`, "strict").text}</div>
         {item.definitionChanged ? (
-          <div role="alert" className="text-body">
-            <span aria-hidden="true" className="text-bad">
-              ⚠{" "}
-            </span>
+          <div role="alert" className="flex items-center gap-1.5 text-body">
+            <IconWarning size={NOTE_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-danger" />
             {sanitize(mcpDefinitionChangedText(item.toolNames), "strict").text}
           </div>
         ) : null}
       </div>
     ),
     // hooks-plan.md Task 9 (hooks.md §7.3, Global Constraint 22): form copied from
-    // `mcp_server_observed` immediately above -- the same quiet meta-row idiom (`META`), the same
+    // `mcp_server_observed` immediately above -- the same muted-line idiom (`NOTE`), the same
     // "both lines cross the sanitizer at this render surface" discipline (a hook's stdout/stderr
     // is exactly as untrusted as an MCP server's self-reported name/detail), and the same
     // second-line gate shape (`mcp_server_observed`'s `definitionChanged` boolean here is
@@ -683,32 +877,30 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
     // appears only when the hook actually changed the outcome). `data-hook-decision` is this
     // row's status-tag attribute, mirroring `data-mcp-status` above.
     hook_settled: (item) => (
-      <div role="listitem" data-chat-kind="hook_settled" data-hook-decision={item.decision} className={META}>
+      <div role="listitem" data-chat-kind="hook_settled" data-hook-decision={item.decision} className={NOTE}>
         <div>{sanitize(`${item.handler}: ${hookOutcomeSentence(item.outcome, item.decision)}`, "strict").text}</div>
         {item.decision === "deny" || item.decision === "ask" ? (
-          <div role="alert" className="text-body">
-            <span aria-hidden="true" className="text-bad">
-              ⚠{" "}
-            </span>
+          <div role="alert" className="flex items-center gap-1.5 text-body">
+            <IconWarning size={NOTE_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-danger" />
             {sanitize(hookReasonText(item.reason), "strict").text}
           </div>
         ) : null}
       </div>
     ),
     // permission-modes-plan.md Task 5/8 (permission-modes.md §5.3, §5.4, Global Constraint 22):
-    // the same quiet meta-row idiom as `turn_note`/`session_start` (`META`) -- no `sanitize`
+    // the same muted-line idiom as `turn_note`/`session_start` (`NOTE`) -- no `sanitize`
     // call, mirroring `turn_note` immediately above rather than `hook_settled`/
     // `mcp_server_observed`: `from`/`to`/`pending` are all closed, client-authored vocabulary
     // (a three-arm wire enum and a boolean), never server-supplied prose, so there is nothing here
     // for the sanitizer to catch. `data-pending` lets a test (or a future stylesheet) key off
     // the in-force-vs-deferred state without parsing the sentence.
     permission_mode_changed: (item) => (
-      <div role="listitem" data-chat-kind="permission_mode_changed" data-pending={item.pending} className={META}>
+      <div role="listitem" data-chat-kind="permission_mode_changed" data-pending={item.pending} className={NOTE}>
         {permissionModeChangedText(item.from, item.to, item.pending)}
       </div>
     ),
     notice: (item) => (
-      <div role="listitem" data-chat-kind="notice" className="text-[13px] leading-relaxed text-muted">
+      <div role="listitem" data-chat-kind="notice" className={NOTE}>
         {sanitize(item.text, "strict").text}
       </div>
     ),
@@ -716,35 +908,22 @@ function buildRenderers(context: ImageRenderContext, diffContext: DiffRenderCont
       // `strict` (Task 12): every one of these strings originates from a journal event's own
       // server-authored `error`/`detail` field -- "every error message" is one of Task 12's own
       // named `strict` surfaces, verbatim.
-      <div role="listitem" data-chat-kind="warning" className="text-[14px] leading-relaxed">
-        {/* Severity reads from the GLYPH and from how much of the line is coloured, never from
-            heat: `--heat` means "happening right now" and a warning is a fact that has already
-            happened (`web/src/ui/README.md`'s heat/steel rule, and U3's own "heat only on the
-            live tick and running tool state"). So a warning marks itself with a `--bad` ⚠ and
-            keeps its sentence in body ink; an `error` below takes `--bad` for the whole line.
-            One ladder, two rungs, no third accent invented for the middle. */}
-        <span role="alert" className="text-body">
-          {/* The glyph rides `--font-label`, whose stack ends in the platform mono
-              (`index.css`'s `@theme`) -- a marker, not prose, and one that must still draw when
-              a self-hosted face has not arrived. (The T5 incident that first motivated this:
-              the pre-U1 identity's self-hosted serif lazy-loaded a `symbols` subset chunk for
-              `⚠`/`✕`, which failed a real `context.setOffline` window in
-              `tests/e2e/reconnect.spec.ts`. That face is gone with that identity; the reason to
-              keep glyphs on a stack with real fallbacks is not.) */}
-          <span aria-hidden="true" className="font-label text-bad">
-            ⚠{" "}
-          </span>
-          {sanitize(item.text, "strict").text}
+      <div role="listitem" data-chat-kind="warning" className="text-[13px] leading-[18px]">
+        {/* Severity reads from the icon and from how much of the line is coloured: a warning
+            marks itself with a danger-coloured triangle and keeps its sentence in body ink; an
+            `error` below takes the danger colour for the whole line. One ladder, two rungs, no
+            third accent invented for the middle. */}
+        <span role="alert" className="flex items-start gap-1.5 text-body">
+          <IconWarning size={AGENT_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="mt-[3px] shrink-0 text-danger" />
+          <span className="min-w-0">{sanitize(item.text, "strict").text}</span>
         </span>
       </div>
     ),
     error: (item) => (
-      <div role="listitem" data-chat-kind="error" className="text-[14px] leading-relaxed">
-        <span role="alert" className="text-bad">
-          <span aria-hidden="true" className="font-label">
-            ✕{" "}
-          </span>
-          {sanitize(item.error.message, "strict").text}
+      <div role="listitem" data-chat-kind="error" className="text-[13px] leading-[18px]">
+        <span role="alert" className="flex items-start gap-1.5 text-danger">
+          <IconClose size={AGENT_ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="mt-[3px] shrink-0" />
+          <span className="min-w-0">{sanitize(item.error.message, "strict").text}</span>
         </span>
       </div>
     ),
@@ -765,13 +944,13 @@ export interface TranscriptProps {
    * dispatched by `ui/App.tsx` -- see {@link buildRenderers}'s own doc for why this is a bare
    * callback rather than a third context object. */
   readonly onWatch: (session: SessionId) => void;
-  // The two props below arrive with the macOS-native restyle's T3 (docs/plans/ui-mac-native-plan.md),
-  // threaded through `ui/App.tsx` AHEAD of the Transcript restyle (T5) so that task never has to
-  // touch the shell. Both are OPTIONAL and nothing in this file reads them yet.
+  // The two props below arrived with the macOS-native restyle's T3
+  // (docs/plans/ui-mac-native-plan.md), threaded through `ui/App.tsx` ahead of this file's own
+  // restyle so that task never had to touch the shell. Both are OPTIONAL.
   /** `turnIsRunning(state)` for the session on screen -- true whenever a turn is genuinely
    * running, whether THIS client's own slot is occupied or another connected client started it.
-   * The restyled transcript's muted "Thinking…" line reads it (shown while running with no
-   * streamed text yet). */
+   * The muted "Thinking…" line closes the column while it is true and nothing on screen already
+   * says what the turn is doing (`workGroups.ts`'s `showThinkingIndicator`). */
   readonly running?: boolean;
   /** The roster title of the given session, or `null` while the server has none
    * (`SessionSummary.title`, T1; `ui/App.tsx` reads `AppState.sessions`). The agent-message
@@ -788,26 +967,19 @@ export interface TranscriptProps {
   readonly hidden?: boolean;
 }
 
-/** WHICH TICK IS LIVE (plan §Signature item 1: "the current/in-flight tick carries
- * `data-live="true"` and glows"). Derived from the item ALONE -- no turn state is threaded in --
- * because the three things that can honestly be called in flight are all visible in the
- * projection itself: a `streaming` reply the server has not closed, the `compacting` placeholder
- * between a `CompactionStarted` and its terminator, and a tool card still `running`. Each of
- * those is cleared by an event, so the glow stops because the LOG says it stopped, never because
- * a timer expired.
+/** WHICH ROW IS LIVE: the row carrying `data-live="true"`. Derived from the item ALONE -- no turn
+ * state is threaded in -- because the three things that can honestly be called in flight are all
+ * visible in the projection itself: a `streaming` reply the server has not closed, the
+ * `compacting` placeholder between a `CompactionStarted` and its terminator, and a tool card still
+ * `running`. Each of those is cleared by an event, so the mark goes away because the LOG says it
+ * stopped, never because a timer expired.
  *
  * A pending local echo is deliberately NOT live, though it is "unresolved": nothing is happening
  * in the harness yet -- the frame may not even have left (`ChatLog.pushPendingEcho`'s own doc) --
- * and heat means happening, not waiting (`web/src/ui/README.md`'s rule). Its tick is drawn
- * hollow instead, which is the truer statement: this row is not in the log yet.
+ * and live means happening, not waiting.
  *
- * Exported so `Transcript.test.ts` can assert it directly: this is the one predicate that decides
- * where the rail's glow appears, and it is a total, pure function of a `ChatItem` -- the same
- * shape `causeText`/`mcpStatusText` above are exported for. (The older breathing-opacity dots on
- * the `streaming` cursor and the `compacting` row are untouched by U3: they are the pre-existing
- * in-flight idiom this codebase shares with `ToolCard.tsx`'s child dot and `BenchPanel.tsx`, so
- * retiring them in favour of the rail alone -- which the plan's "nothing else moves" arguably
- * asks for -- is a call for the pass's close, not for one file to make unilaterally.) */
+ * Exported so `Transcript.test.ts` can assert it directly: a total, pure function of a `ChatItem`,
+ * the same shape `causeText`/`mcpStatusText` above are exported for. */
 export function isInFlight(item: ChatItem): boolean {
   if (item.kind === "tool") {
     return item.card.state.kind === "running";
@@ -815,26 +987,18 @@ export function isInFlight(item: ChatItem): boolean {
   return item.kind === "streaming" || item.kind === "compacting";
 }
 
-/** THE NEWEST STAMPED `Seq` in the log (defect fix, follow-live auto-scroll: the "jump to
- * latest" affordance's own "· seq N" figure, `ui/scrollFollow.ts`'s header doc). A reverse scan,
- * the same direction `bench/selectors.ts`'s `latestChanges` already scans in for the identical
- * "the newest one, not the first" reason -- `undefined` for a log with no stamped row yet (a
- * brand-new session whose only items so far are client-authored echoes, `ChatItem.seq`'s own
- * doc on why a row can lack one at all). Exported so `Transcript.test.ts` can assert it with no
- * DOM, the same shape `isInFlight` immediately above already uses. */
-export function latestSeq(items: readonly ChatItem[]): Seq | undefined {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const seq = items[i]?.seq;
-    if (seq !== undefined) {
-      return seq;
-    }
-  }
-  return undefined;
+/** A `streaming` row with no thinking and no text yet -- the bare placeholder between a request
+ * starting and its first delta. It draws nothing, and its row wrapper is `hidden` so that even the
+ * wrapper stays out of the column's spacing (an empty block is still a flex item with a gap on
+ * each side): the muted "Thinking…" line at the end of the column says the turn is working, and
+ * the row becomes a real one the moment thinking or text arrives. */
+function isEmptyStreaming(item: ChatItem): boolean {
+  return item.kind === "streaming" && item.thinking.length === 0 && item.text.length === 0;
 }
 
 /** Everything {@link TranscriptList} needs beyond {@link TranscriptProps} in order to render the
- * follow-live scroll container and the "jump to latest" affordance -- all three OPTIONAL, and
- * all three plain data, never a hook call. This is what keeps `TranscriptList` itself hook-free
+ * follow-live scroll container and the jump-to-latest button -- all three OPTIONAL, and all three
+ * plain data, never a hook call. This is what keeps `TranscriptList` itself hook-free
  * (`Transcript.test.ts`'s own header doc: "calling it directly is legitimate rather than a
  * trick") while still letting the real, mounted tree get real scroll behaviour: `Transcript`
  * below owns every hook this needs and hands the RESULTS down as these three props, the same
@@ -847,26 +1011,73 @@ export interface TranscriptListProps extends TranscriptProps {
   readonly scrollContainerRef?: Ref<HTMLElement | null> | undefined;
   /** The `<section>`'s own `onScroll`. `undefined` in a layer-1 test, for the identical reason. */
   readonly onScroll?: (() => void) | undefined;
-  /** The "↓ latest" affordance: `visible` and its click handler, computed by `ui/scrollFollow.ts`
+  /** The jump-to-latest button: `visible` and its click handler, computed by `ui/scrollFollow.ts`
    * one layer up. `undefined`/`null` (a layer-1 test passes neither) renders no button at all --
    * the honest markup for a render with no real scroll container to be near the bottom of. */
   readonly jumpToLatest?: { readonly visible: boolean; readonly onClick: () => void } | undefined;
 }
 
-/** THE TRANSCRIPT'S MARKUP -- rail, rows, and (when asked) the "jump to latest" affordance. Calls
+/** THE TRANSCRIPT'S MARKUP -- the column of rows and (when asked) the jump-to-latest button. Calls
  * NO HOOK OF ITS OWN, which is what makes `Transcript.test.ts` calling this directly as a plain
  * function (`TranscriptList({ items, imageContext, diffContext, onWatch })`, every scroll prop
  * left `undefined`) legitimate rather than a trick -- the same discipline that file's own header
- * doc already states, ported onto the renamed function (Global Constraint 13,
- * `vitest.config.ts`'s `environment: "node"`). `ui/App.tsx` never renders this directly; it
- * renders {@link Transcript} below, which supplies the three scroll props from real hooks. */
-export function TranscriptList({ items, imageContext, diffContext, onWatch, scrollContainerRef, onScroll, jumpToLatest, hidden }: TranscriptListProps): ReactElement {
-  const renderTable = buildRenderers(imageContext, diffContext, onWatch);
-  // Computed unconditionally (cheap: a reverse scan that stops at the first stamped row, the
-  // same cost every other "newest one" lookup in this codebase already pays) rather than only
-  // when the button is visible -- keeping it outside the JSX below is what lets the button
-  // markup read the value once instead of calling `latestSeq` twice.
-  const newestSeq = latestSeq(items);
+ * doc already states (Global Constraint 13, `vitest.config.ts`'s `environment: "node"`). The
+ * stateful pieces -- a work group's open state, a thinking row's, a skill note's -- are nested
+ * COMPONENTS, referenced as elements and never called here; a group's tool rows are built HERE
+ * and handed to it as children, so a test walking this function's tree meets every row's
+ * `data-seq` and `data-live`. `ui/App.tsx` never renders this directly; it renders
+ * {@link Transcript} below, which supplies the three scroll props from real hooks. */
+export function TranscriptList({
+  items,
+  imageContext,
+  diffContext,
+  onWatch,
+  running = false,
+  titleFor,
+  scrollContainerRef,
+  onScroll,
+  jumpToLatest,
+  hidden,
+}: TranscriptListProps): ReactElement {
+  const renderTable = buildRenderers(imageContext, diffContext, onWatch, { items, titleFor });
+
+  /** One row: a wrapper carrying the coordinate attributes, around the item's own markup. The
+   * cast narrows `renderTable`'s per-key handler back to the general shape TypeScript can call
+   * with a runtime-computed key -- `renderTable` itself stays a real mapped type (Global
+   * Constraint 16(a)), so a missing/extra key is still a compile error on `buildRenderers`'s own
+   * object literal; only the CALL SITE needs this widening. `data-seq` is simply absent for a row
+   * no journal event backs (`ChatItem.seq`'s own doc: React drops an `undefined` attribute), so
+   * "no coordinate" is readable in the DOM as absence rather than as a `0` that would name the
+   * Preamble. `role="presentation"` keeps `role="list"` -> `role="listitem"` ownership intact
+   * across the wrapper: it is pure structure, and without it the list's own children would be
+   * anonymous generics rather than its items. */
+  const renderRow = (item: ChatItem, key: string): ReactElement => {
+    const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
+    return (
+      <div key={key} role="presentation" data-seq={item.seq} data-live={isInFlight(item) ? "true" : undefined} hidden={isEmptyStreaming(item)}>
+        {render(item)}
+      </div>
+    );
+  };
+
+  // Chat items have no stable id of their own (a tool card resolving in place keeps its
+  // POSITION, not a generated key): a lone item is keyed by its index in `items`, a group by its
+  // first call's id, which does not move while the group grows at its tail.
+  const rows: ReactElement[] = [];
+  let position = 0;
+  for (const unit of groupWork(items)) {
+    if (unit.kind === "item") {
+      rows.push(renderRow(unit.item, `item-${position}`));
+      position += 1;
+      continue;
+    }
+    rows.push(
+      <WorkGroup key={`work-${unit.id}`} id={unit.id} label={sanitize(workLabel(unit.items), "strict").text} state={workState(unit.items)}>
+        {unit.items.map((item) => renderRow(item, item.card.call))}
+      </WorkGroup>,
+    );
+    position += unit.items.length;
+  }
 
   return (
     <section
@@ -875,102 +1086,41 @@ export function TranscriptList({ items, imageContext, diffContext, onWatch, scro
       aria-label="transcript"
       role="list"
       hidden={hidden}
-      className="slim-scroll relative flex-1 overflow-y-auto bg-surface-page px-6 py-6"
+      className="slim-scroll flex-1 overflow-y-auto bg-surface-page"
     >
-      {/* The centered reading column (~700px, both themes), hanging off the seq rail: the rail
-          occupies the row's own left gutter (`pl-6` = 24px, the plan's "cards hang at x + 24")
-          and the spine is drawn per row rather than once for the column -- which is what makes
-          it continuous through a virtualized-looking list without any row knowing its
-          neighbours. Row spacing is `pb-4` INSIDE each row, not `gap-4` between them, for the
-          same reason: a flex gap would cut the spine into dashes. */}
-      <div className="mx-auto flex w-full max-w-[700px] flex-col">
-        {items.map((item, index) => {
-          // The cast narrows `renderTable`'s per-key handler back to the general shape TypeScript
-          // can call with a runtime-computed key -- `renderTable` itself stays a real mapped type
-          // (Global Constraint 16(a)), so a missing/extra key is still a compile error on
-          // `buildRenderers`'s own object literal; only the CALL SITE needs this widening.
-          const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
-          const live = isInFlight(item);
-          // `data-seq` is simply absent for a row no journal event backs (`ChatItem.seq`'s own
-          // doc: React drops an `undefined` attribute), so "no coordinate" is readable in the
-          // DOM as absence rather than as a `0` that would name the Preamble.
-          return (
-            // Chat items have no stable id of their own (a tool card resolving in place keeps its
-            // POSITION, not a generated key).
-            // `role="presentation"` keeps `role="list"` -> `role="listitem"` ownership intact
-            // across the rail's wrapper: the wrapper is pure layout, and without it the list's
-            // own children would be anonymous generics rather than its items.
-            <div
-              key={index}
-              role="presentation"
-              data-seq={item.seq}
-              data-live={live ? "true" : undefined}
-              className="group relative pb-4 pl-6"
-            >
-              {/* THE SPINE -- one hairline, full row height so consecutive rows join. Dashed for
-                  exactly one row kind: a compaction is where the log stops being continuous in
-                  the model's view (a `Shadow` range replaced by a summary), so the rail says so
-                  in its own vocabulary rather than leaving the strata band to carry the whole
-                  fact on its own. */}
-              <span
-                aria-hidden="true"
-                className={`absolute top-0 bottom-0 left-[10px] ${
-                  item.kind === "compacted" ? "w-0 border-l border-dashed border-rule-strong" : "w-px bg-rule"
-                }`}
-              />
-              {/* THE TICK, at the row's first line. Three states, and each one is a fact:
-                  live = heat, breathing (`.seq-tick-live`, `index.css`); in the log =
-                  solid steel; authored by this client, not (yet) in the log = a hollow steel
-                  ring. It yields to the figure on hover so the two never overprint. */}
-              <span
-                aria-hidden="true"
-                className={`absolute top-[7px] left-[7px] h-1.5 w-1.5 rounded-[1px] group-hover:opacity-0 ${
-                  live ? "seq-tick-live" : item.seq !== undefined ? "bg-steel" : "border border-steel bg-surface-page"
-                }`}
-              />
-              {/* THE FIGURE: the item's own journal `Seq`, in the rail's gutter and on hover
-                  only -- the transcript stays prose at rest, and the coordinate is there the
-                  moment a reader goes looking for it. Steel (structure, never activity), mono,
-                  tabular, and painted over the spine so it reads as a label on the rail rather
-                  than a number floating beside the text. */}
-              {item.seq !== undefined ? (
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-[2px] left-0 w-6 bg-surface-page text-center font-label text-[10px] leading-[14px] text-steel tnum opacity-0 transition-opacity group-hover:opacity-100"
-                >
-                  {item.seq}
-                </span>
-              ) : null}
-              {render(item)}
-            </div>
-          );
-        })}
+      <div className="mx-auto flex w-full max-w-[800px] flex-col gap-[14px] px-[26px] pt-[8px] pb-[24px]">
+        {rows}
+        {showThinkingIndicator(items, running) ? (
+          <div data-thinking-indicator className="text-[13px] leading-[18px] text-muted motion-safe:animate-pulse">
+            Thinking…
+          </div>
+        ) : null}
       </div>
-      {/* "↓ latest · seq N" (defect fix, follow-live auto-scroll): the reader scrolled up to
-          read history, so nothing above yanked them back down (`followDecision`'s own "hold"
+      {/* The jump-to-latest button (defect fix, follow-live auto-scroll): the reader scrolled up
+          to read history, so nothing above yanked them back down (`followDecision`'s own "hold"
           branch) -- this is the one control that resumes following, appearing only once a real
           scroll-away is observed (`shouldShowJumpToLatest`'s own doc on why a fresh mount never
           flashes it) and disappearing the instant the reader is back at the bottom by hand.
           `data-jump-latest` is this affordance's own hook, mirroring every other Playwright
-          target in this file (`data-seq`/`data-live`/`data-chat-kind`). Positioned over the
-          column rather than inside it -- `absolute` against the `relative` `<section>` above --
-          so it floats at a fixed spot regardless of scroll position, the same "overlay, not a
-          row" treatment `ui/ApprovalTakeover.tsx` gives its own floating controls. The tick
-          reuses `.seq-tick-live` VERBATIM (`index.css`) -- the exact heat glow the rail's own
-          `data-live` tick draws (this file's own "THE TICK" comment above) -- rather than
-          inventing a second glowing dot: "something is live at the bottom, past what you can
-          see" is the identical fact either mark is making. */}
+          target in this file (`data-seq`/`data-live`/`data-chat-kind`).
+
+          It floats over the column: the wrapper is `sticky` to the scroll container's bottom edge
+          and zero-height, so it neither takes room in the flow nor scrolls away with the content
+          (an `absolute` child of a scrolling box moves WITH the content, which would carry the
+          button off-screen exactly when it is wanted, after the reader has scrolled up). The
+          button sits just above that edge, bottom-centre, which is just above the composer. */}
       {jumpToLatest?.visible === true ? (
-        <button
-          type="button"
-          data-jump-latest
-          onClick={jumpToLatest.onClick}
-          className="absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1.5 rounded-chip border border-rule-strong bg-surface-card px-3 py-1.5 font-label text-[11px] text-body shadow-sm transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel"
-        >
-          <span aria-hidden="true" className="seq-tick-live h-1.5 w-1.5 shrink-0 rounded-[1px]" />
-          <span aria-hidden="true">↓</span> latest
-          {newestSeq !== undefined ? <span className="tnum text-muted"> · seq {newestSeq}</span> : null}
-        </button>
+        <div className="pointer-events-none sticky bottom-4 z-10 flex h-0 justify-center">
+          <button
+            type="button"
+            data-jump-latest
+            aria-label="jump to latest"
+            onClick={jumpToLatest.onClick}
+            className="pointer-events-auto flex h-7 w-7 -translate-y-full items-center justify-center rounded-full border border-rule bg-surface-page text-muted shadow-popover transition-colors duration-(--dur-fast) ease-(--ease) hover:text-body"
+          >
+            <IconChevronDown size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          </button>
+        </div>
       ) : null}
     </section>
   );
@@ -1026,14 +1176,12 @@ export function Transcript(props: TranscriptProps): ReactElement {
     setShowJumpToLatest(shouldShowJumpToLatest({ atBottom, userScrolledUp: userScrolledUpRef.current }));
   }, []);
 
-  /** Jumps to the live edge -- the "↓ latest" button's own click handler AND the mechanism
+  /** Jumps to the live edge -- the jump-to-latest button's own click handler AND the mechanism
    * `followDecision === "scroll_to_bottom"` drives below. `behavior: "auto"` (an unconditional
-   * instant jump) needs no `prefers-reduced-motion` branch to respect it: the plan's own Motion
-   * section names exactly three animated things on this page (the live tick's heat glow, the
-   * strata fold, the gauge's quench drop, `web/src/index.css`'s own header comment on that
-   * block) and this is deliberately not a fourth -- an instant jump has no motion for a reduced-
-   * motion preference to reduce in the first place, which is the honest way to satisfy that
-   * requirement rather than adding a `matchMedia` branch with nothing on the other side of it. */
+   * instant jump) needs no `prefers-reduced-motion` branch to respect it: an instant jump has no
+   * motion for a reduced-motion preference to reduce in the first place, which is the honest way
+   * to satisfy that requirement rather than adding a `matchMedia` branch with nothing on the
+   * other side of it. */
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (el === null) {

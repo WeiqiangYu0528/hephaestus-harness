@@ -1,16 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { eyebrowFor, formatDuration } from "./toolStats";
-
-describe("eyebrowFor", () => {
-  it("zero-pads a single-digit index to two digits, joined by an em dash", () => {
-    expect(eyebrowFor(1, "bash")).toBe("01 — bash");
-  });
-
-  it("does not truncate an index past 99", () => {
-    expect(eyebrowFor(123, "read")).toBe("123 — read");
-  });
-});
+import { formatDuration } from "./toolStats";
 
 describe("formatDuration boundaries", () => {
   it("999ms stays plain milliseconds, just under the 1s cutover", () => {
