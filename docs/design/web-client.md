@@ -1151,6 +1151,9 @@ not.
 
 ### 6.5 Visual identity (2026-08-30)
 
+> **Superseded 2026-10-01** by [`docs/plans/ui-mac-native-plan.md`](../plans/ui-mac-native-plan.md):
+> the client now ships the macOS-native look. The history below is kept as the record.
+
 The client's look is **Claude Dark** — dark, and the default — with **Classical** as its light
 twin, per the maintainer ruling recorded in
 [docs/plans/ui-redesign-plan.md](../plans/ui-redesign-plan.md). That plan is the table of
@@ -1179,21 +1182,23 @@ product pass built on rather than replaced.** In turn, on 2026-10-01 that identi
 by the macOS-native look in [docs/plans/ui-mac-native-plan.md](../plans/ui-mac-native-plan.md),
 with token values sampled from the user's reference screenshot.
 
-*(Amended 2026-09-03.)* The shipped identity is now **"The Ledger and the Forge"**: graphite
-surfaces themed twice as "iron at night" (dark, default) and "workbench daylight" (light), a
-`--heat` accent rationed to live activity and the primary action, a `--steel` accent for
-structure, `--accent` kept as `--heat`'s alias so every existing utility keeps compiling, and
-Bricolage Grotesque (display) over IBM Plex Sans/Mono (body/label). The signature elements are
-the **seq rail** — a tick per event down the transcript's left edge, tool cards hanging off it,
-a compaction folding into a pleated strata band — and the **heat gauge** — the composer's
-context-budget bar, `data-heat-state` one of `cold | warm | hot | quenched | unknown`. The shell
-gained a third column, the **bench** (Plan/Changes/Skills/MCP/Children as one stacked instrument
-group) — the layout change the 08-30 plan had left a non-goal and this pass explicitly lifted.
-The Settings sheet's theme picker now offers System / **Iron at night** / **Workbench daylight**
-in place of Claude Dark/Classical; the mechanism above — the `data-theme` attribute, one
-`localStorage` key, client-local, no protocol method — is unchanged. `Claude Dark Design System/`
-and `Classical/`, and the mockups under `ui-redesign-mockups/`, remain committed as the record of
-the identity they specced; they are no longer the client's shipped look.
+*(Amended 2026-09-03.)* From 2026-09-03 until 2026-10-01 the shipped identity was **"The Ledger
+and the Forge"**: graphite surfaces themed twice as "iron at night" (dark, default) and
+"workbench daylight" (light), a `--heat` accent rationed to live activity and the primary
+action, a `--steel` accent for structure, `--accent` kept as `--heat`'s alias so every existing
+utility keeps compiling, and Bricolage Grotesque (display) over IBM Plex Sans/Mono (body/label).
+The signature elements were the **seq rail** — a tick per event down the transcript's left edge,
+tool cards hanging off it, a compaction folding into a pleated strata band — and the **heat
+gauge** — the composer's context-budget bar, `data-heat-state` one of
+`cold | warm | hot | quenched | unknown`. The shell gained a third column, the **bench**
+(Plan/Changes/Skills/MCP/Children as one stacked instrument group) — the layout change the 08-30
+plan had left a non-goal and this pass explicitly lifted. Until 2026-10-01 the Settings sheet's
+theme picker offered System / **Iron at night** / **Workbench daylight** in place of Claude
+Dark/Classical (it now offers System / Dark / Light); the mechanism above — the `data-theme`
+attribute, one `localStorage` key, client-local, no protocol method — is unchanged.
+`Claude Dark Design System/` and `Classical/`, and the mockups under `ui-redesign-mockups/`,
+remain committed as the record of the identity they specced; they are no longer the client's
+shipped look.
 
 ### 6.6 The trace view (2026-09-04)
 

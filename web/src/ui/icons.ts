@@ -11,12 +11,13 @@
 // than baked into a wrapper component (this task adds no component; a later layout task is the
 // first real caller, and `npm --prefix web run check`'s `eslint` would flag an unused export
 // otherwise).
-// PROVENANCE: brief-T2.md's own spec (ui-mac-native-plan.md D4, the icon set) -- "sized 16px by
-// default, strokeWidth 1.75" is the task's binding value, not this file's own measurement.
+// PROVENANCE: docs/plans/ui-mac-native-plan.md D4 (the icon set) fixes the library and this
+// one-module rule, not a size. 16px is the macOS-native restyle's T2 default for icons sitting
+// beside 13px body type -- a chosen value, not a measured one; lucide's own is 24px.
 export const ICON_SIZE = 16;
-// PROVENANCE: brief-T2.md's own spec (ui-mac-native-plan.md D4) -- see `ICON_SIZE` just above;
-// 1.75 sits between lucide's default weight (2) and its "thin" preset (1), chosen in the plan
-// for this app's denser chrome, not measured here.
+// PROVENANCE: as `ICON_SIZE` just above -- docs/plans/ui-mac-native-plan.md D4 names the
+// library, not a weight. 1.75 sits just under lucide's default weight (2), chosen at T2 for this
+// app's denser chrome, not measured here.
 export const ICON_STROKE = 1.75;
 
 export {

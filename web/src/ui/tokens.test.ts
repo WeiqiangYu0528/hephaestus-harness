@@ -1,11 +1,18 @@
 // Pins `index.css`'s semantic token layer structurally -- NOT by rendering anything (this
 // layer-1 suite runs under Vitest's `environment: "node"`, no jsdom, Global Constraint 13) but
-// by reading the stylesheet's own text with `node:fs` and parsing just enough CSS to check four
-// things ui-mac-native-plan.md's T2 binds: the light/dark blocks declare the same set of custom
-// properties (deprecated aliases excepted), the two dark blocks are verbatim twins, the
-// hard-coded colour pairs clear their documented WCAG floor (D11), and the handful of utility
-// names other files already pin (`traceLanes.test.ts`, `Markdown.test.ts`) still exist in the
-// `@theme` mapping.
+// by reading the stylesheet's own text with `node:fs` and parsing just enough CSS to check what
+// ui-mac-native-plan.md binds for the token layer:
+//
+//   1. parity: the light and dark blocks declare the same set of custom properties, except the
+//      tokens that do not vary by theme (the deprecated aliases and the motion tokens), which
+//      are declared once, on `:root`, and must never be redeclared in a dark block;
+//   2. twin identity: the two dark blocks are verbatim twins;
+//   3. reduced motion: the `prefers-reduced-motion` `:root` block collapses the durations and
+//      comes after the light `:root` block, so it wins on equal specificity;
+//   4. contrast floors per text role (D11), in both themes;
+//   5. pinned values: every token's exact light and dark value, so a typo in any token fails;
+//   6. the handful of utility names other files already pin (`traceLanes.test.ts`,
+//      `Markdown.test.ts`) still exist in the `@theme` mapping.
 //
 // No new dependency: the brace-matching block extractor and the WCAG contrast function below
 // are both hand-rolled, deliberately -- this file IS the test for whether `index.css` parses the
@@ -50,9 +57,10 @@ function block(source: string, selector: RegExp, label: string): string {
 }
 
 /** Strips `/* … *\/` comments (no nesting in CSS, so a non-greedy match is exact) so neither the
- * property-name scan nor the twin-identity comparison can be fooled by example syntax quoted
- * inside a comment -- this file's own header comment literally contains strings like
- * `` `--shadow-composer: var(--composer-shadow)` `` as prose. */
+ * block extractor, the property-name scan nor the twin-identity comparison can be fooled by
+ * example syntax quoted inside a comment -- `index.css`'s own comments literally contain strings
+ * like `` `:root[data-theme="dark"]` `` and `` `--shadow-composer: var(--composer-shadow)` `` as
+ * prose. */
 function stripComments(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "");
 }
@@ -61,39 +69,54 @@ function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** Every `--name` declared directly in `body` (i.e. `--name:` at any depth-0 position) -- var()
- * *uses* never match, since nothing follows them with a bare colon. */
-function declaredNames(body: string): Set<string> {
-  const names = new Set<string>();
-  for (const m of stripComments(body).matchAll(/--([a-zA-Z0-9-]+)\s*:/g)) {
+/** Every `--name: value;` declaration directly in `body`, in source order, with the value's
+ * whitespace normalised (a long value may wrap across lines in the source). var() *uses* never
+ * match, since nothing follows them with a bare colon. A name declared twice appears twice here;
+ * `declarations` keeps the LAST, exactly as CSS itself would. */
+function declarationList(body: string): Array<readonly [name: string, value: string]> {
+  const out: Array<readonly [string, string]> = [];
+  for (const m of stripComments(body).matchAll(/--([a-zA-Z0-9-]+)\s*:\s*([^;]+);/g)) {
     const name = m[1];
-    if (name !== undefined) names.add(name);
+    const value = m[2];
+    if (name !== undefined && value !== undefined) out.push([name, normalizeWhitespace(value)]);
   }
-  return names;
+  return out;
 }
 
-/** The trimmed value of `--name` as declared directly in `body` (not resolved through `var()`).
- * Used only for the hand-picked hex literals the contrast floors check -- every token named in
- * ui-mac-native-plan.md's D11 table is a literal `#RRGGBB`, never a `var()`/`color-mix()`
- * chain. */
-function declaredValue(body: string, name: string): string {
-  const m = new RegExp(`--${name}\\s*:\\s*([^;]+);`).exec(stripComments(body));
-  const captured = m?.[1];
-  if (captured === undefined) {
-    throw new Error(`tokens.test.ts: --${name} not declared in the block under test`);
-  }
-  return captured.trim();
+/** name -> value (not resolved through `var()`) for every custom property declared in `body`. */
+function declarations(body: string): Map<string, string> {
+  return new Map(declarationList(body));
 }
 
-const LIGHT_ROOT = block(CSS, /:root\s*\{/, "the light :root block");
+/** Every `--name` declared directly in `body`. */
+function declaredNames(body: string): Set<string> {
+  return new Set(declarations(body).keys());
+}
+
+/** Names declared more than once in `body` -- CSS would let the later one silently win. */
+function duplicateNames(body: string): string[] {
+  const seen = new Set<string>();
+  const dupes = new Set<string>();
+  for (const [name] of declarationList(body)) {
+    if (seen.has(name)) dupes.add(name);
+    seen.add(name);
+  }
+  return [...dupes];
+}
+
+// Everything below reads the stylesheet with its comments stripped, so a brace or a `:root {`
+// quoted inside a comment can never be mistaken for the real thing.
+const CSS_CODE = stripComments(CSS);
+
+const LIGHT_ROOT = block(CSS_CODE, /:root\s*\{/, "the light :root block");
 const DARK_MEDIA_OUTER = block(
-  CSS,
+  CSS_CODE,
   /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{/,
   "the dark prefers-color-scheme media block",
 );
 const DARK_MEDIA = block(DARK_MEDIA_OUTER, /:root:not\(\[data-theme="light"\]\)\s*\{/, "the dark media :root:not(...) block");
-const DARK_ATTR = block(CSS, /:root\[data-theme="dark"\]\s*\{/, 'the :root[data-theme="dark"] block');
-const THEME_STATIC = block(CSS, /@theme\s+static\s*\{/, "the @theme static block");
+const DARK_ATTR = block(CSS_CODE, /:root\[data-theme="dark"\]\s*\{/, 'the :root[data-theme="dark"] block');
+const THEME_STATIC = block(CSS_CODE, /@theme\s+static\s*\{/, "the @theme static block");
 
 // Sanity: confirm block() found the blocks this file MEANS, not some other `:root { … }` later
 // in the file (the reduced-motion media query also opens one) -- a signature token each real
@@ -144,29 +167,44 @@ function contrastRatio(hexA: string, hexB: string): number {
 }
 
 // ------------------------------------------------------------------------------------------
-// 1. Parity -- same set of custom property names in light vs. each dark block, except the
-//    three DEPRECATED aliases (`--heat`/`--heat-core`/`--steel`), which `index.css` declares
-//    once, in `:root` only, specifically because `var()` resolves at USE time against whichever
-//    theme is active -- both dark blocks inherit them without redeclaring them.
+// 1. Parity -- same set of custom property names in light vs. each dark block, except the tokens
+//    that do not vary by theme, which `index.css` declares ONCE, in `:root` only:
+//      - the three DEPRECATED aliases (`--heat`/`--heat-core`/`--steel`): `var()` resolves at USE
+//        time against whichever theme is active, so both dark blocks inherit them without
+//        redeclaring them;
+//      - the motion tokens (`--dur-*`, `--ease`): a dark block matches at specificity (0,2,0)
+//        and would out-rank the (0,1,0) `:root` block inside `prefers-reduced-motion`, leaving
+//        the collapsed durations dead in dark mode (review A, 2026-10-01).
 // ------------------------------------------------------------------------------------------
 
-describe("token parity: light :root vs. each dark block", () => {
-  const DEPRECATED_LIGHT_ONLY = new Set(["heat", "heat-core", "steel"]);
-  const lightNames = declaredNames(LIGHT_ROOT);
-  const expectedDarkNames = new Set([...lightNames].filter((n) => !DEPRECATED_LIGHT_ONLY.has(n)));
+const DEPRECATED_ALIASES = ["heat", "heat-core", "steel"] as const;
+const MOTION_TOKENS = ["dur-fast", "dur-base", "dur-slow", "ease"] as const;
+const ROOT_ONLY: ReadonlySet<string> = new Set<string>([...DEPRECATED_ALIASES, ...MOTION_TOKENS]);
 
-  it("the three deprecated aliases are declared in :root (and nowhere redundantly)", () => {
-    for (const name of DEPRECATED_LIGHT_ONLY) {
-      expect(lightNames.has(name)).toBe(true);
+describe("token parity: light :root vs. each dark block", () => {
+  const lightNames = declaredNames(LIGHT_ROOT);
+  const expectedDarkNames = new Set([...lightNames].filter((n) => !ROOT_ONLY.has(n)));
+
+  it("the deprecated aliases and the motion tokens are declared in :root", () => {
+    for (const name of ROOT_ONLY) {
+      expect(lightNames.has(name), `--${name} is not declared in :root`).toBe(true);
     }
   });
 
-  it("the dark media block declares exactly light's names minus the deprecated aliases", () => {
+  it("the dark media block declares exactly light's names minus the root-only tokens", () => {
     expect(declaredNames(DARK_MEDIA)).toEqual(expectedDarkNames);
   });
 
-  it('the :root[data-theme="dark"] block declares exactly light\'s names minus the deprecated aliases', () => {
+  it('the :root[data-theme="dark"] block declares exactly light\'s names minus the root-only tokens', () => {
     expect(declaredNames(DARK_ATTR)).toEqual(expectedDarkNames);
+  });
+
+  it.each([
+    ["the dark media block", DARK_MEDIA],
+    ['the :root[data-theme="dark"] block', DARK_ATTR],
+  ] as const)("%s does not redeclare a motion token", (_label, body) => {
+    const names = declaredNames(body);
+    expect(MOTION_TOKENS.filter((n) => names.has(n))).toEqual([]);
   });
 });
 
@@ -183,48 +221,240 @@ describe("twin identity: the two dark blocks", () => {
 });
 
 // ------------------------------------------------------------------------------------------
-// 3. Contrast regression floors (ui-mac-native-plan.md D11). These are a DOCUMENTED TRADE --
-//    screenshot fidelity over full AA on a couple of filled-bubble pairs -- not a claim that
-//    every pair clears WCAG AA's usual 4.5:1 for body text; the floors below are what D11 binds,
-//    not what WCAG would ask for everywhere.
+// 3. Reduced motion -- the `--dur-*` collapse must reach every theme. It does only because the
+//    reduced-motion `:root` block (specificity (0,1,0)) is the one place the durations are
+//    redeclared after the light `:root` block, and no dark block (0,2,0) redeclares them (see
+//    section 1).
 // ------------------------------------------------------------------------------------------
 
-interface ContrastCase {
-  readonly fg: string; // a token name resolved against the theme block, or a literal hex
-  readonly bgs: readonly string[]; // token names resolved against the same theme block
+describe("reduced motion collapses the durations in every theme", () => {
+  const REDUCED_MOTION_AT = /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/;
+  // The FIRST reduced-motion media query in the file is the top-level one that holds a `:root`
+  // block; the two later ones live inside `@layer components` and hold only class rules. If that
+  // order ever changes, `block` throws here, loudly, rather than checking the wrong rule.
+  const reducedRoot = declarations(
+    block(
+      block(CSS_CODE, REDUCED_MOTION_AT, "the top-level prefers-reduced-motion media block"),
+      /:root\s*\{/,
+      "the :root block inside the top-level prefers-reduced-motion media block",
+    ),
+  );
+
+  it.each(["dur-fast", "dur-base", "dur-slow"])("--%s is collapsed to 0.01ms", (name) => {
+    expect(reducedRoot.get(name)).toBe("0.01ms");
+  });
+
+  it("the reduced-motion block comes after the light :root block, so it wins on equal specificity", () => {
+    expect(CSS_CODE.search(REDUCED_MOTION_AT)).toBeGreaterThan(CSS_CODE.search(/:root\s*\{/));
+  });
+});
+
+// ------------------------------------------------------------------------------------------
+// 4. Contrast floors per text role (ui-mac-native-plan.md D11), enforced in BOTH themes. The
+//    floors differ by role because the roles do different jobs: body and strong ink carry the
+//    reading, muted ink is secondary copy, faint ink is timestamps and placeholders (the
+//    weakest tier, held only to a floor that keeps it visible), and the filled message colours
+//    trade contrast for fidelity to the reference screenshot -- D11's documented trade, the same
+//    one Apple's Messages makes.
+// ------------------------------------------------------------------------------------------
+
+interface ContrastRow {
+  readonly fgs: readonly string[]; // token names, resolved against the theme block under test
+  readonly bgs: readonly string[]; // token names, resolved against the same theme block
   readonly floor: number;
 }
 
-const CONTRAST_FLOORS: readonly ContrastCase[] = [
-  { fg: "text-body", bgs: ["surface-page", "surface-sidebar", "surface-card"], floor: 4.5 },
-  { fg: "text-strong", bgs: ["surface-page", "surface-sidebar", "surface-card"], floor: 4.5 },
-  { fg: "text-muted", bgs: ["surface-page", "surface-sidebar"], floor: 3.5 },
-  { fg: "text-faint", bgs: ["surface-page"], floor: 2.0 },
-  { fg: "#FFFFFF", bgs: ["accent", "danger", "stop"], floor: 3.0 },
-  { fg: "link", bgs: ["surface-page"], floor: 4.5 },
-  { fg: "live", bgs: ["surface-page"], floor: 4.5 },
+const CONTRAST_FLOORS: readonly ContrastRow[] = [
+  // body and strong, on every surface ink can sit on
+  {
+    fgs: ["text-body", "text-strong"],
+    bgs: ["surface-page", "surface-sidebar", "surface-card", "surface-selected"],
+    floor: 4.5,
+  },
+  // muted: full AA on the page, a relaxed floor on the tinted surfaces
+  { fgs: ["text-muted"], bgs: ["surface-page"], floor: 4.5 },
+  { fgs: ["text-muted"], bgs: ["surface-sidebar", "surface-card", "surface-selected"], floor: 3.5 },
+  // faint: timestamps and placeholders
+  { fgs: ["text-faint"], bgs: ["surface-page", "surface-sidebar", "surface-selected"], floor: 2.0 },
+  // live and link: full AA on the page, relaxed on the selected row
+  { fgs: ["live", "link"], bgs: ["surface-page"], floor: 4.5 },
+  { fgs: ["live", "link"], bgs: ["surface-selected"], floor: 3.5 },
+  // good and danger when they are the TEXT colour (ok ticks, diff additions, failure copy)
+  { fgs: ["good", "danger"], bgs: ["surface-page"], floor: 3.5 },
+  // the ink ON a filled accent / danger / stop surface -- D11's documented trade
+  { fgs: ["on-accent"], bgs: ["accent", "danger", "stop"], floor: 3.0 },
 ];
 
-function resolve(themeBody: string, nameOrHex: string): string {
-  return nameOrHex.startsWith("#") ? nameOrHex : declaredValue(themeBody, nameOrHex);
+function hexOf(tokens: ReadonlyMap<string, string>, name: string): string {
+  const value = tokens.get(name);
+  if (value === undefined) {
+    throw new Error(`tokens.test.ts: --${name} not declared in the block under test`);
+  }
+  return value;
 }
 
 describe.each([
   ["light", LIGHT_ROOT],
   ["dark", DARK_ATTR],
 ] as const)("contrast floors (D11) -- %s theme", (_themeName, themeBody) => {
-  for (const { fg, bgs, floor } of CONTRAST_FLOORS) {
-    for (const bg of bgs) {
-      it(`${fg} on ${bg} >= ${floor}:1`, () => {
-        const ratio = contrastRatio(resolve(themeBody, fg), resolve(themeBody, bg));
-        expect(ratio).toBeGreaterThanOrEqual(floor);
-      });
+  const tokens = declarations(themeBody);
+  for (const { fgs, bgs, floor } of CONTRAST_FLOORS) {
+    for (const fg of fgs) {
+      for (const bg of bgs) {
+        it(`${fg} on ${bg} >= ${floor.toFixed(1)}:1`, () => {
+          const ratio = contrastRatio(hexOf(tokens, fg), hexOf(tokens, bg));
+          const message = `${fg} on ${bg} is ${ratio.toFixed(2)}:1, floor ${floor.toFixed(1)}:1`;
+          expect(ratio, message).toBeGreaterThanOrEqual(floor);
+        });
+      }
     }
   }
 });
 
 // ------------------------------------------------------------------------------------------
-// 4. Pinned names exist in the `@theme` mapping -- the exact utility keys other suites already
+// 5. Pinned values -- every token's exact light and dark value, so a typo in ANY token fails a
+//    test (the floors above only notice a typo that happens to cross one). Three tables, which
+//    together must cover exactly the tokens `index.css` declares:
+//      - PLAN_TOKEN_TABLE: the plan's own token table, copied verbatim (hex spelled as the plan
+//        spells it; compared case-insensitively);
+//      - DERIVED_TOKENS: tokens the plan's table does not list -- formulas over table tokens
+//        (`color-mix`, `var()`) and the non-colour tokens (shadows, alignment) -- both themes;
+//      - ROOT_ONLY_TOKENS: the deprecated aliases and the motion tokens, declared once on `:root`.
+//    Adding a token to `index.css` therefore fails the completeness test below until it is
+//    pinned here on purpose, in the same change.
+// ------------------------------------------------------------------------------------------
+
+type Pinned = readonly [token: string, light: string, dark: string];
+
+// docs/plans/ui-mac-native-plan.md, "Tokens: light (measured from the screenshot) / dark
+// (macOS-derived twin)" -- with the three light values deepened by review A (2026-10-01):
+// `--text-muted` #808080 -> #737373, `--text-faint` #A8A8A8 -> #9E9E9E, `--good` #34C759 -> #1F7A34.
+// `--rule` / `--rule-strong` share one row in the plan and are split here.
+const PLAN_TOKEN_TABLE: readonly Pinned[] = [
+  ["--surface-page", "#FFFFFF", "#1C1C1E"],
+  ["--surface-sidebar", "#F6F6F6", "#232325"],
+  ["--surface-selected", "#E0E0E0", "#38383A"],
+  ["--surface-field", "#EEEEEE", "#2C2C2E"],
+  ["--surface-card", "#F3F3F3", "#2A2A2C"],
+  ["--surface-well", "#F5F5F7", "#161618"],
+  ["--rule", "#E8E8E8", "#323234"],
+  ["--rule-strong", "#DEDEDE", "#3E3E40"],
+  ["--text-strong", "#000000", "#FFFFFF"],
+  ["--text-body", "#252525", "#E6E6E6"],
+  ["--text-muted", "#737373", "#98989D"],
+  ["--text-faint", "#9E9E9E", "#6C6C70"],
+  ["--accent", "#3B86F6", "#3B86F6"],
+  ["--live", "#2E6A9E", "#6AA8E6"],
+  ["--link", "#3C5C99", "#8AB4F0"],
+  ["--danger", "#EC4856", "#E5484D"],
+  ["--stop", "#F42B2D", "#FF453A"],
+  ["--good", "#1F7A34", "#30D158"],
+  ["--on-accent", "#FFFFFF", "#FFFFFF"],
+];
+
+// Not in the plan's table. `--composer-shadow`'s light value is the plan's "Shape" value; the
+// popover shadow and both dark shadows are `index.css`'s own (heavier on dark). Every other row
+// is a formula over table tokens, written out in full so a changed percentage or a swapped input
+// fails here too.
+const DERIVED_TOKENS: readonly Pinned[] = [
+  ["--bad", "var(--danger)", "var(--danger)"],
+  [
+    "--accent-hover",
+    "color-mix(in srgb, var(--accent) 88%, black)",
+    "color-mix(in srgb, var(--accent) 88%, white)",
+  ],
+  [
+    "--selection",
+    "color-mix(in srgb, var(--accent) 28%, transparent)",
+    "color-mix(in srgb, var(--accent) 28%, transparent)",
+  ],
+  ["--btn-primary-bg", "var(--accent)", "var(--accent)"],
+  ["--btn-primary-fg", "#ffffff", "#ffffff"],
+  ["--btn-primary-border", "var(--accent)", "var(--accent)"],
+  [
+    "--tint-accent",
+    "color-mix(in srgb, var(--accent) 12%, var(--surface-card))",
+    "color-mix(in srgb, var(--accent) 12%, var(--surface-card))",
+  ],
+  ["--tint-heat", "var(--tint-accent)", "var(--tint-accent)"],
+  [
+    "--tint-good",
+    "color-mix(in srgb, var(--good) 14%, var(--surface-card))",
+    "color-mix(in srgb, var(--good) 14%, var(--surface-card))",
+  ],
+  [
+    "--tint-bad",
+    "color-mix(in srgb, var(--bad) 14%, var(--surface-card))",
+    "color-mix(in srgb, var(--bad) 14%, var(--surface-card))",
+  ],
+  [
+    "--tint-steel",
+    "color-mix(in srgb, var(--text-muted) 14%, var(--surface-card))",
+    "color-mix(in srgb, var(--text-muted) 14%, var(--surface-card))",
+  ],
+  [
+    "--composer-shadow",
+    "0 1px 2px rgb(0 0 0 / .06), 0 4px 16px rgb(0 0 0 / .06)",
+    "0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35)",
+  ],
+  ["--popover-shadow", "0 8px 28px rgb(0 0 0 / .14)", "0 8px 28px rgb(0 0 0 / .5)"],
+  ["--prose-align", "start", "start"],
+];
+
+// Declared once, on `:root` (section 1): the deprecated aliases (deleted at T10) and the motion
+// tokens (150/200/300 ms with a plain `ease`, unchanged from the prior identity).
+const ROOT_ONLY_TOKENS: ReadonlyArray<readonly [token: string, value: string]> = [
+  ["--heat", "var(--live)"],
+  ["--heat-core", "var(--live)"],
+  ["--steel", "var(--text-muted)"],
+  ["--dur-fast", "150ms"],
+  ["--dur-base", "200ms"],
+  ["--dur-slow", "300ms"],
+  ["--ease", "ease"],
+];
+
+describe("pinned token values", () => {
+  const light = declarations(LIGHT_ROOT);
+  const darkMedia = declarations(DARK_MEDIA);
+  const darkAttr = declarations(DARK_ATTR);
+
+  // Hex is spelled upper-case in the plan and lower-case in the stylesheet; everything else is
+  // lower-case on both sides already.
+  const valueOf = (theme: ReadonlyMap<string, string>, token: string): string | undefined =>
+    theme.get(token.replace(/^--/, ""))?.toLowerCase();
+
+  it.each([...PLAN_TOKEN_TABLE, ...DERIVED_TOKENS])("%s -- light %s, dark %s", (token, lightValue, darkValue) => {
+    expect(valueOf(light, token), `${token} in the light :root block`).toBe(lightValue.toLowerCase());
+    expect(valueOf(darkMedia, token), `${token} in the dark media block`).toBe(darkValue.toLowerCase());
+    expect(valueOf(darkAttr, token), `${token} in the :root[data-theme="dark"] block`).toBe(darkValue.toLowerCase());
+  });
+
+  it.each(ROOT_ONLY_TOKENS)("%s -- %s (declared once, in :root)", (token, value) => {
+    expect(valueOf(light, token), `${token} in the light :root block`).toBe(value.toLowerCase());
+  });
+
+  it("pins every token the stylesheet declares, and only those", () => {
+    const pinned = new Set(
+      [...PLAN_TOKEN_TABLE, ...DERIVED_TOKENS, ...ROOT_ONLY_TOKENS].map(([token]) => token.replace(/^--/, "")),
+    );
+    const declared = declaredNames(LIGHT_ROOT);
+    expect({
+      declaredButNotPinned: [...declared].filter((n) => !pinned.has(n)),
+      pinnedButNotDeclared: [...pinned].filter((n) => !declared.has(n)),
+    }).toEqual({ declaredButNotPinned: [], pinnedButNotDeclared: [] });
+  });
+
+  it.each([
+    ["the light :root block", LIGHT_ROOT],
+    ["the dark media block", DARK_MEDIA],
+    ['the :root[data-theme="dark"] block', DARK_ATTR],
+  ] as const)("%s declares no token twice", (_label, body) => {
+    expect(duplicateNames(body)).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------------------------------------
+// 6. Pinned names exist in the `@theme` mapping -- the exact utility keys other suites already
 //    depend on (`traceLanes.test.ts:309`'s `var(--tint-steel)`/`var(--surface-page)` string,
 //    `Markdown.test.ts`'s `font-label` className), named here as `--color-*`/`--font-*`/
 //    `--radius-*` KEYS (the `@theme` side, not the semantic `index.css` token of the same root

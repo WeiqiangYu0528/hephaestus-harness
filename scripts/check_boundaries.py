@@ -345,8 +345,9 @@ WEB_EXTERNAL: dict[str, set[str]] = {
     # (`0.564.0`, Constraint 11) rather than a caret range: provenance is t3code's own
     # `pnpm-lock.yaml` resolving the same version, and hermes-agent's web also uses lucide, so
     # this is a corpus-converged pin, not a guess. Imported ONLY through `web/src/ui/icons.ts` --
-    # no other file under `web/src` may name `lucide-react` directly, the identical "one seam"
-    # discipline this map's own `anser` row documents for `projection/ansi.ts`.
+    # no other file under `web/src` may name `lucide-react` directly (enforced by
+    # `LUCIDE_ONLY_IMPORTER` in `_check_web_layers`), the identical "one seam" discipline this
+    # map's own `anser` row documents for `projection/ansi.ts`.
     # `react-markdown` + `remark-gfm` (web-client.md §11.2, reopened 2026-08-30): the maintainer's
     # own screenshot evidence showed `**Ingest**`/`` `raw/` ``/`- ` rendering as literal
     # punctuation in assistant prose -- a legibility bug the old "markdown is not rendered in v1"
@@ -471,6 +472,19 @@ FORBIDDEN_OUTSIDE_RUNTIME: list[tuple[str, re.Pattern[str]]] = [
 FORBIDDEN_ANYWHERE_IN_WEB: list[tuple[str, re.Pattern[str]]] = [
     ("windowControlsOverlay", re.compile(r"\bwindowControlsOverlay\b")),
 ]
+
+# ui-mac-native-plan.md D4 (the macOS-native restyle's icon set): `lucide-react` is imported from
+# exactly ONE file, `web/src/ui/icons.ts`, which re-exports each icon under a semantic `Icon*`
+# alias -- so a future icon swap (another lucide name, or another library entirely) touches that
+# one file and never a component. `WEB_EXTERNAL`'s `lucide-react` row only says the package MAY
+# be a dependency; it says nothing about WHICH file may name it, so this is the rule that turns
+# D4's "all lucide imports go through a single `ui/icons.ts`" from a convention into a check. It
+# matches the bare package and any subpath (`lucide-react/dynamic`, `lucide-react/icons/...`),
+# type-only imports included: a component that wants lucide's `LucideIcon` type takes a re-export
+# from `icons.ts` like everything else. The one exempt file is named by its path under
+# `web/src/`, POSIX-style, so the rule reads the same on any platform.
+_LUCIDE_IMPORT_RE = re.compile(r"^lucide-react(/.*)?$")
+LUCIDE_ONLY_IMPORTER = "ui/icons.ts"
 
 # `projection/` may not import `react` (Constraint 14) — pure, no React, no IO (spec §5.1).
 # `react-dom` is banned for the same reason even though Constraint 14's prose names only
@@ -620,9 +634,17 @@ def _check_web_layers(web_src: Path) -> tuple[list[str], int]:
                     "navigator.windowControlsOverlay -- that would be host detection)"
                 )
 
+        rel_posix = path.relative_to(web_src).as_posix()
         for specifier in _import_specifiers(stripped):
             if layer == "projection" and _REACT_IMPORT_RE.match(specifier):
                 failures.append(f"{path}: projection/ may not import `{specifier}` (Constraint 14)")
+
+            if _LUCIDE_IMPORT_RE.match(specifier) and rel_posix != LUCIDE_ONLY_IMPORTER:
+                failures.append(
+                    f"{path}: imports `{specifier}`, but only web/src/{LUCIDE_ONLY_IMPORTER} may import "
+                    "lucide-react (ui-mac-native-plan.md D4: one seam, so an icon swap touches one "
+                    "file) -- re-export the icon from icons.ts under an Icon* alias and import that"
+                )
 
             if not (specifier.startswith(".") or specifier.startswith("/")):
                 continue  # a bare package specifier -- governed by WEB_EXTERNAL, not WEB_LAYERS
@@ -655,7 +677,8 @@ def _check_web_layers(web_src: Path) -> tuple[list[str], int]:
 
 def check_web(web_root: Path) -> tuple[list[str], str]:
     """The `web/` half: `WEB_EXTERNAL` against `web/package.json`, `WEB_LAYERS` (plus the two
-    forbidden-identifier rules) against every `.ts`/`.tsx` file under `web/src/`."""
+    forbidden-identifier rules and the one-importer rule for `lucide-react`) against every
+    `.ts`/`.tsx` file under `web/src/`."""
     package_json_path = web_root / "package.json"
     if not package_json_path.is_file():
         return [f"{package_json_path}: does not exist"], ""

@@ -16,7 +16,9 @@
      - `@media (prefers-color-scheme: dark)` guarded as `:root:not([data-theme="light"])`
        (OS-follows default, but an explicit light pin beats a dark OS), and
      - `:root[data-theme="dark"]` (an explicit dark pin beats a light OS).
-   The two DARK blocks MUST stay identical — edit them together (KEEP IN STEP).
+   The two DARK blocks MUST stay identical — edit them together (KEEP IN STEP). A token that
+   does not vary by theme (the deprecated aliases, the `--dur-*`/`--ease` motion tokens) is
+   declared ONCE on `:root` and never repeated in the dark blocks.
 
    `--heat`/`--heat-core`/`--steel` — the old identity's whole "heat means happening, steel means
    structure" rule — are DEPRECATED ALIASES ONLY now, kept so a component this task does not
@@ -50,11 +52,17 @@
   --rule: #e8e8e8;
   --rule-strong: #dedede;
 
-  /* ink — three strengths, plus a fourth, fainter than muted, for the least load-bearing copy */
+  /* ink — three strengths, plus a fourth, fainter than muted, for the least load-bearing copy.
+     `--text-muted` and `--text-faint` are DEEPENED slightly from the values sampled off the
+     reference screenshot (`#808080` and `#a8a8a8`) so the per-role contrast floors of
+     ui-mac-native-plan.md D11 (enforced in `tokens.test.ts`) hold in the light theme: muted
+     needs 4.5:1 on the page and 3.5:1 on the sidebar, card and selected-row fills, faint needs
+     2.0:1 on the page, sidebar and selected row. The dark twin cleared every floor as derived.
+     (Review A, 2026-10-01.) */
   --text-strong: #000000;
   --text-body: #252525;
-  --text-muted: #808080;
-  --text-faint: #a8a8a8;
+  --text-muted: #737373;
+  --text-faint: #9e9e9e;
 
   /* the one accent — macOS system blue, identical in both themes, no longer an alias of a
      "heat" concept the way the prior identity's `--accent: var(--heat)` was. */
@@ -65,7 +73,10 @@
   --link: #3c5c99;
   --danger: #ec4856;
   --stop: #f42b2d;
-  --good: #34c759;
+  /* `--good` is used as TEXT (ok ticks, diff additions), which D11 holds to 3.5:1 on the page;
+     the sampled `#34c759` is only about 2.2:1 on white, so the light value is deepened to
+     `#1f7a34` (review A, 2026-10-01). The dark `#30d158` clears the floor as derived. */
+  --good: #1f7a34;
   /* `--bad` stays a valid alias of `--danger` (not deprecated — kept permanently): every
      pre-existing `bg-bad`/`text-bad`/`var(--bad)` use keeps resolving, unchanged. */
   --bad: var(--danger);
@@ -103,12 +114,13 @@
      prior identity used, just a new input colour per role. `--tint-heat` stays a bare alias of
      `--tint-accent` — unchanged mechanism, it was never its own `color-mix` call. All five
      names survive: `traceLanes.test.ts:309` pins a string containing `var(--tint-steel)` and
-     `var(--surface-page)`. */
+     `var(--surface-page)`. `--tint-steel` is built on `--text-muted`, not on the deprecated
+     `--steel` alias (the same colour today), so T10 can delete `--steel` without touching it. */
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
   --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
-  --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
+  --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
 
   /* elevation — for the composer shell and for any floating popover, two surfaces neither
      prior identity needed a shadow for (elevation used to be the 1px rule alone). Named
@@ -123,9 +135,15 @@
   /* prose stays start-aligned (unchanged — no theme here asks for justified body copy). */
   --prose-align: start;
 
-  /* motion — unchanged values: short, plain ease, no bounce. Theme-independent (only
-     `prefers-reduced-motion` below touches these) — repeated verbatim in the dark blocks below
-     only to satisfy `tokens.test.ts`'s parity check, not because the values differ there. */
+  /* motion — unchanged values: short, plain ease, no bounce. Theme-independent, so declared
+     ONCE, here, and deliberately NOT repeated in the dark blocks below (the same treatment
+     `--heat`/`--steel` get). Repeating them there was a defect: each dark block matches at
+     specificity (0,2,0) — `:root` plus the attribute selector inside `:not(...)`, or the
+     `[data-theme="dark"]` one — and out-ranks the (0,1,0) `:root` block inside the
+     `prefers-reduced-motion` query below, so under reduced motion a dark theme's `--dur-*`
+     stayed at the full 150/200/300 ms (the global `!important` rule there still collapsed the
+     animations and transitions themselves, but nothing reading the variable did; review A,
+     2026-10-01). `tokens.test.ts` pins that no dark block redeclares them. */
   --dur-fast: 150ms;
   --dur-base: 200ms;
   --dur-slow: 300ms;
@@ -174,17 +192,12 @@
     --tint-heat: var(--tint-accent);
     --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
     --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
-    --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
+    --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
 
     --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
     --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
 
     --prose-align: start;
-
-    --dur-fast: 150ms;
-    --dur-base: 200ms;
-    --dur-slow: 300ms;
-    --ease: ease;
   }
 }
 
@@ -229,17 +242,12 @@
   --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
-  --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
+  --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
 
   --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
   --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
 
   --prose-align: start;
-
-  --dur-fast: 150ms;
-  --dur-base: 200ms;
-  --dur-slow: 300ms;
-  --ease: ease;
 }
 
 /* ===========================================================================================
@@ -376,13 +384,26 @@
     background: var(--selection);
   }
   /* An interactive control inside a `drag-region` strip stays clickable — the drag gesture
-     only starts from the strip's own dead space. */
+     only starts from the strip's own dead space. The list names every interactive role that
+     could sit in such a strip, not just the native controls: a widget built from a `div` or
+     `span` is clickable through its ARIA role or a focusable `tabindex`, and a drag region
+     swallows the click of anything not named here. `tabindex="-1"` is excluded: that is
+     focusable by script only, not a control. */
   button,
   input,
   textarea,
   select,
   a,
-  [role="button"] {
+  label,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="menuitemradio"],
+  [role="menuitemcheckbox"],
+  [role="switch"],
+  [role="option"],
+  [tabindex]:not([tabindex="-1"]) {
     app-region: no-drag;
     -webkit-app-region: no-drag;
   }

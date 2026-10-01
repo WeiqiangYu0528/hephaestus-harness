@@ -70,10 +70,19 @@ Coordinator defaults. Each is reversible and flagged at handover:
   optional `target`, and no Shift+Tab shortcut is added because the web client never had one
   (`notported/tables.ts:110` text updated). The seq-rail visuals leave the transcript;
   `data-seq` and `data-live` stay on each row, and seq numbers remain in Trace.
-- D11. Filled message colors **match the screenshot**. White on the `#3B86F6` user bubble is
+- D11. Filled message colours **match the screenshot**. White on the `#3B86F6` user bubble is
   3.5:1 and white on the `#EC4856` agent card is 3.7:1, the same trade Apple's Messages makes.
-  The token test enforces ≥4.5:1 for text on page surfaces and ≥3:1 for these filled pairs.
-  For strict AA, swap in `#2B6FE8` / `#D93545`, a one-line change.
+  Text floors, enforced in both themes by `web/src/ui/tokens.test.ts`:
+  - body/strong ≥ 4.5 on page, sidebar, card and selected
+  - muted ≥ 4.5 on page, and ≥ 3.5 on sidebar, card and selected
+  - faint (timestamps, placeholders) ≥ 2.0
+  - live and link ≥ 4.5 on page, and ≥ 3.5 on selected
+  - good and danger as text ≥ 3.5 on page
+  - white on accent, danger and stop ≥ 3.0
+
+  The light muted, good and faint values were deepened slightly from the sampled ones
+  (`#808080`→`#737373`, `#34C759`→`#1F7A34`, `#A8A8A8`→`#9E9E9E`) to meet these floors
+  (review A, 2026-10-01).
 - D12. The App menu's "Toggle Bench" label and the panel's name **stay "Bench"**, so
   `packaged.spec`'s exact menu-label assertion stays untouched. The app icon keeps the forge
   mark; a new icon is a follow-up.
@@ -114,7 +123,7 @@ Coordinator defaults. Each is reversible and flagged at handover:
 - Main:
   - Header strip, 44px, also a drag region: title (semibold) over subtitle (secondary). On the
     right, the inspector toggle (`data-bench-toggle`) and the ⋯ menu.
-  - Transcript column: max 860px, centered, 40px side padding.
+  - Transcript column: max 800px, centred, 26px side padding (measured).
   - Composer card pinned at the bottom.
 
 ### Tokens: light (measured from the screenshot) / dark (macOS-derived twin)
@@ -130,17 +139,20 @@ Coordinator defaults. Each is reversible and flagged at handover:
 | `--rule` / `--rule-strong` | `#E8E8E8` / `#DEDEDE` | `#323234` / `#3E3E40` | dividers, card borders |
 | `--text-strong` | `#000000` | `#FFFFFF` | card titles, model name |
 | `--text-body` | `#252525` | `#E6E6E6` | prose |
-| `--text-muted` | `#808080` | `#98989D` | work rows, project label, subtitle, "Thinking…" |
-| `--text-faint` | `#A8A8A8` | `#6C6C70` | placeholder, times, "N agents" |
+| `--text-muted` | `#737373` | `#98989D` | work rows, project label, subtitle, "Thinking…" |
+| `--text-faint` | `#9E9E9E` | `#6C6C70` | placeholder, times, "N agents" |
 | `--accent` | `#3B86F6` | `#3B86F6` | user bubble, Send, focus |
 | `--live` | `#2E6A9E` | `#6AA8E6` | "Working Nm", running spinners |
 | `--link` | `#3C5C99` | `#8AB4F0` | prose links |
 | `--danger` | `#EC4856` | `#E5484D` | agent-message card, failures |
 | `--stop` | `#F42B2D` | `#FF453A` | Stop button |
-| `--good` | `#34C759` | `#30D158` | ok ticks, diff additions |
+| `--good` | `#1F7A34` | `#30D158` | ok ticks, diff additions |
+| `--on-accent` | `#FFFFFF` | `#FFFFFF` | ink on a filled accent, danger or stop surface: user bubble, agent card, Send, Stop |
 
 Light values were sampled from the reference screenshot on 2026-10-01 (PIL dominant/ink colours
-per region); the dark twin is derived from macOS system colours.
+per region); the dark twin is derived from macOS system colours. Three light values were then
+deepened to meet D11's text floors: `--text-muted`, `--text-faint` and `--good`. Every value in
+this table is pinned, light and dark, by `web/src/ui/tokens.test.ts`.
 
 Keep every **utility/token name the vitest suite pins**: `bg-surface-well`, `rounded-chip`,
 `font-label`, `border-rule`, `text-accent`, `--tint-steel`, `--surface-page`. Only their values
