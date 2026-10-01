@@ -4,238 +4,289 @@
 @import "tailwindcss";
 
 /* ===========================================================================================
-   SEMANTIC TOKEN LAYER — docs/plans/ui-product-pass.md ("The Ledger and the Forge", U1; the
-   plan's palette table is binding, value for value). Architecture inherited unchanged from
-   docs/plans/ui-redesign-plan.md's Architecture section: ONE semantic token layer, themed
-   twice, `@theme` maps it to Tailwind utilities, components use semantic utilities only — no
-   raw hex in any `.tsx`.
+   SEMANTIC TOKEN LAYER — docs/plans/ui-mac-native-plan.md (the macOS-native restyle, T2: "web
+   token layer, system fonts, lucide icons — values only, no layout"). Supersedes the "iron at
+   night" / "workbench daylight" identity docs/plans/ui-product-pass.md (U1) installed: same
+   architecture (ONE semantic token layer, themed twice, `@theme` maps it to Tailwind utilities,
+   components use semantic utilities only — no raw hex in any `.tsx`), new palette, new default.
 
-   The web client's visual identity is dark "iron at night" (the default, on `:root`) with light
-   "workbench daylight" as its twin. Two accents, ONE rule that keeps them from muddling:
-   **heat means happening/do — the live tick, the gauge fill, the primary action. steel means
-   where/what — structure, links, seq numbers, idle affordances.** `--accent` stays an alias of
-   `--heat` so every pre-existing `bg-accent`/`text-accent`/`border-accent`/`var(--accent)` use
-   keeps compiling unchanged.
+   THE DEFAULT INVERTS HERE. Dark used to sit on `:root` with light as its twin; now **light is
+   the default, on `:root`**, and dark is the twin, applied TWICE verbatim so an explicit
+   `data-theme` pin wins in both directions:
+     - `@media (prefers-color-scheme: dark)` guarded as `:root:not([data-theme="light"])`
+       (OS-follows default, but an explicit light pin beats a dark OS), and
+     - `:root[data-theme="dark"]` (an explicit dark pin beats a light OS).
+   The two DARK blocks MUST stay identical — edit them together (KEEP IN STEP).
 
-   The light theme is applied TWICE, verbatim, so a future `data-theme` attribute wins in both
-   directions with no toggle UI existing yet (the attribute is the seam a later `/theme`
-   command uses):
-     - `@media (prefers-color-scheme: light)` guarded as `:root:not([data-theme="dark"])`
-       (OS-follows default, but an explicit dark pin beats the OS), and
-     - `:root[data-theme="light"]` (an explicit light pin beats a dark OS).
-   The two light blocks MUST stay identical — edit them together.
+   `--heat`/`--heat-core`/`--steel` — the old identity's whole "heat means happening, steel means
+   structure" rule — are DEPRECATED ALIASES ONLY now, kept so a component this task does not
+   touch (layout is a later task's job) still compiles and renders: `--heat`/`--heat-core` now
+   forward to the new `--live` token (the semantic successor — "happening" is `--live` now),
+   `--steel` forwards to `--text-muted`. Deleted at T10 once every component has moved off them.
+   `--accent` is no longer an alias of anything — it is its own token, one macOS blue, identical
+   in both themes.
 
    Components use the semantic utilities the `@theme` block below derives from these tokens
    (`bg-surface-card text-body border-rule` …) and never a raw hex — see `web/src/ui/README.md`.
    =========================================================================================== */
 
-/* -- iron at night (the identity, the default) ---------------------------------------------- */
+/* -- the macOS-native identity (the default, light) ------------------------------------------ */
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* surfaces — graphite, deliberately not near-black (self-critique: not the second AI
-     default). Page / raised card / inset well, so hierarchy comes from the 1px rule between
-     them, not from contrast. */
-  --surface-page: #1c2126;
-  --surface-card: #232a30;
-  --surface-well: #2b3339;
+  /* surfaces — page / sidebar / selected row / field (inputs) / card / inset well. Six
+     surfaces, not three: the macOS-native layout separates a sidebar list from the page body
+     and gives form fields their own fill, neither of which the prior identity's three-surface
+     table needed. */
+  --surface-page: #ffffff;
+  --surface-sidebar: #f6f6f6;
+  --surface-selected: #e0e0e0;
+  --surface-field: #eeeeee;
+  --surface-card: #f3f3f3;
+  --surface-well: #f5f5f7;
 
-  /* ink — cool off-white at three strengths */
-  --text-body: #e6eaee;
-  --text-strong: #f7f9fb;
-  --text-muted: #8d98a4;
+  /* lines — elevation IS the rule, never a shadow (except the two new elevated surfaces below,
+     which are themselves new to this identity). */
+  --rule: #e8e8e8;
+  --rule-strong: #dedede;
 
-  /* the two accents (the heat/steel rule, above). --heat is incandescent — live activity and
-     the primary action ONLY; --heat-core is its white-hot centre (the gauge's "hot" fill, the
-     hover ring toward). --steel is cool structure — links, seq numbers, idle affordances. */
-  --heat: #ff7a1a;
-  --heat-core: #ffd6a5;
-  --steel: #6fa8dc;
+  /* ink — three strengths, plus a fourth, fainter than muted, for the least load-bearing copy */
+  --text-strong: #000000;
+  --text-body: #252525;
+  --text-muted: #808080;
+  --text-faint: #a8a8a8;
 
-  /* status — patina tones, not RGB primaries (self-critique) */
-  --good: #5fbf9f;
-  --bad: #e5533d;
+  /* the one accent — macOS system blue, identical in both themes, no longer an alias of a
+     "heat" concept the way the prior identity's `--accent: var(--heat)` was. */
+  --accent: #3b86f6;
+  /* liveness — the live tick, the gauge fill: what the old "heat" token meant by "happening,"
+     now its own token rather than doubling as the accent. */
+  --live: #2e6a9e;
+  --link: #3c5c99;
+  --danger: #ec4856;
+  --stop: #f42b2d;
+  --good: #34c759;
+  /* `--bad` stays a valid alias of `--danger` (not deprecated — kept permanently): every
+     pre-existing `bg-bad`/`text-bad`/`var(--bad)` use keeps resolving, unchanged. */
+  --bad: var(--danger);
 
-  /* lines — elevation IS the rule, never a shadow; soft, never a stark 1px-black hairline
-     (self-critique: not the third AI default) */
-  --rule: #2f3841;
-  --rule-strong: #3f4a55;
+  /* DEPRECATED — deleted at T10. Kept only so a component this task does not touch (layout is
+     a later task's job) still compiles and renders. Defined ONCE, here, not repeated in the
+     dark blocks below: `var()` resolves at USE time against whichever theme is active, so
+     `--heat`'s own single definition already resolves correctly in both themes once `--live`/
+     `--text-muted` themselves are redefined per theme (`tokens.test.ts`'s parity test pins
+     exactly this — "both themes inherit them"). */
+  --heat: var(--live);
+  --heat-core: var(--live);
+  --steel: var(--text-muted);
 
-  /* tinted fills — state colour mixed over the raised surface; borders take the full-strength
-     colour. Derived via `color-mix()` against this theme's OWN `--surface-card`, not
-     hard-coded, so the mix stays correct if a card value is retuned later. */
-  --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
-  --tint-heat: var(--tint-accent); /* the plan table's own parenthetical name for the same role */
+  /* derived, not a fourth hand-picked hex: a step from `--accent` toward black — the dark twin
+     below steps toward white instead. The hover state for anything solid-accent. */
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, black);
+
+  /* selection — an accent tint, theme-independent formula (resolves differently per theme only
+     because `--accent` itself could; today it does not). */
+  --selection: color-mix(in srgb, var(--accent) 28%, transparent);
+
+  /* the primary/Send button is solid accent with white text, always — not a per-theme surface
+     colour the way the prior identity's `--btn-primary-fg` was. */
+  --btn-primary-bg: var(--accent);
+  --btn-primary-fg: #ffffff;
+  --btn-primary-border: var(--accent);
+
+  /* tinted fills — state colour mixed over the raised surface; same formula, same N values the
+     prior identity used, just a new input colour per role. `--tint-heat` stays a bare alias of
+     `--tint-accent` — unchanged mechanism, it was never its own `color-mix` call. All five
+     names survive: `traceLanes.test.ts:309` pins a string containing `var(--tint-steel)` and
+     `var(--surface-page)`. */
+  --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
+  --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
-  /* observability-plan.md Task 2, §12 Amendment 4: a settled Tools-lane span is `--tint-heat`
-     fill with a `--rule-strong` border (the heat ration, observability.md §4.3) -- the Model
-     lane needs its own tint for the identical "settled state is a tint, not a full-strength
-     border" treatment, and none existed. Same `color-mix` formula as `--tint-heat`, 14% (not
-     12%) to match `--tint-good`/`--tint-bad`'s own strength rather than inventing a third
-     percentage. */
   --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
-  /* `--accent` stays a valid alias of `--heat` (U1: "keep every existing utility name
-     compiling") — every pre-existing `bg-accent`/`text-accent`/`border-accent`/`var(--accent)`
-     use keeps resolving, unchanged, to the one incandescent accent. */
-  --accent: var(--heat);
-  /* derived, not a fourth hand-picked hex: a step from `--heat` toward its own white-hot core,
-     the same relationship the gauge's `hot` state animates toward. */
-  --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
+  /* elevation — for the composer shell and for any floating popover, two surfaces neither
+     prior identity needed a shadow for (elevation used to be the 1px rule alone). Named
+     DIFFERENTLY from the `--shadow-*` Tailwind utility keys the `@theme` block below defines
+     (`--composer-shadow` here, `--shadow-composer` there) so the two never collide: a custom
+     property that `var()`-references ITSELF is invalid at computed-value time — the exact cycle
+     the `@theme` block's own comment already flags for why `--font-*`/`--radius-*` take no
+     indirection at all. */
+  --composer-shadow: 0 1px 2px rgb(0 0 0 / .06), 0 4px 16px rgb(0 0 0 / .06);
+  --popover-shadow: 0 8px 28px rgb(0 0 0 / .14);
 
-  /* selection — a heat tint over the well, so it reads as "marked", not as a status colour */
-  --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
-
-  /* structural per-theme variation rides tokens, not TSX conditionals (plan §Architecture):
-     the primary/Send button is solid heat with page-dark text … */
-  --btn-primary-bg: var(--heat);
-  --btn-primary-fg: #1c2126; /* this theme's own surface-page colour */
-  --btn-primary-border: var(--heat);
-
-  /* … and prose stays start-aligned (no theme currently asks for justified body copy — the
-     Classical twin's justify rule was part of the visual identity this pass supersedes; see
-     U1's report for this deviation). */
+  /* prose stays start-aligned (unchanged — no theme here asks for justified body copy). */
   --prose-align: start;
 
-  /* motion — short, plain ease, no bounce; 150ms hover / 200ms state / 300ms reveals; nothing
-     scales or lifts on hover. Theme-independent (only `prefers-reduced-motion` below touches
-     these). */
+  /* motion — unchanged values: short, plain ease, no bounce. Theme-independent (only
+     `prefers-reduced-motion` below touches these) — repeated verbatim in the dark blocks below
+     only to satisfy `tokens.test.ts`'s parity check, not because the values differ there. */
   --dur-fast: 150ms;
   --dur-base: 200ms;
   --dur-slow: 300ms;
   --ease: ease;
 }
 
-/* -- workbench daylight (the light twin) — OS preference, unless pinned dark ---------------- */
-/* KEEP IN STEP with the `:root[data-theme="light"]` block below: same values, verbatim. */
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    color-scheme: light;
+/* -- the dark twin — OS preference, unless pinned light -------------------------------------- */
+/* KEEP IN STEP with the `:root[data-theme="dark"]` block below: same values, verbatim. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
 
-    --surface-page: #efece6;
-    --surface-card: #f7f5f0;
-    --surface-well: #e6e2da;
+    --surface-page: #1c1c1e;
+    --surface-sidebar: #232325;
+    --surface-selected: #38383a;
+    --surface-field: #2c2c2e;
+    --surface-card: #2a2a2c;
+    --surface-well: #161618;
 
-    --text-body: #1f2428;
-    --text-strong: #1f2428;
-    --text-muted: #6b7480;
+    --rule: #323234;
+    --rule-strong: #3e3e40;
 
-    --heat: #d9531e;
-    --heat-core: #ffb37a;
-    --steel: #3d6f9e;
+    --text-strong: #ffffff;
+    --text-body: #e6e6e6;
+    --text-muted: #98989d;
+    --text-faint: #6c6c70;
 
-    --good: #2e8b6e;
-    --bad: #b3402e;
+    --accent: #3b86f6;
+    --live: #6aa8e6;
+    --link: #8ab4f0;
+    --danger: #e5484d;
+    --stop: #ff453a;
+    --good: #30d158;
+    --bad: var(--danger);
 
-    --rule: #d9d3c8;
-    --rule-strong: #b9b1a4;
+    --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
 
-    --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
+    --selection: color-mix(in srgb, var(--accent) 28%, transparent);
+
+    --btn-primary-bg: var(--accent);
+    --btn-primary-fg: #ffffff;
+    --btn-primary-border: var(--accent);
+
+    --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
     --tint-heat: var(--tint-accent);
     --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
     --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
     --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
-    --accent: var(--heat);
-    --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
-
-    --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
-
-    --btn-primary-bg: var(--heat);
-    --btn-primary-fg: #efece6; /* this theme's own surface-page colour */
-    --btn-primary-border: var(--heat);
+    --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
+    --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
 
     --prose-align: start;
 
-    /* type + radii are IDENTICAL in both themes for this pass (plan's palette table: same
-       `--font-*` row, same `--radius-*` row) — nothing to override here. */
+    --dur-fast: 150ms;
+    --dur-base: 200ms;
+    --dur-slow: 300ms;
+    --ease: ease;
   }
 }
 
-/* -- workbench daylight, explicitly pinned — wins over a dark OS ---------------------------- */
+/* -- the dark twin, explicitly pinned — wins over a light OS ---------------------------------- */
 /* KEEP IN STEP with the media-query block above: same values, verbatim. */
-:root[data-theme="light"] {
-  color-scheme: light;
+:root[data-theme="dark"] {
+  color-scheme: dark;
 
-  --surface-page: #efece6;
-  --surface-card: #f7f5f0;
-  --surface-well: #e6e2da;
+  --surface-page: #1c1c1e;
+  --surface-sidebar: #232325;
+  --surface-selected: #38383a;
+  --surface-field: #2c2c2e;
+  --surface-card: #2a2a2c;
+  --surface-well: #161618;
 
-  --text-body: #1f2428;
-  --text-strong: #1f2428;
-  --text-muted: #6b7480;
+  --rule: #323234;
+  --rule-strong: #3e3e40;
 
-  --heat: #d9531e;
-  --heat-core: #ffb37a;
-  --steel: #3d6f9e;
+  --text-strong: #ffffff;
+  --text-body: #e6e6e6;
+  --text-muted: #98989d;
+  --text-faint: #6c6c70;
 
-  --good: #2e8b6e;
-  --bad: #b3402e;
+  --accent: #3b86f6;
+  --live: #6aa8e6;
+  --link: #8ab4f0;
+  --danger: #e5484d;
+  --stop: #ff453a;
+  --good: #30d158;
+  --bad: var(--danger);
 
-  --rule: #d9d3c8;
-  --rule-strong: #b9b1a4;
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
 
-  --tint-accent: color-mix(in srgb, var(--heat) 12%, var(--surface-card));
+  --selection: color-mix(in srgb, var(--accent) 28%, transparent);
+
+  --btn-primary-bg: var(--accent);
+  --btn-primary-fg: #ffffff;
+  --btn-primary-border: var(--accent);
+
+  --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
   --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
   --tint-steel: color-mix(in srgb, var(--steel) 14%, var(--surface-card));
 
-  --accent: var(--heat);
-  --accent-hover: color-mix(in srgb, var(--heat) 70%, var(--heat-core) 30%);
-
-  --selection: color-mix(in srgb, var(--heat) 20%, var(--surface-well));
-
-  --btn-primary-bg: var(--heat);
-  --btn-primary-fg: #efece6; /* this theme's own surface-page colour */
-  --btn-primary-border: var(--heat);
+  --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
+  --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
 
   --prose-align: start;
 
-  /* type + radii are IDENTICAL in both themes for this pass — nothing to override here. */
+  --dur-fast: 150ms;
+  --dur-base: 200ms;
+  --dur-slow: 300ms;
+  --ease: ease;
 }
 
 /* ===========================================================================================
    TAILWIND UTILITY MAPPING — one `@theme` derives every utility class from the semantic layer
    above, so components write `bg-surface-card text-body border-rule rounded-card font-label`
    and the theme swap needs no component change. `static` so every variable is emitted even
-   before U2–U4 use it.
+   before a later task uses it.
 
    `--font-*` and `--radius-*` are defined HERE (their Tailwind namespace key IS the semantic
-   token; a self-referencing `var()` would be a cycle) — and, unlike the pre-U1 identity, are
-   the SAME in both themes (the plan's palette table: one `--font-*` row, one `--radius-*` row),
-   so no light-theme override block is needed for either.
+   token; a self-referencing `var()` would be a cycle) and are the SAME in both themes, so
+   neither needs a light/dark override block. The two `--shadow-*` keys DO vary per theme, so
+   each forwards to a same-ROLE-but-different-NAME token defined in the blocks above
+   (`--shadow-composer: var(--composer-shadow)`, never `var(--shadow-composer)` — see that
+   token's own comment for why a same-name `var()` there would itself be a cycle).
    =========================================================================================== */
 @theme static {
-  /* type roles: display (Bricolage Grotesque Variable, self-hosted via @fontsource-variable,
-     imported in `main.tsx`) for the wordmark/session titles/gauge numbers, body (IBM Plex Sans)
-     for prose, mono (`--font-label`, IBM Plex Mono) for eyebrows/badges/data values/seq
-     numbers/tool indexes — stacks per docs/plans/ui-product-pass.md's Type section, with a
-     system fallback chain so an unhosted glyph never falls back to nothing. */
-  --font-display: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
-  --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial,
-    sans-serif;
-  --font-label: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
-    monospace;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
-    monospace;
+  /* type: one system stack for every role (ui-mac-native-plan.md: the macOS-native restyle
+     supersedes the prior identity's three self-hosted webfonts with San Francisco via its CSS
+     aliases — `-apple-system`/`BlinkMacSystemFont` cover Chromium/WebKit, `"SF Pro Text"` names
+     it explicitly where supported, `system-ui`/`"Helvetica Neue"` are the fallback chain for a
+     host with neither). All four NAMES survive unchanged — `font-label` is pinned by
+     `Markdown.test.ts`. */
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-label: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
 
-  /* radii — 8/6/4, identical in both themes for this pass */
-  --radius-card: 8px;
-  --radius-control: 6px;
-  --radius-chip: 4px;
+  /* radii — bumped for the rounder macOS-native grammar, plus two new roles (chat bubble,
+     composer shell) neither prior identity had. */
+  --radius-card: 12px;
+  --radius-control: 10px;
+  --radius-chip: 8px;
+  --radius-bubble: 18px;
+  --radius-composer: 20px;
 
   /* semantic colour utilities — every one a reference into the token layer above */
   --color-surface-page: var(--surface-page);
+  --color-surface-sidebar: var(--surface-sidebar);
+  --color-surface-selected: var(--surface-selected);
+  --color-surface-field: var(--surface-field);
   --color-surface-card: var(--surface-card);
   --color-surface-well: var(--surface-well);
   --color-body: var(--text-body);
   --color-strong: var(--text-strong);
   --color-muted: var(--text-muted);
+  --color-faint: var(--text-faint);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
+  --color-live: var(--live);
+  --color-link: var(--link);
+  --color-danger: var(--danger);
+  --color-stop: var(--stop);
+  /* DEPRECATED utilities (`text-heat`, `bg-heat-core`, `text-steel`, …) — deleted at T10
+     alongside the root aliases they read. */
   --color-heat: var(--heat);
   --color-heat-core: var(--heat-core);
   --color-steel: var(--steel);
@@ -248,14 +299,31 @@
   --color-tint-steel: var(--tint-steel);
   --color-tint-good: var(--tint-good);
   --color-tint-bad: var(--tint-bad);
+
+  /* elevation — the composer shell and any floating popover */
+  --shadow-composer: var(--composer-shadow);
+  --shadow-popover: var(--popover-shadow);
 }
 
-/* Tabular figures wherever a number stands as a figure (plan §Design grammar / U1: "a
-   `font-feature-settings: 'tnum'` utility for figures") — a named utility so U2–U4 can write
-   `tnum` instead of repeating the arbitrary-property form the pre-U1 components used. */
+/* Tabular figures wherever a number stands as a figure — a named utility so components can
+   write `tnum` instead of repeating the arbitrary-property form. */
 @utility tnum {
   font-feature-settings: "tnum";
   font-variant-numeric: tabular-nums;
+}
+
+/* The hidden-title-bar window (ui-mac-native-plan.md; the Electron shell): a strip the user can
+   drag to move the window, with real controls inside it still clickable. Both spellings
+   emitted — Electron's renderer (Chromium) still honours the prefixed `-webkit-app-region`
+   property; `app-region` is the unprefixed standard some engines now accept. Pattern:
+   `../t3code/apps/web/src/index.css` ~2075-2085. */
+@utility drag-region {
+  app-region: drag;
+  -webkit-app-region: drag;
+}
+@utility no-drag {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
 }
 
 @layer base {
@@ -264,10 +332,19 @@
   #root {
     height: 100%;
   }
+  /* Paired with the per-theme `color-scheme: light|dark` set on `:root`/`:root[data-theme]`
+     above (and the `<meta name="color-scheme">` tag in `index.html`): this is the fallback —
+     "this page supports both" — the more specific `:root` rules win once the theme resolves,
+     since a `:root` pseudo-class outranks a bare type selector on the same element. */
+  html {
+    color-scheme: light dark;
+  }
   body {
     background: var(--surface-page);
     color: var(--text-body);
     font-family: var(--font-body);
+    font-size: 15px;
+    line-height: 22px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -276,7 +353,7 @@
   strong {
     color: var(--text-strong);
   }
-  /* Visible keyboard focus everywhere, one consistent accent (heat) ring, restored — never
+  /* Visible keyboard focus everywhere, one consistent accent ring, restored — never
      suppressed — on every focusable element. */
   :focus-visible {
     outline: 2px solid var(--accent);
@@ -285,11 +362,21 @@
   ::selection {
     background: var(--selection);
   }
+  /* An interactive control inside a `drag-region` strip stays clickable — the drag gesture
+     only starts from the strip's own dead space. */
+  button,
+  input,
+  textarea,
+  select,
+  a,
+  [role="button"] {
+    app-region: no-drag;
+    -webkit-app-region: no-drag;
+  }
 }
 
 /* prefers-reduced-motion collapses every duration, including the signature elements' own
-   animations (the live tick's heat glow, the strata fold, the gauge's quench drop — U2/U3's
-   own files animate against these same tokens, so collapsing them here is sufficient). */
+   animations (the live tick's glow, the strata fold). */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0.01ms;
@@ -372,18 +459,19 @@
   }
 
   /* -----------------------------------------------------------------------------------------
-     THE SEQ RAIL (plan §Signature item 1, U3). `ui/Transcript.tsx` draws the spine, the ticks,
-     the hover figures and the strata band's own box with semantic utilities alone; the two
-     things a utility cannot express — a keyframed animation and a repeating gradient — live
-     here, beside `[data-sanitize-flag]` and `.ansi-*`, which are in this layer for the same
-     reason. Both ride the tokens above, and both are named for what they ARE on the rail, not
-     for how they look.
+     THE SEQ RAIL. `ui/Transcript.tsx` draws the spine, the ticks, the hover figures and the
+     strata band's own box with semantic utilities alone; the two things a utility cannot
+     express — a keyframed animation and a repeating gradient — live here, beside
+     `[data-sanitize-flag]` and `.ansi-*`, which are in this layer for the same reason. Both
+     ride the tokens above, and both are named for what they ARE on the rail, not for how they
+     look.
      ----------------------------------------------------------------------------------------- */
 
-  /* The in-flight tick (`[data-live="true"]`): the ONE place on the page that pulses, and the
-     plan's whole licence for `--heat` in the transcript — heat means happening. A halo that
-     breathes outward and fades, 2 s, so it reads as a heartbeat rather than a blink; nothing
-     scales, nothing moves, so a long-running turn is not a distraction in peripheral vision. */
+  /* The in-flight tick (`[data-live="true"]`): the ONE place on the page that pulses. A halo
+     that breathes outward and fades, 2 s, so it reads as a heartbeat rather than a blink;
+     nothing scales, nothing moves, so a long-running turn is not a distraction in peripheral
+     vision. Rides the deprecated `--heat` alias, which now forwards to `--live` — the same
+     colour a `text-live`/`bg-live` utility would read, since this IS the liveness signal. */
   .seq-tick-live {
     background: var(--heat);
     animation: seq-tick-glow 2s var(--ease) infinite;
@@ -398,11 +486,11 @@
     }
   }
 
-  /* The strata band — what a `data-chat-kind="compacted"` row becomes (plan §Signature item 1:
-     "a compaction folds the covered segment into a pleated strata band, so history visibly
-     compresses instead of scrolling away"). Pleats are a repeating gradient of soft, slanted
-     hairlines over the inset well: no image, no SVG, and it re-tints itself in the light theme
-     because every colour in it is a token. The 300 ms fold plays once, when the row lands. */
+  /* The strata band — what a `data-chat-kind="compacted"` row becomes: a compaction folds the
+     covered segment into a pleated strata band, so history visibly compresses instead of
+     scrolling away. Pleats are a repeating gradient of soft, slanted hairlines over the inset
+     well: no image, no SVG, and it re-tints itself in the light theme because every colour in
+     it is a token. The 300 ms fold plays once, when the row lands. */
   .strata-band {
     background-color: var(--surface-well);
     background-image: repeating-linear-gradient(
@@ -426,8 +514,8 @@
   /* Both signature animations off, not merely shortened — the same explicit treatment
      `.ansi-blink` above already takes, and necessary for the live tick specifically: the global
      `animation-duration: 0.01ms !important` rule does not touch iteration count, so an INFINITE
-     animation would keep repainting forever at 0.01 ms a cycle. The live tick stays solid heat
-     and the strata band stays a band: state is still legible, nothing moves. */
+     animation would keep repainting forever at 0.01 ms a cycle. The live tick stays solid and
+     the strata band stays a band: state is still legible, nothing moves. */
   @media (prefers-reduced-motion: reduce) {
     .seq-tick-live,
     .strata-band {

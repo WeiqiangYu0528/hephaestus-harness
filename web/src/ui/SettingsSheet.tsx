@@ -21,8 +21,8 @@ import { THEME_CHOICES } from "./theme";
  * PROVENANCE: NONE -- display copy, not a tuned value; there is nothing to measure. */
 export const THEME_LABEL: { readonly [K in ThemeChoice]: string } = {
   system: "System",
-  dark: "Iron at night",
-  light: "Workbench daylight",
+  dark: "Dark",
+  light: "Light",
 };
 
 /** One muted line naming what each choice actually is -- sentence case, no glyph, no emoji

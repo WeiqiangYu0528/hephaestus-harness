@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Paired with `index.css`'s `html { color-scheme: light dark }` (ui-mac-native-plan.md,
+         T2): declared here too, before any stylesheet loads, so native UI (scrollbars, form
+         controls) never flashes the wrong scheme on first paint. -->
+    <meta name="color-scheme" content="light dark" />
     <title>Hephaestus</title>
   </head>
   <body>

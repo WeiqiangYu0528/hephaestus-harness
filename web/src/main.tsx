@@ -1,20 +1,11 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-// Self-hosted webfonts (docs/plans/ui-product-pass.md, "Type" — U1, superseding the three
-// serif faces ui-redesign-plan.md T1 originally installed for the pre-redesign identity): the
-// daemon serves offline, so "the Ledger and the Forge"'s three faces ship as @fontsource woff2
-// bundles rather than a runtime fonts.googleapis.com request. Bricolage Grotesque Variable is
-// the display face (session titles, gauge numbers, weight 600–700 read off the single variable
-// file); IBM Plex Sans is body (400/500/600); IBM Plex Mono is label/mono (seq numbers,
-// eyebrows, tool indexes, gauge readout — 400/500). Exactly the weights the plan names —
-// nothing speculative.
-import "@fontsource-variable/bricolage-grotesque";
-import "@fontsource/ibm-plex-sans/400.css";
-import "@fontsource/ibm-plex-sans/500.css";
-import "@fontsource/ibm-plex-sans/600.css";
-import "@fontsource/ibm-plex-mono/400.css";
-import "@fontsource/ibm-plex-mono/500.css";
+// System fonts (docs/plans/ui-mac-native-plan.md — the macOS-native restyle, T2): the three
+// self-hosted @fontsource webfonts (Bricolage Grotesque Variable, IBM Plex Sans, IBM Plex Mono)
+// are gone, superseded by the OS's own San Francisco stack declared directly in `index.css`'s
+// `@theme static` block (`--font-display`/`--font-body`/`--font-label`/`--font-mono`) — no
+// webfont file to ship, no runtime import here at all, nothing to self-host.
 import "./index.css";
 import { fetchBlob } from "./runtime/blobs";
 import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols } from "./runtime/connection";
