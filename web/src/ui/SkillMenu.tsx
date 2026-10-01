@@ -1,17 +1,27 @@
-// The composer's own `/` menu (skills.md §10.2, skills-plan.md Task 16): a compact popover,
-// shown the instant the draft starts with `/`, listing the built-in slash commands
-// (`notported/tables.ts`'s own `PORTED` table -- the SAME text `ui/ShortcutSheet.tsx`'s "ported
-// from the TUI" section already renders, filtered to the ones actually pickable from this menu)
-// and then the skills `skill/list` reported for the active session, skipped entries greyed with
-// their reason. `ui/Composer.tsx` is the one caller: it owns the open/dismissed/highlight state
-// and the keyboard wiring (↑/↓/Enter/Esc), and calls {@link buildSkillMenuEntries}/
-// {@link fillTextFor} directly so this file stays pure render plus pure data-shaping, the same
-// split `ui/ModelChip.tsx`'s `modelChipFacts`/`ModelChip` pair already establishes.
+// The composer's own `/` menu (skills.md §10.2, skills-plan.md Task 16; popover-styled by
+// docs/plans/ui-mac-native-plan.md T6): a compact popover, shown the instant the draft starts
+// with `/`, listing the built-in slash commands (`notported/tables.ts`'s own `PORTED` table --
+// the SAME text `ui/ShortcutSheet.tsx`'s "ported from the TUI" section already renders, filtered
+// to the ones actually pickable from this menu) and then the skills `skill/list` reported for the
+// active session, skipped entries greyed with their reason. `ui/Composer.tsx` is the one caller:
+// it owns the open/dismissed/highlight state and the keyboard wiring (↑/↓/Enter/Esc), and calls
+// {@link buildSkillMenuEntries}/{@link fillTextFor} directly so this file stays pure render plus
+// pure data-shaping, the same split `ui/ModelChip.tsx`'s `modelChipFacts`/`ModelChip` pair
+// already establishes.
+//
+// A skill's name, description and skip reason come off disk (a `SKILL.md`'s frontmatter, in the
+// project or the home directory), which is text somebody else -- or a model, writing a skill file
+// -- authored, so every one is run through `sanitize` before it is DRAWN, exactly as the
+// transcript does for model text: a bidi override or a control character in a description must
+// show up as a visible marker, not reorder the line a human reads before choosing what to run.
+// Only the drawing is sanitized; `fillTextFor` and the `data-skill-menu-name` hook keep the raw
+// name, because that is what the human is about to invoke.
 import type { ReactElement } from "react";
 
 import { PORTED } from "../notported/tables";
 import { SLASH_HELP } from "./slashHelp";
 import type { SkillsCatalog } from "../runtime/store";
+import { sanitize } from "../runtime/store";
 
 /** One row of the menu: a built-in slash command (name + `PORTED`'s own description, rendered on
  * one line), a skill `skill/list` reported (name + its frontmatter description), or a skipped
@@ -106,7 +116,11 @@ export interface SkillMenuProps {
 /** One row's own rendering -- a plain object literal keyed by `entry.kind` rather than a
  * switch, matching `ui/Transcript.tsx`'s own "closed union -> total mapped lookup" idiom at a
  * scale where a switch would be equally clear; kept as a small local helper here since this
- * union has three members, not the dozen `ChatItem` does. */
+ * union has three members, not the dozen `ChatItem` does.
+ *
+ * 13px rows inside the popover, the same row grammar `ui/Menu.tsx` and `ui/ModelChip.tsx` use:
+ * a 6px-rounded fill (`bg-surface-selected`) for the highlighted or hovered row, the name in
+ * strong ink over a muted one-line description. */
 function MenuRow({
   entry,
   index,
@@ -128,17 +142,18 @@ function MenuRow({
         aria-selected="false"
         data-skill-menu-row="skipped"
         data-skill-menu-name={entry.name}
-        className="flex items-center justify-between gap-3 px-3.5 py-2 opacity-50"
+        className="mx-1 flex items-center justify-between gap-3 rounded-[6px] px-2.5 py-1.5 opacity-50"
       >
-        <span className="truncate font-label text-[13px] text-muted">{entry.name}</span>
+        <span className="truncate text-[13px] text-muted">{sanitize(entry.name, "strict").text}</span>
         {/* The right-aligned reason chip (skills.md §10.2's own wording). */}
-        <span className="shrink-0 rounded-chip border border-rule bg-surface-well px-1.5 py-0.5 font-label text-[10px] text-muted">
-          {entry.reason}
+        <span className="shrink-0 rounded-chip border border-rule bg-surface-well px-1.5 py-0.5 text-[11px] text-muted">
+          {sanitize(entry.reason, "strict").text}
         </span>
       </div>
     );
   }
-  const label = entry.kind === "builtin" ? `/${entry.command}` : entry.name;
+  const label = entry.kind === "builtin" ? `/${entry.command}` : sanitize(entry.name, "strict").text;
+  const description = sanitize(entry.description, "strict").text;
   return (
     <div
       role="option"
@@ -147,38 +162,42 @@ function MenuRow({
       data-skill-menu-name={entry.kind === "builtin" ? entry.command : entry.name}
       onMouseEnter={() => onHover(index)}
       onClick={() => onPick(index)}
-      className={"flex cursor-pointer flex-col gap-0.5 px-3.5 py-2 transition-colors duration-(--dur-fast) ease-(--ease) " + (highlighted ? "bg-surface-well" : "hover:bg-surface-well")}
+      className={
+        "mx-1 flex cursor-pointer flex-col gap-px rounded-[6px] px-2.5 py-1.5 transition-colors duration-(--dur-fast) ease-(--ease) " +
+        (highlighted ? "bg-surface-selected" : "hover:bg-surface-selected")
+      }
     >
-      <span className="font-label text-[13px] text-body">{label}</span>
-      <span className="truncate font-body text-[12px] text-muted" title={entry.description}>
-        {entry.description}
+      <span className="text-[13px] text-strong">{label}</span>
+      <span className="truncate text-[12px] text-muted" title={description}>
+        {description}
       </span>
     </div>
   );
 }
 
 /** The popover itself -- positioned by the caller (`ui/Composer.tsx` wraps it in a `relative`
- * container and places this `absolute bottom-full`, the same upward-popover idiom
- * `ui/ModelChip.tsx`'s own menu already uses, since both float above a composer-row anchor).
- * No `bg-surface-card` (`ui/README.md`'s floating-panel convention -- `ui/StatusPopover.tsx`'s
- * own documented reasoning, restated here verbatim since this is the third popover to need it:
- * `--surface-card` is a filled colour in both themes now, but the page surface still reads as
- * the more neutral base for a panel floating over the transcript). */
+ * container -- the composer card -- and places this `absolute bottom-full`, the same upward-
+ * popover idiom `ui/ModelChip.tsx`'s own menu already uses, since both float above the composer).
+ *
+ * The popover look every floating panel in the macOS-native restyle shares (ui-mac-native-plan.md
+ * T6): the PAGE surface, not `bg-surface-card` -- the composer card behind it is already a card,
+ * and a white panel reads as lifted off it -- a hairline border, a 10px radius and
+ * `shadow-popover`. */
 export function SkillMenu({ entries, highlightIndex, showCatalogChangedCallout, onHover, onPick }: SkillMenuProps): ReactElement {
   return (
     <div
       data-skill-menu
       role="listbox"
       aria-label="commands and skills"
-      className="slim-scroll absolute bottom-full left-0 z-20 mb-2 max-h-72 w-full min-w-[22rem] overflow-y-auto rounded-card border border-rule bg-surface-page"
+      className="slim-scroll absolute bottom-full left-0 z-20 mb-2 max-h-72 w-full min-w-[22rem] overflow-y-auto rounded-[10px] border border-rule bg-surface-page py-1 shadow-popover"
     >
       {showCatalogChangedCallout ? (
-        <p data-skill-menu-catalog-changed className="border-b border-rule px-3.5 py-2 font-label text-[11px] text-muted italic">
+        <p data-skill-menu-catalog-changed className="mb-1 border-b border-rule px-3 pt-1 pb-2 text-[11px] leading-[15px] text-muted italic">
           catalog changed since the session started — new skills are invocable but not yet visible to the model
         </p>
       ) : null}
       {entries.length === 0 ? (
-        <p className="px-3.5 py-2.5 font-label text-[12px] text-muted">no match</p>
+        <p className="px-3 py-1.5 text-[12px] text-muted">no match</p>
       ) : (
         entries.map((entry, index) => (
           <MenuRow

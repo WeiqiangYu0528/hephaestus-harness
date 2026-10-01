@@ -1,11 +1,16 @@
-// The model chip (gui.md's own follow-up finding: `/model <name>` and the roster both already
+// The model picker (gui.md's own follow-up finding: `/model <name>` and the roster both already
 // existed -- `runtime/commands.ts`'s `resolveModel`, `runtime/entry.ts`'s `models/list` step --
-// but nothing in the web client ever SURFACED either. The approved design (the coordinator's
-// `design-model-selector/{Main,InContext}.dc.html` mockups) is a compact mono chip in the
-// composer tray's lower row (an accent dot, the current model's name, a ⌄ chevron) that opens an
-// upward popover listing the roster; picking the ALREADY-active model just closes it, picking a
-// DIFFERENT one stages an inline confirm strip, and only the confirm button's own click ever
-// touches the store.
+// but nothing in the web client ever SURFACED either; restyled by docs/plans/ui-mac-native-plan.md
+// T6). It is a borderless chip in the composer's bottom row -- a provider monogram, the current
+// model's name in semibold, a chevron -- that opens an upward popover listing the roster, a check
+// beside the active row. Picking the ALREADY-active model just closes it, picking a DIFFERENT one
+// stages an inline confirm strip, and only the confirm button's own click ever touches the store.
+//
+// A session's model is FIXED at creation (CLAUDE.md: `/model` starts a new session), and the chip
+// says so where it matters -- in the popover's header and the confirm strip's sentence, and in the
+// trigger's tooltip -- rather than in a permanent line of text beside it, which the compact row no
+// longer has room for. There is no reasoning-effort picker and so no qualifier after the name
+// (ui-mac-native-plan.md D5: Hephaestus has no such feature).
 //
 // This file owns nothing about HOW a model switch actually happens -- `runtime/reducer.ts`'s
 // `switch_model` case already runs the full unsubscribe -> create -> subscribe chain
@@ -18,6 +23,8 @@ import { useEffect, useRef, useState } from "react";
 
 import type { Store } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import { ICON_SIZE, ICON_STROKE, IconCheck, IconChevronDown } from "./icons";
+import { MENU_KEYDOWN_LISTENER_OPTIONS } from "./menuModel";
 
 /** Every fact one roster row renders, and nothing else -- traced straight back to
  * `ModelProfileView` plus the two badges the design calls out ("current"/"default"), so a test
@@ -55,21 +62,39 @@ export interface ModelChipFacts {
    * `entry.ts`'s own gate is in place. */
   readonly visible: boolean;
   readonly currentName: string;
+  /** The one letter in the chip's round provider glyph -- see {@link providerMonogram}. */
+  readonly currentMonogram: string;
   readonly rows: readonly ModelRowFacts[];
 }
 
+/** The letter inside the chip's provider glyph: the first character of the current model's
+ * dialect (`openai (ollama)` -> `O`, `anthropic` -> `A`), upper-cased. The roster carries a
+ * dialect per model and nothing like a logo, so a monogram is the honest glyph -- it names the
+ * provider family without this client shipping an icon set for providers it cannot enumerate.
+ * `fallback` (the model's own name) stands in when the dialect is unknown or blank -- a session
+ * whose model is not in the roster at all -- and `?` when even that is empty. Counts the first
+ * code POINT, not the first UTF-16 unit, so a name led by an astral character is not cut in half. */
+export function providerMonogram(dialect: string | null | undefined, fallback: string): string {
+  const trimmedDialect = (dialect ?? "").trim();
+  const source = trimmedDialect !== "" ? trimmedDialect : fallback.trim();
+  const first = Array.from(source)[0];
+  return first === undefined ? "?" : first.toUpperCase();
+}
+
 export function modelChipFacts(models: readonly ModelProfileView[], currentName: string): ModelChipFacts {
+  const rows = models.map((m, i) => ({
+    name: m.name,
+    tag: m.model_tag,
+    dialect: m.dialect,
+    detail: m.model_tag === m.name ? m.dialect : `${m.model_tag} · ${m.dialect}`,
+    isCurrent: m.name === currentName || m.model_tag === currentName,
+    isDefault: i === 0,
+  }));
   return {
     visible: models.length > 0,
     currentName,
-    rows: models.map((m, i) => ({
-      name: m.name,
-      tag: m.model_tag,
-      dialect: m.dialect,
-      detail: m.model_tag === m.name ? m.dialect : `${m.model_tag} · ${m.dialect}`,
-      isCurrent: m.name === currentName || m.model_tag === currentName,
-      isDefault: i === 0,
-    })),
+    currentMonogram: providerMonogram(rows.find((row) => row.isCurrent)?.dialect, currentName),
+    rows,
   };
 }
 
@@ -164,19 +189,101 @@ export function modelChipHandlers(store: Store): Pick<ModelChipProps, "onSwitchM
   };
 }
 
-/** A small dot marking the active roster row -- deliberately static (no glow, no animation: the
- * grammar reserves motion for genuinely mid-flight things). `--steel` when lit, the strong rule
- * colour when not: ui-product-pass.md U2 moves this dot off heat, because which model a session
- * runs is WHERE/WHAT, not something happening -- the plan's one rule for keeping the two accents
- * from muddling. (Heat in this tray belongs to the Send button and the gauge, nothing else.) */
-function ModelDot({ lit }: { readonly lit: boolean }): ReactElement {
-  return <span aria-hidden="true" className={"inline-block h-1.5 w-1.5 shrink-0 rounded-full " + (lit ? "bg-steel" : "bg-rule-strong")} />;
+export interface ModelMenuProps {
+  readonly facts: ModelChipFacts;
+  readonly menu: ModelMenuState;
+  /** A row's click -- the caller applies {@link pickModelRow} to its own state. */
+  readonly onPickRow: (row: ModelRowFacts) => void;
+  /** The confirm strip's "start new session" button. */
+  readonly onConfirm: () => void;
+  /** The confirm strip's "keep &lt;current&gt;" button. */
+  readonly onCancel: () => void;
+}
+
+/** The popover itself, as a presentational component (props in, callbacks out) so
+ * `ModelChip.test.ts` can render its markup statically with no DOM -- `ModelChip` below owns the
+ * state, the listeners and the focus handling, this draws a `ModelMenuState`.
+ *
+ * Popover look (docs/plans/ui-mac-native-plan.md T6): page surface, a hairline border, 10px
+ * radius, the popover shadow; 13px rows with the name in strong ink and the detail line 12px
+ * muted; a check on the current row. Each row is a real `<button role="menuitemradio">`, so the
+ * list is reachable by keyboard (Tab walks it, Enter/Space picks) -- it was mouse-only as a `div`.
+ * The hooks the e2e suite reads (`data-model-menu`, `data-model-row`, `data-model-current`,
+ * `data-model-confirm`) and the visible "current"/"default" badge text are unchanged. */
+export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: ModelMenuProps): ReactElement {
+  return (
+    <div
+      data-model-menu
+      role="menu"
+      aria-label="model"
+      className="absolute bottom-full left-0 z-20 mb-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-[10px] border border-rule bg-surface-page shadow-popover"
+    >
+      <div className="px-3 pt-2 pb-1 text-[11px] leading-[14px] text-muted">model — fixed per session</div>
+      <div className="px-1 pb-1">
+        {facts.rows.map((row) => {
+          const badge = modelRowBadge(row);
+          const staged = menu.pending === row.name;
+          return (
+            <button
+              key={row.name}
+              type="button"
+              role="menuitemradio"
+              aria-checked={row.isCurrent}
+              data-model-row={row.name}
+              data-model-current={row.isCurrent ? "true" : "false"}
+              onClick={() => onPickRow(row)}
+              className={
+                "flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left outline-none transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected focus-visible:bg-surface-selected " +
+                (staged ? "bg-surface-selected" : "")
+              }
+            >
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="flex min-w-0 items-baseline gap-1.5">
+                  <span className="truncate text-[13px] leading-[18px] text-strong">{row.name}</span>
+                  {badge !== "" ? <span className="shrink-0 text-[12px] leading-[16px] text-muted">{badge}</span> : null}
+                </span>
+                <span className="truncate text-[12px] leading-[16px] text-muted">{row.detail}</span>
+              </span>
+              {row.isCurrent ? <IconCheck size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-strong" /> : null}
+            </button>
+          );
+        })}
+      </div>
+      {menu.pending !== null ? (
+        <div data-model-confirm className="flex flex-col gap-2 border-t border-rule bg-surface-well px-3 py-2.5">
+          <p className="text-[12px] leading-[17px] text-muted">
+            a session's model is fixed — switching to <span className="font-medium text-strong">{menu.pending}</span> starts a{" "}
+            <span className="font-medium text-strong">new session</span> in this directory
+          </p>
+          <div className="flex gap-2">
+            {/* Confirm = the filled accent primary (the same grammar as Send and the approval
+                card's Allow once); cancel = a plain hairline secondary. */}
+            <button
+              type="button"
+              onClick={onConfirm}
+              className="h-[28px] shrink-0 rounded-full bg-accent px-3 text-[12px] font-medium whitespace-nowrap text-on-accent transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-accent-hover"
+            >
+              start new session
+            </button>
+            <button
+              type="button"
+              onClick={onCancel}
+              className="h-[28px] min-w-0 truncate rounded-full border border-rule-strong px-3 text-[12px] text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected"
+            >
+              keep {facts.currentName}
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChipProps): ReactElement | null {
   const facts = modelChipFacts(models, currentModelName);
   const [menu, setMenu] = useState<ModelMenuState>(initialModelMenuState);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   // Click-outside-to-close, and Esc-closes-before-Composer's-own-Esc (the task's own pin):
   // a document-level, CAPTURE-phase listener, attached ONLY while the menu is open, mirroring
@@ -187,6 +294,7 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
   // all, the same way that file's own listener already keeps a running turn's Escape away from
   // this popover (moot in practice: the composer, and this chip with it, is unmounted entirely
   // during an approval takeover -- Task 13's own ruling -- so the two listeners never coexist).
+  // `MENU_KEYDOWN_LISTENER_OPTIONS` is the shared, test-pinned `{ capture: true }` (`menuModel.ts`).
   useEffect(() => {
     if (!menu.open) {
       return undefined;
@@ -201,18 +309,30 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
         event.preventDefault();
         event.stopPropagation();
         setMenu(closeModelMenu());
+        // The keyboard user opened this from the trigger; hand focus back to it.
+        triggerRef.current?.focus();
       }
     }
     document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown, { capture: true });
+    document.addEventListener("keydown", handleKeyDown, MENU_KEYDOWN_LISTENER_OPTIONS);
     return () => {
       document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown, { capture: true });
+      document.removeEventListener("keydown", handleKeyDown, MENU_KEYDOWN_LISTENER_OPTIONS);
     };
   }, [menu.open]);
 
   if (!facts.visible) {
     return null;
+  }
+
+  function handlePickRow(row: ModelRowFacts): void {
+    const next = pickModelRow(row);
+    setMenu(next);
+    if (!next.open) {
+      // Picking the model already running closes the menu; the row that held focus is gone, so
+      // put it back on the trigger rather than letting it fall to the page.
+      triggerRef.current?.focus();
+    }
   }
 
   function handleConfirm(): void {
@@ -223,103 +343,52 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
     }
     onSwitchModel(menu.pending);
     setMenu(confirmModelSwitch());
+    triggerRef.current?.focus();
   }
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-3">
-      {menu.open ? (
-        <div
-          data-model-menu
-          role="menu"
-          aria-label="model"
-          // No shadow (elevation is the rule, not the shadow) -- the popover separates from the
-          // page by its 1px `--rule` border alone. `bg-surface-page`, not `bg-surface-card`, for
-          // the standing floating-panel convention `ui/README.md` records.
-          className="absolute bottom-full left-0 z-20 mb-2 w-96 overflow-hidden rounded-card border border-rule bg-surface-page"
-        >
-          <div className="border-b border-rule px-3.5 py-2.5">
-            <span className="font-display text-xs tracking-wide text-strong">model</span>{" "}
-            <span className="font-label text-[11px] text-body">— fixed per session</span>
-          </div>
-          {facts.rows.map((row) => {
-            const badge = modelRowBadge(row);
-            const staged = menu.pending === row.name;
-            return (
-              <div
-                key={row.name}
-                role="menuitem"
-                data-model-row={row.name}
-                data-model-current={row.isCurrent ? "true" : "false"}
-                onClick={() => setMenu(pickModelRow(row))}
-                className={
-                  "flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 transition-colors duration-(--dur-fast) ease-(--ease) " +
-                  (staged ? "bg-surface-well" : "hover:bg-surface-well")
-                }
-              >
-                <ModelDot lit={row.isCurrent} />
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  {/* The current row is marked in `--steel` (where/what) rather than by a
-                      background fill of its own. */}
-                  <span className={"font-label text-[13px] " + (row.isCurrent ? "text-steel" : "text-body")}>
-                    {row.name} {badge !== "" ? <span className="text-[11px] text-body">{badge}</span> : null}
-                  </span>
-                  <span className="truncate font-label text-[11px] text-body">{row.detail}</span>
-                </div>
-              </div>
-            );
-          })}
-          {menu.pending !== null ? (
-            <div data-model-confirm className="flex flex-col gap-2.5 border-t border-rule bg-surface-well px-3.5 py-3">
-              <p className="font-body text-[12.5px] leading-relaxed text-muted">
-                a session's model is fixed — switching to <span className="font-label text-body">{menu.pending}</span> starts
-                a <span className="text-strong">new session</span> in this directory
-              </p>
-              <div className="flex gap-2">
-                {/* Confirm = the token-driven primary (same grammar and hover as the Send
-                    button -- `ui/Composer.tsx`'s own comment explains the two-move hover);
-                    cancel = a plain bordered secondary. */}
-                <button
-                  type="button"
-                  onClick={handleConfirm}
-                  className="rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-3.5 py-1.5 text-[13px] font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))]"
-                >
-                  start new session
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMenu(cancelModelSwitch(menu))}
-                  className="rounded-control border border-rule-strong px-3.5 py-1.5 text-[13px] text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-rule-strong hover:bg-surface-card"
-                >
-                  keep {facts.currentName}
-                </button>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+    <div ref={containerRef} className="relative min-w-0">
       <button
+        ref={triggerRef}
         type="button"
         data-model-chip
         aria-haspopup="menu"
         aria-expanded={menu.open}
         onClick={() => setMenu(toggleModelMenu(menu))}
-        // The mockups' mono pill: 999px radius in BOTH themes (the one deliberately shared
-        // radius -- the plan's "mono pill" line), strong rule, raised card surface.
+        // Said once, here, instead of in permanent text beside the chip: the model is fixed for
+        // the life of a session, and choosing another starts a new one.
+        title="model — fixed for this session; switching starts a new session"
+        // The borderless chip look it shares with `ui/ModeChip.tsx`'s trigger: 28px, fully round,
+        // 12px, filling on hover (and while open). `max-w-full` + the name's `truncate` keep a long
+        // model tag from pushing the rest of the row out of the card.
         className={
-          "flex items-center gap-1.5 rounded-full border border-rule-strong px-3 py-1 font-label text-[11px] transition-colors duration-(--dur-fast) ease-(--ease) hover:text-strong " +
-          (menu.open ? "bg-surface-well text-strong" : "bg-surface-card text-body")
+          "flex h-[28px] max-w-full items-center gap-1.5 rounded-full px-2 text-[12px] transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected " +
+          (menu.open ? "bg-surface-selected" : "")
         }
       >
-        <ModelDot lit />
-        {facts.currentName}
-        {/* The design grammar's chevron is the plain ⌄ glyph (no icon library); it flips to
-            point back down at an open, upward popover via a transform -- a state change, not a
-            hover scale. */}
-        <span aria-hidden="true" className={"transition-transform duration-(--dur-fast) ease-(--ease) " + (menu.open ? "rotate-180" : "")}>
-          ⌄
+        {/* The provider glyph: a 14px ring around the dialect's first letter. `aria-hidden` --
+            the model's name beside it is the button's accessible name, and a stray "O" in front of
+            it would be read as part of it. */}
+        <span
+          aria-hidden="true"
+          className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full border border-rule text-[9px] leading-none font-semibold text-body"
+        >
+          {facts.currentMonogram}
         </span>
+        <span className="min-w-0 truncate font-semibold text-strong">{facts.currentName}</span>
+        <IconChevronDown
+          size={12}
+          strokeWidth={ICON_STROKE}
+          aria-hidden="true"
+          // Flips to point back down at an open, upward popover: a state change, not a hover scale.
+          className={"shrink-0 text-muted transition-transform duration-(--dur-fast) ease-(--ease) " + (menu.open ? "rotate-180" : "")}
+        />
       </button>
-      <span className="font-label text-[11px] text-body">model — fixed for this session</span>
+      {/* After the trigger in DOM order, so Tab from the chip walks into the rows; it is
+          absolutely positioned above the chip either way. */}
+      {menu.open ? (
+        <ModelMenu facts={facts} menu={menu} onPickRow={handlePickRow} onConfirm={handleConfirm} onCancel={() => setMenu(cancelModelSwitch(menu))} />
+      ) : null}
     </div>
   );
 }

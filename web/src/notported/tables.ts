@@ -100,14 +100,13 @@ export const PORTED = {
   // the reason; that ruling is superseded here, not silently dropped (see `tables.test.ts`'s own
   // "moved from NOT_PORTED to PORTED" describe block, the same shape `/model`'s row already set).
   "key:overlay-d-delete": "the sidebar row's own delete affordance -- a two-step inline confirm (never the browser's `confirm()`), `data-session-delete`/`-confirm`/`-cancel`, available for an open or closed session, gui.md §8 item 8's UI half (landed 2026-09-19)",
-  // permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13): the composer
-  // strip's own mode chip (`ui/ModeChip.tsx`, `data-mode-chip`/`data-mode`/`data-mode-pending`),
-  // to the left of the model chip -- click or keyboard (Enter/Space, a plain `<button>`) toggles
-  // Ask <-> Plan, disabled while the ordinary slot is busy. `Shift+Tab` is the TUI's OWN
-  // keybinding for the identical toggle (permission-modes.md §12.2's Ruling P14, Task 10 -- not
-  // yet landed at the time this row is written; the web form exists first and this row is what
-  // keeps Task 10 from needing to touch this table at all).
-  "key:shift-tab-mode": "the composer strip's mode chip (`ui/ModeChip.tsx`) -- click or keyboard toggles ask <-> plan, disabled while the ordinary slot is busy, permission-modes.md §12.1",
+  // permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13), restyled by
+  // ui-mac-native-plan.md D8/T6: the composer's own permission dropdown (`ui/ModeChip.tsx`,
+  // `data-mode-chip`/`data-mode`/`data-mode-pending`) -- a menu of Ask / Plan / Auto that names the
+  // mode wanted, disabled while the ordinary slot is busy. `Shift+Tab` is the TUI's OWN keybinding
+  // for the mode cycle (permission-modes.md §12.2's Ruling P14, Task 10); the web client has none,
+  // because Tab is focus order in a browser and rebinding it would break keyboard navigation.
+  "key:shift-tab-mode": "ported as the composer's permission dropdown (`ui/ModeChip.tsx`); the web client has no Shift+Tab binding, because Tab is focus order",
   // --- behaviour affordances (17) ---
   "behavior:chat-first-entry": "same, §6.1 -- no gate screen",
   "behavior:continue-resume": "the default on load, §6.1",

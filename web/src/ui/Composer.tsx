@@ -10,15 +10,20 @@
 // `ui/App.tsx` is the one place that decides whether `Composer` or `ApprovalTakeover` renders,
 // so this file has no approval-awareness of its own at all.
 //
-// ui-product-pass.md U2 adds the STATUS STRIP -- the plan's Layout sketch puts the heat gauge and
-// the model chip on one row under the textarea, and this file owns that row. The gauge is the
-// plan's second signature element; every decision it makes is in `ui/heat.ts` (pure, tested with
-// no DOM), and only its markup is here. Nothing about the `/` menu, `decideEnterAction`, the
-// Enter/Escape ordering or the queued-submit contract changed with it.
+// THE macOS-NATIVE CARD (docs/plans/ui-mac-native-plan.md T6): one large rounded card
+// (`--surface-card`, a hairline border, the soft composer shadow), centred in the transcript's own
+// 800px column. Inside it, top to bottom: the pre-send attachment strip when there is one, the
+// borderless textarea, and a single bottom row -- the `+` attach button, the model picker
+// (`ui/ModelChip.tsx`), the permission dropdown (`ui/ModeChip.tsx`), the context ring, and at the
+// far right the round Send/Steer and Stop buttons. The ring (`ContextRing`, below) replaced the
+// horizontal bar gauge; every decision it makes is in `ui/ring.ts` and `ui/heat.ts` (pure, tested
+// with no DOM), and only its markup is here. Nothing about the `/` menu, `decideEnterAction`, the
+// Enter/Escape ordering, the paste/drop paths or the queued-submit contract changed with the
+// restyle: the same elements, the same accessible names, the same `data-*` hooks.
 //
 // The 2026-09-04 batch (the maintainer's ask: "when we drop an image, can we review it like
 // ChatGPT / Claude Code desktop does?") widens paste-to-attach three ways -- drag-and-drop onto
-// this form, a file-picker button beside Send, and a pre-send preview strip above the textarea --
+// this form, a file-picker button (the `+`), and a pre-send preview strip above the textarea --
 // while staying INSIDE `runtime/reducer.ts`'s existing contract (one `blob/put` at a time through
 // the ordinary slot, refusals unchanged). All three input methods decode down to the SAME
 // `PastedImage` shape and dispatch the SAME `paste_image` event this file already had -- the
@@ -42,10 +47,13 @@ import type { SkillsCatalog } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
-import type { HeatInput, HeatReading, HeatState } from "./heat";
-import { heatLabel, heatReading, tokenReadout } from "./heat";
+import type { HeatInput, HeatReading } from "./heat";
+import { heatReading, tokenReadout } from "./heat";
+import { ICON_SIZE, ICON_STROKE, IconClose, IconImage, IconPlus, IconSend } from "./icons";
 import { ModeChip } from "./ModeChip";
 import { ModelChip } from "./ModelChip";
+import type { RingTone } from "./ring";
+import { RING_CENTER, RING_RADIUS, RING_SIZE, RING_STROKE, dashFor, dashedTrackFor, ringAriaLabel, ringFor, ringTitle } from "./ring";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
 import type { ImageRenderContext } from "./Transcript";
@@ -65,6 +73,35 @@ function menuQueryFor(text: string): string | null {
   return firstToken.toLowerCase();
 }
 
+/** `data-turn`'s own two values (`ui/App.tsx`'s `DATA_ATTRIBUTES.turn`, `runtime/reducer.ts`'s
+ * `turnIsRunning`) -- named here, not imported from `runtime/store`'s `TurnState`, because this
+ * function only ever needs the two-value shape a `boolean` already carries at every call site
+ * (`Composer`'s own `running` prop) and Constraint 14 lets `ui/` read `runtime/store`'s exported
+ * TYPES freely either way; spelling it out locally keeps this pure function's own signature
+ * legible without a reader having to go check what `TurnState` names elsewhere. */
+export type ComposerTurnState = "idle" | "running";
+
+/** The primary button's own word (defect fix, coordinator's in-product review, "Recorded, not
+ * fixed": "Send stays enabled during a turn (that is how steering works) without saying so.").
+ * The composer's `onSubmit` already dispatches the identical `submit_turn` intent either way
+ * (this file's own header doc) -- what differs is only the WORD, so the control keeps legible
+ * about which of the two things pressing it will actually do: `runtime/reducer.ts`'s own
+ * `turnIsRunning` reducer branch turns an ordinary submit into a `turn/steer` the instant a turn
+ * is running, and the button should say so rather than keep reading "Send" for an action that no
+ * longer sends a first message. Pure and total over the same two-value shape `data-turn` itself
+ * carries, so a test can pin the mapping with no DOM (`Composer.test.ts`, mirroring
+ * `decideEnterAction`'s own split).
+ *
+ * The button is a round icon now (docs/plans/ui-mac-native-plan.md T6), so there is no visible
+ * text node for the word to live in: `composerActionsFor` carries it as the idle button's
+ * tooltip, and the running button's tooltip says the longer thing, "Steer the running turn". The
+ * button's `aria-label` (at the call site) stays the SAME string regardless -- a stable
+ * accessible name across a state change is the standard a screen-reader user (and any test that
+ * looks a control up by role+name) can rely on. */
+export function composerPrimaryLabel(turnState: ComposerTurnState): string {
+  return turnState === "running" ? "Steer" : "Send";
+}
+
 /** The `/` menu's own Enter policy (skills.md §10.2, fixing a 2026-09-03 regression): a fully
  * typed command plus Enter must always execute what the human typed -- the menu claims Enter
  * for a PICK only when the human has explicitly navigated it with an arrow key (or Tab) first.
@@ -76,32 +113,6 @@ function menuQueryFor(text: string): string | null {
  * threaded through for symmetry with the caller's own state shape even though today's rule does
  * not need its value; a future refinement (e.g. "only pick on an exact, unambiguous match") has
  * somewhere to read it from without a second parameter object. */
-/** `data-turn`'s own two values (`ui/App.tsx`'s `DATA_ATTRIBUTES.turn`, `runtime/reducer.ts`'s
- * `turnIsRunning`) -- named here, not imported from `runtime/store`'s `TurnState`, because this
- * function only ever needs the two-value shape a `boolean` already carries at every call site
- * (`Composer`'s own `running` prop) and Constraint 14 lets `ui/` read `runtime/store`'s exported
- * TYPES freely either way; spelling it out locally keeps this pure function's own signature
- * legible without a reader having to go check what `TurnState` names elsewhere. */
-export type ComposerTurnState = "idle" | "running";
-
-/** The primary button's own visible word (defect fix, coordinator's in-product review, "Recorded,
- * not fixed": "Send stays enabled during a turn (that is how steering works) without saying
- * so."). The composer's `onSubmit` already dispatches the identical `submit_turn` intent either
- * way (this file's own header doc) -- what changes here is only the WORD, so the control keeps
- * legible about which of the two things pressing it will actually do: `runtime/reducer.ts`'s own
- * `turnIsRunning` reducer branch turns an ordinary submit into a `turn/steer` the instant a turn
- * is running, and the button should say so rather than keep reading "Send" for an action that no
- * longer sends a first message. Pure and total over the same two-value shape `data-turn` itself
- * carries, so a test can pin the mapping with no DOM (`Composer.test.ts`, mirroring
- * `decideEnterAction`'s own split). The button's `aria-label` (below, at the call site) stays
- * the SAME string regardless -- a stable accessible name across a state change is the standard
- * a screen-reader user (and any test that looks a control up by role+name) can rely on; the
- * WORDING distinction lives in the visible text node instead, which sighted users already read
- * fresh on every render. */
-export function composerPrimaryLabel(turnState: ComposerTurnState): string {
-  return turnState === "running" ? "Steer" : "Send";
-}
-
 export function decideEnterAction({
   menuOpen,
   userNavigated,
@@ -111,6 +122,56 @@ export function decideEnterAction({
   readonly draft: string;
 }): "submit" | "pick" {
   return menuOpen && userNavigated ? "pick" : "submit";
+}
+
+// PROVENANCE: NONE -- copy, not a measured or tunable value: the reference screenshot's own
+// composer placeholder (docs/plans/ui-mac-native-plan.md T6), shown whenever no turn is running.
+export const IDLE_PLACEHOLDER = "Ask the agent to build, fix, or explain…";
+
+/** The textarea's placeholder: the idle sentence above, or -- while a turn is running -- today's
+ * `turnRunningPlaceholder` UNCHANGED (`runtime/steering.ts`, specced and tested there: the rule
+ * sentence plus when the running turn started). Total over the two states, so a test can pin that
+ * the running branch is exactly `turnRunningPlaceholder`'s own output and nothing is re-composed
+ * here. */
+export function placeholderFor(running: boolean, turnRunningSince: number | null): string {
+  return running ? turnRunningPlaceholder(turnRunningSince) : IDLE_PLACEHOLDER;
+}
+
+// PROVENANCE: NONE -- copy, the plan's own tooltip for the Steer button (ui-mac-native-plan.md T6).
+export const STEER_BUTTON_TITLE = "Steer the running turn";
+
+/** Which of the bottom row's right-hand buttons exist, and in what state -- pure, so a test can
+ * pin the whole matrix with no renderer (the same split `composerPrimaryLabel` and
+ * `decideEnterAction` take).
+ *
+ *   - idle: the Send button, always there, enabled only with something to send (a whitespace-only
+ *     draft is empty -- `submit` ignores it too);
+ *   - running with a draft: the SAME round button, reading Steer -- the submit dispatches the same
+ *     `submit_turn` either way, and the reducer decides steer, queue or refuse;
+ *   - running with an empty draft: no Send/Steer button at all -- there is nothing to steer with,
+ *     and the Stop button is the one control that means something then;
+ *   - Stop is independent of all of that, under today's `canStop` condition alone, so Stop and
+ *     Steer can show together.
+ *
+ * `title` is the tooltip (see `composerPrimaryLabel` on why the word lives there now). */
+export interface ComposerActions {
+  readonly primary: { readonly kind: "send" | "steer"; readonly enabled: boolean; readonly title: string } | null;
+  readonly stop: boolean;
+}
+
+export function composerActionsFor({
+  running,
+  canStop,
+  draftEmpty,
+}: {
+  readonly running: boolean;
+  readonly canStop: boolean;
+  readonly draftEmpty: boolean;
+}): ComposerActions {
+  if (!running) {
+    return { primary: { kind: "send", enabled: !draftEmpty, title: composerPrimaryLabel("idle") }, stop: canStop };
+  }
+  return { primary: draftEmpty ? null : { kind: "steer", enabled: true, title: STEER_BUTTON_TITLE }, stop: canStop };
 }
 
 /** What a pasted image resolves to before it ever reaches the reducer (gui.md §8 item 7, batch
@@ -212,103 +273,92 @@ export function isFileDrop(types: readonly string[]): boolean {
   return types.includes("Files");
 }
 
-/** THE HEAT GAUGE (ui-product-pass.md, Signature item 2) -- the fill's colour per state.
- *
- * The plan's own words, mapped: "cool steel while idle (`cold`/`warm`), heating through orange to
- * white-hot as the preventive threshold nears (`hot`)". So `cold` is flat `--steel`; `warm` is
- * literally steel mixed halfway toward `--heat` -- the same colour ramp, sampled once, so the bar
- * has somewhere to travel rather than snapping between two hues; `hot` is the ramp's end, a
- * gradient from `--heat` into its own white-hot `--heat-core`, and the ONE place on this page
- * heat is spent on something other than the Send button and the live tick. `quenched` returns to
- * steel -- the pass just cooled it.
- *
- * `unknown` has no entry because it draws no fill at all (see the track below): a state with
- * nothing to measure gets a dashed, empty outline, not a bar in a neutral colour that a person
- * would still read as a level.
- *
- * A total record over the four fillable states, so a sixth `HeatState` is a compile error here
- * rather than a silently unstyled bar -- the same discipline `ui/StatusBar.tsx`'s own
- * `STATUS_PILL_CLASS` uses. Class strings are written out in full (never assembled at runtime)
- * because Tailwind v4 detects utilities by scanning the source text. */
-const HEAT_FILL_CLASS: { readonly [K in Exclude<HeatState, "unknown">]: string } = {
-  cold: "bg-steel",
-  warm: "bg-[color-mix(in_srgb,var(--heat)_50%,var(--steel))]",
-  hot: "bg-[linear-gradient(90deg,var(--heat),var(--heat-core))]",
-  quenched: "bg-steel",
+/** The arc's stroke utility per tone -- a total record over the three tones that draw an arc
+ * (`unknown` draws none), so a fourth tone is a compile error here rather than a silently
+ * unstyled ring. Semantic stroke utilities over the token layer, never a raw colour:
+ * `--text-muted` while the window has room, `--live` as it fills (something is happening),
+ * `--danger` as the preventive compaction threshold nears. Class strings are written out in full
+ * (never assembled at runtime) because Tailwind v4 detects utilities by scanning the source text. */
+const RING_ARC_CLASS: { readonly [K in Exclude<RingTone, "unknown">]: string } = {
+  idle: "stroke-muted",
+  warm: "stroke-live",
+  hot: "stroke-danger",
 };
 
-/** The gauge itself: a real instrument, not a decorative bar.
+/** THE CONTEXT RING (docs/plans/ui-mac-native-plan.md D8/T6; it replaced the horizontal heat
+ * gauge) -- a 16px SVG circle with a 2px stroke showing how much of the context window the
+ * session has used: a quiet track (`--rule-strong`) with an arc over it, drawn clockwise from 12
+ * o'clock. What it shows is decided in `ui/heat.ts` (the reading) and `ui/ring.ts` (fraction,
+ * tone, dash arithmetic, wording); this draws that and decides nothing.
  *
- *   - `data-heat-gauge` + `data-heat-state` are the plan's own named hooks (Constraint 23
- *     mechanism 3: Playwright targets attributes, never scraped copy).
- *   - With a budget: a filled track whose width IS `body_tokens / body_budget`, transitioning
- *     over `--dur-slow`. That transition is the plan's "quench drop -- 300 ms": when a compaction
- *     lands, the fill's own width animates down to the new reading. No keyframes, no JS timer
- *     (`scripts/check_boundaries.py` confines timers to `runtime/`), and `prefers-reduced-motion`
- *     already collapses `--dur-slow` to 0.01 ms in `index.css` -- the reading stays exact either
- *     way, only the travel to it disappears.
+ *   - `data-heat-gauge` + `data-heat-state` are the named hooks (Constraint 23 mechanism 3:
+ *     Playwright targets attributes, never scraped copy; `compaction.spec.ts` reads both), on
+ *     the ring's ROOT, with the values the bar gauge carried.
+ *   - With a budget: the arc's length IS `body_tokens / body_budget`, and it transitions over
+ *     `--dur-slow`. That transition is the plan's "quench drop -- 300 ms": when a compaction
+ *     lands, the arc animates down to the new reading. No keyframes, no JS timer (`scripts/
+ *     check_boundaries.py` confines timers to `runtime/`), and `prefers-reduced-motion` already
+ *     collapses `--dur-slow` to 0.01 ms in `index.css` -- the reading stays exact either way,
+ *     only the travel to it disappears.
  *   - With NO budget (a session on a model with no known context window, or a session with no
- *     token sample yet -- `heat.ts`'s `usable()` gate needs both): a DASHED, empty outline
- *     reading "no window". The dashes are the point -- an unfilled solid track looks like a
- *     reading of zero, and this gauge is not reading zero, it has nothing to read.
+ *     token sample yet -- `heat.ts`'s `usable()` gate needs both): a DASHED, empty track and no
+ *     arc. The dashes are the point -- an unfilled solid track looks like a reading of zero, and
+ *     this ring is not reading zero, it has nothing to read.
  *
- * `role="img"` with an `aria-label` naming the state in words, because the bar's meaning is
- * carried entirely by colour and width; the visible mono figure beside it is the same fact for
- * everyone else. */
-function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readonly readout: string | null }): ReactElement {
-  const label = heatLabel(reading);
+ * `role="img"` with an `aria-label` naming the reading in words, because the arc's meaning is
+ * carried entirely by colour and length; the `title` is the same fact for everyone else, plus the
+ * session's token total (`readout`, `heat.ts`'s `tokenReadout`) labelled as the running total it
+ * is. Exported so `Composer.test.ts` can render it directly. */
+export function ContextRing({ reading, readout }: { readonly reading: HeatReading; readonly readout: string | null }): ReactElement {
+  const ring = ringFor(reading);
+  // No arc at 0%: a zero-length dash with round caps still paints a dot, and "nothing used yet"
+  // should read as a plain track.
+  const dash = ring.fraction !== null && ring.fraction > 0 ? dashFor(ring.fraction, RING_RADIUS) : null;
   return (
-    <div
+    <span
       data-heat-gauge
       data-heat-state={reading.state}
-      className="flex min-w-0 shrink-0 items-center gap-2"
       role="img"
-      aria-label={
-        reading.percent !== null
-          ? `context heat: ${label} of the context window`
-          : // Defect fix (heat.ts's `UnknownReason`): the spoken description now names the SAME
-            // fact the visible `label` above already switched to -- a screen reader must never
-            // hear "no context window is configured" for a session that has a real, known
-            // budget and is merely waiting on its first token sample.
-            reading.reason === "no_window"
-            ? "context heat: no context window is configured, so there is no budget to measure"
-            : "context heat: a context window is configured, but no usage has been reported yet"
-      }
+      aria-label={ringAriaLabel(reading)}
+      title={ringTitle(reading, readout)}
+      // 28px square so the hover target matches the buttons beside it; the SVG sits in its centre.
+      className="flex h-[28px] w-[28px] shrink-0 items-center justify-center"
     >
-      <span className="font-label text-[10px] tracking-[0.14em] text-body uppercase">Heat</span>
-      {reading.fill === null ? (
-        <span aria-hidden="true" className="h-2 w-24 rounded-full border border-dashed border-rule-strong" />
-      ) : (
-        <span aria-hidden="true" className="h-2 w-24 overflow-hidden rounded-full bg-surface-well">
-          <span
-            data-heat-fill
-            style={{ width: `${reading.fill * 100}%` }}
-            className={"block h-full rounded-full transition-[width] duration-[var(--dur-slow)] ease-[var(--ease)] " + HEAT_FILL_CLASS[reading.state]}
+      <svg width={RING_SIZE} height={RING_SIZE} viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`} aria-hidden="true" focusable="false">
+        <circle
+          cx={RING_CENTER}
+          cy={RING_CENTER}
+          r={RING_RADIUS}
+          fill="none"
+          strokeWidth={RING_STROKE}
+          strokeDasharray={ring.tone === "unknown" ? dashedTrackFor(RING_RADIUS) : undefined}
+          className="stroke-rule-strong"
+        />
+        {dash !== null && ring.tone !== "unknown" ? (
+          <circle
+            data-heat-arc
+            cx={RING_CENTER}
+            cy={RING_CENTER}
+            r={RING_RADIUS}
+            fill="none"
+            strokeWidth={RING_STROKE}
+            strokeLinecap="round"
+            strokeDasharray={dash.dasharray}
+            // SVG circles start at 3 o'clock; a quarter turn back puts the start at 12.
+            transform={`rotate(-90 ${RING_CENTER} ${RING_CENTER})`}
+            className={RING_ARC_CLASS[ring.tone] + " transition-[stroke-dasharray] duration-(--dur-slow) ease-(--ease)"}
           />
-        </span>
-      )}
-      {/* The readout, tabular mono. `--text-body`, not `--text-muted`: at 11px on the page
-          surface the light theme's muted ink measures about 4.0:1 (U3's finding), and a gauge
-          whose number is hard to read is not an instrument. */}
-      <span className="tnum shrink-0 font-label text-[11px] text-body">{label}</span>
-      {readout !== null ? (
-        <>
-          <span aria-hidden="true" className="font-label text-[11px] text-body">
-            ·
-          </span>
-          <span className="tnum truncate font-label text-[11px] text-body" title="tokens this session has spent, input and output (a running total, not the live context size)">
-            {readout}
-          </span>
-        </>
-      ) : null}
-    </div>
+        ) : null}
+      </svg>
+    </span>
   );
 }
 
 /** THE PRE-SEND PREVIEW STRIP (the 2026-09-04 batch's own brief, item 3: "review it like ChatGPT
  * / Claude Code desktop does"; widened to N thumbnails by the 2026-09-19 multi-image batch).
- * Renders above the textarea, driven entirely by `ui/attachment.ts`'s `attachmentStripStateFor`
- * decision -- this component only draws what that decision says, it decides nothing itself.
+ * Renders at the top of the composer card, above the textarea, driven entirely by
+ * `ui/attachment.ts`'s `attachmentStripStateFor` decision -- this component only draws what that
+ * decision says, it decides nothing itself.
  *
  *   - `"empty"`: renders nothing at all (no empty strip taking up a row for no reason).
  *   - `"uploading"`/`"staged"`: one {@link AttachmentChip} per entry of `attachment.items`, in
@@ -319,12 +369,12 @@ function HeatGauge({ reading, readout }: { readonly reading: HeatReading; readon
  *     pastes three images and only two have confirmed does not have to wait for the third to see
  *     the first two's real thumbnails.
  *
- * Quiet by design (the brief's own words: "heat is spent only on Send; the strip uses the
- * surface/rule tokens") -- `surface-well`/`rule`, no `--heat` or `--steel` anywhere in this
- * component. Exported (this batch) so `Composer.test.ts` can render it directly via
+ * The macOS-native look (ui-mac-native-plan.md T6): a row of 48px rounded thumbnails with a small
+ * round x at each one's corner, `px-3 pt-3` inside the card -- greyscale only, no accent: a staged
+ * image is not an action. Exported so `Composer.test.ts` can render it directly via
  * `react-dom/server`'s `renderToStaticMarkup` -- no DOM, no `@testing-library/react` (Global
  * Constraint 13), the same "pure decision, pure markup, tested separately from the rest of a
- * many-prop component" split `ui/heat.ts`/`HeatGauge` already draws one section up. */
+ * many-prop component" split `ui/heat.ts`/`ContextRing` already draws one section up. */
 export function AttachmentStrip({
   attachment,
   imageContext,
@@ -338,7 +388,7 @@ export function AttachmentStrip({
     return null;
   }
   return (
-    <div data-attachment-strip data-attachment-state={attachment.kind} className="flex flex-wrap items-center gap-2">
+    <div data-attachment-strip data-attachment-state={attachment.kind} className="flex flex-wrap items-center gap-2 px-3 pt-3">
       {attachment.items.map((item) => (
         <AttachmentChip key={item.localId} item={item} imageContext={imageContext} onRemove={onRemove} />
       ))}
@@ -349,11 +399,15 @@ export function AttachmentStrip({
 /** One strip entry -- either the "uploading…" placeholder (the client's OWN measured facts,
  * since `blob_stored` has not answered yet for this one) or a real thumbnail (`imageContext`, the
  * SAME `served`/`getObjectUrl` shape `ui/Transcript.tsx`'s `ChatImages` already renders from --
- * reused, not duplicated). Both carry the remove (×) control
+ * reused, not duplicated). Both carry the remove (x) control
  * (`data-attachment-remove={item.localId}`) -- unlike the single-slot batch, an `"uploading"`
  * entry IS removable now: `discard_pending_attachment`'s own doc explains why that is safe
  * (the in-flight `blob/put` still runs to completion; its eventual confirmation is simply
- * dropped, the same harmless-orphaned-blob reasoning that control always relied on). */
+ * dropped, the same harmless-orphaned-blob reasoning that control always relied on).
+ *
+ * The tile has no visible caption any more -- the facts it used to print (`4×2 image/png`) are
+ * its tooltip, and a visually-hidden line on the tiles that have no `alt` of their own (the
+ * uploading and not-yet-fetched ones), so a screen reader still hears them. */
 function AttachmentChip({
   item,
   imageContext,
@@ -363,6 +417,9 @@ function AttachmentChip({
   readonly imageContext: ImageRenderContext;
   readonly onRemove: (localId: number) => void;
 }): ReactElement {
+  // Hangs off the tile's top-right corner (the tile is `relative`, deliberately NOT clipped, so
+  // the button can overhang it). The accessible name and the data hook are the ones this control
+  // has always carried.
   const removeButton = (
     <button
       type="button"
@@ -370,23 +427,28 @@ function AttachmentChip({
       data-attachment-remove={item.localId}
       aria-label="remove attached image"
       title="remove attached image"
-      className="shrink-0 rounded-control border border-rule px-2 py-1 font-label text-xs text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-body"
+      className="absolute -top-1.5 -right-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full border border-rule-strong bg-surface-page text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:text-strong"
     >
-      ×
+      <IconClose size={10} strokeWidth={2.25} aria-hidden="true" />
     </button>
   );
   if (item.kind === "uploading") {
+    const caption = `uploading… ${item.width}×${item.height} ${item.mime}`;
     return (
-      <div className="flex items-center gap-2 rounded-card border border-dashed border-rule-strong bg-surface-well px-2 py-1.5">
-        <span aria-hidden="true" className="h-10 w-10 shrink-0 animate-pulse rounded-chip bg-surface-card" />
-        <span className="max-w-[9rem] truncate font-label text-xs text-muted">
-          uploading… {item.width}×{item.height} {item.mime}
+      <div className="relative h-12 w-12 shrink-0" title={caption}>
+        <span
+          aria-hidden="true"
+          className="flex h-12 w-12 animate-pulse items-center justify-center rounded-[8px] border border-dashed border-rule-strong bg-surface-well text-faint"
+        >
+          <IconImage size={ICON_SIZE} strokeWidth={ICON_STROKE} />
         </span>
+        <span className="sr-only">{caption}</span>
         {removeButton}
       </div>
     );
   }
   const { image } = item;
+  const caption = `${image.width}×${image.height} · ${image.mime}`;
   // Reuses `ui/Transcript.tsx`'s own served/unserved/in-flight decision verbatim
   // (`ChatImages`'s own doc) -- `imageContext.served` is `false` only when `Blobs` itself is
   // unserved (unreachable in practice, `blobsServed`'s own doc), and `getObjectUrl` returns
@@ -394,7 +456,7 @@ function AttachmentChip({
   // off the instant `blob_stored` confirms the attachment (`advanceBlobPut`, `runtime/reducer.ts`).
   const objectUrl = imageContext.served ? imageContext.getObjectUrl(image.hash) : undefined;
   return (
-    <div className="flex items-center gap-2 rounded-card border border-rule bg-surface-well px-2 py-1.5">
+    <div className="relative h-12 w-12 shrink-0" title={caption}>
       {objectUrl !== undefined ? (
         <img
           data-chat-image="served"
@@ -402,16 +464,20 @@ function AttachmentChip({
           width={image.width}
           height={image.height}
           alt={`${image.mime} image, ${image.width}x${image.height}`}
-          className="h-10 w-10 shrink-0 rounded-chip border border-rule object-cover"
+          className="h-12 w-12 rounded-[8px] border border-rule object-cover"
         />
       ) : (
-        <span aria-hidden="true" data-chat-image="placeholder" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-chip border border-dashed border-rule-strong font-label text-[9px] text-muted">
-          img
-        </span>
+        <>
+          <span
+            aria-hidden="true"
+            data-chat-image="placeholder"
+            className="flex h-12 w-12 items-center justify-center rounded-[8px] border border-dashed border-rule-strong bg-surface-well text-faint"
+          >
+            <IconImage size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+          </span>
+          <span className="sr-only">{caption}</span>
+        </>
       )}
-      <span className="max-w-[9rem] truncate font-label text-xs text-muted">
-        {image.width}×{image.height} · {image.mime}
-      </span>
       {removeButton}
     </div>
   );
@@ -451,7 +517,7 @@ export interface ComposerProps {
   /** The pre-send preview strip's own state (the 2026-09-04 batch; widened to N images by the
    * 2026-09-19 multi-image batch) -- empty/uploading/staged, precomputed by `ui/App.tsx` from
    * `AppState.pendingAttachments` via `ui/attachment.ts`'s `attachmentStripStateFor`, the same
-   * "`ui/App.tsx` narrows it, this component renders it" split `heat` above already uses
+   * "`ui/App.tsx` narrows it, this component renders it" split `heat` below already uses
    * (Constraint 14). */
   readonly attachment: AttachmentStripState;
   /** Every staged image's own thumbnail -- the SAME `ImageRenderContext` `ui/Transcript.tsx`'s
@@ -460,7 +526,7 @@ export interface ComposerProps {
    * path a served image in the transcript already uses (`advanceBlobPut`, `runtime/reducer.ts`,
    * fetches it the instant EACH attachment stages, for exactly this). */
   readonly imageContext: ImageRenderContext;
-  /** One chip's own remove (×) control -- dispatches `discard_pending_attachment` with that
+  /** One chip's own remove (x) control -- dispatches `discard_pending_attachment` with that
    * entry's `localId` (`runtime/reducer.ts`): clears ONE staged-or-uploading entry client-side
    * only, no wire call (widened from the single-slot batch's own no-argument
    * `() => void`, since there is no longer only one entry to name). */
@@ -486,14 +552,14 @@ export interface ComposerProps {
    * `models`/`skillsCatalog` already are (Constraint 14) -- the ONE reason `ModeChip` disables
    * itself. */
   readonly modeChipDisabled: boolean;
-  /** Dispatches `set_mode` (`runtime/reducer.ts`) -- the same `AppEvent` `ModeChip`'s own click/
-   * keyboard toggle always produces, never a second path. */
+  /** Dispatches `set_mode` with no target (`runtime/reducer.ts`) -- the old cycle, `ask -> auto ->
+   * plan -> ask`. Only the FALLBACK now: `ModeChip` calls it when `onSetMode` below is absent. */
   readonly onToggleMode: () => void;
   /** Picks a permission mode BY NAME (ui-mac-native-plan.md T3, D8): dispatches `set_mode` with
    * `target`, the picker form `runtime/reducer.ts` gained in T1b -- the same request path and
-   * guards as the cycle above, but naming the mode already in effect is a silent no-op. OPTIONAL
-   * and nothing reads it yet: the restyled mode dropdown (T6) is what calls it, and `ui/App.tsx`
-   * threads it now so that task never has to touch the shell. */
+   * guards as the cycle above, but naming the mode already in effect is a silent no-op. OPTIONAL,
+   * and `ModeChip`'s dropdown is what calls it (`ui/ModeChip.tsx`'s `modePickFor`); `ui/App.tsx`
+   * threads it. */
   readonly onSetMode?: (target: PermissionMode) => void;
   /** skills-plan.md Task 16 (skills.md §10.2): the last `skill/list` reply for the active
    * session, `null` before the `/` menu has ever opened this session -- threaded down from
@@ -503,19 +569,21 @@ export interface ComposerProps {
    * transitions from closed to open, never on every keystroke while it stays open (this file's
    * own `useEffect`, keyed on that transition). */
   readonly onOpenSkillMenu: () => void;
-  /** ui-product-pass.md U2 (Signature item 2): everything the status strip's heat gauge reads,
-   * as ONE precomputed prop -- the same "`ui/App.tsx` narrows it, this component renders it"
-   * shape `models`/`skillsCatalog` already use (Constraint 14). See {@link ComposerHeat}. */
+  /** Everything the context ring reads (the context-window gauge, drawn as a ring since
+   * ui-mac-native-plan.md D8), as ONE precomputed prop -- the same "`ui/App.tsx` narrows it, this
+   * component renders it" shape `models`/`skillsCatalog` already use (Constraint 14). See
+   * {@link ComposerHeat}. */
   readonly heat: ComposerHeat;
 }
 
-/** The gauge's inputs plus the one number the strip prints beside it.
+/** The ring's inputs plus the one number its tooltip prints.
  *
  * `bodyTokens`/`bodyBudget`/`justCompacted` are `ui/heat.ts`'s own {@link HeatInput}, reused
- * rather than restated so the gauge's contract lives in exactly one place. `sessionTokens` is
- * separate on purpose: it is NOT the gauge's fill, it is `AppState.tokens` -- the running fold of
+ * rather than restated so the reading's contract lives in exactly one place. `sessionTokens` is
+ * separate on purpose: it is NOT the ring's fill, it is `AppState.tokens` -- the running fold of
  * every `MetricSample::Tokens` on the active session -- and conflating a session total with a
- * live body size is the specific dishonesty `ui/heat.ts`'s `tokenReadout` doc exists to prevent. */
+ * live body size is the specific dishonesty `ui/heat.ts`'s `tokenReadout` doc exists to prevent.
+ * The ring's tooltip prints it labelled as a session total (`ui/ring.ts`'s `ringTitle`). */
 export interface ComposerHeat extends HeatInput {
   /** `AppState.tokens` verbatim (`runtime/reducer.ts`), `null` before the first sample. */
   readonly sessionTokens: { readonly input: number; readonly output: number } | null;
@@ -538,6 +606,7 @@ export function Composer({
   modePendingTo,
   modeChipDisabled,
   onToggleMode,
+  onSetMode,
   skillsCatalog,
   onOpenSkillMenu,
   heat,
@@ -806,7 +875,16 @@ export function Composer({
     // is an honest "does nothing special" rather than a submit shortcut in disguise.
   }
 
+  // Whether there is anything to send -- the same trim `submit` applies, so a whitespace-only
+  // draft is empty for the button exactly as it is for Enter.
+  const draftEmpty = text.trim().length === 0;
+  const actions = composerActionsFor({ running, canStop, draftEmpty });
+
   return (
+    // The OUTER wrapper (`mx-auto max-w-[800px] px-[26px]`): the transcript's own column and side
+    // padding, so the card lines up with the text above it. It is the form -- drag, drop and
+    // submit are handled here -- but the VISIBLE box is the card inside it, so the drop-target
+    // outline below sits on the card, not on the padding around it.
     <form
       aria-label="composer"
       onSubmit={(event) => {
@@ -819,22 +897,28 @@ export function Composer({
       // `data-drop-active` (this batch's own brief, mechanism 3: Playwright targets attributes,
       // never scraped copy or a class-list scan) -- present only while dragging an image over
       // this form, absent otherwise, the same "attribute presence carries the boolean" idiom
-      // `data-jump-latest` already uses in `ui/Transcript.tsx`. The visual itself is a token-
-      // styled steel dashed outline (`--steel`, `border-dashed`) plus a faint steel tint -- steel,
-      // not heat: this is a "where a drop would land" affordance, not a happening/do action
-      // (`ui/README.md`'s own heat rule, the same reasoning `HeatGauge`'s unknown-state dashed
-      // outline already uses one file over).
+      // `data-jump-latest` already uses in `ui/Transcript.tsx`. The visual itself is on the card:
+      // a dashed accent outline over an accent tint -- the user's own action, "where a drop would
+      // land", in the colour the focus ring and Send already use.
       data-drop-active={dropActive || undefined}
-      className={
-        "flex flex-col gap-2.5 border-t border-rule bg-surface-page p-3 transition-colors duration-(--dur-fast) ease-(--ease)" +
-        (dropActive ? " outline outline-2 -outline-offset-2 outline-dashed outline-steel bg-[color-mix(in_srgb,var(--steel)_6%,var(--surface-page))]" : "")
-      }
+      className="mx-auto w-full max-w-[800px] shrink-0 px-[26px] pt-[6px] pb-[15px]"
     >
-      <AttachmentStrip attachment={attachment} imageContext={imageContext} onRemove={onRemoveAttachment} />
-      <div className="relative flex items-end gap-2">
-        {/* skills.md §10.2 (skills-plan.md Task 16): the composer's own `/` menu, anchored to
-            this row so it floats ABOVE the textarea -- the same upward-popover idiom
-            `ui/ModelChip.tsx`'s own menu already uses one row over. */}
+      <div
+        // THE CARD: 16px radius, `--surface-card`, a hairline border and the soft composer
+        // shadow. `relative` anchors the `/` menu above it; NOT `overflow-hidden`, which would
+        // clip that menu. Focus shows here, on the card, as an accent-tinted border
+        // (`focus-within`) rather than as a ring on the textarea. The fill is swapped, not
+        // layered, while a drop is active: two `bg-*` utilities on one element resolve by
+        // stylesheet order, not class order.
+        className={
+          "relative rounded-composer border border-rule-strong shadow-composer transition-colors duration-(--dur-fast) ease-(--ease) focus-within:border-accent/60 " +
+          (dropActive ? "bg-tint-accent outline-2 -outline-offset-2 outline-dashed outline-accent" : "bg-surface-card")
+        }
+      >
+        <AttachmentStrip attachment={attachment} imageContext={imageContext} onRemove={onRemoveAttachment} />
+        {/* skills.md §10.2 (skills-plan.md Task 16): the composer's own `/` menu, anchored to the
+            card so it floats ABOVE the whole composer -- the same upward-popover idiom
+            `ui/ModelChip.tsx`'s own menu already uses one row down. */}
         {menuVisible ? (
           <SkillMenu
             entries={menuEntries}
@@ -863,82 +947,86 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={running ? turnRunningPlaceholder(turnRunningSince) : undefined}
+          placeholder={placeholderFor(running, turnRunningSince)}
           autoFocus
           aria-label="message"
-          rows={1}
-          // U-fixup item 3: the global `:focus-visible` ring (`index.css`) is a 2px `--heat`
-          // outline -- right for a button or a link, but on a field this LARGE it read as an
-          // error state (01-cold-load.png / 02-tool-card.png), and heat is reserved for
-          // happening/do (`ui/README.md`'s own rule) -- a field merely being focused is neither.
-          // Quieted here, on this one element, rather than in the global rule: a 1px `--steel`
-          // border shift (steel is "where/what," exactly what a focused field IS) plus a soft
-          // inset in the same colour, standing in for the outline this element alone suppresses.
-          // Send (below) stays the one heat-filled control on this page.
-          className="max-h-40 min-h-[2.5rem] flex-1 resize-none rounded-card border border-rule bg-surface-card px-3 py-2 font-body text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) placeholder:font-body placeholder:text-muted placeholder:italic focus-visible:border-steel focus-visible:shadow-[inset_0_0_0_3px_color-mix(in_srgb,var(--steel)_14%,transparent)] focus-visible:outline-none"
+          rows={2}
+          // Transparent, borderless and ringless: the card is the field. 13px over an 18px line;
+          // `min-h-[52px]` is two rows plus the padding, and `field-sizing-content` makes the box
+          // grow with its text up to `max-h-40` (160px, the cap it has always had), where it
+          // scrolls instead. Where a browser does not support `field-sizing`, it stays two rows
+          // and scrolls -- nothing breaks. `outline-none` quiets the global `:focus-visible` ring
+          // on this one element; the card's `focus-within` border says "focused" instead. The
+          // `pb-[4px]` brings the whole card to the measured ~92px (2px borders + 52px field +
+          // 38px bottom row).
+          className="slim-scroll block max-h-40 min-h-[52px] w-full field-sizing-content resize-none bg-transparent px-[14px] pt-[12px] pb-[4px] text-[13px] leading-[18px] text-body outline-none placeholder:text-muted"
         />
-        {/* The file-picker button (this batch's own brief, item 2): a bordered, plain control --
-            same "not the primary, so not heat" stance `StopButton` already takes -- beside Send.
-            The real picker UI is the hidden native `<input type="file">` just below; this button
-            only forwards a click to it (`handleAttachClick`). Refusals (oversized, unserved,
-            slot busy) are the REDUCER's decision either way, mirrored verbatim from paste/drop --
-            this button is never disabled for any of them, the same "always call through, let the
-            reducer say no" stance `onAttachImage`'s own doc already states for paste. */}
-        <button
-          type="button"
-          onClick={handleAttachClick}
-          data-attach-image
-          aria-label="attach image"
-          title="attach image"
-          className="h-10 shrink-0 rounded-control border border-rule-strong px-3 font-label text-sm text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:border-steel hover:text-steel"
-        >
-          <span aria-hidden="true">📎</span>
-        </button>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          onChange={handleFileInputChange}
-          hidden
-          tabIndex={-1}
-          aria-hidden="true"
-        />
-        {/* THE ONE HEAT-FILLED CONTROL ON THIS PAGE (ui-product-pass.md's heat rule: heat means
-            happening/do, and Send is the do). Token-driven (`--btn-primary-*`, index.css): solid
-            `--heat` with this theme's own page colour as its ink, in BOTH themes, from the tokens
-            alone -- no theme conditional here. Hover is two token moves: a 12 %-accent gradient
-            overlay and an `--accent-hover` border (a step from `--heat` toward its own white-hot
-            core). Nothing scales, nothing lifts. Every other control in this shell is bordered or
-            plain, which is what keeps this one legible as the primary. */}
-        <button
-          type="submit"
-          // The visible word switches with the turn (`composerPrimaryLabel`, above); the
-          // accessible name does not -- "send message" names what this control's ROLE in the
-          // form always is (the one control that dispatches the draft), stable across the state
-          // change the same way `aria-label="message"` on the textarea never changes either.
-          aria-label="send message"
-          className="h-10 shrink-0 rounded-control border border-(--btn-primary-border) bg-(--btn-primary-bg) px-4 text-sm font-[600] text-(--btn-primary-fg) transition-colors duration-(--dur-fast) ease-(--ease) hover:border-(--accent-hover) hover:bg-[linear-gradient(color-mix(in_srgb,var(--accent)_12%,transparent),color-mix(in_srgb,var(--accent)_12%,transparent))] disabled:opacity-40"
-        >
-          {composerPrimaryLabel(running ? "running" : "idle")}
-        </button>
-        {canStop ? <StopButton onStop={onInterrupt} /> : null}
-      </div>
-      {/* THE STATUS STRIP (ui-product-pass.md's Layout sketch, the bottom row verbatim:
-          `[ heat gauge ████████░░░░ 71% · 200k ] [ model ▾ ]`). The gauge leads it, the model
-          chip follows. `ModelChip` still returns `null` on an empty roster (Constraint 2), which
-          now leaves the gauge alone on the row rather than removing the row -- the gauge is a
-          property of the SESSION, not of the model roster, so it does not disappear with the
-          chip. Wraps at narrow widths instead of overflowing, since below 720px this row shares a
-          much shorter line. */}
-      <div data-composer-strip className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <HeatGauge reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
-        {/* permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13): the mode
-            chip sits to the LEFT of the model chip -- `ModeChip` returns `null` on an unloaded
-            mode (Ruling P7) the same way `ModelChip` returns `null` on an empty roster
-            (Constraint 2), so neither chip's own absence disturbs the other's placement. */}
-        <ModeChip mode={mode} pendingTo={modePendingTo} disabled={modeChipDisabled} onToggle={onToggleMode} />
-        <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
+        {/* THE BOTTOM ROW, left to right: attach, model picker, permission dropdown, context
+            ring, then (`ml-auto`) the actions. Each of the three pickers returns `null` when it
+            has nothing to show (`ModelChip` on an empty roster, Constraint 2; `ModeChip` on an
+            unloaded mode, Ruling P7), which simply closes the gap -- the ring is a property of
+            the SESSION, not of the roster, so it stays either way. */}
+        <div data-composer-strip className="flex items-center gap-1 px-[8px] pt-[2px] pb-[8px]">
+          {/* The file-picker button (this batch's own brief, item 2): a plain round `+`, muted,
+              filling on hover. The real picker UI is the hidden native `<input type="file">` just
+              below; this button only forwards a click to it (`handleAttachClick`). Refusals
+              (oversized, unserved, slot busy) are the REDUCER's decision either way, mirrored
+              verbatim from paste/drop -- this button is never disabled for any of them, the same
+              "always call through, let the reducer say no" stance `onAttachImage`'s own doc
+              already states for paste. */}
+          <button
+            type="button"
+            onClick={handleAttachClick}
+            data-attach-image
+            aria-label="attach image"
+            title="attach image"
+            className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected"
+          >
+            <IconPlus size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            onChange={handleFileInputChange}
+            hidden
+            tabIndex={-1}
+            aria-hidden="true"
+          />
+          <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
+          {/* permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13), now the
+              dropdown of ui-mac-native-plan.md D8: `onSetMode` names the mode chosen; `onToggleMode`
+              (the old cycle) is only its fallback. */}
+          <ModeChip mode={mode} pendingTo={modePendingTo} disabled={modeChipDisabled} onToggle={onToggleMode} onSetMode={onSetMode} />
+          <ContextRing reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {/* Send / Steer: ONE round 28px button, the same `submit` either way
+                (`composerActionsFor` decides which exists and whether it is enabled). Filled
+                accent when it has something to send -- the user's own voice and the primary
+                action, the plan's colour roles -- and a quiet `bg-surface-field` disc, really
+                `disabled`, when it does not. The accessible name does not change with the turn:
+                "send message" names what this control's ROLE in the form always is (the one
+                control that dispatches the draft), stable across the state change the same way
+                `aria-label="message"` on the textarea never changes either; the tooltip carries
+                the word (Send / "Steer the running turn"). */}
+            {actions.primary !== null ? (
+              <button
+                type="submit"
+                aria-label="send message"
+                title={actions.primary.title}
+                disabled={!actions.primary.enabled}
+                className={
+                  "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full transition-colors duration-(--dur-fast) ease-(--ease) " +
+                  (actions.primary.enabled ? "bg-accent text-on-accent hover:bg-accent-hover" : "bg-surface-field text-faint")
+                }
+              >
+                <IconSend size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+              </button>
+            ) : null}
+            {actions.stop ? <StopButton onStop={onInterrupt} /> : null}
+          </div>
+        </div>
       </div>
     </form>
   );

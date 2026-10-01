@@ -1,6 +1,17 @@
+// The pure state machine and row facts are tested below with no renderer at all (the same
+// discipline `SkillMenu.test.ts` follows). docs/plans/ui-mac-native-plan.md T6 restyles the chip
+// and its popover, and the markup is pinned the way `ModeChip.test.ts` and `Composer.test.ts` pin
+// theirs: `react-dom/server`'s `renderToStaticMarkup`, which needs no DOM (Global Constraint 13).
+// A static render runs no effects and holds the initial (closed) state, so the closed chip is
+// rendered through `ModelChip` itself and the OPEN popover through the exported presentational
+// `ModelMenu`, fed each `ModelMenuState` the pure functions produce.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import {
+  ModelChip,
+  ModelMenu,
   cancelModelSwitch,
   closeModelMenu,
   confirmModelSwitch,
@@ -9,8 +20,10 @@ import {
   modelChipHandlers,
   modelRowBadge,
   pickModelRow,
+  providerMonogram,
   toggleModelMenu,
 } from "./ModelChip";
+import type { ModelMenuState } from "./ModelChip";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 
 function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
@@ -139,5 +152,210 @@ describe("modelChipHandlers -- wires the confirm button to the EXISTING /model A
     // when `menu.pending !== null`, and `pickModelRow`'s own test above proves the current row
     // never sets `pending`.
     expect(pickModelRow({ name: "local", isCurrent: true }).pending).toBeNull();
+  });
+});
+
+describe("providerMonogram -- the letter in the chip's round provider glyph", () => {
+  it("is the dialect's first letter, upper-cased", () => {
+    expect(providerMonogram("anthropic", "claude")).toBe("A");
+    expect(providerMonogram("openai", "gpt")).toBe("O");
+    expect(providerMonogram("openai (ollama)", "qwen")).toBe("O");
+  });
+
+  it("falls back to the model's own name when the dialect is unknown or blank", () => {
+    expect(providerMonogram(null, "qwen3.8")).toBe("Q");
+    expect(providerMonogram(undefined, "local")).toBe("L");
+    expect(providerMonogram("   ", "mistral")).toBe("M");
+  });
+
+  it("is `?` when there is nothing at all to take a letter from", () => {
+    expect(providerMonogram("", "")).toBe("?");
+    expect(providerMonogram(null, "  ")).toBe("?");
+  });
+
+  it("takes the first code POINT, so a name led by an astral character is not cut in half", () => {
+    expect(providerMonogram(null, "🦙llama")).toBe("🦙");
+  });
+
+  it("the chip's facts carry the CURRENT model's monogram, matched the same name-or-tag way isCurrent is", () => {
+    const roster = [model({ name: "first", dialect: "anthropic" }), model({ name: "second", model_tag: "qwen", dialect: "openai (ollama)" })];
+    expect(modelChipFacts(roster, "second").currentMonogram).toBe("O");
+    expect(modelChipFacts(roster, "qwen").currentMonogram).toBe("O"); // by model_tag
+    expect(modelChipFacts(roster, "first").currentMonogram).toBe("A");
+  });
+
+  it("a session whose model is not in the roster takes its letter from the name it reports", () => {
+    expect(modelChipFacts([model({ name: "first", dialect: "anthropic" })], "mystery").currentMonogram).toBe("M");
+  });
+});
+
+const ROSTER: readonly ModelProfileView[] = [
+  model({ name: "scripted-daemon", model_tag: "scripted-daemon", dialect: "anthropic" }),
+  model({ name: "local", model_tag: "qwen3.8:27b-mlx", dialect: "openai (ollama)" }),
+];
+
+function renderChip(overrides: { readonly models?: readonly ModelProfileView[]; readonly currentModelName?: string } = {}): string {
+  return renderToStaticMarkup(createElement(ModelChip, { models: ROSTER, currentModelName: "scripted-daemon", onSwitchModel: () => {}, ...overrides }));
+}
+
+describe("ModelChip -- the closed chip's markup", () => {
+  it("renders nothing at all for an empty roster (Constraint 2), never a placeholder chip", () => {
+    expect(renderChip({ models: [] })).toBe("");
+  });
+
+  it("keeps data-model-chip and the menu-button semantics, collapsed", () => {
+    const markup = renderChip();
+    expect(markup).toMatch(/<button type="button" data-model-chip="true" aria-haspopup="menu" aria-expanded="false"/);
+    expect(markup).not.toContain("data-model-menu");
+  });
+
+  it("is a borderless 28px round chip at 12px, filling on hover", () => {
+    const trigger = renderChip().match(/<button[^>]*>/)?.[0] ?? "";
+    for (const token of ["h-[28px]", "rounded-full", "px-2", "text-[12px]", "hover:bg-surface-selected"]) {
+      expect(trigger).toContain(token);
+    }
+    expect(trigger).not.toMatch(/\bborder\b/);
+  });
+
+  it("holds the provider monogram (a 14px ring, 9px semibold, decorative), the model name in bold strong ink, and a 12px chevron", () => {
+    const markup = renderChip();
+    expect(markup).toMatch(
+      /<span aria-hidden="true" class="[^"]*h-\[14px\] w-\[14px\][^"]*rounded-full border border-rule text-\[9px\][^"]*font-semibold[^"]*">A<\/span>/,
+    );
+    expect(markup).toMatch(/<span class="[^"]*font-semibold text-strong">scripted-daemon<\/span>/);
+    expect(markup).toMatch(/<svg[^>]*width="12"[^>]*aria-hidden="true"/);
+  });
+
+  it("the monogram follows the current model's dialect, and the name follows currentModelName", () => {
+    const markup = renderChip({ currentModelName: "local" });
+    expect(markup).toMatch(/text-\[9px\][^>]*>O<\/span>/);
+    expect(markup).toContain(">local<");
+  });
+
+  it("says once, in its tooltip, that the model is fixed for the session -- the sentence the old permanent label carried", () => {
+    expect(renderChip()).toContain('title="model — fixed for this session; switching starts a new session"');
+  });
+
+  it("no longer prints that sentence as permanent text beside the chip", () => {
+    expect(renderChip()).not.toContain("model — fixed for this session</span>");
+  });
+
+  it("has no old identity: no accent dot, no steel, no mono pill, no raised card fill", () => {
+    const markup = renderChip();
+    expect(markup).not.toContain("font-label");
+    expect(markup).not.toContain("steel");
+    expect(markup).not.toContain("bg-surface-card");
+    expect(markup).not.toContain("⌄");
+  });
+});
+
+function renderMenu(menu: ModelMenuState, currentModelName = "scripted-daemon"): string {
+  return renderToStaticMarkup(
+    createElement(ModelMenu, {
+      facts: modelChipFacts(ROSTER, currentModelName),
+      menu,
+      onPickRow: () => {},
+      onConfirm: () => {},
+      onCancel: () => {},
+    }),
+  );
+}
+
+describe("ModelMenu -- the open popover's markup", () => {
+  const markup = renderMenu({ open: true, pending: null });
+
+  it("keeps data-model-menu, role=menu and the accessible name `model`", () => {
+    expect(markup).toMatch(/^<div data-model-menu="true" role="menu" aria-label="model"/);
+  });
+
+  it("is the popover look: page surface, hairline border, 10px radius, popover shadow, opening upward", () => {
+    const menu = markup.match(/^<div[^>]*>/)?.[0] ?? "";
+    for (const token of ["bg-surface-page", "border", "border-rule", "rounded-[10px]", "shadow-popover", "absolute", "bottom-full"]) {
+      expect(menu).toContain(token);
+    }
+  });
+
+  it("says the model is fixed per session in its header", () => {
+    expect(markup).toContain("model — fixed per session");
+  });
+
+  it("renders one row per roster entry carrying data-model-row and data-model-current -- the hooks entry.spec.ts reads", () => {
+    const rows = markup.match(/<button[^>]*data-model-row="[^"]*"[^>]*>/g) ?? [];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain('data-model-row="scripted-daemon"');
+    expect(rows[0]).toContain('data-model-current="true"');
+    expect(rows[1]).toContain('data-model-row="local"');
+    expect(rows[1]).toContain('data-model-current="false"');
+  });
+
+  it("each row is a keyboard-reachable menuitemradio button, checked when it is the current model", () => {
+    const rows = markup.match(/<button[^>]*data-model-row="[^"]*"[^>]*>/g) ?? [];
+    for (const row of rows) {
+      expect(row).toContain('type="button"');
+      expect(row).toContain('role="menuitemradio"');
+    }
+    expect(rows[0]).toContain('aria-checked="true"');
+    expect(rows[1]).toContain('aria-checked="false"');
+  });
+
+  it("puts a check icon on the current row only", () => {
+    expect(markup.match(/lucide-check/g)).toHaveLength(1);
+    const [firstRow = "", secondRow = ""] = markup.split('data-model-row="local"');
+    expect(firstRow).toContain("lucide-check");
+    expect(secondRow).not.toContain("lucide-check");
+  });
+
+  it("still prints the visible `current` / `default` badge text and the detail line (the e2e suite reads both)", () => {
+    expect(markup).toContain("· current · default");
+    expect(markup).toContain(">anthropic<"); // tag === name, so the detail is the dialect alone
+    expect(markup).toContain(">qwen3.8:27b-mlx · openai (ollama)<");
+  });
+
+  it("13px names in strong ink over 12px muted detail lines", () => {
+    expect(markup).toMatch(/<span class="truncate text-\[13px\][^"]*text-strong">scripted-daemon<\/span>/);
+    expect(markup).toMatch(/<span class="truncate text-\[12px\][^"]*text-muted">anthropic<\/span>/);
+  });
+
+  it("shows no confirm strip until a different row is staged", () => {
+    expect(markup).not.toContain("data-model-confirm");
+  });
+
+  it("a staged pick shows the confirm strip, with both buttons, and highlights the staged row", () => {
+    const staged = renderMenu({ open: true, pending: "local" });
+    expect(staged).toContain("data-model-confirm");
+    expect(staged).toContain(">start new session</button>");
+    expect(staged).toContain(">keep scripted-daemon</button>");
+    expect(staged).toContain("a session&#x27;s model is fixed");
+    const stagedRow = staged.match(/<button[^>]*data-model-row="local"[^>]*>/)?.[0] ?? "";
+    expect(stagedRow).toContain("bg-surface-selected");
+    expect(staged.match(/<button[^>]*data-model-row="scripted-daemon"[^>]*>/)?.[0]).not.toMatch(/(?<!hover:|focus-visible:)bg-surface-selected/);
+  });
+
+  it("the confirm button is the filled accent primary and the cancel button a hairline secondary", () => {
+    const staged = renderMenu({ open: true, pending: "local" });
+    expect(staged).toMatch(/<button type="button" class="[^"]*bg-accent[^"]*text-on-accent[^"]*">start new session<\/button>/);
+    expect(staged).toMatch(/<button type="button" class="[^"]*border border-rule-strong[^"]*">keep scripted-daemon<\/button>/);
+  });
+
+  it("is what every menu state the pure machine produces renders without throwing", () => {
+    const states: ModelMenuState[] = [
+      initialModelMenuState(),
+      toggleModelMenu(initialModelMenuState()),
+      pickModelRow({ name: "local", isCurrent: false }),
+      cancelModelSwitch(pickModelRow({ name: "local", isCurrent: false })),
+      confirmModelSwitch(),
+      closeModelMenu(),
+    ];
+    for (const state of states) {
+      expect(renderMenu(state)).toContain("data-model-menu");
+    }
+  });
+
+  it("has no old identity in it", () => {
+    const staged = renderMenu({ open: true, pending: "local" });
+    expect(staged).not.toContain("font-label");
+    expect(staged).not.toContain("font-display");
+    expect(staged).not.toContain("steel");
+    expect(staged).not.toContain("btn-primary");
   });
 });
