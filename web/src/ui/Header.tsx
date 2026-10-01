@@ -125,8 +125,8 @@ export function Header({
           <p className="truncate text-[11px] leading-[14px] text-muted">{subtitle}</p>
         </div>
         {chip !== null ? (
-          // `role="status"`: the retired status bar was the page's polite announcer for "working"
-          // / "needs approval"; the chip inherits that job. `data-session-status` is the plan's
+          // `role="status"`: the retired status bar was the page's polite announcer for "Working"
+          // / "Needs approval"; the chip inherits that job. `data-session-status` is the plan's
           // hook for it (the page ROOT's own `data-session-status`, from `dataAttributesFor`, is
           // the one Electron's badge and the e2e suite read -- this one only mirrors it).
           <span

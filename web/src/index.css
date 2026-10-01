@@ -17,16 +17,12 @@
        (OS-follows default, but an explicit light pin beats a dark OS), and
      - `:root[data-theme="dark"]` (an explicit dark pin beats a light OS).
    The two DARK blocks MUST stay identical — edit them together (KEEP IN STEP). A token that
-   does not vary by theme (the deprecated aliases, the `--dur-*`/`--ease` motion tokens) is
-   declared ONCE on `:root` and never repeated in the dark blocks.
+   does not vary by theme (the `--dur-*`/`--ease` motion tokens) is declared ONCE on `:root` and
+   never repeated in the dark blocks.
 
-   `--heat`/`--heat-core`/`--steel` — the old identity's whole "heat means happening, steel means
-   structure" rule — are DEPRECATED ALIASES ONLY now, kept so a component this task does not
-   touch (layout is a later task's job) still compiles and renders: `--heat`/`--heat-core` now
-   forward to the new `--live` token (the semantic successor — "happening" is `--live` now),
-   `--steel` forwards to `--text-muted`. Deleted at T10 once every component has moved off them.
-   `--accent` is no longer an alias of anything — it is its own token, one macOS blue, identical
-   in both themes.
+   The prior identity's `--heat`/`--heat-core`/`--steel` ("heat means happening, steel means
+   structure") no longer exist: "happening" is `--live`, and structure is greyscale
+   (`--text-muted`). `--accent` is its own token, one macOS blue, identical in both themes.
 
    Components use the semantic utilities the `@theme` block below derives from these tokens
    (`bg-surface-card text-body border-rule` …) and never a raw hex — see `web/src/ui/README.md`.
@@ -64,11 +60,10 @@
   --text-muted: #737373;
   --text-faint: #9e9e9e;
 
-  /* the one accent — macOS system blue, identical in both themes, no longer an alias of a
-     "heat" concept the way the prior identity's `--accent: var(--heat)` was. */
+  /* the one accent — macOS system blue, identical in both themes. */
   --accent: #3b86f6;
-  /* liveness — the live tick, the gauge fill: what the old "heat" token meant by "happening,"
-     now its own token rather than doubling as the accent. */
+  /* liveness — the live tick, the context ring's `warm` arc, "Working": the one "something is
+     happening" colour, its own token rather than doubling as the accent. */
   --live: #2e6a9e;
   --link: #3c5c99;
   --danger: #ec4856;
@@ -85,16 +80,6 @@
      parity test holds), named as a token so no component spells `text-white`
      (ui-mac-native-plan.md T3; D11 is the contrast trade this ink makes on those fills). */
   --on-accent: #ffffff;
-
-  /* DEPRECATED — deleted at T10. Kept only so a component this task does not touch (layout is
-     a later task's job) still compiles and renders. Defined ONCE, here, not repeated in the
-     dark blocks below: `var()` resolves at USE time against whichever theme is active, so
-     `--heat`'s own single definition already resolves correctly in both themes once `--live`/
-     `--text-muted` themselves are redefined per theme (`tokens.test.ts`'s parity test pins
-     exactly this — "both themes inherit them"). */
-  --heat: var(--live);
-  --heat-core: var(--live);
-  --steel: var(--text-muted);
 
   /* derived, not a fourth hand-picked hex: a step from `--accent` toward black — the dark twin
      below steps toward white instead. The hover state for anything solid-accent. */
@@ -113,9 +98,10 @@
   /* tinted fills — state colour mixed over the raised surface; same formula, same N values the
      prior identity used, just a new input colour per role. `--tint-heat` stays a bare alias of
      `--tint-accent` — unchanged mechanism, it was never its own `color-mix` call. All five
-     names survive: `traceLanes.test.ts:309` pins a string containing `var(--tint-steel)` and
-     `var(--surface-page)`. `--tint-steel` is built on `--text-muted`, not on the deprecated
-     `--steel` alias (the same colour today), so T10 can delete `--steel` without touching it. */
+     names survive: `traceLanes.test.ts` pins `var(--tint-steel)` (the "draws a settled
+     compaction span as structure" test) and a gradient string containing both it and
+     `var(--surface-page)` (the "builds the TTFT hard-stop gradient" test). `--tint-steel` is
+     built on `--text-muted`: structure is greyscale. */
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
   --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
@@ -136,14 +122,13 @@
   --prose-align: start;
 
   /* motion — unchanged values: short, plain ease, no bounce. Theme-independent, so declared
-     ONCE, here, and deliberately NOT repeated in the dark blocks below (the same treatment
-     `--heat`/`--steel` get). Repeating them there was a defect: each dark block matches at
-     specificity (0,2,0) — `:root` plus the attribute selector inside `:not(...)`, or the
-     `[data-theme="dark"]` one — and out-ranks the (0,1,0) `:root` block inside the
-     `prefers-reduced-motion` query below, so under reduced motion a dark theme's `--dur-*`
-     stayed at the full 150/200/300 ms (the global `!important` rule there still collapsed the
-     animations and transitions themselves, but nothing reading the variable did; review A,
-     2026-10-01). `tokens.test.ts` pins that no dark block redeclares them. */
+     ONCE, here, and deliberately NOT repeated in the dark blocks below. Repeating them there was
+     a defect: each dark block matches at specificity (0,2,0) — `:root` plus the attribute
+     selector inside `:not(...)`, or the `[data-theme="dark"]` one — and out-ranks the (0,1,0)
+     `:root` block inside the `prefers-reduced-motion` query below, so under reduced motion a
+     dark theme's `--dur-*` stayed at the full 150/200/300 ms (the global `!important` rule there
+     still collapsed the animations and transitions themselves, but nothing reading the variable
+     did; review A, 2026-10-01). `tokens.test.ts` pins that no dark block redeclares them. */
   --dur-fast: 150ms;
   --dur-base: 200ms;
   --dur-slow: 300ms;
@@ -303,11 +288,6 @@
   --color-danger: var(--danger);
   --color-stop: var(--stop);
   --color-on-accent: var(--on-accent);
-  /* DEPRECATED utilities (`text-heat`, `bg-heat-core`, `text-steel`, …) — deleted at T10
-     alongside the root aliases they read. */
-  --color-heat: var(--heat);
-  --color-heat-core: var(--heat-core);
-  --color-steel: var(--steel);
   --color-good: var(--good);
   --color-bad: var(--bad);
   --color-rule: var(--rule);
@@ -409,8 +389,8 @@
   }
 }
 
-/* prefers-reduced-motion collapses every duration, including the signature elements' own
-   animations (the live tick's glow, the strata fold). */
+/* prefers-reduced-motion collapses every duration, including the signature element's own
+   animation (the live tick's glow). */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --dur-fast: 0.01ms;
@@ -493,66 +473,37 @@
   }
 
   /* -----------------------------------------------------------------------------------------
-     THE SEQ RAIL. `ui/Transcript.tsx` draws the spine, the ticks, the hover figures and the
-     strata band's own box with semantic utilities alone; the two things a utility cannot
-     express — a keyframed animation and a repeating gradient — live here, beside
-     `[data-sanitize-flag]` and `.ansi-*`, which are in this layer for the same reason. Both
-     ride the tokens above, and both are named for what they ARE on the rail, not for how they
-     look.
+     THE LIVE TICK. The Trace view's in-flight span (`ui/TraceTimeline.tsx`, whenever
+     `traceLanes.ts`'s `spanAppearance` says `pulse`) is the ONE place on the page that pulses.
+     A keyframed animation is what a utility cannot express, so it lives here, beside
+     `[data-sanitize-flag]` and `.ansi-*`, which are in this layer for the same reason. It rides
+     the tokens above and is named for what it IS, not for how it looks.
      ----------------------------------------------------------------------------------------- */
 
-  /* The in-flight tick (`[data-live="true"]`): the ONE place on the page that pulses. A halo
-     that breathes outward and fades, 2 s, so it reads as a heartbeat rather than a blink;
-     nothing scales, nothing moves, so a long-running turn is not a distraction in peripheral
-     vision. Rides the deprecated `--heat` alias, which now forwards to `--live` — the same
-     colour a `text-live`/`bg-live` utility would read, since this IS the liveness signal. */
+  /* The in-flight span (`[data-live="true"]`): a halo that breathes outward and fades, 2 s, so
+     it reads as a heartbeat rather than a blink; nothing scales, nothing moves, so a
+     long-running turn is not a distraction in peripheral vision. Rides `--live` — the same
+     colour a `text-live`/`bg-live` utility reads, since this IS the liveness signal. */
   .seq-tick-live {
-    background: var(--heat);
+    background: var(--live);
     animation: seq-tick-glow 2s var(--ease) infinite;
   }
   @keyframes seq-tick-glow {
     0%,
     100% {
-      box-shadow: 0 0 0 0 color-mix(in srgb, var(--heat) 60%, transparent);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--live) 60%, transparent);
     }
     50% {
-      box-shadow: 0 0 0 4px color-mix(in srgb, var(--heat) 0%, transparent);
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--live) 0%, transparent);
     }
   }
 
-  /* The strata band — what a `data-chat-kind="compacted"` row becomes: a compaction folds the
-     covered segment into a pleated strata band, so history visibly compresses instead of
-     scrolling away. Pleats are a repeating gradient of soft, slanted hairlines over the inset
-     well: no image, no SVG, and it re-tints itself in the light theme because every colour in
-     it is a token. The 300 ms fold plays once, when the row lands. */
-  .strata-band {
-    background-color: var(--surface-well);
-    background-image: repeating-linear-gradient(
-      100deg,
-      color-mix(in srgb, var(--rule-strong) 60%, transparent) 0 1px,
-      transparent 1px 7px
-    );
-    animation: strata-fold var(--dur-slow) var(--ease) 1;
-  }
-  @keyframes strata-fold {
-    from {
-      transform: scaleY(0.15);
-      opacity: 0;
-    }
-    to {
-      transform: scaleY(1);
-      opacity: 1;
-    }
-  }
-
-  /* Both signature animations off, not merely shortened — the same explicit treatment
-     `.ansi-blink` above already takes, and necessary for the live tick specifically: the global
-     `animation-duration: 0.01ms !important` rule does not touch iteration count, so an INFINITE
-     animation would keep repainting forever at 0.01 ms a cycle. The live tick stays solid and
-     the strata band stays a band: state is still legible, nothing moves. */
+  /* The live tick's animation off, not merely shortened — the same explicit treatment
+     `.ansi-blink` above already takes: the global `animation-duration: 0.01ms !important` rule
+     does not touch iteration count, so an INFINITE animation would keep repainting forever at
+     0.01 ms a cycle. The tick stays solid: state is still legible, nothing moves. */
   @media (prefers-reduced-motion: reduce) {
-    .seq-tick-live,
-    .strata-band {
+    .seq-tick-live {
       animation: none;
     }
   }

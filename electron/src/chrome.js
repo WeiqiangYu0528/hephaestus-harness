@@ -20,6 +20,10 @@
 //
 // No vibrancy, no `transparent`, no `frame: false`: decision 4 is an inset traffic light, not a
 // translucent window, and this file's own tests (`chrome.test.js`) pin the absence.
+//
+// The figures themselves (the traffic-light position and the two background colors) live in
+// `constants.js`, each with its provenance comment.
+import { TRAFFIC_LIGHT_POSITION, WINDOW_BACKGROUND_DARK, WINDOW_BACKGROUND_LIGHT } from "./constants.js";
 
 /**
  * @typedef {{
@@ -35,39 +39,16 @@
  */
 
 /**
- * Where the traffic lights sit, in pixels from the window's top-left corner.
- *
- * PROVENANCE: the screenshot ui-mac-native-plan.md's restyle was built against
- * (`images/1.webp`) measures at about `{x: 16, y: 16}`, with a 44px-tall traffic-light strip
- * (`failure.js`'s own drag-strip height cites the same figure). Checked against the corpus's two
- * closest peers rather than picked in isolation: t3code's `hiddenInset` branch uses
- * `{x: 16, y: 18}` (`../t3code/apps/desktop/src/window/DesktopWindow.ts:214-217`) and opencode's
- * `hidden` window uses `{x: 14, y: 14}` (`../opencode/packages/desktop/src/main/windows.ts:186-190`)
- * — both within two pixels of the screenshot measurement on both axes, so the measured figure is
- * not an outlier. The screenshot's own number is used rather than averaging the three, since it is
- * the thing this restyle is matching against; t3code's `y: 18` is additionally for a sibling
- * `hiddenInset` window, not a strictly closer match than opencode's `y: 14` is, so there is no
- * peer tiebreaker that would move the figure either direction.
- */
-const TRAFFIC_LIGHT_POSITION = { x: 16, y: 16 };
-
-/**
  * The `BrowserWindow`'s own initial background color — read once at construction, before any
  * page exists, so it is what paints for the one frame between the window appearing and the page's
- * first paint.
- *
- * PROVENANCE: matches `--surface-page` in `web/src/index.css` (`#ffffff` light / `#1c1c1e` dark)
- * so that one frame never flashes a mismatched color while the page's own stylesheet loads. Not a
- * page concern and not read from `web/src/index.css` at runtime — electron/ ships no page assets
- * at all (electron-shell.md §1.3 item 1) — so the two values are kept in sync by this comment,
- * the same discipline `constants.js`'s own header asks of every provenance comment in this
- * directory.
+ * first paint. The two values, and what they must match, are `constants.js`'s
+ * `WINDOW_BACKGROUND_LIGHT` / `WINDOW_BACKGROUND_DARK`.
  *
  * @param {boolean} shouldUseDarkColors
  * @returns {string}
  */
 function backgroundColorFor(shouldUseDarkColors) {
-  return shouldUseDarkColors ? "#1C1C1E" : "#FFFFFF";
+  return shouldUseDarkColors ? WINDOW_BACKGROUND_DARK : WINDOW_BACKGROUND_LIGHT;
 }
 
 /**

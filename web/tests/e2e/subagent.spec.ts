@@ -25,8 +25,8 @@
 //      makes);
 //   5. clicking "watch" subscribes to the child and renders the child's own transcript;
 //   6. `session/list` contains both sessions (proven through the sidebar's own "show child
-//      sessions" toggle, which renders directly off that response — `ui/Sidebar.tsx`'s
-//      `visibleSessions`/`sortSessionsForDisplay`) and the sidebar shows one by default.
+//      sessions" toggle, which renders directly off that response — `ui/sessionCard.ts`'s
+//      `visibleSessions`) and the sidebar shows one by default.
 //
 // The second is the negative flow (subagents-plan.md line 612-613, "the Constraint 17 proof"):
 // a daemon spawned WITHOUT `--subagents` never puts `task` in the catalog `--subagents`'s own
@@ -134,7 +134,7 @@ test.describe("subagents: the `task` tool end to end, against a real daemon and 
       // --- item 6 (checked before item 5's navigation, while the parent is still the active
       // session, so "the sidebar shows one" is unambiguous): session/list carries both sessions
       // -- proven through the sidebar's own toggle, which ASKS for that list and then renders
-      // directly off the reply (`ui/Sidebar.tsx`'s `visibleSessions` over the refreshed
+      // directly off the reply (`ui/sessionCard.ts`'s `visibleSessions` over the refreshed
       // `state.sessions`).
       //
       // The toggle's ON direction re-lists as of 2026-09-21 (run 2's triage). It used to render

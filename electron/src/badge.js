@@ -47,13 +47,13 @@
 // what keeps it a pure function of two plain snapshots, testable exactly as spec'd below.
 //
 // Session name: mac-app-plan.md Task 7's brief says a notification carries "the session name
-// from data-* if present." No `data-*` attribute carries it. `ui/StatusBar.tsx`'s `sessionName`
-// prop is rendered as plain element TEXT CONTENT, not an attribute
-// (`<span>{sessionName}</span>`); `Sidebar.tsx`'s `data-session-active`/`data-session-model`/
-// `data-session-parent` carry other things, not the display name. Scraping `textContent` is not
-// this codebase's `data-*` convention (every other read in this file and in `menu.js` is an
-// attribute, never text), so this file follows the same rule the `turnEndReason` gap above
-// follows: read what is actually exposed, do not invent a new `web/src/` hook to get more.
+// from data-* if present." No `data-*` attribute carries it. `ui/Header.tsx`'s `title` prop is
+// rendered as plain element TEXT CONTENT, not an attribute (`<h1>{title}</h1>`);
+// `Sidebar.tsx`'s `data-session-active`/`data-session-model`/`data-session-parent` carry other
+// things, not the display name. Scraping `textContent` is not this codebase's `data-*`
+// convention (every other read in this file and in `menu.js` is an attribute, never text), so
+// this file follows the same rule the `turnEndReason` gap above follows: read what is actually
+// exposed, do not invent a new `web/src/` hook to get more.
 // `applyBadgeState`'s notifications therefore carry a generic body with no session name in v1 --
 // a recorded gap, not an oversight.
 

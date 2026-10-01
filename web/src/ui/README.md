@@ -29,10 +29,6 @@ raw hex in any TSX.**
 > else. Structure is greyscale (`--text-muted`, `--text-faint`, `--rule`, the surfaces) and is
 > never coloured. This replaces ui-product-pass.md's heat/steel rule.
 
-`--heat` and `--steel` survive only as deprecated aliases — `--heat` → `--live`, `--steel` →
-`--text-muted` — until T10 deletes them once no use remains. Reach for the roles above in any new
-code; never the old names.
-
 ### The tint formula
 
 `--tint-accent`, `--tint-good`, `--tint-bad`, and `--tint-steel` are each
@@ -41,13 +37,13 @@ code; never the old names.
 retuned later. State is tint, not fill: a running/notable block gets the tint as background plus
 the full-strength role colour as its border.
 
-`--tint-steel` (added 2026-09-04, observability.md §12 Amendment 4) is
-`color-mix(in srgb, var(--steel) 14%, var(--surface-card))` — the same 14% as
-`--tint-good`/`--tint-bad` — and is the first tint derived from a **structure** role rather than a
-status role. It exists for the trace timeline's settled spans (`ui/TraceTimeline.tsx`): a finished
-model or tool bar is structure, not something happening, so a *live* role would break the
-colour-roles split above, and a solid fill would break "state is tint, not fill". Reach for it
-wherever a block needs to read as steel-coloured *state* rather than a steel-coloured *edge*.
+`--tint-steel` (added 2026-09-04, observability.md §12 Amendment 4; its name outlived the old
+"steel" colour) is `color-mix(in srgb, var(--text-muted) 14%, var(--surface-card))` — the same 14%
+as `--tint-good`/`--tint-bad` — and is the one tint derived from a **structure** role rather than
+a status role. Today it fills a settled compaction span in the trace timeline
+(`ui/traceLanes.ts`): a compaction is structure, not something happening, so a *live* role would
+break the colour-roles split above, and a solid fill would break "state is tint, not fill". Reach
+for it wherever a block needs to read as greyscale *state* rather than a greyscale *edge*.
 
 Floating/overlaid panels (`StatusPopover.tsx`, `SettingsSheet.tsx`, `ShortcutSheet.tsx`,
 `ModelChip.tsx`'s dropdown) use `bg-surface-page` with a `--rule` border and the popover shadow,

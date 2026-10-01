@@ -29,7 +29,7 @@ import { MENU_KEYDOWN_LISTENER_OPTIONS } from "./menuModel";
 /** Every fact one roster row renders, and nothing else -- traced straight back to
  * `ModelProfileView` plus the two badges the design calls out ("current"/"default"), so a test
  * can assert on each independently instead of parsing a rendered row back apart (the same
- * discipline `ui/Sidebar.tsx`'s `SidebarRowFields` already applies). */
+ * discipline `ui/sessionCard.ts`'s `SidebarRowFields` already applies). */
 export interface ModelRowFacts {
   readonly name: string;
   readonly tag: string;

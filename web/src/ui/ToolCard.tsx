@@ -77,11 +77,11 @@ const TASK_STATE_TEXT: Record<ToolCardModel["state"]["kind"], string> = {
   skipped: "skipped",
 };
 
-/** subagents.md §10.1 items 1-2. `SHORT_ID_CHARS` -- `ui/Sidebar.tsx`'s own convention (a
- * session's id is never shown in full, and never with a "model" column beside it,
- * `Sidebar.tsx:20-26`'s own doc) -- kept as a bare literal here rather than an import: the two
- * files render the id in two different registers (a sidebar row vs. a card's own child line) and
- * neither depends on the other's choice of 8 staying fixed. */
+/** subagents.md §10.1 items 1-2. `SHORT_ID_CHARS` -- `ui/sessionCard.ts`'s own convention (a
+ * session's id is never shown in full, and never with a "model" column beside it, that
+ * constant's own doc) -- kept as a bare literal here rather than an import: the two files render
+ * the id in two different registers (a sidebar card vs. a card's own child line) and neither
+ * depends on the other's choice of 8 staying fixed. */
 const CHILD_SHORT_ID_CHARS = 8;
 
 /** The state as a word, for a screen reader: the header shows an icon, and an icon has no name. */

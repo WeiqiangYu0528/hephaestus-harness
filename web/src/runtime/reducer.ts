@@ -448,7 +448,8 @@ export interface AppState {
    * know, whereas `null` honestly says "no sample yet." Reset to `null` on a session switch, for
    * the same reason the turn-outcome fields above are. Deliberately never rendered in the
    * transcript (`token_metrics_accumulate_and_do_not_render_in_chat`, `app.rs:2585`, ported) --
-   * `ui/StatusBar.tsx` is the one place these numbers may surface. */
+   * the context ring's tooltip (`ui/ring.ts`'s `ringTitle`) and the Trace tab's stats line
+   * (`ui/TraceStats.tsx`) are where these numbers may surface. */
   readonly tokens: { readonly input: number; readonly output: number } | null;
   /** The LATEST `MetricSample::Tokens` sample seen for the ACTIVE session -- distinct from
    * {@link tokens}, which is the running FOLD across every sample the session has ever produced.
@@ -622,18 +623,6 @@ export function turnIsRunning(state: Pick<AppState, "turn" | "turnBySession" | "
   return turnIsRunningFor(state, state.entry.summary.id);
 }
 
-/** The ACTIVE session's own {@link SessionTurnState.since} -- `ui/Composer.tsx`'s placeholder
- * text reads this (formerly `AppState.turnRunningSince` directly; that single field is now
- * {@link AppState.turnBySession}, keyed by session, so this is the lookup `ui/App.tsx` does in
- * its place). `null` before `entry.kind === "ready"` (no active session to look up) and whenever
- * the active session's own turn is not running, the same two cases the old field was `null` for. */
-export function activeTurnRunningSince(state: Pick<AppState, "turnBySession" | "entry">): number | null {
-  if (state.entry.kind !== "ready") {
-    return null;
-  }
-  return sessionTurnState(state.turnBySession, state.entry.summary.id).since;
-}
-
 export type AppEvent =
   | { readonly type: "connection_status"; readonly status: ConnectionStatus }
   /** Fired once per successful handshake (Task 9's `Supervisor.handleConnected`, via the small
@@ -716,7 +705,7 @@ export type AppEvent =
    * {@link AppState.sessionListFilter}, reusing the same `awaiting_refresh_sessions` reply step
    * `close_session`/`toggle_hidden_sessions` already use.
    *
-   * WHY THIS EXISTS AT ALL, since `ui/Sidebar.tsx`'s own `visibleSessions` doc names "a
+   * WHY THIS EXISTS AT ALL, since `ui/sessionCard.ts`'s own `visibleSessions` doc names "a
    * `session/list` request with a different filter" as a REJECTED alternative: that rejection's
    * stated reason was "this reads data already in `sessions`", and that reason stopped being
    * true on 2026-09-21. A child session is CREATED mid-turn, by `task`, in a session this client
@@ -1149,7 +1138,7 @@ function upsertSession(sessions: readonly SessionSummary[], summary: SessionSumm
  * comments in `stream_event`/`rpc_reply` for the full account of what this replaces and why).
  *
  * The sidebar row shows three facts a finished turn changes -- `updated_at` ("just now"),
- * `next_seq` (`ui/Sidebar.tsx`'s `seqSpanFor`) and `last_turn` (its `turns` count) -- and this
+ * `next_seq` (`ui/sessionCard.ts`'s `seqSpanFor`) and `last_turn` (its `turns` count) -- and this
  * client already receives, in order, every event that produces them for the session it is
  * subscribed to. So it folds them here instead of spending its one ordinary slot (Global
  * Constraint 7) on a background `session/list` whose reply could only ever tell it what it had
@@ -1170,12 +1159,12 @@ function upsertSession(sessions: readonly SessionSummary[], summary: SessionSumm
  * `title: null` and would stay untitled until some later refresh. The first human `UserMessage`
  * to stream in fills it here instead, through {@link sessionTitle} -- the same rule, ported, so
  * the next server answer agrees with what the row already says. Only `origin: "human"` counts:
- * the server's own `first_human_message` filters on exactly that, so a `skill` catalog or
- * expansion, a `steer`, a `follow_up` and the rest never set it (`projection/chat.ts` groups
- * `steer` with `human` for ECHO reconciliation, a different question from "whose words name
- * the session"). A non-null title is never touched, whether the server sent it or an earlier
- * event filled it, so this fold is monotonic like the other three. A first prompt with no text
- * (image-only) derives `null` and leaves the row as it was. */
+ * the server's own `SessionStore::find_human_message` filters on exactly that, so a `skill`
+ * catalog or expansion, a `steer`, a `follow_up` and the rest never set it (`projection/chat.ts`
+ * groups `steer` with `human` for ECHO reconciliation, a different question from "whose words
+ * name the session"). A non-null title is never touched, whether the server sent it or an
+ * earlier event filled it, so this fold is monotonic like the other three. A first prompt with
+ * no text (image-only) derives `null` and leaves the row as it was. */
 function rosterRowFromEvent(sessions: readonly SessionSummary[], event: Event): readonly SessionSummary[] {
   const index = sessions.findIndex((s) => s.id === event.session);
   const row = sessions[index];
@@ -2061,9 +2050,11 @@ export function sessionStatusFor(
  * it is this file's own closed vocabulary, not a wire type.
  *
  * PROVENANCE: t3code's own convention (`../t3code/apps/web/src/components/Sidebar.tsx:811-866`),
- * named colours rather than hex values on purpose -- `ui/StatusBar.tsx`/`ui/Sidebar.tsx` map
- * each name to this app's own CSS custom properties, so a theme change never needs to touch this
- * file. Not a numeric threshold (Global Constraint 8 is about backoff/timeout budgets), but the
+ * named colours rather than hex values on purpose -- a consumer maps each name to this app's own
+ * CSS custom properties, so a theme change never needs to touch this file. (No component reads
+ * this record today: `ui/menuModel.ts`'s `STATUS_CHIP_TONE` and `ui/Sidebar.tsx`'s `statusNode`
+ * carry their own colour-role mappings, and `ui/StatusBar.tsx`, which used this one, is retired.)
+ * Not a numeric threshold (Global Constraint 8 is about backoff/timeout budgets), but the
  * provenance census scans every `export const` under `web/src` regardless (F8 fix), so this
  * carries the comment for that reason alone. */
 export const SESSION_STATUS_COLOR: { readonly [K in SessionStatus]: string | null } = {

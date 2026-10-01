@@ -1,13 +1,15 @@
 // THE HEAT GAUGE'S PURE HALF (docs/plans/ui-product-pass.md, "Signature" item 2, U2). The plan's
 // second signature element reads one thing: how much room the session has left. Its fill is
-// `body_tokens / body_budget`; its five states are `cold | warm | hot | quenched | unknown`.
+// `body_tokens / body_budget`; its five states are `cold | warm | hot | quenched | unknown`. Since
+// ui-mac-native-plan.md T6 the reading is drawn as the composer's context ring (`ui/ring.ts`);
+// this file, and the "gauge" in its prose, keep the original name.
 //
-// WHY THIS FILE EXISTS SEPARATELY FROM THE MARKUP: `ui/Composer.tsx` renders the gauge inside the
-// composer's status strip, and this project has no DOM renderer at layer 1 (Global Constraint 13,
-// `vitest.config.ts`'s `environment: "node"`) -- so the DECISION (which state, what fill, what
-// the readout says) lives here, as total pure functions `heat.test.ts` can exercise directly,
-// exactly the split `ui/Composer.tsx`'s own `decideEnterAction` and `ui/Sidebar.tsx`'s
-// `sidebarRowFields` already use.
+// WHY THIS FILE EXISTS SEPARATELY FROM THE MARKUP: `ui/Composer.tsx` draws the reading as the
+// composer's context ring (`ui/ring.ts`), and this project has no DOM renderer at layer 1 (Global
+// Constraint 13, `vitest.config.ts`'s `environment: "node"`) -- so the DECISION (which state,
+// what fill, what the readout says) lives here, as total pure functions `heat.test.ts` can
+// exercise directly, exactly the split `ui/Composer.tsx`'s own `decideEnterAction` and
+// `ui/sessionCard.ts`'s `sidebarRowFields` already use.
 //
 // THE HONEST `unknown` (the plan's own ruling, verbatim: "the gauge never guesses a budget it
 // wasn't given"). `body_budget` -- the model's configured context window -- IS on the wire now
@@ -72,10 +74,10 @@ export interface HeatInput {
  * simply has not been read yet. `reason` names which fact is missing, so `heatLabel` can say
  * the true one -- "no window" only when `bodyBudget` itself is `null`, "no usage yet" when the
  * budget is known and only the sample is missing. `data-heat-state` stays `"unknown"` for BOTH
- * (unchanged markup contract, `ui/Composer.tsx`'s `HeatGauge`) -- this is a LABEL distinction,
- * not a new gauge state; the bar still draws no fill either way, for the identical reason
- * `heatReading`'s own doc gives (`unknown` outranks `quenched`: a drop needs a fill to drop
- * from, and neither cause here has one). */
+ * (unchanged markup contract, on the composer's context ring, `ui/ring.ts`) -- this is a LABEL
+ * distinction, not a new gauge state; the ring still draws no arc either way, for the identical
+ * reason `heatReading`'s own doc gives (`unknown` outranks `quenched`: a drop needs a fill to
+ * drop from, and neither cause here has one). */
 export type UnknownReason = "no_window" | "no_usage";
 
 /** What the gauge draws -- a DISCRIMINATED UNION, not a record of three independently-nullable
@@ -108,7 +110,7 @@ function usable(value: number | null, positiveOnly: boolean): value is number {
  * `quenched`. A compaction landing with no configured window is still a real event -- but
  * `quenched` is defined as a visible DROP of the fill, and a gauge with no budget has no fill to
  * drop. Claiming otherwise would be the exact fabrication the `unknown` state exists to refuse.
- * (`ui/Transcript.tsx`'s strata band is where a compaction with no budget stays visible.) */
+ * (`ui/Transcript.tsx`'s compacted row is where a compaction with no budget stays visible.) */
 export function heatReading({ bodyTokens, bodyBudget, justCompacted }: HeatInput): HeatReading {
   // Checked as two SEPARATE gates, not one `||` (defect fix, above): `reason` needs to know
   // WHICH one failed, and `bodyBudget` is checked first because it is the more fundamental of

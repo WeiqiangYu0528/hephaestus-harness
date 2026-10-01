@@ -110,6 +110,16 @@ describe("changesFigure -- +A -B, or an honest absence", () => {
     const item = { ...snapshot(1, 1, 1, 1), status: { status: "no_repository" as const } };
     expect(changesFigure(item)).toBeNull();
   });
+
+  it("is null for a ZERO delta -- an empty manifest, or files that only moved: the line below already says 'no file changes this turn'", () => {
+    expect(changesFigure(snapshot(1, 0, 0, 0))).toBeNull();
+    expect(changesFigure(snapshot(1, 0, 0, 3))).toBeNull();
+  });
+
+  it("a one-sided zero is a real figure and is still printed", () => {
+    expect(changesFigure(snapshot(1, 4, 0, 1))).toBe("+4 -0");
+    expect(changesFigure(snapshot(1, 0, 2, 1))).toBe("+0 -2");
+  });
 });
 
 describe("frozenCatalogCounts -- reading the session's own <available_skills> block", () => {

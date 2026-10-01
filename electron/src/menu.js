@@ -34,7 +34,7 @@
 //
 //   (1) The composer's own SLASH COMMANDS, by focusing the composer textarea via
 //       `webContents.executeJavaScript` on its EXISTING accessible role/name — a bare
-//       `<textarea aria-label="message" ...>` (`web/src/ui/Composer.tsx:508`), implicit ARIA
+//       `<textarea aria-label="message" ...>` (`web/src/ui/Composer.tsx`), implicit ARIA
 //       role `textbox`, name "message"; nothing is added to the page to make it findable — then
 //       `webContents.sendInputEvent` `char` events for each character of the verb (`/new`,
 //       `/compact`, `/help`, `/status`, `/sessions`, `/model`, `/skills`) followed by a matching
@@ -290,7 +290,7 @@ export function menuTemplate(state, actions = {}) {
     {
       label: "View",
       submenu: [
-        // `[data-bench-toggle]` (`StatusBar.tsx`) always exists in the DOM (the status bar is
+        // `[data-bench-toggle]` (`ui/Header.tsx`) always exists in the DOM (the header is
         // rendered unconditionally, unlike the sessions-sheet opener — see this file's own
         // `DROPPED_ITEMS` comment for why `[data-shell-sessions-open]` is NOT wired here), so
         // this item stays enabled regardless of `state`.
@@ -339,11 +339,12 @@ export const DROPPED_ITEMS = [
     label: "Settings",
     menu: "Hephaestus (App)",
     reason:
-      "StatusBar.tsx's settings control is a bare `<button type=\"button\" onClick={onOpenSettings}>" +
-      "settings</button>` — no `data-*` attribute, no distinguishing `aria-label` beyond its own " +
-      "visible text. The amendment's click-through channel is scoped to the page's EXISTING " +
-      "`data-*` hooks only (mirroring `[data-bench-toggle]`/`[data-shell-sessions-open]`); this " +
-      "control has none, and targeting it by visible text is not a hook this codebase's own " +
+      "Settings is a row of the header's ⋯ menu (`ui/Menu.tsx`, `data-menu-item=\"settings\"`), " +
+      "which is mounted only while the menu is open — so reaching it means first clicking the ⋯ " +
+      "button, and that button carries no `data-*` attribute (`aria-label=\"more\"` only). The " +
+      "amendment's click-through channel is scoped to the page's EXISTING `data-*` hooks only " +
+      "(mirroring `[data-bench-toggle]`/`[data-shell-sessions-open]`), one click each; this " +
+      "control has no such hook, and targeting it by visible text is not a hook this codebase's own " +
       "convention recognizes (every other click-through target above is a `data-*` selector). " +
       "Dropped rather than invented a new hook, which would be a `web/src/` change (Constraint 1).",
   },
@@ -375,7 +376,7 @@ export async function readMenuState(win) {
   return /** @type {Promise<MenuState>} */ (win.webContents.executeJavaScript(READ_MENU_STATE_SCRIPT));
 }
 
-/** The composer's own accessible role/name (`textbox` named "message") — `Composer.tsx:508`'s
+/** The composer's own accessible role/name (`textbox` named "message") — `Composer.tsx`'s
  * exact `aria-label`, read verbatim, nothing added. A plain CSS attribute selector is sufficient
  * because a `<textarea>`'s implicit ARIA role IS `textbox`; no role-querying library is needed
  * or imported. */

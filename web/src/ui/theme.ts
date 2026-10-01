@@ -20,9 +20,12 @@
 // jsdom -- `vitest.config.ts`'s own comment, Global Constraint 13).
 export type ThemeChoice = "system" | "dark" | "light";
 
-/** The closed set, in display order -- both `SettingsSheet.tsx`'s row order and the census test
- * below are pinned against this array, the same "one array, walked everywhere" discipline
- * `web/src/wire/generated/kinds.ts` uses for the protocol's own closed sets.
+/** The closed set of theme choices, in the order `SettingsSheet.test.ts` pins (`system, dark,
+ * light`) -- NOT the order the sheet shows them in: `SettingsSheet.tsx`'s `THEME_SEGMENTS` is the
+ * display order (System / Light / Dark), a permutation of this array. `THEME_LABEL` and
+ * `THEME_CAPTION` there are total records over it, and `SettingsSheet.test.ts` is the census that
+ * pins both -- the same "one array, walked everywhere" discipline `web/src/wire/generated/kinds.ts`
+ * uses for the protocol's own closed sets.
  *
  * PROVENANCE: NONE -- vocabulary, not a tuned value; there is nothing to measure. */
 export const THEME_CHOICES: readonly ThemeChoice[] = ["system", "dark", "light"];

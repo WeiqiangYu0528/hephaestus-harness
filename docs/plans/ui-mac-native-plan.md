@@ -1,7 +1,8 @@
 # Hephaestus web client — the macOS-native restyle
 
-Status: **IN PROGRESS**, drafted 2026-10-01 by the coordinator from the maintainer's approved
-restyle plan (a native-macOS reference screenshot). Supersedes
+Status: **LANDED 2026-10-01** (T0-T10; see "Result — closure" for what was measured and what is
+owed), drafted the same day by the coordinator from the maintainer's approved restyle plan (a
+native-macOS reference screenshot). Supersedes
 [ui-product-pass.md](ui-product-pass.md)'s visual identity — "The Ledger and the Forge", its
 token table and its heat/steel rule — while keeping
 [ui-redesign-plan.md](ui-redesign-plan.md)'s Architecture clause: one semantic token layer,
@@ -93,15 +94,15 @@ Coordinator defaults. Each is reversible and flagged at handover:
   - Closed sessions collapse under "Settled · N". The group opens automatically when the user
     closes a session. Hidden sessions sit behind a footer toggle.
   - **Child count.** `session/list` already returns children; the sidebar filters them out
-    itself (`Sidebar.tsx:151-165`). The count is the number of rows whose `parent` is this
-    session. For the active session, take the larger of that and the distinct task-card child
-    ids in the transcript, because the list can lag.
+    itself (`ui/sessionCard.ts`'s `visibleSessions`). The count is the number of rows whose
+    `parent` is this session. For the active session, take the larger of that and the distinct
+    task-card child ids in the transcript, because the list can lag.
   - **"Working Nm"** uses `turnBySession.since` when the client knows it, and relative
-    `updated_at` otherwise. There is **no runtime tick**. The value reads the clock through the
-    existing `useNowMs` (`Sidebar.tsx:180-199`), so it advances whenever anything re-renders, and
-    stream events re-render often during a turn. This keeps the existing no-live-ticker ruling
-    (`runtime/steering.ts:29-40`). (Amended 2026-10-01 during execution; the plan first proposed
-    a 30-second tick.)
+    `updated_at` otherwise. There is **no runtime tick**. The value reads the clock through
+    `useNowMs` (`ui/Sidebar.tsx`), so it advances whenever anything re-renders, and stream events
+    re-render often during a turn. This keeps the no-live-ticker ruling (stated now in
+    `useNowMs`'s own doc). (Amended 2026-10-01 during execution; the plan first proposed a
+    30-second tick.)
   - The provider glyph is a neutral monogram from the roster's `dialect`, not a brand logo.
 - D10. The header subtitle reads `<cwd basename> · Connected | Reconnecting… | Offline`. No
   machine-name field exists.
@@ -239,9 +240,10 @@ This keeps the 16 tests that would otherwise break at zero.
   `web-client.md` §~1175. Rewrite the theming section of `web/src/ui/README.md`.
 - **T1 Rust title** (owns `crates/`, `docs/design/server-crate.md`).
   - `SessionSummary.title: Option<String>` with `#[serde(default)]`.
-  - A new `SessionStore::first_human_message`: one query on the `events_kind` index with
-    `json_extract(body,'$.surface.origin')='human'`, decoded the way `get_events` does it,
-    working without loading the session.
+  - A new `SessionStore::find_human_message` (planned as `first_human_message`; as built it
+    takes a `pick` predicate over each human message's blocks and stops at the first match): one
+    query on the `events_kind` index with `json_extract(body,'$.surface.origin')='human'`,
+    decoded the way `get_events` does it, working without loading the session.
   - Pure `crates/server/src/title.rs::session_title`:
     - join text blocks with " ", take the first non-blank line, trim it
     - cap at `SESSION_TITLE_MAX_CHARS` on a character boundary, with a provenance comment
@@ -322,6 +324,77 @@ font deps), and lists follow-ups: the app icon, live child counts for unopened s
 TUI title display.
 
 ## Result — closure
+
+Measured at `0dbb040` unless a line says otherwise.
+
+**Shipped.**
+- T0 docs: this plan, the supersession lines, the `ui/README.md` theming section. `7846496`,
+  after the formatting-only `c58fae5`.
+- T1 + T1b title: `SessionSummary.title` from the first human prompt, and the web side that fills
+  it. `2a98472`.
+- T2 token layer, system fonts, lucide icons. `87959fe`.
+- T3 shell: header, ⋯ menu, hidden Bench inspector. `57462ee`.
+- T4 sidebar: session cards, search, live / idle / Settled groups. `62a93e4`.
+- T5 transcript: blue bubbles, work rows, agent-message cards, "Thinking…". `5674735`.
+- T6 composer: card, model and permission pickers, context ring, round send / stop. `4877045`.
+- T7 Bench, popovers, banners and Markdown in the new look. `9e9d473`.
+- T7b Trace view off the heat/steel palette. `9b5de08`.
+- T8 Electron: hidden-inset title bar, traffic lights in the sidebar, page stays host-unaware.
+  `455f325`.
+- T9 e2e specs on the new contracts; screenshots in light and dark. `f33b493`.
+- Review A: the title skips image-only prompts and uses `events_kind` (`a8c0f17`); per-role
+  contrast floors, pinned token values and the lucide-only rule (`5700372`).
+- Review B and polish, including the safety fix below. `0dbb040`.
+- T10 closure (the commit that carries this section): `--heat`, `--heat-core`, `--steel` and
+  `.strata-band` deleted; two dead exports and the stale `StatusBar` / `HeatGauge` / moved-symbol
+  comments cleaned up; no "+0 -0" beside an empty Changes list; the Electron chrome figures moved
+  into `constants.js`; the boundary-script tests fixed and extended.
+
+**Version deltas.**
+- `protocol::PROTOCOL_VERSION` 22 → 23 (`SessionSummary.title`). `events::SCHEMA_VERSION` +0,
+  `server::DB_SCHEMA_VERSION` +0, `Request` methods +0, `Response` variants +0, zero new crates.
+- npm dependencies: +1 (`lucide-react` 0.564.0), −3 (the `@fontsource` packages).
+- Forced test-literal lines (struct-literal exhaustiveness): `tui` +4, `cli` +1, and +1 in
+  `protocol`'s own test helper.
+- One clippy exception: `#[allow(clippy::large_enum_variant)]` on `AppEvent`, because `title`
+  grew `ServerMessage`. It is the repo's first.
+
+**Measured.**
+- Full Playwright run: 74 passed, 1 skipped.
+- Web unit tests: 2081 at `0dbb040`, 2079 after closure (three alias pins and one retired
+  constant gone, two zero-delta figure tests added).
+- Contrast floors (D11) hold in both themes. The tightest margin is faint text on the selected
+  card in light, 2.03 against a floor of 2.0; next is muted text on the selected card, 3.59
+  against 3.5.
+- Electron chrome, driven through Playwright `_electron`: the Window Controls Overlay is active on
+  macOS, the controls rect is `x=92, h=46`, no interactive element sits under the traffic lights
+  with the sidebar shown or hidden, and the drag strips are 44px.
+- Gatekeeper root cause: Developer Tools needed `com.anthropic.claude-code`, not only "Claude".
+  Once it was added, gates went from about 50 minutes to seconds.
+
+**Amended during execution.**
+- No runtime tick: "Working Nm" reads the clock through `useNowMs` and advances on re-render (D9).
+  The plan first proposed a 30-second tick.
+- Type re-measured against the screenshot, traffic lights as the ruler: body 15 → 13px, header
+  52 → 44px.
+- Light `--text-muted`, `--good` and `--text-faint` deepened to meet the D11 floors (`#808080` →
+  `#737373`, `#34C759` → `#1F7A34`, `#A8A8A8` → `#9E9E9E`).
+- The safety fix, found by the T4 agent: the approval card's `a` / `A` / `d` / Escape keys were
+  decided whatever the event target, so typing "A" into the sidebar search answered a pending
+  approval with allow-always. They now skip editable targets (`0dbb040`).
+
+**Owed, none of it claimed.**
+- The packaged `.app` rebuild and smoke (`npm --prefix electron run dist`, the maintainer's).
+- An OS-level visual check of the traffic lights (the smoke had no Screen Recording permission).
+- Electron dark mode under a real dark OS: flipping `nativeTheme.themeSource` in the smoke did not
+  change `prefers-color-scheme`.
+- The agent-message screenshot state: no fixture detaches a background child.
+- The steer caption (it needs a projection field).
+- The em-dash "not plain ASCII" warning noise on task results.
+- Live child counts for sessions this window never opened.
+- A new app icon.
+- A TUI title display (the plan's own follow-up; `crates/tui` took only the test-literal lines).
+- The sandbox test that needs macOS Dark mode (its own chip).
 
 ## Risks
 

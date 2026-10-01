@@ -4,9 +4,10 @@
 The script IS the test for the crate half (`check_crates` runs against the real `crates/` tree
 on every invocation) — but the `web/` half's interesting behaviour is what a fixture makes fail,
 and the real tree at any given moment does not contain a failing fixture. These are exactly the
-six scenarios Task 1's own "Tests first" section names, plus one for `WEB_EXTERNAL`. Each builds
-a throwaway `web/`-shaped tree under `tempfile.TemporaryDirectory()` — never the real tree — and
-calls `check_web` / `_check_web_layers` directly.
+six scenarios Task 1's own "Tests first" section names, plus one for `WEB_EXTERNAL` and, since
+ui-mac-native-plan.md D4, one for the lucide-only importer rule. Each builds a throwaway
+`web/`-shaped tree under `tempfile.TemporaryDirectory()` — never the real tree — and calls
+`check_web` / `_check_web_layers` directly.
 
 Run with: `python3 scripts/test_check_boundaries.py` or `python3 -m unittest
 scripts/test_check_boundaries.py`. Uses only the standard library, matching `check_boundaries.py`
@@ -188,16 +189,40 @@ class WebLayersTests(unittest.TestCase):
             failures = self._check(tmp)
             self.assertEqual(failures, [])
 
+    def test_lucide_react_is_importable_only_through_ui_icons_ts(self) -> None:
+        """ui-mac-native-plan.md D4's one-importer rule (`LUCIDE_ONLY_IMPORTER`): a component
+        under `ui/` that names `lucide-react` directly fails, and the failure points at
+        `icons.ts` so the fix is obvious; `ui/icons.ts` itself, the one exempt file, passes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "web" / "src" / "ui" / "Foo.tsx",
+                'import { Plus } from "lucide-react";\nexport const Foo = Plus;\n',
+            )
+            failures = self._check(tmp)
+            self.assertTrue(any("lucide-react" in f and "ui/icons.ts" in f for f in failures), failures)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "web" / "src" / "ui" / "icons.ts",
+                'export { Plus as IconPlus } from "lucide-react";\n',
+            )
+            failures = self._check(tmp)
+            self.assertEqual(failures, [])
+
 
 class RealTreeTests(unittest.TestCase):
     """Item 6 of Task 1's "Tests first" list: the whole script still passes on the real tree,
-    with the crate count unchanged."""
+    with the workspace's crate count (13, below)."""
 
     def test_real_tree_passes_with_expected_crate_count(self) -> None:
         root = Path(__file__).resolve().parent.parent
         crate_failures, crate_count = cb.check_crates(root)
         self.assertEqual(crate_failures, [])
-        self.assertEqual(crate_count, 10)
+        # 13 = the crate table in CLAUDE.md: events, protocol, providers, tools, sandbox, vcs, mcp,
+        # hooks, core, server, tui, gateway, cli. This read 10 when Task 1 wrote it (before `vcs`,
+        # `mcp` and `hooks` landed) and nothing bumped it; add a crate -> add its `ALLOWED` row
+        # AND bump this, deliberately, in the same commit.
+        self.assertEqual(crate_count, 13)
 
         web_failures, _summary = cb.check_web(root / "web")
         self.assertEqual(web_failures, [])

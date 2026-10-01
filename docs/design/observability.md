@@ -1255,7 +1255,7 @@ table, the tok/s table, and the cache-percent table including both anti-rounding
 
 **Layer 2 — the shell, still no DOM.** `web/src/ui/TracePane.test.ts` and siblings exercise the pure
 decision functions (which lane, which fill, which honesty sentence) directly, the split
-`ui/heat.ts`, `ui/Composer.tsx`'s `decideEnterAction` and `ui/Sidebar.tsx`'s `sidebarRowFields`
+`ui/heat.ts`, `ui/Composer.tsx`'s `decideEnterAction` and `ui/sessionCard.ts`'s `sidebarRowFields`
 already use.
 
 **Layer 3 — Playwright against a real daemon.** `web/tests/e2e/trace.spec.ts`, driving

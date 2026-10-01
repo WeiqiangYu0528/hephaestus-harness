@@ -419,14 +419,13 @@ export function ttftGradientCss(fraction: number, fill: string): string {
   return `linear-gradient(to right, ${ttftColor} 0%, ${ttftColor} ${stopPercent}%, ${fill} ${stopPercent}%, ${fill} 100%)`;
 }
 
-/** The approval split's wait-half hatch: a repeating diagonal hairline pattern in the same visual
- * family as `.strata-band` (`index.css`), drawn in `--text-muted` over `fill` (a CSS value:
- * {@link SpanAppearance.fillColor}) -- `--rule-strong`, `.strata-band`'s own hatch colour, is
- * nearly the tint's own lightness on a light page and would not show. Built inline rather than as
- * a stylesheet rule because this module's own file list does not include `index.css`. One
- * `background` value of two layers: the hatch, sized to `[0, stopPercent]` of the bar and not
- * repeated, over plain `fill` for the whole bar -- so only the wait half is hatched and the
- * execute half stays plain. */
+/** The approval split's wait-half hatch: a repeating diagonal hairline pattern drawn in
+ * `--text-muted` over `fill` (a CSS value: {@link SpanAppearance.fillColor}) -- `--rule-strong`
+ * is nearly the tint's own lightness on a light page and would not show. Built inline, like
+ * {@link ttftGradientCss}, so `TraceTimeline.tsx` writes one `style.background` per bar and the
+ * hatch follows whatever `fill` the bar has. One `background` value of two layers: the hatch,
+ * sized to `[0, stopPercent]` of the bar and not repeated, over plain `fill` for the whole bar --
+ * so only the wait half is hatched and the execute half stays plain. */
 export function approvalGradientCss(fraction: number, fill: string): string {
   const stopPercent = (fraction * 100).toFixed(2);
   const hatch = "repeating-linear-gradient(100deg, color-mix(in srgb, var(--text-muted) 55%, transparent) 0 1px, transparent 1px 5px)";

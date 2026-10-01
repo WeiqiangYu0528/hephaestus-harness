@@ -4,8 +4,8 @@
 // ui-mac-native-plan.md binds for the token layer:
 //
 //   1. parity: the light and dark blocks declare the same set of custom properties, except the
-//      tokens that do not vary by theme (the deprecated aliases and the motion tokens), which
-//      are declared once, on `:root`, and must never be redeclared in a dark block;
+//      tokens that do not vary by theme (the motion tokens), which are declared once, on
+//      `:root`, and must never be redeclared in a dark block;
 //   2. twin identity: the two dark blocks are verbatim twins;
 //   3. reduced motion: the `prefers-reduced-motion` `:root` block collapses the durations and
 //      comes after the light `:root` block, so it wins on equal specificity;
@@ -168,24 +168,20 @@ function contrastRatio(hexA: string, hexB: string): number {
 
 // ------------------------------------------------------------------------------------------
 // 1. Parity -- same set of custom property names in light vs. each dark block, except the tokens
-//    that do not vary by theme, which `index.css` declares ONCE, in `:root` only:
-//      - the three DEPRECATED aliases (`--heat`/`--heat-core`/`--steel`): `var()` resolves at USE
-//        time against whichever theme is active, so both dark blocks inherit them without
-//        redeclaring them;
-//      - the motion tokens (`--dur-*`, `--ease`): a dark block matches at specificity (0,2,0)
-//        and would out-rank the (0,1,0) `:root` block inside `prefers-reduced-motion`, leaving
-//        the collapsed durations dead in dark mode (review A, 2026-10-01).
+//    that do not vary by theme, which `index.css` declares ONCE, in `:root` only: the motion
+//    tokens (`--dur-*`, `--ease`). A dark block matches at specificity (0,2,0) and would
+//    out-rank the (0,1,0) `:root` block inside `prefers-reduced-motion`, leaving the collapsed
+//    durations dead in dark mode (review A, 2026-10-01).
 // ------------------------------------------------------------------------------------------
 
-const DEPRECATED_ALIASES = ["heat", "heat-core", "steel"] as const;
 const MOTION_TOKENS = ["dur-fast", "dur-base", "dur-slow", "ease"] as const;
-const ROOT_ONLY: ReadonlySet<string> = new Set<string>([...DEPRECATED_ALIASES, ...MOTION_TOKENS]);
+const ROOT_ONLY: ReadonlySet<string> = new Set<string>(MOTION_TOKENS);
 
 describe("token parity: light :root vs. each dark block", () => {
   const lightNames = declaredNames(LIGHT_ROOT);
   const expectedDarkNames = new Set([...lightNames].filter((n) => !ROOT_ONLY.has(n)));
 
-  it("the deprecated aliases and the motion tokens are declared in :root", () => {
+  it("the motion tokens are declared in :root", () => {
     for (const name of ROOT_ONLY) {
       expect(lightNames.has(name), `--${name} is not declared in :root`).toBe(true);
     }
@@ -319,7 +315,7 @@ describe.each([
 //        spells it; compared case-insensitively);
 //      - DERIVED_TOKENS: tokens the plan's table does not list -- formulas over table tokens
 //        (`color-mix`, `var()`) and the non-colour tokens (shadows, alignment) -- both themes;
-//      - ROOT_ONLY_TOKENS: the deprecated aliases and the motion tokens, declared once on `:root`.
+//      - ROOT_ONLY_TOKENS: the motion tokens, declared once on `:root`.
 //    Adding a token to `index.css` therefore fails the completeness test below until it is
 //    pinned here on purpose, in the same change.
 // ------------------------------------------------------------------------------------------
@@ -401,12 +397,9 @@ const DERIVED_TOKENS: readonly Pinned[] = [
   ["--prose-align", "start", "start"],
 ];
 
-// Declared once, on `:root` (section 1): the deprecated aliases (deleted at T10) and the motion
-// tokens (150/200/300 ms with a plain `ease`, unchanged from the prior identity).
+// Declared once, on `:root` (section 1): the motion tokens (150/200/300 ms with a plain `ease`,
+// unchanged from the prior identity).
 const ROOT_ONLY_TOKENS: ReadonlyArray<readonly [token: string, value: string]> = [
-  ["--heat", "var(--live)"],
-  ["--heat-core", "var(--live)"],
-  ["--steel", "var(--text-muted)"],
   ["--dur-fast", "150ms"],
   ["--dur-base", "200ms"],
   ["--dur-slow", "300ms"],
@@ -455,10 +448,11 @@ describe("pinned token values", () => {
 
 // ------------------------------------------------------------------------------------------
 // 6. Pinned names exist in the `@theme` mapping -- the exact utility keys other suites already
-//    depend on (`traceLanes.test.ts:309`'s `var(--tint-steel)`/`var(--surface-page)` string,
-//    `Markdown.test.ts`'s `font-label` className), named here as `--color-*`/`--font-*`/
-//    `--radius-*` KEYS (the `@theme` side, not the semantic `index.css` token of the same root
-//    name -- "check how `--color-body` yields `text-body`").
+//    depend on (`traceLanes.test.ts`'s `var(--tint-steel)` fill in "draws a settled compaction
+//    span as structure" and its `var(--tint-steel)`/`var(--surface-page)` gradient string in
+//    "builds the TTFT hard-stop gradient", `Markdown.test.ts`'s `font-label` className), named
+//    here as `--color-*`/`--font-*`/`--radius-*` KEYS (the `@theme` side, not the semantic
+//    `index.css` token of the same root name -- "check how `--color-body` yields `text-body`").
 // ------------------------------------------------------------------------------------------
 
 describe("pinned utility keys exist in @theme static", () => {

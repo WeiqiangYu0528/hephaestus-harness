@@ -72,7 +72,7 @@ function sanitize(value) {
  * Constraint 2) and never written to disk (spec §1.3 item 1).
  *
  * Task 8: the body carries a fixed, 44px-tall top strip marked `app-region: drag` (PROVENANCE:
- * `chrome.js`'s own `TRAFFIC_LIGHT_POSITION` comment — the same screenshot measurement, the same
+ * `constants.js`'s own `TRAFFIC_LIGHT_POSITION` comment — the same screenshot measurement, the same
  * figure `window.js`'s traffic lights use) so the window stays draggable by its empty title-bar
  * area even on this inert page, plus matching top padding on the body so the title text below it
  * clears the inset traffic lights rather than sitting underneath them.

@@ -11,16 +11,15 @@
 // projection (spec §4.6's idempotence claim), which is why only the former ever happens.
 import { initialState, update } from "./reducer";
 import type { AppEvent, AppState, Effect } from "./reducer";
-// Task 15's `ui/StatusBar.tsx`/`ui/StatusPopover.tsx` need the handshake's own `Connected` shape
-// (capabilities, versions, workspace) to render the status popover -- re-exported here as a
-// TYPE (Constraint 14's `ui/` row: "wire/ for TYPES only" extends, by the same reasoning, to
-// this one non-`wire/` type `ui/` needs; `runtime/connection.ts` itself stays off-limits to
-// `ui/` for anything else, per `UI_RUNTIME_ALLOWED_MODULES`).
+// Task 15's `ui/StatusPopover.tsx` needs the handshake's own `Connected` shape (capabilities,
+// versions, workspace) to render the status popover -- re-exported here as a TYPE (Constraint
+// 14's `ui/` row: "wire/ for TYPES only" extends, by the same reasoning, to this one non-`wire/`
+// type `ui/` needs; `runtime/connection.ts` itself stays off-limits to `ui/` for anything else,
+// per `UI_RUNTIME_ALLOWED_MODULES`).
 export type { Connected } from "./connection";
 
 export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SessionTurnState, SkillsCatalog, TurnState } from "./reducer";
 export {
-  activeTurnRunningSince,
   approvalsForActiveSession,
   attemptsOf,
   bannerFor,
@@ -39,10 +38,10 @@ export {
   turnIsRunningFor,
   turnNoteText,
 } from "./reducer";
-// Task 15's own sidebar/status/commands domain: `ui/Sidebar.tsx`, `ui/StatusBar.tsx`,
-// `ui/StatusPopover.tsx`, and `ui/App.tsx` (the composer's own `/`-command interception) all
-// need `runtime/commands.ts`'s pure classifier -- re-exported here for the same Constraint-14
-// reason as every other `runtime/` value `ui/` reaches (this file is the only legal path).
+// Task 15's own commands domain: `ui/App.tsx` (the composer's own `/`-command interception) and
+// `ui/Composer.tsx` (its `/` menu's built-in verb list) need `runtime/commands.ts`'s pure
+// classifier -- re-exported here for the same Constraint-14 reason as every other `runtime/`
+// value `ui/` reaches (this file is the only legal path).
 export type { ParsedCommand } from "./commands";
 export { BUILTIN_SLASH_VERBS, parseCommand, resolveModel, resolveSlashLine } from "./commands";
 export type { ChatImage, ChatItem, ChildInfo, ChildStatus, EchoState, ToolCard, ToolCardState } from "../projection/chat";
@@ -69,7 +68,7 @@ export type { ApprovalQueue, PendingApproval } from "./approvals";
 export { ARGUMENT_BLOCK_STYLE, argumentLines, decisionForKey, decisionForKeyEvent, decisionLabel, singleArgumentText, wrap } from "./approvals";
 export type { KeyModifiers } from "./approvals";
 // Task 14's own steering/interrupt domain, the same shape again.
-export { ONE_TURN_AT_A_TIME_PLACEHOLDER, escapeIntent, steeringServed, turnRunningPlaceholder } from "./steering";
+export { escapeIntent, steeringServed, turnRunningPlaceholder } from "./steering";
 export type { EscapeIntent } from "./steering";
 // Task 11's own turn/diff domain (diffs.md §5-§6.3): `ui/DiffPanel.tsx` (Task 12) needs the key
 // function to look up `AppState.diffs` and the two data types that map holds -- the same

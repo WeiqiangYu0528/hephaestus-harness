@@ -823,16 +823,25 @@ among the harnesses that ship one:
   not a tool bubble.
 - **deepseek-harness**: an entire `ui-plan` frontend package.
 
+*(Amended 2026-10-01, ui-mac-native-plan.md T7.)* The panel is now the **Plan section of the
+Bench** (`ui/BenchPanel.tsx`, the right-hand inspector, **closed by default** and opened from the
+header) rather than a surface of its own, so it is on screen only while the Bench is open. Items 1,
+3 and 4 below hold unchanged; item 2's colours follow the macOS restyle's colour roles.
+
 Behaviour, v1, deliberately small:
 
 1. **Auto-hides** when there is no list, the list is empty, or every item is done or cancelled —
    opencode's rule, and the same predicate as §5.3's skip conditions, shared so the panel and the
    re-injection can never disagree about whether a plan is live.
 2. **Renders the four statuses** with the panel's own visual treatment, not the ASCII markers
-   (those are for the model). Semantic tokens only, per `web/src/ui/README.md`: `text-good` for
-   completed, `text-accent` for in progress, `text-muted` for pending and cancelled (cancelled
-   additionally struck through), `bg-surface-card`, `border-rule`. **No raw hex, no deprecated
-   `forge-*`/`status-*` aliases** — that file's rule, verbatim.
+   (those are for the model): each row leads with a decorative marker — a `text-good` tick for
+   completed, a `text-live` spinner for in progress (it is something happening right now), an
+   empty `border-rule-strong` ring for pending, a `text-faint` cross for cancelled — and its text
+   is `text-strong` for in progress, `text-body` for pending, and `text-muted` struck through for
+   completed and cancelled. Semantic tokens only, per `web/src/ui/README.md`: **no raw hex** —
+   that file's rule, verbatim. *(As first written, 2026-09-01: `text-good` for completed,
+   `text-accent` for in progress, `text-muted` for pending and cancelled, on `bg-surface-card`
+   with a `border-rule` border. The macOS restyle replaced those with the roles above.)*
 3. **Shows one progress line** — "2 of 5 done" — which is the smallest version of opencode's
    animated X/Y counter and needs no animation to be useful.
 4. **Is not interactive.** No checkboxes a human can tick. The list is the model's, and a human

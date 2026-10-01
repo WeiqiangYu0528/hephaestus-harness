@@ -38,14 +38,6 @@ export function turnRunningPlaceholder(): string {
   return STEER_WHILE_RUNNING_PLACEHOLDER;
 }
 
-/** The v1 rule sentence the composer's placeholder used to print whenever a turn was running --
- * spec §8.2's own ruling, verbatim: "the queue is visible or it does not exist." NO LONGER SHOWN
- * ANYWHERE: {@link turnRunningPlaceholder} replaced it, and no component reads it. It stays only
- * because `runtime/store.ts` re-exports it by name and that file was outside the polish pass that
- * retired its one use -- delete this constant and that re-export together. */
-// PROVENANCE: NONE -- a fixed rule sentence, not a measured or tunable value.
-export const ONE_TURN_AT_A_TIME_PLACEHOLDER = "one turn at a time (v1)";
-
 /** `App::submit_line`'s own mid-turn guard (`app.rs:832-835`), ported as a standalone predicate:
  * a submit becomes a `turn/steer` only with ALL THREE of a running turn, the capability, and a
  * live session -- missing any one of them falls through to the queue/refuse branch instead. */

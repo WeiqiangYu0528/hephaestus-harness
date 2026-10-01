@@ -1168,8 +1168,9 @@ and `Classical.dc.html`, self-contained HTML, open in a browser. This subsection
 not a second copy — the plan and the mockups are where the values live.
 
 The one theme *override* is user-controlled, not just OS-controlled (added 2026-08-30, superseding
-the redesign plan's original "no toggle UI" non-goal): `ui/StatusBar.tsx`'s header menu opens a
-Settings sheet (`ui/SettingsSheet.tsx`) offering System/Claude Dark/Classical, which sets or
+the redesign plan's original "no toggle UI" non-goal): the header's ⋯ menu (`ui/Menu.tsx`, which
+replaced `ui/StatusBar.tsx` on 2026-10-01) opens a Settings sheet (`ui/SettingsSheet.tsx`)
+offering System/Claude Dark/Classical (now System/Dark/Light, below), which sets or
 clears `data-theme` on `<html>` (`ui/theme.ts`'s `applyTheme`) and persists the choice under one
 `localStorage` key — a client-local, web-only affordance with no protocol method and no TUI
 counterpart.
@@ -1206,9 +1207,10 @@ Its own spec, [observability.md](observability.md); gui.md §8 item 12. **Not §
 was already taken by "Visual identity (2026-08-30)".
 
 The middle column gains a **second view**, not a fourth column and not a route. A two-item
-`role="tablist"` (`Transcript` / `Trace`) sits at the leading edge of the existing `StatusBar`,
-before the session title; `ui/App.tsx` holds `view` beside `activePanel`, stamps `data-view` on the
-shell root, and renders `Transcript` or `TracePane` below the bar. **The sidebar, the bench and the
+`role="tablist"` (`Transcript` / `Trace`) sat at the leading edge of the `StatusBar`, before the
+session title, until 2026-10-01, when the macOS-native header replaced it with a `View` radio group
+in its ⋯ menu (`ui/Menu.tsx`); `ui/App.tsx` holds `view` beside `activePanel`, stamps `data-view` on
+the shell root, and renders `Transcript` or `TracePane` below the header. **The sidebar, the bench and the
 composer are unchanged and stay on screen under both tabs** — the composer live and focusable, so
 §6.1's "the composer is ALWAYS visible" ruling is not weakened; a reader who spots a runaway tool in
 the trace can steer without navigating away. Below 1100 px the bench collapses exactly as it does

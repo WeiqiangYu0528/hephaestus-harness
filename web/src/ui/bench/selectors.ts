@@ -70,9 +70,12 @@ export function latestChanges(items: readonly ChatItem[]): BenchChanges | null {
 
 /** The Changes section's figure -- `+A -B`, the aggregate `projection/chat.ts` already computed
  * (`aggregateOf`). `null` for every non-`Captured` status (there is no count to state, and the
- * panel prints that status's own honest sentence instead). `+0 -0` for an empty captured
- * manifest is the one place a zero is the truth rather than a lie, the same carve-out
- * `aggregateOf` itself makes. ASCII `-`, not U+2212, for consistency: this figure is pinned as
+ * panel prints that status's own honest sentence instead). Also `null` for a ZERO delta -- both
+ * counts `0`, an empty captured manifest (the same carve-out `aggregateOf` itself makes: there a
+ * zero is the truth rather than a lie) or one that only renamed files: the panel's own line below,
+ * "no file changes this turn", already says it, and a `+0 -0` beside it only repeats it
+ * (2026-10-01 polish pass). A one-sided zero (`+4 -0`) is a real figure and is printed. ASCII `-`,
+ * not U+2212, for consistency: this figure is pinned as
  * `+A -B` here and in `ui/DiffPanel.tsx`'s own `diffCollapsedLine` (and in both tests), and it
  * is what a copied figure pastes as. It used to be for a glyph reason -- the self-hosted web
  * font this client then shipped fetched its non-ASCII glyphs from a separate lazy subset chunk,
@@ -98,6 +101,9 @@ export function changesFigure(item: BenchChanges | null): string | null {
   }
   if (item.added === null || item.removed === null) {
     return "binary";
+  }
+  if (item.added === 0 && item.removed === 0) {
+    return null;
   }
   return `+${item.added} -${item.removed}`;
 }

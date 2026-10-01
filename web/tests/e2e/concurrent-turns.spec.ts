@@ -77,7 +77,7 @@ test.describe("concurrent turns: two sessions running at once, from one tab (con
       await submitAndAwaitAccepted(page, "poll forever, please");
       await expect(root).toHaveAttribute("data-turn", "running");
       await expect(root).toHaveAttribute("data-session-status", "working");
-      // The active row's own status agrees with the header pill (`ui/StatusBar.tsx`'s pill and
+      // The active row's own status agrees with the header chip (`ui/Header.tsx`'s chip and
       // `ui/Sidebar.tsx`'s row both read `sessionStatus(state)` for the active session).
       await expect(session1Row).toHaveAttribute("data-session-status", "working");
 

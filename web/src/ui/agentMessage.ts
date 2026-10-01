@@ -94,7 +94,7 @@ export function outcomeSuffix(outcome: ChildOutcome): string {
 }
 
 /** How many characters of a session id name it when nothing better is known. PROVENANCE: the same
- * 8 `ui/Sidebar.tsx`'s `SHORT_ID_CHARS` and `ui/ToolCard.tsx`'s `CHILD_SHORT_ID_CHARS` use, so a
+ * 8 `ui/sessionCard.ts`'s `SHORT_ID_CHARS` and `ui/ToolCard.tsx`'s `CHILD_SHORT_ID_CHARS` use, so a
  * session is named the same way wherever it is named by id alone. */
 const SHORT_ID_CHARS = 8;
 

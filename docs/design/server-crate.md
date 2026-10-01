@@ -798,6 +798,10 @@ pub struct SessionSummary {
     /// because a turn can be open with no step in it yet.
     pub last_step: Option<StepId>,
     pub parent: Option<ParentLink>, pub forked_from: Option<ParentLink>,
+    /// Whether `session/delete` hid this session. Present on every summary, not only under
+    /// `HiddenFilter::Include`, so a client rendering a mixed list does not have to infer it
+    /// from which query it ran.
+    pub hidden: bool,
     /// The model's configured context window, in tokens, or `None` when unconfigured — the
     /// ordinary state for a discovered model with no known window, not a degraded one
     /// (ctx-window-plan.md Tasks 1-3, `PROTOCOL_VERSION` 17 → 18). Derived at response time from
@@ -813,6 +817,12 @@ pub struct SessionSummary {
     /// persisted, the identical placeholder-then-fill shape `context_window` set immediately
     /// above.
     pub title: Option<String>,
+    /// The session's permission mode (permission-modes.md §5.2, Ruling P7), `#[serde(default)]`
+    /// like the two fields above. `None` is not "unknown" the way `context_window`'s is: it means
+    /// "this summary was not built from a loaded log". `Response::SessionCreated` and
+    /// `Response::SessionResumed` always carry `Some`; `Response::Sessions` rows for sessions this
+    /// process has not loaded carry `None`.
+    pub mode: Option<PermissionMode>,
 }
 
 /// What crash recovery appended, so a UI can report what it healed (§4).

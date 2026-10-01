@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  ONE_TURN_AT_A_TIME_PLACEHOLDER,
   STEER_WHILE_RUNNING_PLACEHOLDER,
   escapeIntent,
   shouldSteer,
@@ -59,16 +58,6 @@ describe("escapeIntent (spec §6.3's table, web's inverted last-two order)", () 
   });
 });
 
-// The polish pass (2026-10-01) retired the composer's stale running placeholder, "one turn at a
-// time (v1) -- running since 8:33:53 PM": typing while a turn runs STEERS it (`shouldSteer`), and the
-// composer's primary button already reads "Steer". The constant below is no longer shown anywhere;
-// it is still exported only because `runtime/store.ts` re-exports it by name.
-describe("ONE_TURN_AT_A_TIME_PLACEHOLDER (retired from the composer, still exported for the store's re-export)", () => {
-  it("still states the v1 rule outright", () => {
-    expect(ONE_TURN_AT_A_TIME_PLACEHOLDER).toContain("one turn at a time");
-  });
-});
-
 describe("STEER_WHILE_RUNNING_PLACEHOLDER -- what the composer says while a turn runs", () => {
   it("is the sentence the polish pass asked for, with a real ellipsis", () => {
     expect(STEER_WHILE_RUNNING_PLACEHOLDER).toBe("Steer the agent while it works…");
@@ -97,7 +86,7 @@ describe("turnRunningPlaceholder", () => {
   it("takes no start time and never reads the v1 rule or a 'running since' clock time", () => {
     expect(turnRunningPlaceholder.length).toBe(0);
     const placeholder = turnRunningPlaceholder();
-    expect(placeholder).not.toContain(ONE_TURN_AT_A_TIME_PLACEHOLDER);
+    expect(placeholder).not.toContain("one turn at a time");
     expect(placeholder).not.toContain("running since");
   });
 });

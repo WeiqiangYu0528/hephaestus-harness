@@ -1,6 +1,6 @@
 // @ts-check
-// Every timeout and bound this shell defines lives HERE and nowhere else, so Global Constraint 12
-// ("constants cite provenance") is auditable by reading one file -- the same discipline
+// Every timeout, bound and fixed measurement this shell defines lives HERE and nowhere else, so
+// Global Constraint 12 ("constants cite provenance") is auditable by reading one file -- the same discipline
 // `web/src/constants.ts` applies for the web client and `crates/core/src/config.rs` applies for
 // the Rust workspace (its `every_constant_has_a_provenance_comment` test is the precedent this
 // file has no equivalent test for yet, being empty).
@@ -12,6 +12,8 @@
 // Later tasks add to it, never elsewhere:
 //   - Task 2: `GUI_SPAWN_TIMEOUT_MS`, the stderr ring-buffer cap (`gui.js`). Landed below.
 //   - Task 3: the default window size (`window.js`). Landed below.
+//   - ui-mac-native-plan.md Task 8: the traffic-light position and the two window background
+//     colors (`chrome.js`). Landed below.
 
 /**
  * Bound on how long `spawnGui` (`gui.js`) waits for `hephaestus gui`'s first stdout line
@@ -65,3 +67,37 @@ export const DEFAULT_WINDOW_WIDTH = 1280;
 
 /** Same provenance and citation as {@link DEFAULT_WINDOW_WIDTH}. */
 export const DEFAULT_WINDOW_HEIGHT = 800;
+
+/**
+ * Where the macOS traffic lights sit, in pixels from the window's top-left corner
+ * (`chrome.js`'s `trafficLightPosition`). Frozen: `chrome.js` hands each window its own copy.
+ *
+ * PROVENANCE: the screenshot ui-mac-native-plan.md's restyle was built against
+ * (`images/1.webp`) measures at about `{x: 16, y: 16}`, with a 44px-tall traffic-light strip
+ * (`failure.js`'s own drag-strip height cites the same figure). Checked against the corpus's two
+ * closest peers rather than picked in isolation: t3code's `hiddenInset` branch uses
+ * `{x: 16, y: 18}` (`../t3code/apps/desktop/src/window/DesktopWindow.ts:214-217`) and opencode's
+ * `hidden` window uses `{x: 14, y: 14}` (`../opencode/packages/desktop/src/main/windows.ts:186-190`)
+ * — both within two pixels of the screenshot measurement on both axes, so the measured figure is
+ * not an outlier. The screenshot's own number is used rather than averaging the three, since it is
+ * the thing this restyle is matching against; t3code's `y: 18` is additionally for a sibling
+ * `hiddenInset` window, not a strictly closer match than opencode's `y: 14` is, so there is no
+ * peer tiebreaker that would move the figure either direction.
+ */
+export const TRAFFIC_LIGHT_POSITION = Object.freeze({ x: 16, y: 16 });
+
+/**
+ * The `BrowserWindow`'s own initial background color in a light appearance — read once at
+ * construction, before any page exists, so it is what paints for the one frame between the window
+ * appearing and the page's first paint (`chrome.js`'s `backgroundColor`).
+ *
+ * PROVENANCE: matches `--surface-page` in `web/src/index.css` (`#ffffff` light / `#1c1c1e` dark)
+ * so that one frame never flashes a mismatched color while the page's own stylesheet loads. Not a
+ * page concern and not read from `web/src/index.css` at runtime — electron/ ships no page assets
+ * at all (electron-shell.md §1.3 item 1) — so the two values are kept in sync by this comment,
+ * the same discipline this file's own header asks of every provenance comment in this directory.
+ */
+export const WINDOW_BACKGROUND_LIGHT = "#FFFFFF";
+
+/** The dark value of `--surface-page`; same provenance and citation as {@link WINDOW_BACKGROUND_LIGHT}. */
+export const WINDOW_BACKGROUND_DARK = "#1C1C1E";

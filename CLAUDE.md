@@ -988,6 +988,15 @@ rules in short form.)
   osascript/`open` are unmeasured; a cold-container eviction-test flake is unexplained. Full list:
   the plan's "Result — closure".
 
+  **The macOS-native restyle has landed** (2026-10-01) — plan
+  [docs/plans/ui-mac-native-plan.md](docs/plans/ui-mac-native-plan.md), result in its closure
+  section. The user's four rulings: server-derived session titles (`SessionSummary.title`), a hidden
+  Bench inspector behind a header ⋯ menu, macOS light/dark appearance, and traffic lights inset in
+  the sidebar. The binding token table and colour roles live in that plan. The page stays
+  host-unaware: Window Controls Overlay CSS env vars only, and `scripts/check_boundaries.py` forbids
+  `windowControlsOverlay` in `web/src/`. **Version cost:** `PROTOCOL_VERSION` 22 → 23,
+  `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, no new crate, npm +1 (`lucide-react`) −3 (`@fontsource`).
+
 ## Where the docs are
 
 - [docs/design.md](docs/design.md) — the decision table for the whole system, with provenance
