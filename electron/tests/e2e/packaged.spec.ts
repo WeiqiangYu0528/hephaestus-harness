@@ -59,6 +59,7 @@ import { _electron as electron } from "playwright";
 
 import {
   isProcessAlive,
+  listProjectDatabases,
   makeTempDir,
   readProjectRegistryRecord,
   REPO_ROOT,
@@ -252,14 +253,23 @@ test.describe("the packaged .app, end to end", () => {
       const pid = daemonPid as number;
       expect(isProcessAlive(pid), "the daemon must still be running after the shell alone quits").toBe(true);
 
-      const dbPath = `${projectDir}/hephaestus.db`;
-      expect(existsSync(dbPath), "hephaestus gui should have opened the default ./hephaestus.db").toBe(true);
+      // The default database lives in the state directory, not the project folder (state-dir.md
+      // §1) -- `shell.spec.ts`'s identical pair of assertions, same reasoning, packaged path.
+      expect(
+        listProjectDatabases(stateDir),
+        `hephaestus gui should have opened exactly one ${stateDir}/projects/<key>/hephaestus.db ` +
+          "as the default database (state-dir.md §1)",
+      ).toHaveLength(1);
+      expect(
+        existsSync(`${projectDir}/hephaestus.db`),
+        "hephaestus gui must not leave a hephaestus.db in the project folder (state-dir.md §1)",
+      ).toBe(false);
 
       await teardownTempProject(project);
 
       expect(isProcessAlive(pid), "a leaked daemon must fail this test, not slowly fill the machine").toBe(false);
       expect(existsSync(stateDir), "the temp HEPH_STATE_DIR must be removed").toBe(false);
-      expect(existsSync(projectDir), "the temp project directory (and its db) must be removed").toBe(false);
+      expect(existsSync(projectDir), "the temp project directory must be removed").toBe(false);
     } finally {
       // Safety net, not the assertion itself -- see `shell.spec.ts`'s identical comment.
       await teardownTempProject(project);

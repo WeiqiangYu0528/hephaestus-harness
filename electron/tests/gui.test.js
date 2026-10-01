@@ -7,7 +7,15 @@
 // than importing it -- `electron/`'s import rule forbids reaching into `web/` at all (Global
 // Constraint 5), so the ~30 lines below are duplicated, not shared (spec §9.4).
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -74,25 +82,45 @@ function removeTree(path) {
   }
 }
 
-/** The registry key `hephaestus_gateway::registry::key_for_cwd` computes: every `/` becomes
- * `-` (`crates/gateway/src/registry.rs`). Duplicated here rather than shared -- there is
- * nothing else in `electron/` to share it with, and it is one line.
+/** The daemon record `hephaestus gui` published for `cwd`, found by LISTING
+ * `<stateDir>/daemons/`, never by computing its file name (state-dir.md §9). The file name is
+ * the registry's folder key -- the path with `/` -> `-`, plus a 64-bit FNV-1a hash
+ * (state-dir.md §2) -- and a JavaScript copy of that rule would be a copy that drifts. Listing
+ * also works unchanged against a binary built before that key and one built after it.
  *
- * @param {string} cwd
- * @returns {string}
- */
-function keyForCwd(cwd) {
-  return cwd.split("/").join("-");
-}
-
-/**
+ * Sound because `stateDir` is this test's own fresh `HEPH_STATE_DIR` and every test starts one
+ * project's daemon in it, so exactly one record may exist. Only `*.json` counts, and never a
+ * `*.tmp.*` (the registry's own mid-publish file). Throws, naming what it found, when that is
+ * not exactly one. The record's own `cwd` must then equal `cwd`, which every caller passes
+ * already canonical (`makeTempDir` returns a `realpathSync`), so a record for some other folder
+ * cannot be mistaken for ours.
+ *
  * @param {string} stateDir
  * @param {string} cwd
  * @returns {{ pid: number, endpoint: string, cwd: string, db: string }}
  */
 function readRegistryRecord(stateDir, cwd) {
-  const path = join(stateDir, "daemons", `${keyForCwd(cwd)}.json`);
-  return JSON.parse(readFileSync(path, "utf8"));
+  const daemonsDir = join(stateDir, "daemons");
+  const found = readdirSync(daemonsDir)
+    .filter((name) => name.endsWith(".json") && !name.includes(".tmp."))
+    .sort();
+  const [only, ...extra] = found;
+  if (only === undefined || extra.length > 0) {
+    throw new Error(
+      `expected exactly one daemon record (*.json, not *.tmp.*) in ${daemonsDir}, found ` +
+        `${found.length}: ${found.length === 0 ? "(none)" : found.join(", ")}`,
+    );
+  }
+  const path = join(daemonsDir, only);
+  /** @type {{ pid: number, endpoint: string, cwd: string, db: string }} */
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  if (record.cwd !== cwd) {
+    throw new Error(
+      `the daemon record ${path} names cwd ${JSON.stringify(record.cwd)}, not the expected ` +
+        JSON.stringify(cwd),
+    );
+  }
+  return record;
 }
 
 /** `true` iff `pid` still names a live process (`kill -0`'s own semantics) -- the same check
@@ -378,6 +406,31 @@ test("the cwd guard", async (t) => {
     } finally {
       removeTree(dir);
     }
+  });
+
+  // state-dir.md §9. The old message said the daemon "would open /hephaestus.db"; that stopped
+  // being true when the default database moved under $HEPH_STATE_DIR. The guard's real reason is
+  // the agent's scope, and the message now says that. Pins spec §9's text exactly for "/" (no
+  // environment in it), and the shared reason -- with no database path -- for $HOME.
+  await t.test("the refusal names the agent's scope, not a database path (state-dir.md §9)", async () => {
+    const reason =
+      " — its agent would treat everything under it as the project and edit files there " +
+      "without asking (electron-shell.md §2.5)";
+
+    await assert.rejects(spawnGui({ cwd: "/", env: {} }), (err) => {
+      assert.equal(
+        asFailure(err).message,
+        `refusing to start a daemon for the root filesystem ("/")${reason}`,
+      );
+      return true;
+    });
+
+    await assert.rejects(spawnGui({ cwd: homedir(), env: {} }), (err) => {
+      const { message } = asFailure(err);
+      assert.ok(message.endsWith(reason), `message does not end with the agent-scope reason: ${message}`);
+      assert.ok(!message.includes("hephaestus.db"), `message still names a database path: ${message}`);
+      return true;
+    });
   });
 });
 

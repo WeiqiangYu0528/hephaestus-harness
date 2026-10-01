@@ -104,6 +104,19 @@ pub const DISCOVERY_ATTEMPTS: u32 = 3;
 /// (`socket.rs:380-434`). The value is arbitrary; being a distinct value is the point.
 pub const EXIT_DAEMON_EXISTS: u8 = 44;
 
+/// The longest slug (the canonical path with every `/` turned into `-`) a folder key may carry,
+/// in bytes; a longer path keeps its last `KEY_SLUG_MAX_BYTES` bytes, the cut moved forward to a
+/// UTF-8 character boundary (state-dir.md §2.1, `registry::key_for_cwd`).
+///
+/// PROVENANCE: filesystem name limits, not a peer default. The longest name derived from a key
+/// is the registry's `<key>.json.tmp.<pid>` (gateway-crate.md §6.3). That is the slug + `-` + 16
+/// hex digits + `.json.tmp.` + a pid of up to 7 digits (Linux `PID_MAX_LIMIT` is 4194304), or
+/// slug + 34 bytes. The smallest name limit a supported home directory realistically sits on is
+/// eCryptfs's 143 bytes (ext4 and APFS allow 255), so the slug may be at most 109 bytes. 96
+/// leaves 13 bytes of slack for a future derived suffix. deepseek-harness cuts its project key at
+/// 251 characters (`format.ts:168`), which fits only the 255-byte filesystems.
+pub const KEY_SLUG_MAX_BYTES: usize = 96;
+
 #[cfg(test)]
 mod tests {
     /// A constant added to this file without a `PROVENANCE:` comment fails this test — the

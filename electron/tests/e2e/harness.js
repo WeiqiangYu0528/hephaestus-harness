@@ -9,7 +9,7 @@
 // is NOT this process's child (`spawn_daemon`'s own `process_group(0)`, spec §2.2, Global
 // Constraint 6) -- the pid recorded in its own registry entry is the only handle a teardown has,
 // exactly as spec §9.2's own test 4 describes.
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,27 +71,48 @@ function removeTree(path) {
   }
 }
 
-/** The registry key `hephaestus_gateway::registry::key_for_cwd` computes: every `/` becomes
- * `-` (`crates/gateway/src/registry.rs`). Duplicated, not shared -- same rationale as
- * `../gui.test.js`'s own copy.
- *
- * @param {string} cwd
- * @returns {string}
- */
-function keyForCwd(cwd) {
-  return cwd.split("/").join("-");
-}
-
 /** @typedef {{ pid: number, endpoint: string, cwd: string, db: string }} RegistryRecord */
 
-/**
+/** The daemon record `hephaestus gui` published for `cwd`, found by LISTING
+ * `<stateDir>/daemons/`, never by computing its file name (state-dir.md §9). The file name is
+ * the registry's folder key -- the path with `/` -> `-`, plus a 64-bit FNV-1a hash
+ * (state-dir.md §2) -- and a JavaScript copy of that rule would be a copy that drifts. Listing
+ * also works unchanged against a binary built before that key and one built after it. Same
+ * lookup, same rationale as `../gui.test.js`'s own copy.
+ *
+ * Sound because `stateDir` is this test's own fresh `HEPH_STATE_DIR` and every test starts one
+ * project's daemon in it, so exactly one record may exist. Only `*.json` counts, and never a
+ * `*.tmp.*` (the registry's own mid-publish file). Throws, naming what it found, when that is
+ * not exactly one. The record's own `cwd` must then equal `cwd`, which every caller passes
+ * already canonical ({@link makeTempDir} returns a `realpathSync`), so a record for some other
+ * folder cannot be mistaken for ours.
+ *
  * @param {string} stateDir
  * @param {string} cwd
  * @returns {RegistryRecord}
  */
 function readRegistryRecord(stateDir, cwd) {
-  const path = join(stateDir, "daemons", `${keyForCwd(cwd)}.json`);
-  return JSON.parse(readFileSync(path, "utf8"));
+  const daemonsDir = join(stateDir, "daemons");
+  const found = readdirSync(daemonsDir)
+    .filter((name) => name.endsWith(".json") && !name.includes(".tmp."))
+    .sort();
+  const [only, ...extra] = found;
+  if (only === undefined || extra.length > 0) {
+    throw new Error(
+      `expected exactly one daemon record (*.json, not *.tmp.*) in ${daemonsDir}, found ` +
+        `${found.length}: ${found.length === 0 ? "(none)" : found.join(", ")}`,
+    );
+  }
+  const path = join(daemonsDir, only);
+  /** @type {RegistryRecord} */
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  if (record.cwd !== cwd) {
+    throw new Error(
+      `the daemon record ${path} names cwd ${JSON.stringify(record.cwd)}, not the expected ` +
+        JSON.stringify(cwd),
+    );
+  }
+  return record;
 }
 
 /** `true` iff `pid` still names a live process (`kill -0`'s own semantics).
@@ -235,10 +256,31 @@ export function readProjectRegistryRecord(project) {
   return readRegistryRecord(project.stateDir, project.projectDir);
 }
 
+/** Every `<stateDir>/projects/<key>/hephaestus.db` that exists: where the default database lives
+ * since state-dir.md §1 (the project folder holds only files a human wrote). Lists `projects/`
+ * rather than computing `<key>`, for the reason {@link readRegistryRecord} gives. Returns `[]`
+ * when `projects/` does not exist, which is what a binary built before state-dir leaves behind.
+ * Sorted, so a failure message that prints the array is stable.
+ *
+ * @param {string} stateDir
+ * @returns {string[]}
+ */
+export function listProjectDatabases(stateDir) {
+  const projectsDir = join(stateDir, "projects");
+  if (!existsSync(projectsDir)) {
+    return [];
+  }
+  return readdirSync(projectsDir)
+    .sort()
+    .map((key) => join(projectsDir, key, "hephaestus.db"))
+    .filter((path) => existsSync(path));
+}
+
 /** Teardown (spec §9.2 test 4): reads the daemon's pid out of the registry record it published
  * (best-effort -- a project whose spawn never got that far has nothing to tear down), signals
- * it, escalates after a bounded deadline, and removes the temp project directory (and its
- * `hephaestus.db`) and the temp state directory (and its registry entry) with failures ignored.
+ * it, escalates after a bounded deadline, and removes the temp project directory and the temp
+ * state directory (which holds the registry entry and, since state-dir.md §1, the database) with
+ * failures ignored.
  *
  * Narrowed the same way {@link readProjectRegistryRecord} is, and for the same reason.
  *

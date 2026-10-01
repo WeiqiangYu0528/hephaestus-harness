@@ -254,9 +254,11 @@ export function resolveBinary(env, packaging) {
  * The cwd guard (spec §2.5): refuses when `cwd` resolves to `/` or to this machine's real home
  * directory. Lives here, not in `main.js`, because it is a property of the invocation, not of
  * the window (Task 2's own text) — without it, a double-clicked `.app` (cwd `/`) would
- * silently start a daemon for `/`, open a database at `/hephaestus.db`, and attach an agent to
- * the user's whole root filesystem; the same is true, one level down, of the user's whole home
- * directory.
+ * silently start a daemon for `/` and attach an agent to the user's whole root filesystem; the
+ * same is true, one level down, of the user's whole home directory. The reason is the agent's
+ * scope: everything under its cwd counts as "inside the project", so `write` and `edit` there
+ * are unasked (auto-mode.md §10.5). It is not the database: that now lives under
+ * `$HEPH_STATE_DIR`, never at `<cwd>/hephaestus.db` (state-dir.md §9).
  *
  * @param {string} cwd
  * @returns {{ refused: false, resolved: string } | { refused: true, resolved: string }}
@@ -275,10 +277,10 @@ function checkCwdGuard(cwd) {
  */
 function cwdGuardMessage(resolved) {
   const what = resolved === "/" ? "the root filesystem" : "the user's home directory";
-  const dbPath = resolved === "/" ? "/hephaestus.db" : `${resolved}/hephaestus.db`;
   return (
-    `refusing to start a daemon for ${what} (${JSON.stringify(resolved)}) — it would open ` +
-    `${dbPath} and attach an agent to it (electron-shell.md §2.5)`
+    `refusing to start a daemon for ${what} (${JSON.stringify(resolved)}) — its agent would ` +
+    `treat everything under it as the project and edit files there without asking ` +
+    `(electron-shell.md §2.5)`
   );
 }
 

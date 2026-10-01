@@ -270,6 +270,10 @@ A double-clicked `.app` on macOS has cwd `/`. Without the guard, the shell would
 daemon for `/`, open a database at `/hephaestus.db`, and present the user with an agent attached to
 their root filesystem. The guard turns a silent wrong answer into a sentence.
 
+*Amended 2026-10-02 (state-dir.md §9): the database would no longer land at `/hephaestus.db`; the
+guard stands for the agent's scope — everything under `/` or `$HOME` would count as "inside the
+project" — and its message says that instead.*
+
 This is the structural fact behind §6, and it is worth stating as a design consequence rather than
 a packaging detail: **gui.md §3.2's per-project keying means a packaged desktop app must ask the
 user which project, and gui.md §7.6 already ruled that asking is the wrong shape** — *"it would

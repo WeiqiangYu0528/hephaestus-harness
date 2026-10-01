@@ -32,6 +32,7 @@ import {
   createTempProject,
   ELECTRON_APP_DIR,
   isProcessAlive,
+  listProjectDatabases,
   readProjectRegistryRecord,
   teardownTempProject,
 } from "./harness.js";
@@ -186,14 +187,25 @@ test.describe("the electron shell, end to end", () => {
       const pid = daemonPid as number;
       expect(isProcessAlive(pid), "the daemon must still be running after the shell alone quits").toBe(true);
 
-      const dbPath = `${project.projectDir}/hephaestus.db`;
-      expect(existsSync(dbPath), "hephaestus gui should have opened the default ./hephaestus.db").toBe(true);
+      // The default database lives in the state directory, not the project folder (state-dir.md
+      // §1): exactly one `<stateDir>/projects/<key>/hephaestus.db`, and none beside the
+      // project's own files. Both hold only against a binary built with the state-dir change; an
+      // older one fails here by design.
+      expect(
+        listProjectDatabases(project.stateDir),
+        `hephaestus gui should have opened exactly one ${project.stateDir}/projects/<key>/hephaestus.db ` +
+          "as the default database (state-dir.md §1)",
+      ).toHaveLength(1);
+      expect(
+        existsSync(`${project.projectDir}/hephaestus.db`),
+        "hephaestus gui must not leave a hephaestus.db in the project folder (state-dir.md §1)",
+      ).toBe(false);
 
       await teardownTempProject(project);
 
       expect(isProcessAlive(pid), "a leaked daemon must fail this test, not slowly fill the machine").toBe(false);
       expect(existsSync(project.stateDir), "the temp HEPH_STATE_DIR must be removed").toBe(false);
-      expect(existsSync(project.projectDir), "the temp project directory (and its db) must be removed").toBe(false);
+      expect(existsSync(project.projectDir), "the temp project directory must be removed").toBe(false);
     } finally {
       // Safety net, not the assertion itself -- see the comment on the outer `try` above.
       await teardownTempProject(project);

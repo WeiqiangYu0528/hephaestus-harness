@@ -371,6 +371,13 @@ pub struct RediscoveringNoProviders {
     /// [`PinStore::open`](crate::mcp_pins::PinStore::open), which would fail (or worse, race) on
     /// a second call over the same pin file.
     mcp: Option<McpBundle>,
+    /// The eviction directory every [`LiveIngredients`] built inside
+    /// [`rediscover`](AgentIngredients::rediscover) must write oversized tool output into —
+    /// set via [`RediscoveringNoProviders::with_eviction_dir`] (state-dir.md §7.2). `None` from
+    /// [`RediscoveringNoProviders::new`], which leaves `core`'s own
+    /// `cwd.join(".hephaestus-evicted")` default in force. `rediscover` copies this `Some` onto
+    /// each freshly-built `LiveIngredients`, beside the MCP bundle above.
+    eviction_dir: Option<PathBuf>,
 }
 
 impl RediscoveringNoProviders {
@@ -385,6 +392,7 @@ impl RediscoveringNoProviders {
             transport: Box::new(discovery_transport()),
             home: None,
             mcp: None,
+            eviction_dir: None,
         }
     }
 
@@ -413,6 +421,25 @@ impl RediscoveringNoProviders {
         Ok(self)
     }
 
+    /// Injects the eviction directory `rediscover` should pass on to any `LiveIngredients` it
+    /// builds later (state-dir.md §7.2) — `cli::server_for` calls this with the same
+    /// `state::eviction_dir(..)` value it hands [`LiveIngredients::with_eviction_dir`] when a
+    /// provider was configured from the start. Infallible: like
+    /// [`with_home_dir`](RediscoveringNoProviders::with_home_dir), the constructor stays IO-free
+    /// and a setter carries the injected value; `core` creates the directory lazily, at the
+    /// first eviction.
+    ///
+    /// **The failure this carry prevents:** `rediscover` builds a brand-new `LiveIngredients`,
+    /// and a bare one's `build` falls back to `core`'s `cwd.join(".hephaestus-evicted")`. A
+    /// daemon that started provider-less would therefore, the moment a provider appeared,
+    /// silently start writing side-cars back into the project folder — undoing the ruling that
+    /// the folder stays clean. It is the same failure class as the dropped MCP bundle that
+    /// [`with_mcp`](RediscoveringNoProviders::with_mcp)'s doc records.
+    pub fn with_eviction_dir(mut self, dir: PathBuf) -> Self {
+        self.eviction_dir = Some(dir);
+        self
+    }
+
     /// Test/injection constructor — the same injectable-env/`Transport` seam
     /// `core::discover` itself is tested with, so this type's re-discovery path is provable
     /// without real IO. `#[cfg(test)]`: this module's own tests are the only callers, and
@@ -425,6 +452,7 @@ impl RediscoveringNoProviders {
             transport,
             home: None,
             mcp: None,
+            eviction_dir: None,
         }
     }
 }
@@ -479,12 +507,21 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// parse to (`crates/core/src/discovery.rs`'s `synthesize`), so `LiveIngredients::subagents`
     /// reading `self.config.subagents` off the freshly discovered `cfg` already answers
     /// correctly with no separate wiring needed.
+    ///
+    /// The rebuilt `LiveIngredients` also carries `self.eviction_dir` forward (state-dir.md
+    /// §7.2). Like the MCP bundle it is not on `cfg`, so discovery cannot supply it: one that
+    /// forgot it would write every later session's side-cars back into the project folder,
+    /// because a bare `LiveIngredients::build` falls back to `core`'s
+    /// `cwd.join(".hephaestus-evicted")`.
     fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
         let (cfg, _warnings) = discover_config(self.env.as_ref(), self.transport.as_ref());
         cfg.map(|cfg| {
             let mut live = LiveIngredients::new(cfg, self.home.clone());
             if let Some(bundle) = &self.mcp {
                 live.mcp = Some(bundle.clone());
+            }
+            if let Some(dir) = &self.eviction_dir {
+                live.eviction_dir = Some(dir.clone());
             }
             Box::new(live) as Box<dyn AgentIngredients>
         })
@@ -1079,6 +1116,10 @@ impl SkillSource for LiveSkillSource {
 /// `cli` — which cannot depend on `hephaestus-core`/`hephaestus-providers` directly
 /// (boundary-restricted, `scripts/check_boundaries.py`) — can build a config and construct one
 /// without ever naming a `core` type of its own.
+///
+/// Two things are layered over `build_agent_parts`' answer rather than delegated to it: the MCP
+/// proxy tail ([`with_mcp`](LiveIngredients::with_mcp)) and, since state-dir.md §7.2, the
+/// injected eviction directory ([`with_eviction_dir`](LiveIngredients::with_eviction_dir)).
 pub struct LiveIngredients {
     config: AgentConfig,
     skill_source: LiveSkillSource,
@@ -1086,6 +1127,11 @@ pub struct LiveIngredients {
     /// Task 11) — the identical "off path is untouched" shape `skill_source`'s own
     /// `AgentIngredients::skills` override already uses.
     mcp: Option<McpBundle>,
+    /// `None` until [`LiveIngredients::with_eviction_dir`] injects one (state-dir.md §7.2).
+    /// While `None`, `build` leaves `core`'s own `cwd.join(".hephaestus-evicted")` default alone
+    /// — the same "off path is untouched" shape `mcp` above uses, and what every build that
+    /// never calls the setter keeps seeing.
+    eviction_dir: Option<PathBuf>,
 }
 
 /// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
@@ -1134,6 +1180,7 @@ impl LiveIngredients {
             config,
             skill_source: LiveSkillSource::new(Box::new(hephaestus_core::LocalFsOperations), home),
             mcp: None,
+            eviction_dir: None,
         }
     }
 
@@ -1156,6 +1203,28 @@ impl LiveIngredients {
         self.mcp = Some(McpBundle::open(mcp_config, pin_path)?);
         Ok(self)
     }
+
+    /// Injects the directory every session built through this value writes its oversized tool
+    /// output into, replacing `core`'s `cwd.join(".hephaestus-evicted")` default (state-dir.md
+    /// §7.2). `cli::server_for` passes `$HEPH_STATE_DIR/projects/<key>/evicted`, so the full
+    /// bodies the model is later pointed at stay in the state directory instead of the project
+    /// folder. Infallible: the same "constructor stays IO-free, a setter carries the injected
+    /// value" shape as [`Server::with_home_dir`]; `core` creates the directory lazily, at the
+    /// first eviction.
+    ///
+    /// Applied in [`build`](AgentIngredients::build), after `hephaestus_core::build_agent_parts`
+    /// returns, so `core` changes by zero lines. [`RediscoveringNoProviders::with_eviction_dir`]
+    /// must be given the same value, or a daemon that discovers its provider after startup would
+    /// fall back to writing side-cars into the project folder.
+    ///
+    /// One directory serves every session this build creates, so two sessions that evict at the
+    /// same `(turn, step, slot)` still share a file name. That collision is pre-existing and
+    /// filed (state-dir.md §7.3, §13): `build` carries no session id to key a per-session
+    /// subdirectory on.
+    pub fn with_eviction_dir(mut self, dir: PathBuf) -> Self {
+        self.eviction_dir = Some(dir);
+        self
+    }
 }
 
 impl AgentIngredients for LiveIngredients {
@@ -1173,7 +1242,7 @@ impl AgentIngredients for LiveIngredients {
         ),
         String,
     > {
-        let (providers, mut tools, policy, approver, cfg) =
+        let (providers, mut tools, policy, approver, mut cfg) =
             hephaestus_core::build_agent_parts(&self.config, cwd, model)?;
         // mcp-plan.md Task 11: appends the MCP proxy pair last, through the SAME
         // `catalog_with`/`CatalogFeatures` builder `catalog()` (below) uses — never a second,
@@ -1189,6 +1258,14 @@ impl AgentIngredients for LiveIngredients {
                 hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true });
             let mcp_tail = with_mcp.split_off(hephaestus_core::catalog().len());
             tools.extend(mcp_tail);
+        }
+        // state-dir.md §7.2: the production override of `build_agent_parts`' in-project
+        // `cwd.join(".hephaestus-evicted")` default. It lives HERE, in `server`, never in `core`
+        // (the plan's Global Constraint 4), and only when a directory was injected — so a build
+        // without one, and every other `AgentIngredients` in the workspace, keeps the default
+        // exactly as before.
+        if let Some(dir) = &self.eviction_dir {
+            cfg.eviction_dir = dir.clone();
         }
         Ok((providers, tools, policy, approver, cfg))
     }
@@ -10693,6 +10770,49 @@ mod tests {
             Box::new(LiveIngredients::new(openai_agent_config(), None));
     }
 
+    /// state-dir.md §7.2, §11.3 test 1: a `LiveIngredients` handed an eviction directory builds
+    /// a `SessionConfig` carrying exactly that path, not `core`'s in-project
+    /// `cwd.join(".hephaestus-evicted")` default. This is the production override: `cli` passes
+    /// `$HEPH_STATE_DIR/projects/<key>/evicted`, so the full bodies of oversized tool output —
+    /// which the model is later pointed at — land in the state directory, not the project
+    /// folder. The injected path sits outside `cwd` and the second assertion rules out the
+    /// default, so this cannot pass by the two happening to coincide.
+    #[test]
+    fn live_ingredients_with_eviction_dir_overrides_the_core_default() {
+        let injected = PathBuf::from("/state/projects/some-key/evicted");
+        let ingredients =
+            LiveIngredients::new(openai_agent_config(), None).with_eviction_dir(injected.clone());
+        let cwd = std::env::temp_dir();
+
+        let (_providers, _tools, _policy, _approver, session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        assert_eq!(session.eviction_dir, injected);
+        assert_ne!(
+            session.eviction_dir,
+            cwd.join(".hephaestus-evicted"),
+            "the injected directory must replace core's in-project default"
+        );
+    }
+
+    /// state-dir.md §7.2, §11.3 test 2: with NO eviction directory injected, `build` answers
+    /// `core`'s own `cwd.join(".hephaestus-evicted")` default, unchanged. Asserting that literal
+    /// pins that `core` is untouched (the plan's Global Constraint 4): the production override
+    /// lives here in `server`, only when injected, so every build that never calls the setter
+    /// keeps writing where it always did.
+    #[test]
+    fn live_ingredients_without_eviction_dir_keeps_the_core_default() {
+        let ingredients = LiveIngredients::new(openai_agent_config(), None);
+        let cwd = std::env::temp_dir();
+
+        let (_providers, _tools, _policy, _approver, session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        assert_eq!(session.eviction_dir, cwd.join(".hephaestus-evicted"));
+    }
+
     /// concurrent-turns-plan.md Task 1's own required test: a compile-level assertion that
     /// `Server.ingredients`/`Server.clock`'s new `Arc<dyn ..>` types are `Send + Sync` — a
     /// future turn-runner thread (Task 3) needs both to cross a `std::thread::Builder::spawn`
@@ -12544,6 +12664,63 @@ mod tests {
         assert!(
             catalog_names.iter().any(|n| n == "mcp_call"),
             "rebuilt ingredients must carry mcp_call, got {catalog_names:?}"
+        );
+    }
+
+    /// state-dir.md §7.2, §11.3 test 3 — the sibling of
+    /// `provider_less_daemon_with_mcp_configured_rediscovers_with_the_mcp_pool_still_wired`
+    /// above, for the other thing `rediscover` must carry onto the `LiveIngredients` it builds:
+    /// the injected eviction directory. Without the carry, a daemon that started provider-less
+    /// and then discovered one would rebuild a bare `LiveIngredients` whose `build` falls back
+    /// to `core`'s `cwd.join(".hephaestus-evicted")` — silently writing side-cars into the
+    /// project folder for every session from that moment on, the failure class
+    /// `RediscoveringNoProviders`'s own doc records for the dropped MCP bundle.
+    ///
+    /// Driven through `Server::handle` (not a direct `rediscover` call) so that dispatch's own
+    /// swap of `self.ingredients` is what produces the rebuilt value under test.
+    #[test]
+    fn rediscovered_ingredients_carry_the_injected_eviction_dir() {
+        let injected = PathBuf::from("/state/projects/some-key/evicted");
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_eviction_dir(injected.clone());
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(ingredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+
+        // The same repro the two tests above use: a local source starts answering, in the
+        // daemon's own environment, so the next `models/list` rebuilds its ingredients.
+        transport.set(
+            "http://127.0.0.1:11434/v1/models",
+            r#"{"data":[{"id":"qwen3:8b"}]}"#,
+        );
+        let now_live = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&now_live) {
+            Response::Models { models } => {
+                assert!(!models.is_empty(), "must now be discovered")
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+
+        // The one assertion this test exists for: `server.ingredients` is now the rebuilt
+        // `LiveIngredients`, and its `build` reports the injected directory, not the
+        // in-project default.
+        let cwd = Path::new("/repo");
+        let (_providers, _tools, _policy, _approver, session) = server
+            .ingredients
+            .build(cwd, "qwen3:8b")
+            .expect("the rebuilt ingredients must build real per-turn parts now");
+        assert_eq!(session.eviction_dir, injected);
+        assert_ne!(
+            session.eviction_dir,
+            cwd.join(".hephaestus-evicted"),
+            "a rediscovered daemon must not fall back to writing side-cars into the project"
         );
     }
 
