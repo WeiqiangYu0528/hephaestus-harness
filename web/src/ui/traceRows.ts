@@ -1,14 +1,42 @@
 // The step list's pure presentation half (observability-plan.md Task 4; observability.md §4.4).
 // Every row's TEXT already arrived built, truncated and sanitized from `TraceLog.rows()`
 // (`projection/trace.ts`'s own ruling, §1.3) -- this module decides only what a row LOOKS like:
-// which rail glyph it draws, what an empty cell shows, and the one field this file must still
-// build itself, the compacted row's strata sentence (below).
+// which rail glyph it draws, what an empty cell shows, how a row's label is cased, and the one
+// field this file must still build itself, the compacted row's strata sentence (below).
 //
 // Imports the `TraceRow` type and NOTHING else -- no `projection/` value, no `runtime/` module
 // (observability-plan.md Task 4's own text). Every other field this file needs (a row's own
 // `origin`, `cause`) is derived from that ONE type import via `Extract<...>`, never a second
 // import.
 import type { TraceRow } from "../projection/trace";
+
+// ---------------------------------------------------------------------------------------
+// Sentence case (docs/plans/ui-mac-native-plan.md "Type": no uppercase eyebrows).
+// ---------------------------------------------------------------------------------------
+
+/** `text` with its first character upper-cased and the rest untouched -- the one way a lowercase
+ * sentence authored elsewhere (`runtime/`'s `turnNoteText`, whose words the transcript prints
+ * mid-flow) becomes a row label here. Never title case, and never touches a tool name or any other
+ * identifier, which stay exactly as the log spelled them. */
+export function sentenceCase(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+// ---------------------------------------------------------------------------------------
+// The row's own fill: selected, hovered, or neither.
+// ---------------------------------------------------------------------------------------
+
+/** The selected row takes `--surface-selected`; any other CLICKABLE row only hints at it on hover,
+ * one step lighter (`--surface-field`); a row nothing can select gets no fill at all. The hover
+ * rule is never applied to the selected row: it would blink the selection off under the pointer.
+ * Class names are spelled out in full because Tailwind scans source text and cannot assemble one
+ * at runtime. */
+export function rowFillClass(selected: boolean, clickable: boolean): string {
+  if (selected) {
+    return "bg-surface-selected";
+  }
+  return clickable ? "hover:bg-surface-field" : "";
+}
 
 // ---------------------------------------------------------------------------------------
 // The empty-cell rule (§4.4: "An empty cell renders —, never a blank").
@@ -56,17 +84,16 @@ type InputRow = Extract<TraceRow, { kind: "input" }>;
 
 /** Total over `UserOrigin` (derived from `TraceRow`'s own `input` variant, per this file's
  * header -- no second import of the wire type). Four of six words are §4.4's own examples
- * (`you`/`steered`/`skill`/`synthetic`); the other two (`follow_up`/`project_instructions`) keep
- * their raw wire spelling, the same convention `ui/Transcript.tsx`'s `origin_note` row already
- * uses for the identical two origins (`buildRenderers`'s `origin_note` arm: `{item.origin}`,
- * unmapped). */
+ * (`you`/`steered`/`skill`/`synthetic`); the other two (`follow_up`/`project_instructions`) are
+ * spelled out rather than leaked as wire identifiers. All six are sentence case: the label is a
+ * muted 11px word, not an uppercase eyebrow (docs/plans/ui-mac-native-plan.md "Type"). */
 const ORIGIN_LABEL: Record<InputRow["origin"], string> = {
-  human: "you",
-  steer: "steered",
-  follow_up: "follow_up",
-  project_instructions: "project_instructions",
-  synthetic: "synthetic",
-  skill: "skill",
+  human: "You",
+  steer: "Steered",
+  follow_up: "Follow-up",
+  project_instructions: "Project instructions",
+  synthetic: "Synthetic",
+  skill: "Skill",
 };
 
 export function originLabel(origin: InputRow["origin"]): string {

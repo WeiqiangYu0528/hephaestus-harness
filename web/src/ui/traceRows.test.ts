@@ -1,7 +1,7 @@
 // `traceRows.ts`'s own test file (observability-plan.md Task 4, "Tests first"): the rail-glyph
 // record is exhaustive over `TraceRow["kind"]`; each row kind's rendering, including
-// `(tool call only)` and `—`; the compacted row's own strata sentence for all three
-// `ShadowCause` variants. No DOM (Global Constraint 13).
+// `(tool call only)` and `—`; sentence-cased labels; the compacted row's own strata sentence for
+// all three `ShadowCause` variants. No DOM (Global Constraint 13).
 import { describe, expect, it } from "vitest";
 
 import type { TraceRow } from "../projection/trace";
@@ -17,6 +17,8 @@ import {
   originLabel,
   RAIL_GLYPH,
   railGlyphFor,
+  rowFillClass,
+  sentenceCase,
   TOOL_CALL_ONLY_TEXT,
   toolRowFields,
 } from "./traceRows";
@@ -83,17 +85,60 @@ describe("cellText -- the empty-cell rule", () => {
   });
 });
 
-describe("originLabel -- total over UserOrigin", () => {
-  it("uses §4.4's own four example words", () => {
-    expect(originLabel("human")).toBe("you");
-    expect(originLabel("steer")).toBe("steered");
-    expect(originLabel("skill")).toBe("skill");
-    expect(originLabel("synthetic")).toBe("synthetic");
+describe("rowFillClass -- selected, hovered, or neither", () => {
+  it("gives the selected row --surface-selected", () => {
+    expect(rowFillClass(true, true)).toBe("bg-surface-selected");
   });
 
-  it("keeps the raw wire spelling for the two origins chat.ts's own origin_note row also leaves unmapped", () => {
-    expect(originLabel("follow_up")).toBe("follow_up");
-    expect(originLabel("project_instructions")).toBe("project_instructions");
+  it("never lets the hover fill reach the selected row -- it would blink the selection off under the pointer", () => {
+    expect(rowFillClass(true, true)).not.toContain("hover:");
+    expect(rowFillClass(true, false)).not.toContain("hover:");
+  });
+
+  it("gives a clickable, unselected row a hover fill one step lighter", () => {
+    expect(rowFillClass(false, true)).toBe("hover:bg-surface-field");
+  });
+
+  it("gives a row nothing can select no fill at all", () => {
+    expect(rowFillClass(false, false)).toBe("");
+  });
+});
+
+describe("sentenceCase -- the first character up, everything else untouched", () => {
+  it("capitalises the first letter of a lowercase sentence", () => {
+    expect(sentenceCase("turn completed")).toBe("Turn completed");
+    expect(sentenceCase("you stopped it")).toBe("You stopped it");
+  });
+
+  it("leaves the rest of the text exactly as it was -- never title case", () => {
+    expect(sentenceCase("the harness stopped between steps")).toBe("The harness stopped between steps");
+    expect(sentenceCase("a TTFT of 12ms")).toBe("A TTFT of 12ms");
+  });
+
+  it("is a no-op on an empty string and on text that already starts upper-case", () => {
+    expect(sentenceCase("")).toBe("");
+    expect(sentenceCase("Turn completed")).toBe("Turn completed");
+  });
+});
+
+describe("originLabel -- total over UserOrigin, sentence case", () => {
+  it("uses §4.4's own four example words, capitalised", () => {
+    expect(originLabel("human")).toBe("You");
+    expect(originLabel("steer")).toBe("Steered");
+    expect(originLabel("skill")).toBe("Skill");
+    expect(originLabel("synthetic")).toBe("Synthetic");
+  });
+
+  it("spells out the two origins that used to leak their wire identifiers", () => {
+    expect(originLabel("follow_up")).toBe("Follow-up");
+    expect(originLabel("project_instructions")).toBe("Project instructions");
+  });
+
+  it("never shows an underscore or starts lower-case, for any origin", () => {
+    for (const origin of ["human", "steer", "follow_up", "project_instructions", "synthetic", "skill"] as const) {
+      expect(originLabel(origin)).not.toContain("_");
+      expect(originLabel(origin)).toBe(sentenceCase(originLabel(origin)));
+    }
   });
 });
 

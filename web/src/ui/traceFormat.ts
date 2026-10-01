@@ -1,4 +1,4 @@
-// The trace tab's display half (observability-plan.md Task 2; observability.md §4.6): turning
+// The Trace view's display half (observability-plan.md Task 2; observability.md §4.6): turning
 // `TraceStats` numbers into the sentences the footer prints. Lives in `ui/`, not `projection/`,
 // for `ui/toolStats.ts`'s own stated reason: "turning a millisecond count into `2m21s` is a
 // display concern, not a fact about the log." Pure -- no React, no DOM, no IO -- and tested

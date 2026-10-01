@@ -3,8 +3,9 @@
 // own FORMULA (the actual pixel flooring is CSS's `max()`, resolved at render time -- this file
 // pins the string that formula produces, which is the most a layer-1, no-DOM test can prove
 // about it, `traceLanes.ts`'s own header doc); the TTFT split's four gate failures each yield no
-// split; a live span carries the right appearance; turn-boundary label elision at its own
-// boundary. No DOM (Global Constraint 13).
+// split; every span state carries the right colour role (docs/plans/ui-mac-native-plan.md) and
+// both split gradients follow it; turn-boundary label elision at its own boundary. No DOM
+// (Global Constraint 13).
 import { describe, expect, it } from "vitest";
 
 import type { TraceSpan, TraceSpanKind } from "../projection/trace";
@@ -12,6 +13,7 @@ import type { Seq } from "../wire/generated/Seq";
 import type { StepId } from "../wire/generated/StepId";
 import type { TurnId } from "../wire/generated/TurnId";
 import {
+  approvalGradientCss,
   approvalSplitFraction,
   formatClockTime,
   formatOffset,
@@ -26,10 +28,13 @@ import {
   stackOffsetPx,
   TRACE_LABEL_GUTTER_PX,
   TRACE_LANE,
+  TRACE_LANE_LABEL,
+  TRACE_LANE_NAME,
   TRACE_LANE_PITCH_PX,
   TRACE_SPAN_HEIGHT_PX,
   TRACE_SPAN_MIN_WIDTH_PX,
   TRACE_STRIP_HEIGHT_PX,
+  TRACE_TURN_LABEL_MIN_GAP_PERCENT,
   ttftGradientCss,
   ttftSplitFraction,
   turnBoundaryLayout,
@@ -82,6 +87,18 @@ describe("TRACE_LANE -- total over every TraceSpanKind", () => {
     expect(TRACE_LANE.model).toBe(1);
     expect(TRACE_LANE.tool).toBe(2);
     expect(TRACE_LANE.compaction).toBe(1);
+  });
+});
+
+describe("TRACE_LANE_LABEL -- the words in the label gutter", () => {
+  it("is sentence case, one word per lane", () => {
+    expect([0, 1, 2].map((lane) => TRACE_LANE_LABEL[lane as 0 | 1 | 2])).toEqual(["Input", "Model", "Tools"]);
+  });
+
+  it("names the same lane as the data-trace-lane hook value, so the two cannot drift apart", () => {
+    for (const lane of [0, 1, 2] as const) {
+      expect(TRACE_LANE_LABEL[lane].toLowerCase()).toBe(TRACE_LANE_NAME[lane]);
+    }
   });
 });
 
@@ -213,49 +230,78 @@ describe("stackDepths -- overlap stacking within one lane", () => {
   });
 });
 
-describe("spanAppearance -- the heat/steel ration (§4.3's boxed ruling)", () => {
-  it("gives a settled tool span the tint fill with a rule-strong border, never a full heat border", () => {
+describe("spanAppearance -- the colour roles (docs/plans/ui-mac-native-plan.md)", () => {
+  const FAILED = { fillClass: "bg-tint-bad", fillColor: "var(--tint-bad)", borderClass: "border-danger", pulse: false };
+  const LIVE = { fillClass: "bg-live", fillColor: "var(--live)", borderClass: "border-live", pulse: true };
+
+  it("draws a settled tool span in --tint-good with a --good edge", () => {
     const s = span({ kind: "tool", seq: seq(1), startAt: 0, live: false });
-    expect(spanAppearance(s)).toEqual({ fillClass: "bg-tint-heat", borderClass: "border-rule-strong", liveHeat: false });
+    expect(spanAppearance(s)).toEqual({ fillClass: "bg-tint-good", fillColor: "var(--tint-good)", borderClass: "border-good", pulse: false });
   });
 
-  it("gives ONLY a live tool span the full heat ration", () => {
-    const s = span({ kind: "tool", seq: seq(1), startAt: 0, live: true });
-    expect(spanAppearance(s)).toEqual({ fillClass: "bg-heat", borderClass: "border-heat", liveHeat: true });
+  it("draws a settled model span in --tint-accent with an --accent edge", () => {
+    const s = span({ kind: "model", seq: seq(1), startAt: 0, live: false });
+    expect(spanAppearance(s)).toEqual({ fillClass: "bg-tint-accent", fillColor: "var(--tint-accent)", borderClass: "border-accent", pulse: false });
   });
 
-  it("keeps the Model lane steel throughout, live or settled", () => {
-    const settled = span({ kind: "model", seq: seq(1), startAt: 0, live: false });
-    const live = span({ kind: "model", seq: seq(2), startAt: 0, live: true });
-    expect(spanAppearance(settled)).toEqual({ fillClass: "bg-tint-steel", borderClass: "border-steel", liveHeat: false });
-    expect(spanAppearance(live)).toEqual({ fillClass: "bg-tint-steel", borderClass: "border-steel", liveHeat: false });
-  });
-
-  it("shares the Model lane's steel appearance with a compaction span", () => {
-    const s = span({ kind: "compaction", seq: seq(1), startAt: 0 });
-    expect(spanAppearance(s).fillClass).toBe("bg-tint-steel");
-  });
-
-  it("puts the Input lane on --surface-card, never --surface-well (the strip's own ground)", () => {
+  it("puts the Input lane on --surface-field with a --text-muted edge -- a marker is structure, and structure is greyscale", () => {
     const s = span({ kind: "input", seq: seq(1), startAt: 0 });
-    expect(spanAppearance(s)).toEqual({ fillClass: "bg-surface-card", borderClass: "border-rule-strong", liveHeat: false });
+    expect(spanAppearance(s)).toEqual({ fillClass: "bg-surface-field", fillColor: "var(--surface-field)", borderClass: "border-muted", pulse: false });
   });
 
-  it("overrides a failed span to --bad in every lane", () => {
-    const failedModel = span({ kind: "model", seq: seq(1), startAt: 0, failed: true });
-    const failedTool = span({ kind: "tool", seq: seq(2), startAt: 0, failed: true, live: true });
-    expect(spanAppearance(failedModel).fillClass).toBe("bg-tint-bad");
-    expect(spanAppearance(failedTool).fillClass).toBe("bg-tint-bad");
+  it("draws a settled compaction span as structure -- --tint-steel, a --text-muted edge -- not as a model request", () => {
+    const s = span({ kind: "compaction", seq: seq(1), startAt: 0, live: false });
+    expect(spanAppearance(s)).toEqual({ fillClass: "bg-tint-steel", fillColor: "var(--tint-steel)", borderClass: "border-muted", pulse: false });
   });
 
-  it("overrides a skipped tool call to --bad too -- a fact about the session, not an absence", () => {
+  it("spends --live on a live span in every lane, and only a live span pulses", () => {
+    for (const kind of ["model", "tool", "compaction"] as const) {
+      expect(spanAppearance(span({ kind, seq: seq(1), startAt: 0, live: true }))).toEqual(LIVE);
+      expect(spanAppearance(span({ kind, seq: seq(2), startAt: 0, live: false })).pulse).toBe(false);
+    }
+  });
+
+  it("overrides a failed span to --tint-bad with a --danger edge in every lane", () => {
+    for (const kind of ["input", "model", "tool", "compaction"] as const) {
+      expect(spanAppearance(span({ kind, seq: seq(1), startAt: 0, failed: true }))).toEqual(FAILED);
+    }
+  });
+
+  it("lets a failure outrank live -- a span that failed is settled, so it never pulses", () => {
+    const s = span({ kind: "tool", seq: seq(1), startAt: 0, failed: true, live: true });
+    expect(spanAppearance(s)).toEqual(FAILED);
+  });
+
+  it("overrides a skipped tool call the same way -- a fact about the session, not an absence", () => {
     const s = span({ kind: "tool", seq: seq(1), startAt: 0, skipped: true });
-    expect(spanAppearance(s)).toEqual(BAD());
+    expect(spanAppearance(s)).toEqual(FAILED);
   });
 
-  function BAD() {
-    return { fillClass: "bg-tint-bad", borderClass: "border-bad", liveHeat: false };
+  /** Every appearance `spanAppearance` can return: each kind settled and live, plus failed. */
+  function everyAppearance() {
+    const out: ReturnType<typeof spanAppearance>[] = [];
+    for (const kind of ["input", "model", "tool", "compaction"] as const) {
+      out.push(spanAppearance(span({ kind, seq: seq(1), startAt: 0, live: false })));
+      out.push(spanAppearance(span({ kind, seq: seq(1), startAt: 0, live: true })));
+      out.push(spanAppearance(span({ kind, seq: seq(1), startAt: 0, failed: true })));
+    }
+    return out;
   }
+
+  it("names ONE token in fillClass and fillColor -- the gradients are built on fillColor, the bar on fillClass", () => {
+    for (const appearance of everyAppearance()) {
+      expect(appearance.fillColor).toBe(`var(--${appearance.fillClass.replace(/^bg-/, "")})`);
+    }
+  });
+
+  it("never names the retired heat/steel aliases (--tint-steel is a live token, not one of them)", () => {
+    const retired = /heat|(?<!tint-)steel/;
+    for (const appearance of everyAppearance()) {
+      for (const value of [appearance.fillClass, appearance.fillColor, appearance.borderClass]) {
+        expect(value).not.toMatch(retired);
+      }
+    }
+  });
 });
 
 describe("ttftSplitFraction -- the four gate failures each yield no split", () => {
@@ -304,10 +350,37 @@ describe("approvalSplitFraction -- gated on ApprovalRequested existing at all", 
 });
 
 describe("gradients -- ready CSS strings, tokens only (no raw hex)", () => {
+  // `ttftGradientCss` takes the bar's own fill (`SpanAppearance.fillColor`) since the lanes
+  // stopped sharing one colour: the string below is the same one this test has always pinned --
+  // TTFT half = the fill mixed 54% toward the page, decode half = the plain fill -- now spelled
+  // for the `--tint-steel` fill (a compaction span's) it used to be hard-wired to.
   it("builds the TTFT hard-stop gradient", () => {
-    expect(ttftGradientCss(0.25)).toBe(
+    expect(ttftGradientCss(0.25, "var(--tint-steel)")).toBe(
       "linear-gradient(to right, color-mix(in srgb, var(--tint-steel) 46%, var(--surface-page)) 0%, color-mix(in srgb, var(--tint-steel) 46%, var(--surface-page)) 25.00%, var(--tint-steel) 25.00%, var(--tint-steel) 100%)",
     );
+  });
+
+  it("builds the TTFT gradient over whatever fill it is given -- a Model bar's is --tint-accent", () => {
+    expect(ttftGradientCss(0.25, "var(--tint-accent)")).toBe(
+      "linear-gradient(to right, color-mix(in srgb, var(--tint-accent) 46%, var(--surface-page)) 0%, color-mix(in srgb, var(--tint-accent) 46%, var(--surface-page)) 25.00%, var(--tint-accent) 25.00%, var(--tint-accent) 100%)",
+    );
+  });
+
+  it("builds the approval gradient: the hatch confined to the wait half, over the plain fill", () => {
+    const css = approvalGradientCss(0.4, "var(--tint-good)");
+    expect(css).toBe(
+      "repeating-linear-gradient(100deg, color-mix(in srgb, var(--text-muted) 55%, transparent) 0 1px, transparent 1px 5px) 0 0 / 40.00% 100% no-repeat, var(--tint-good)",
+    );
+    // `web/tests/e2e/trace.spec.ts` finds the wait split by this marker, and nothing else
+    // in the client produces it.
+    expect(css).toContain("repeating-linear-gradient");
+  });
+
+  it("spells no raw hex colour and none of the retired aliases", () => {
+    for (const css of [ttftGradientCss(0.5, "var(--tint-accent)"), approvalGradientCss(0.5, "var(--tint-bad)")]) {
+      expect(css).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+      expect(css).not.toMatch(/heat|(?<!tint-)steel/);
+    }
   });
 });
 
@@ -326,11 +399,32 @@ describe("turnBoundaryLayout -- label elision for crowded boundaries", () => {
   it("elides a label crowded within the minimum gap of the last SHOWN one", () => {
     const boundaries = [
       { turn: turn(1), at: 0 },
-      { turn: turn(2), at: 10 }, // 1% apart, well under the 4% minimum
+      { turn: turn(2), at: 10 }, // 1% apart, well under the minimum gap
       { turn: turn(3), at: 500 },
     ];
     const layout = turnBoundaryLayout(boundaries, domain);
     expect(layout.map((b) => b.showLabel)).toEqual([true, false, true]);
+  });
+
+  it("elides exactly below the minimum gap and shows the label at it", () => {
+    // `domain` is 1000 wide, so one percent of it is 10.
+    const gapAt = TRACE_TURN_LABEL_MIN_GAP_PERCENT * 10;
+    const crowded = turnBoundaryLayout(
+      [
+        { turn: turn(1), at: 0 },
+        { turn: turn(2), at: gapAt - 1 },
+      ],
+      domain,
+    );
+    const clear = turnBoundaryLayout(
+      [
+        { turn: turn(1), at: 0 },
+        { turn: turn(2), at: gapAt },
+      ],
+      domain,
+    );
+    expect(crowded.map((b) => b.showLabel)).toEqual([true, false]);
+    expect(clear.map((b) => b.showLabel)).toEqual([true, true]);
   });
 
   it("always draws the boundary's own position, elided label or not", () => {

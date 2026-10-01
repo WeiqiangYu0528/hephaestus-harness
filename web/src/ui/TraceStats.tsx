@@ -86,50 +86,54 @@ export function TraceStats({ stats, tokens }: TraceStatsProps): ReactElement | n
   }
   const registers = buildRegisters(stats, tokens);
   return (
-    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 border-t border-rule px-6 py-2 font-label text-[11px] text-muted">
-      {registers.map((register, registerIndex) => (
-        // Registers are a fixed, ordered five-slot list rebuilt from `stats` every render; there
-        // is no stable identity to key by other than position, the same shape `ui/Composer.tsx`'s
-        // own fixed-slot rows already use.
-        <span key={registerIndex} className="flex items-baseline gap-1.5">
-          {registerIndex > 0 ? (
-            <span aria-hidden="true" className="text-rule-strong">
-              |
-            </span>
-          ) : null}
-          {register.map((chip, chipIndex) => (
-            <span key={chip.figure} className="flex items-baseline gap-1.5">
-              {chipIndex > 0 ? <span aria-hidden="true">·</span> : null}
-              <span data-trace-figure={chip.figure} title={traceFigureProvenance(chip.figure, stats)} aria-describedby={`trace-figure-${chip.figure}`} className="tnum">
-                {chip.text}
+    // Full-bleed hairline over the same centred column the transcript and the rest of this pane
+    // use, so switching views does not move the text. 11px muted, figures in tabular numerals.
+    <div className="border-t border-rule">
+      <div className="mx-auto flex w-full max-w-[800px] flex-wrap items-baseline gap-x-1.5 gap-y-0.5 px-[26px] py-2 text-[11px] text-muted">
+        {registers.map((register, registerIndex) => (
+          // Registers are a fixed, ordered five-slot list rebuilt from `stats` every render; there
+          // is no stable identity to key by other than position, the same shape `ui/Composer.tsx`'s
+          // own fixed-slot rows already use.
+          <span key={registerIndex} className="flex items-baseline gap-1.5">
+            {registerIndex > 0 ? (
+              <span aria-hidden="true" className="text-faint">
+                |
               </span>
-              <span id={`trace-figure-${chip.figure}`} className="sr-only">
-                {traceFigureProvenance(chip.figure, stats)}
+            ) : null}
+            {register.map((chip, chipIndex) => (
+              <span key={chip.figure} className="flex items-baseline gap-1.5">
+                {chipIndex > 0 ? <span aria-hidden="true">·</span> : null}
+                <span data-trace-figure={chip.figure} title={traceFigureProvenance(chip.figure, stats)} aria-describedby={`trace-figure-${chip.figure}`} className="tnum">
+                  {chip.text}
+                </span>
+                <span id={`trace-figure-${chip.figure}`} className="sr-only">
+                  {traceFigureProvenance(chip.figure, stats)}
+                </span>
               </span>
-            </span>
-          ))}
-        </span>
-      ))}
-      {/* §4.8 state 5, rendered with the same title/aria-describedby/data-trace-figure
-          conventions every other figure above uses -- the sentence itself already IS its own
-          honest provenance, so the hover title and the sr-only description repeat it verbatim
-          rather than appending a second "measured by the harness" phrase that would say nothing
-          this sentence does not already say. */}
-      {clockSkewSentence !== null ? (
-        <span className="flex items-baseline gap-1.5">
-          {registers.length > 0 ? (
-            <span aria-hidden="true" className="text-rule-strong">
-              |
-            </span>
-          ) : null}
-          <span data-trace-figure="clockSkew" title={clockSkewSentence} aria-describedby="trace-figure-clockSkew" className="tnum">
-            {clockSkewSentence}
+            ))}
           </span>
-          <span id="trace-figure-clockSkew" className="sr-only">
-            {clockSkewSentence}
+        ))}
+        {/* §4.8 state 5, rendered with the same title/aria-describedby/data-trace-figure
+            conventions every other figure above uses -- the sentence itself already IS its own
+            honest provenance, so the hover title and the sr-only description repeat it verbatim
+            rather than appending a second "measured by the harness" phrase that would say nothing
+            this sentence does not already say. */}
+        {clockSkewSentence !== null ? (
+          <span className="flex items-baseline gap-1.5">
+            {registers.length > 0 ? (
+              <span aria-hidden="true" className="text-faint">
+                |
+              </span>
+            ) : null}
+            <span data-trace-figure="clockSkew" title={clockSkewSentence} aria-describedby="trace-figure-clockSkew" className="tnum">
+              {clockSkewSentence}
+            </span>
+            <span id="trace-figure-clockSkew" className="sr-only">
+              {clockSkewSentence}
+            </span>
           </span>
-        </span>
-      ) : null}
+        ) : null}
+      </div>
     </div>
   );
 }

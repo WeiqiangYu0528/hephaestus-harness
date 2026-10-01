@@ -1,4 +1,4 @@
-// The trace tab's signature element (observability-plan.md Task 3; observability.md §4.3): the
+// The Trace view's signature element (observability-plan.md Task 3; observability.md §4.3): the
 // three-lane Input/Model/Tools strip. Markup only -- every layout decision (which lane, the x/
 // width fraction, overlap stacking, fill/border, the two internal splits, turn-boundary label
 // elision) is `traceLanes.ts`'s pure, directly-tested half; this file only calls those functions
@@ -28,24 +28,35 @@ import {
   spanWidthCss,
   stackDepths,
   stackOffsetPx,
+  TRACE_LABEL_GUTTER_PX,
   TRACE_LANE,
+  TRACE_LANE_LABEL,
   TRACE_LANE_NAME,
   TRACE_LANE_PITCH_PX,
   TRACE_SPAN_HEIGHT_PX,
+  TRACE_SPAN_MIN_WIDTH_PX,
+  TRACE_STRIP_HEIGHT_PX,
+  TRACE_TURN_LABEL_BAND_PX,
   ttftGradientCss,
   ttftSplitFraction,
   turnBoundaryLayout,
 } from "./traceLanes";
 import { formatDuration } from "./toolStats";
 
-/** The tooltip's own kind word (§4.3's worked example: `"ASSISTANT · 10:22:01.234 → …"` for a
- * MODEL span -- the request/response cycle's own honest terminator, per `projection/trace.ts`'s
- * header, is the `AssistantMessage`, so the tooltip names the span by what closes it). */
+/** The whole block's height: the band the turn labels sit in, then the lanes' own 50px. Both the
+ * strip and its empty state take it, so the pane's layout does not jump when a first metric
+ * lands. */
+const BLOCK_HEIGHT_PX = TRACE_TURN_LABEL_BAND_PX + TRACE_STRIP_HEIGHT_PX;
+
+/** The tooltip's own kind word, sentence case (§4.3's worked example: `"Assistant · 10:22:01.234
+ * → …"` for a MODEL span -- the request/response cycle's own honest terminator, per
+ * `projection/trace.ts`'s header, is the `AssistantMessage`, so the tooltip names the span by
+ * what closes it). */
 const SPAN_KIND_LABEL: Record<TraceSpanKind, string> = {
-  input: "INPUT",
-  model: "ASSISTANT",
-  tool: "TOOL",
-  compaction: "COMPACTION",
+  input: "Input",
+  model: "Assistant",
+  tool: "Tool",
+  compaction: "Compaction",
 };
 
 /** The hover surface's full sentence (§4.3's "Interaction" paragraph, worked example verbatim in
@@ -89,12 +100,17 @@ export interface TraceTimelineProps {
 }
 
 /** §4.8 state 1's own quiet register -- deepseek's `无计时数据` / "No timing data", "one register
- * quieter" (observability.md's own words). Renders in the same 50px shell so the pane's layout
- * does not jump the instant a first metric lands. */
+ * quieter" (observability.md's own words). Renders at the strip's own full height so the pane's
+ * layout does not jump the instant a first metric lands. */
 function EmptyStrip(): ReactElement {
   return (
-    <div aria-hidden="true" data-trace-lane="empty" className="flex h-[50px] w-full items-center justify-center font-label text-[11px] text-muted">
-      no timing yet — run a turn
+    <div
+      aria-hidden="true"
+      data-trace-lane="empty"
+      className="flex w-full items-center justify-center text-[11px] text-muted"
+      style={{ height: BLOCK_HEIGHT_PX }}
+    >
+      No timing yet — run a turn
     </div>
   );
 }
@@ -114,74 +130,102 @@ export function TraceTimeline({ timeline, axis, matchedSeqs = null, selectedSeq 
     // `overflow-x: auto` on the INNER lanes container only, per §4.1's own ruling: "the timeline
     // strip keeps its height and scrolls horizontally inside its own overflow-x: auto
     // container -- it never widens the page." The 44px label gutter stays outside that
-    // container, so it never scrolls out of view with the bars.
-    <div aria-hidden="true" className="flex h-[50px] w-full">
-      <div className="flex w-11 flex-none flex-col justify-around py-1 pr-2 text-right font-label text-[10px] text-muted">
-        <span>input</span>
-        <span>model</span>
-        <span>tools</span>
+    // container, so it never scrolls out of view with the bars. No height is set on the outer
+    // row or on the scroller: the inner block carries it, so a scrollbar that does appear
+    // (a window narrower than the 560px minimum) adds its own height instead of eating the lanes.
+    <div aria-hidden="true" className="flex w-full">
+      <div className="flex-none pr-2 text-right text-[11px] text-muted" style={{ width: TRACE_LABEL_GUTTER_PX, paddingTop: TRACE_TURN_LABEL_BAND_PX }}>
+        {([0, 1, 2] as const).map((lane) => (
+          // A line as tall as a bar centres each word on its lane's bar (a bar hangs from its
+          // lane's top edge), and the row is the lane's full pitch, so the words keep the lanes'
+          // own spacing.
+          <div key={lane} style={{ height: TRACE_LANE_PITCH_PX, lineHeight: `${TRACE_SPAN_HEIGHT_PX}px` }}>
+            {TRACE_LANE_LABEL[lane]}
+          </div>
+        ))}
       </div>
-      <div className="slim-scroll relative min-w-0 flex-1 overflow-x-auto">
-        <div className="relative h-full" style={{ minWidth: "560px" }}>
-          {([0, 1, 2] as const).map((lane) => (
-            <div
-              key={lane}
-              data-trace-lane={TRACE_LANE_NAME[lane]}
-              className="absolute inset-x-0 border-t border-rule"
-              style={{ top: lane * TRACE_LANE_PITCH_PX, height: TRACE_LANE_PITCH_PX }}
-            />
-          ))}
-          {boundaries.map((boundary) => (
-            <div key={String(boundary.turn)} className="absolute inset-y-0 w-px bg-rule-strong" style={{ left: `${boundary.leftPercent}%` }}>
-              {boundary.showLabel ? (
-                <span className="tnum absolute -top-3 left-0 font-label text-[9px] text-steel">turn {boundary.turn}</span>
-              ) : null}
-            </div>
-          ))}
-          {timeline.spans.map((span) => {
-            const extent = spanExtent(span, axis, domain, buckets);
-            const appearance = spanAppearance(span);
-            const depth = depths.get(span.seq) ?? 0;
-            const top = TRACE_LANE[span.kind] * TRACE_LANE_PITCH_PX + stackOffsetPx(depth);
-            const ttft = span.kind === "model" ? ttftSplitFraction(span) : null;
-            const approval = span.kind === "tool" ? approvalSplitFraction(span) : null;
-            const background = ttft !== null ? ttftGradientCss(ttft) : approval !== null ? approvalGradientCss(approval) : undefined;
-            const matched = !searching || matchedSeqs?.has(span.seq) === true;
-            const isError = span.failed || span.skipped;
-            return (
+      <div className="slim-scroll min-w-0 flex-1 overflow-x-auto">
+        <div className="relative" style={{ minWidth: "560px", height: BLOCK_HEIGHT_PX, paddingTop: TRACE_TURN_LABEL_BAND_PX }}>
+          <div className="relative h-full">
+            {([0, 1, 2] as const).map((lane) => (
               <div
-                key={span.seq}
-                data-trace-span={span.kind}
-                data-seq={span.seq}
-                data-live={span.live ? "true" : undefined}
-                data-trace-error={isError ? "true" : undefined}
-                data-search-match={searching ? String(matched) : undefined}
-                title={tooltipFor(span)}
-                onClick={onSelectSpan !== undefined ? () => onSelectSpan(span.seq) : undefined}
-                className={[
-                  "absolute rounded-[1px] border",
-                  appearance.fillClass,
-                  appearance.borderClass,
-                  appearance.liveHeat ? "seq-tick-live" : "",
-                  onSelectSpan !== undefined ? "cursor-pointer" : "",
-                  selectedSeq === span.seq ? "ring-2 ring-steel" : "",
-                  !matched ? "opacity-[0.14]" : "",
-                ]
-                  .filter((c) => c.length > 0)
-                  .join(" ")}
-                style={{
-                  top,
-                  height: TRACE_SPAN_HEIGHT_PX,
-                  left: spanLeftCss(extent),
-                  width: spanWidthCss(extent),
-                  // `background` overrides the gradient-less spans' own `bg-*` utility ONLY when
-                  // a split actually draws (`undefined` leaves the Tailwind class in charge) --
-                  // never both at once fighting over the same box.
-                  ...(background !== undefined ? { background } : {}),
-                }}
+                key={lane}
+                data-trace-lane={TRACE_LANE_NAME[lane]}
+                className="absolute inset-x-0 border-t border-rule"
+                style={{ top: lane * TRACE_LANE_PITCH_PX, height: TRACE_LANE_PITCH_PX }}
               />
-            );
-          })}
+            ))}
+            {/* The percent base for every boundary and span: the lanes less
+                `TRACE_SPAN_MIN_WIDTH_PX` on the right. A span that starts at the domain's own end
+                (a live tool call, the newest input) takes the 2px width floor and so would end 2px
+                PAST a 100%-wide base -- enough to raise a horizontal scrollbar under the strip,
+                whose height comes out of the lanes. Ending inside the container instead costs
+                the scale 2px. */}
+            <div className="absolute inset-y-0 left-0" style={{ right: TRACE_SPAN_MIN_WIDTH_PX }}>
+              {boundaries.map((boundary) => (
+                <div key={String(boundary.turn)} className="absolute inset-y-0 w-px bg-rule-strong" style={{ left: `${boundary.leftPercent}%` }}>
+                  {boundary.showLabel ? (
+                    // In the band above the lanes, to the right of its line. The line itself stays
+                    // inside the lanes: the band is the label's alone.
+                    <span className="tnum absolute left-1 text-[11px] leading-[14px] whitespace-nowrap text-muted" style={{ top: -TRACE_TURN_LABEL_BAND_PX }}>
+                      Turn {boundary.turn}
+                    </span>
+                  ) : null}
+                </div>
+              ))}
+              {timeline.spans.map((span) => {
+                const extent = spanExtent(span, axis, domain, buckets);
+                const appearance = spanAppearance(span);
+                const depth = depths.get(span.seq) ?? 0;
+                const top = TRACE_LANE[span.kind] * TRACE_LANE_PITCH_PX + stackOffsetPx(depth);
+                const ttft = span.kind === "model" ? ttftSplitFraction(span) : null;
+                const approval = span.kind === "tool" ? approvalSplitFraction(span) : null;
+                // Both splits are drawn over the bar's OWN fill (`appearance.fillColor`), so a bar
+                // that draws one keeps its lane or state colour -- a failed bar stays red.
+                const background =
+                  ttft !== null
+                    ? ttftGradientCss(ttft, appearance.fillColor)
+                    : approval !== null
+                      ? approvalGradientCss(approval, appearance.fillColor)
+                      : undefined;
+                const matched = !searching || matchedSeqs?.has(span.seq) === true;
+                const isError = span.failed || span.skipped;
+                return (
+                  <div
+                    key={span.seq}
+                    data-trace-span={span.kind}
+                    data-seq={span.seq}
+                    data-live={span.live ? "true" : undefined}
+                    data-trace-error={isError ? "true" : undefined}
+                    data-search-match={searching ? String(matched) : undefined}
+                    title={tooltipFor(span)}
+                    onClick={onSelectSpan !== undefined ? () => onSelectSpan(span.seq) : undefined}
+                    className={[
+                      "absolute rounded-[2px] border",
+                      appearance.fillClass,
+                      appearance.borderClass,
+                      appearance.pulse ? "seq-tick-live" : "",
+                      onSelectSpan !== undefined ? "cursor-pointer" : "",
+                      selectedSeq === span.seq ? "ring-2 ring-accent" : "",
+                      !matched ? "opacity-[0.14]" : "",
+                    ]
+                      .filter((c) => c.length > 0)
+                      .join(" ")}
+                    style={{
+                      top,
+                      height: TRACE_SPAN_HEIGHT_PX,
+                      left: spanLeftCss(extent),
+                      width: spanWidthCss(extent),
+                      // `background` overrides the gradient-less spans' own `bg-*` utility ONLY when
+                      // a split actually draws (`undefined` leaves the Tailwind class in charge) --
+                      // never both at once fighting over the same box.
+                      ...(background !== undefined ? { background } : {}),
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
         </div>
       </div>
     </div>

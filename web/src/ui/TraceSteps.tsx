@@ -4,7 +4,7 @@
 // Row TEXT arrives already built and already sanitized from `TraceLog.rows()`
 // (`projection/trace.ts`'s own ruling, §1.3); this file renders it and decides only the two
 // things `traceRows.ts` does not already decide for it: which rows are currently VISIBLE
-// (search, and the two collapse chips) and where a per-step dot lands in the rail. The one field
+// (search, and the two collapse buttons) and where a per-step dot lands in the rail. The one field
 // still built HERE rather than in `projection/trace.ts` is the compacted row's own strata
 // sentence (`traceRows.ts`'s `compactedRowText`, unsanitized on arrival by
 // `projection/trace.ts`'s own design) -- sanitized at THIS render site, mirroring
@@ -16,12 +16,12 @@ import { sanitize, turnNoteText } from "../runtime/store";
 import type { Seq } from "../wire/generated/Seq";
 import type { StepId } from "../wire/generated/StepId";
 import type { TurnId } from "../wire/generated/TurnId";
-import { assistantRowText, compactedRowText, originLabel, RAIL_GLYPH, toolRowFields } from "./traceRows";
+import { assistantRowText, compactedRowText, originLabel, RAIL_GLYPH, rowFillClass, sentenceCase, toolRowFields } from "./traceRows";
 import type { RailGlyph } from "./traceRows";
 import { formatDuration } from "./toolStats";
 
 // ---------------------------------------------------------------------------------------
-// Visibility -- search (§4.5) and the two collapse chips (§4.2), composed before the rail ever
+// Visibility -- search (§4.5) and the two collapse buttons (§4.2), composed before the rail ever
 // sees a row. Not exported: this is TraceSteps' own internal decision over ROW GROUPING, distinct
 // from `traceRows.ts`'s per-row presentation decisions (this file's own header).
 // ---------------------------------------------------------------------------------------
@@ -121,8 +121,10 @@ function withStepDots(items: readonly DisplayItem[]): readonly DisplayItem[] {
 }
 
 // ---------------------------------------------------------------------------------------
-// The rail glyph's markup -- steel tick shapes mirroring `ui/Transcript.tsx`'s own "THE TICK"
-// vocabulary (hollow ring / solid dot / dashed for a compaction / no tick at all for turn_end).
+// The rail glyph's markup -- muted tick shapes (hollow ring / solid dot / dashed for a
+// compaction / no tick at all for turn_end), the vocabulary the transcript's seq rail used before
+// it left the transcript (docs/plans/ui-mac-native-plan.md D8). Structure is greyscale, so every
+// one of them is `text-muted`'s colour.
 // ---------------------------------------------------------------------------------------
 
 function RailTick({ glyph }: { readonly glyph: RailGlyph }): ReactElement | null {
@@ -131,29 +133,40 @@ function RailTick({ glyph }: { readonly glyph: RailGlyph }): ReactElement | null
   }
   const shape =
     glyph === "hollow"
-      ? "border border-steel bg-surface-page"
+      ? "border border-muted bg-surface-page"
       : glyph === "dashed"
-        ? "border border-dashed border-steel bg-surface-page"
-        : "bg-steel";
-  return <span aria-hidden="true" className={`absolute top-[7px] left-[7px] h-1.5 w-1.5 rounded-[1px] ${shape}`} />;
+        ? "border border-dashed border-muted bg-surface-page"
+        : "bg-muted";
+  // `top-[9px]`: the 6px tick centred on a row's first line (4px of padding, then a 16px line --
+  // `ROW_SHELL` below).
+  return <span aria-hidden="true" className={`absolute top-[9px] left-[7px] h-1.5 w-1.5 rounded-[1px] ${shape}`} />;
 }
 
 // ---------------------------------------------------------------------------------------
 // The row dispatch table -- total over `TraceRow["kind"]` (Constraint 6).
 // ---------------------------------------------------------------------------------------
 
+/** What every row shares: baseline-aligned cells, 4px above and below a 16px line (so a row is
+ * 24px tall -- `RailTick`'s `top` is placed against that). The caller's wrapper owns the rail's
+ * gutter, so a row carries no left padding of its own. */
+const ROW_SHELL = "flex items-baseline gap-2 py-1 leading-4";
+/** A 12px row: the message text, the tool call, the compaction sentence. */
+const ROW_TEXT = `${ROW_SHELL} text-[12px]`;
+/** An 11px muted row: a note that is not content (the turn's end). */
+const ROW_NOTE = `${ROW_SHELL} text-[11px] text-muted`;
+
 type RowRenderers = { readonly [K in TraceRow["kind"]]: (row: Extract<TraceRow, { kind: K }>) => ReactElement };
 
 const ROW_RENDERERS: RowRenderers = {
   input: (row) => (
-    <div role="listitem" data-trace-row="input" data-seq={row.seq} className="flex items-baseline gap-2 py-1 pl-6 text-[13px]">
-      <span className="font-label text-[10px] tracking-[0.08em] text-muted uppercase">{originLabel(row.origin)}</span>
+    <div role="listitem" data-trace-row="input" data-seq={row.seq} className={ROW_TEXT}>
+      <span className="text-[11px] text-muted">{originLabel(row.origin)}</span>
       <span className="min-w-0 flex-1 truncate text-body">{row.text}</span>
     </div>
   ),
   assistant: (row) => (
-    <div role="listitem" data-trace-row="assistant" data-seq={row.seq} className="flex items-baseline gap-2 py-1 pl-6 text-[13px]">
-      <span className="font-label text-[10px] tracking-[0.08em] text-muted uppercase">assistant</span>
+    <div role="listitem" data-trace-row="assistant" data-seq={row.seq} className={ROW_TEXT}>
+      <span className="text-[11px] text-muted">Assistant</span>
       <span className="min-w-0 flex-1 truncate text-body">{assistantRowText(row)}</span>
     </div>
   ),
@@ -161,36 +174,30 @@ const ROW_RENDERERS: RowRenderers = {
     const fields = toolRowFields(row);
     const isBad = row.failed || row.skipped;
     return (
-      <div
-        role="listitem"
-        data-trace-row="tool"
-        data-seq={row.seq}
-        data-tool-state={row.skipped ? "skipped" : row.failed ? "failed" : "ok"}
-        className="flex items-baseline gap-2 py-1 pl-6 text-[13px]"
-      >
-        <span className={`rounded-chip bg-surface-well px-1.5 py-0.5 font-label text-[10px] tracking-[0.04em] uppercase ${isBad ? "text-bad" : "text-steel"}`}>
-          {fields.name}
-        </span>
+      <div role="listitem" data-trace-row="tool" data-seq={row.seq} data-tool-state={row.skipped ? "skipped" : row.failed ? "failed" : "ok"} className={ROW_TEXT}>
+        {/* The tool's own name, as the log spelled it: an identifier, so it stays lowercase and
+            monospaced rather than being sentence-cased into a word it is not. */}
+        <span className={`rounded-[5px] bg-surface-field px-1.5 font-mono text-[11px] ${isBad ? "text-danger" : "text-muted"}`}>{fields.name}</span>
         <span className="min-w-0 flex-1 truncate text-muted">
           {fields.args}
           <span aria-hidden="true"> → </span>
-          <span className={isBad ? "text-bad" : "text-body"}>{fields.result}</span>
+          <span className={isBad ? "text-danger" : "text-body"}>{fields.result}</span>
         </span>
-        {row.durationMs !== null ? <span className="tnum shrink-0 font-label text-[11px] text-muted">{formatDuration(row.durationMs)}</span> : null}
+        {row.durationMs !== null ? <span className="tnum shrink-0 text-[11px] text-muted">{formatDuration(row.durationMs)}</span> : null}
       </div>
     );
   },
   compacted: (row) => {
     const { text } = sanitize(compactedRowText(row.cause), "strict");
     return (
-      <div role="listitem" data-trace-row="compacted" data-seq={row.seq} className="flex items-baseline gap-2 py-1 pl-6 text-[13px] text-muted italic">
-        context compacted — {text}
+      <div role="listitem" data-trace-row="compacted" data-seq={row.seq} className={`${ROW_TEXT} text-muted italic`}>
+        Context compacted — {text}
       </div>
     );
   },
   turn_end: (row) => (
-    <div role="listitem" data-trace-row="turn_end" data-seq={row.seq} className="flex items-baseline gap-2 py-1 pl-6 font-label text-[11px] text-muted uppercase">
-      <span className="min-w-0 flex-1">{turnNoteText(row.reason)}</span>
+    <div role="listitem" data-trace-row="turn_end" data-seq={row.seq} className={ROW_NOTE}>
+      <span className="min-w-0 flex-1">{sentenceCase(turnNoteText(row.reason))}</span>
       {row.durationMs !== null ? <span className="tnum shrink-0">{formatDuration(row.durationMs)}</span> : null}
     </div>
   ),
@@ -228,7 +235,7 @@ export function TraceSteps({
 
   if (searching && visible.length === 0) {
     return (
-      <div role="list" aria-label="trace steps" className="px-6 py-4 text-[13px] text-muted">
+      <div role="list" aria-label="trace steps" className="py-4 pl-6 text-[12px] text-muted">
         no step matches · search covers step metadata, tool names, arguments and results — not message text
       </div>
     );
@@ -250,7 +257,7 @@ export function TraceSteps({
                 tabIndex={-1}
                 title={label}
                 onClick={onSelectStep !== undefined ? () => onSelectStep(item.step) : undefined}
-                className="absolute top-[-3px] left-[6px] h-2 w-2 rounded-full border border-steel bg-surface-page"
+                className="absolute top-[-3px] left-[6px] h-2 w-2 rounded-full border border-muted bg-surface-page"
               />
             </div>
           );
@@ -259,11 +266,11 @@ export function TraceSteps({
           return (
             <div key={`turn-${item.turn}`} role="listitem" data-trace-row="turn_summary" data-seq={item.key} className="relative pb-1 pl-6">
               <span aria-hidden="true" className="absolute top-0 bottom-0 left-[10px] w-px bg-rule" />
-              <div className="flex items-baseline gap-2 rounded-chip bg-surface-well px-2 py-1 font-label text-[11px] text-muted uppercase">
+              <div className="tnum flex items-baseline gap-2 rounded-[6px] bg-surface-field px-2 py-1 text-[11px] leading-4 text-muted">
                 <span className="min-w-0 flex-1">
-                  turn {item.turn} · {item.rowCount} rows
+                  Turn {item.turn} · {item.rowCount} rows
                 </span>
-                {item.durationMs !== null ? <span className="tnum shrink-0">{formatDuration(item.durationMs)}</span> : null}
+                {item.durationMs !== null ? <span className="shrink-0">{formatDuration(item.durationMs)}</span> : null}
               </div>
             </div>
           );
@@ -271,13 +278,14 @@ export function TraceSteps({
         const row = item.row;
         const render = ROW_RENDERERS[row.kind] as (r: TraceRow) => ReactElement;
         const glyph = RAIL_GLYPH[row.kind];
+        const rowFill = rowFillClass(selectedSeq === row.seq, onSelectRow !== undefined);
         return (
           <div
             key={row.seq}
             role="presentation"
             data-seq={row.seq}
             onClick={onSelectRow !== undefined ? () => onSelectRow(row.seq) : undefined}
-            className={`relative pl-6 ${onSelectRow !== undefined ? "cursor-pointer" : ""} ${selectedSeq === row.seq ? "bg-tint-steel" : ""}`}
+            className={`relative rounded-[6px] pl-6 ${onSelectRow !== undefined ? "cursor-pointer" : ""} ${rowFill}`}
           >
             <span aria-hidden="true" className={`absolute top-0 bottom-0 left-[10px] ${glyph === "dashed" ? "w-0 border-l border-dashed border-rule-strong" : "w-px bg-rule"}`} />
             <RailTick glyph={glyph} />

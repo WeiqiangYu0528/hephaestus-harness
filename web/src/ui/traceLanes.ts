@@ -81,12 +81,22 @@ export const TRACE_STACK_DEPTH_OFFSET_PX = 2;
  * clamps. */
 export const TRACE_STACK_DEPTH_MAX = 2;
 
-/** PROVENANCE: NONE -- a chosen bound. Two turn-boundary labels closer together than this
- * fraction of the domain would overlap their own text at any reasonable strip width; the later
- * one is elided (§4.3's "label elision" concern) rather than overlapping unreadably. Small enough
- * that an ordinary multi-turn session still shows every boundary; `traceLanes.test.ts` pins the
- * exact behaviour at the boundary itself. */
-export const TRACE_TURN_LABEL_MIN_GAP_PERCENT = 4;
+/** PROVENANCE: NONE -- a chosen bound, sized to the label. Two turn-boundary labels closer
+ * together than this fraction of the domain would overlap their own text; the later one is elided
+ * (§4.3's "label elision" concern) rather than overlapping unreadably, and its boundary line still
+ * draws. The label is `Turn 12` at 11px, measured about 41px wide (a one-digit `Turn 3` about
+ * 34px), set 4px off its line; 8% of the strip's 560px minimum width is about 45px, so two-digit
+ * labels stay apart even at the narrowest the strip draws. (The previous figure, 4%, was sized to
+ * the 9px label this strip used to carry.) `traceLanes.test.ts` pins the exact behaviour at the
+ * boundary itself. */
+export const TRACE_TURN_LABEL_MIN_GAP_PERCENT = 8;
+
+/** PROVENANCE: NONE -- a chosen size. The band above the three lanes where the turn-boundary
+ * labels sit: one 11px label on a 14px line, plus a 2px gap to the first lane's hairline. The
+ * band belongs to the strip's own horizontally scrolling container, so a label scrolls with the
+ * boundary it names (a label hung above the container would be clipped by it: `overflow-x: auto`
+ * computes `overflow-y: auto` too). */
+export const TRACE_TURN_LABEL_BAND_PX = 16;
 
 // ---------------------------------------------------------------------------------------
 // Lane assignment -- a total record over `TraceSpanKind` (Constraint 6: client-invented union,
@@ -114,6 +124,15 @@ export const TRACE_LANE_NAME: Record<TraceLaneIndex, TraceLaneName> = {
   0: "input",
   1: "model",
   2: "tools",
+};
+
+/** PROVENANCE: NONE -- the words printed in the label gutter, sentence case (no uppercase
+ * eyebrows, docs/plans/ui-mac-native-plan.md "Type"). Kept apart from {@link TRACE_LANE_NAME},
+ * whose lowercase strings are `data-trace-lane` hook values the e2e suite reads. */
+export const TRACE_LANE_LABEL: Record<TraceLaneIndex, string> = {
+  0: "Input",
+  1: "Model",
+  2: "Tools",
 };
 
 // ---------------------------------------------------------------------------------------
@@ -170,7 +189,7 @@ function clampPercent(value: number): number {
  * `Date.now()`, which this module has no access to (no timer, Global Constraint 14) and does not
  * need: `AppState.appliedCount` already re-renders the strip on every new event, so a live span's
  * bar grows on its own as later events extend `domain.end`, with no ticking clock in this file
- * (§4.10: "nothing animates except the live span's heat glow"). `axis: "sequence"` ignores the
+ * (§4.10: nothing animates except the live span's pulse). `axis: "sequence"` ignores the
  * domain entirely and slots the span into its own step's equal-width bucket (§4.2). */
 export function spanExtent(span: TraceSpan, axis: TraceAxis, domain: TraceDomain, buckets: readonly string[]): SpanExtent {
   if (axis === "sequence") {
@@ -270,46 +289,66 @@ export function stackOffsetPx(depth: number): number {
 }
 
 // ---------------------------------------------------------------------------------------
-// Fill / border -- the heat/steel ration (§4.3's own boxed ruling, `web/src/ui/README.md`'s
-// binding rule). A settled tool span spends `--tint-heat` + `--rule-strong`; ONLY a live tool
-// span spends the full `--heat` ration. The Model lane (and the compaction span sharing its
-// lane) keeps `--steel` throughout, live or settled, because `--steel` is not rationed to
-// activity (§4.3's boxed ruling, verbatim: "The Model lane keeps `--steel` borders throughout").
-// A failed OR skipped span overrides to `--bad` in every lane (§4.3: "a skipped call is a fact
-// about the session, not an absence" -- it gets the same override a failure gets, not a silent
-// neutral bar).
+// Fill / border -- the colour roles (docs/plans/ui-mac-native-plan.md, "Colour roles (binding)").
+// A settled bar is "state is tint": a tinted fill plus the full-strength role colour as its edge,
+// one role per lane --
+//   Input lane   `--surface-field` fill, `--text-muted` edge. An input is an instantaneous
+//                marker (it draws at the 2px floor, so the edge IS the mark), and structure is
+//                greyscale.
+//   Model lane   `--tint-accent` fill, `--accent` edge.
+//   Tools lane   `--tint-good` fill, `--good` edge.
+//   compaction   `--tint-steel` fill, `--text-muted` edge. It is drawn across the Model lane but
+//                is not a model request: it is the point where the log stops being continuous in
+//                the model's view (§4.3), which is structure, so it takes the greyscale tint
+//                rather than the Model lane's.
+// A failed OR skipped span overrides to `--tint-bad` with a `--danger` edge in every lane (§4.3:
+// "a skipped call is a fact about the session, not an absence" -- it gets the same override a
+// failure gets, not a silent neutral bar). A LIVE span (in flight) is the one spend of `--live`,
+// "something happening right now": solid fill and edge, plus `.seq-tick-live` (`index.css`), the
+// one pulsing mark on the page -- which is what makes it findable in a strip of dozens at a
+// glance. Failure outranks live: a span that failed is settled.
 // ---------------------------------------------------------------------------------------
 
 export interface SpanAppearance {
   /** A `bg-*` Tailwind utility, semantic tokens only (`ui/README.md`'s "no raw hex" rule). */
   readonly fillClass: string;
-  /** A `border-*` Tailwind utility, same rule. */
+  /** The same colour as `fillClass`, spelled as a CSS value (`var(--...)`). The two split
+   * gradients below are built on it, so a bar that draws a split keeps its own lane or state
+   * colour -- a failed bar stays red -- instead of the gradient repainting it. A utility class
+   * cannot be assembled at runtime (Tailwind scans source text), which is why this is a second
+   * field rather than derived; `traceLanes.test.ts` pins that the two always name one token. */
+  readonly fillColor: string;
+  /** A `border-*` Tailwind utility, same rule as `fillClass`. */
   readonly borderClass: string;
-  /** `true` only for the one span this strip is allowed to spend the full heat ration on: a
-   * live, unfailed, unskipped TOOL span (the ration this file's header comment cites). Reuses
-   * `.seq-tick-live` verbatim when true (`TraceTimeline.tsx`'s own className, not this file's
-   * concern -- this flag only decides WHETHER to reach for it). */
-  readonly liveHeat: boolean;
+  /** `true` only for a live span (in flight, not failed, not skipped). Reuses `.seq-tick-live`
+   * verbatim when true (`TraceTimeline.tsx`'s own className, not this file's concern -- this
+   * flag only decides WHETHER to reach for it). */
+  readonly pulse: boolean;
 }
 
-const BAD_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-bad", borderClass: "border-bad", liveHeat: false };
-const INPUT_APPEARANCE: SpanAppearance = { fillClass: "bg-surface-card", borderClass: "border-rule-strong", liveHeat: false };
-const MODEL_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-steel", borderClass: "border-steel", liveHeat: false };
-const TOOL_SETTLED_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-heat", borderClass: "border-rule-strong", liveHeat: false };
-const TOOL_LIVE_APPEARANCE: SpanAppearance = { fillClass: "bg-heat", borderClass: "border-heat", liveHeat: true };
+const FAILED_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-bad", fillColor: "var(--tint-bad)", borderClass: "border-danger", pulse: false };
+const LIVE_APPEARANCE: SpanAppearance = { fillClass: "bg-live", fillColor: "var(--live)", borderClass: "border-live", pulse: true };
+const INPUT_APPEARANCE: SpanAppearance = { fillClass: "bg-surface-field", fillColor: "var(--surface-field)", borderClass: "border-muted", pulse: false };
+const MODEL_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-accent", fillColor: "var(--tint-accent)", borderClass: "border-accent", pulse: false };
+const TOOL_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-good", fillColor: "var(--tint-good)", borderClass: "border-good", pulse: false };
+const COMPACTION_APPEARANCE: SpanAppearance = { fillClass: "bg-tint-steel", fillColor: "var(--tint-steel)", borderClass: "border-muted", pulse: false };
 
 export function spanAppearance(span: TraceSpan): SpanAppearance {
   if (span.failed || span.skipped) {
-    return BAD_APPEARANCE;
+    return FAILED_APPEARANCE;
+  }
+  if (span.live) {
+    return LIVE_APPEARANCE;
   }
   switch (span.kind) {
     case "input":
       return INPUT_APPEARANCE;
     case "model":
-    case "compaction":
       return MODEL_APPEARANCE;
     case "tool":
-      return span.live ? TOOL_LIVE_APPEARANCE : TOOL_SETTLED_APPEARANCE;
+      return TOOL_APPEARANCE;
+    case "compaction":
+      return COMPACTION_APPEARANCE;
   }
   // No `default` arm: every `TraceSpanKind` is covered above, so a fifth kind is a compile error
   // here (`ui/` may not import `wire/assertNever`, a VALUE -- Constraint 14's table -- so
@@ -367,28 +406,31 @@ export function approvalSplitFraction(span: TraceSpan): number | null {
   return clampPercent(((span.approvalDecidedAt - span.startAt) / total) * 100) / 100;
 }
 
-/** The TTFT split's two gradient stop colours, both `color-mix()` over existing tokens (never a
- * raw hex, `ui/README.md`'s binding rule) -- the TTFT half mixed further toward the page
- * background (§4.3: "mixed 54% toward the page background", deepseek's own figure, cited where
- * it is used), the decode half plain `--tint-steel`. Returned as a ready `background` CSS value
- * (a hard-stop `linear-gradient`, §4.3's own "hard-stop gradient" mechanism) so
- * `TraceTimeline.tsx` only ever writes one `style.background` per bar. */
-export function ttftGradientCss(fraction: number): string {
+/** The TTFT split's two gradient stop colours, both over the bar's own fill (`fill`, a CSS value:
+ * {@link SpanAppearance.fillColor}) and never a raw hex (`ui/README.md`'s binding rule) -- the
+ * TTFT half mixed further toward the page background (§4.3: "mixed 54% toward the page
+ * background", deepseek's own figure, cited where it is used), the decode half plain `fill`.
+ * Returned as a ready `background` CSS value (a hard-stop `linear-gradient`, §4.3's own
+ * "hard-stop gradient" mechanism) so `TraceTimeline.tsx` only ever writes one `style.background`
+ * per bar. */
+export function ttftGradientCss(fraction: number, fill: string): string {
   const stopPercent = (fraction * 100).toFixed(2);
-  const ttftColor = "color-mix(in srgb, var(--tint-steel) 46%, var(--surface-page))";
-  return `linear-gradient(to right, ${ttftColor} 0%, ${ttftColor} ${stopPercent}%, var(--tint-steel) ${stopPercent}%, var(--tint-steel) 100%)`;
+  const ttftColor = `color-mix(in srgb, ${fill} 46%, var(--surface-page))`;
+  return `linear-gradient(to right, ${ttftColor} 0%, ${ttftColor} ${stopPercent}%, ${fill} ${stopPercent}%, ${fill} 100%)`;
 }
 
-/** The approval split's wait-half hatch, `--rule-strong` on `--tint-steel` -- a repeating
- * diagonal hairline pattern in the same visual family as `.strata-band` (`index.css`), built
- * inline rather than as a new stylesheet rule because `TraceTimeline.tsx`'s own file list does
- * not include `index.css` (Global Constraint 11, exclusive file ownership: Task 2 owns that
- * file's edits). `to right` background layering: the hatch covers `[0, stopPercent]`, plain
- * `--tint-steel` covers the rest. */
-export function approvalGradientCss(fraction: number): string {
+/** The approval split's wait-half hatch: a repeating diagonal hairline pattern in the same visual
+ * family as `.strata-band` (`index.css`), drawn in `--text-muted` over `fill` (a CSS value:
+ * {@link SpanAppearance.fillColor}) -- `--rule-strong`, `.strata-band`'s own hatch colour, is
+ * nearly the tint's own lightness on a light page and would not show. Built inline rather than as
+ * a stylesheet rule because this module's own file list does not include `index.css`. One
+ * `background` value of two layers: the hatch, sized to `[0, stopPercent]` of the bar and not
+ * repeated, over plain `fill` for the whole bar -- so only the wait half is hatched and the
+ * execute half stays plain. */
+export function approvalGradientCss(fraction: number, fill: string): string {
   const stopPercent = (fraction * 100).toFixed(2);
-  const hatch = `repeating-linear-gradient(100deg, color-mix(in srgb, var(--rule-strong) 60%, transparent) 0 1px, transparent 1px 5px)`;
-  return `${hatch}, linear-gradient(to right, var(--tint-steel) 0%, var(--tint-steel) ${stopPercent}%, var(--tint-steel) ${stopPercent}%, var(--tint-steel) 100%)`;
+  const hatch = "repeating-linear-gradient(100deg, color-mix(in srgb, var(--text-muted) 55%, transparent) 0 1px, transparent 1px 5px)";
+  return `${hatch} 0 0 / ${stopPercent}% 100% no-repeat, ${fill}`;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -424,8 +466,8 @@ export function turnBoundaryLayout(boundaries: TraceTimelineData["turnBoundaries
 
 // ---------------------------------------------------------------------------------------
 // The hover surface's own two small strings: an mm:ss.mmm OFFSET from the domain start (the
-// rail-vocabulary table's own citation: "the span's own mm:ss.mmm offset in --steel, mono,
-// tabular, on hover") and an absolute HH:MM:SS.mmm clock reading (the tooltip's own worked
+// rail-vocabulary table's own citation: "the span's own mm:ss.mmm offset ... on hover") and an
+// absolute HH:MM:SS.mmm clock reading (the tooltip's own worked
 // example, §4.3's "Interaction" paragraph: "10:22:01.234"). Both pure formatting, no
 // timezone conversion beyond the host's own local time -- the same thing a person reading a
 // wall clock on their own machine would expect, and the harness's own `Timestamp` is already
