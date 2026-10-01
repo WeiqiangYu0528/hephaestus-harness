@@ -7,6 +7,11 @@
 // Constraint 2, `window.js`'s own comment) and this module ships no HTML file on disk (spec
 // §1.3 item 1: the shell ships no renderer assets) — the document is a `data:` URL built at
 // call time and nothing else.
+//
+// ui-mac-native-plan.md decision 4, Task 8 (2026-10-01): this document now sits under the same
+// hidden-but-inset title bar every other window does (`chrome.js`, `window.js`), so it reserves
+// the same 44px top strip as a drag region — still inert: an inline-styled `<div>`, no `<script>`,
+// nothing that executes, the same ruling this file's header already states.
 
 /**
  * @typedef {{
@@ -66,6 +71,12 @@ function sanitize(value) {
  * interpolated. Loaded into a window with `window.js`'s own `webPreferences` (Global
  * Constraint 2) and never written to disk (spec §1.3 item 1).
  *
+ * Task 8: the body carries a fixed, 44px-tall top strip marked `app-region: drag` (PROVENANCE:
+ * `chrome.js`'s own `TRAFFIC_LIGHT_POSITION` comment — the same screenshot measurement, the same
+ * figure `window.js`'s traffic lights use) so the window stays draggable by its empty title-bar
+ * area even on this inert page, plus matching top padding on the body so the title text below it
+ * clears the inset traffic lights rather than sitting underneath them.
+ *
  * @param {FailureDocumentInput} input
  * @returns {string}
  */
@@ -81,7 +92,8 @@ export function failureDocument({ title, message, detail }) {
     '<meta charset="utf-8">\n' +
     `<title>${safeTitle}</title>\n` +
     "</head>\n" +
-    "<body>\n" +
+    '<body style="padding-top:44px;">\n' +
+    '<div style="position:fixed;top:0;left:0;right:0;height:44px;-webkit-app-region:drag;app-region:drag;"></div>\n' +
     `<h1>${safeTitle}</h1>\n` +
     `<p>${safeMessage}</p>\n` +
     `<pre>${safeDetail}</pre>\n` +

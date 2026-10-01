@@ -459,6 +459,19 @@ FORBIDDEN_OUTSIDE_RUNTIME: list[tuple[str, re.Pattern[str]]] = [
     ("setInterval(", re.compile(r"\bsetInterval\s*\(")),
 ]
 
+# ui-mac-native-plan.md decision 4 (electron-shell.md §5.2 amendment, 2026-10-01): the page may
+# read the Window Controls Overlay CSS environment variables (`env(titlebar-area-x, 0px)` and
+# friends) -- a layout fact, identical for an installed PWA, and already how `electron/src/
+# chrome.js`'s window chrome reserves the traffic-light gap -- but must NEVER call the JS API,
+# `navigator.windowControlsOverlay`: reading whether an overlay host granted one is reading which
+# host the page is running in, which electron-shell.md §5.2's amendment and §1.3 item 3 both
+# forbid ("The client cannot tell, and must not ask, which host it is in"). Unlike
+# `FORBIDDEN_OUTSIDE_RUNTIME` above, there is no layer where calling this API would be correct, so
+# it is checked across the whole of `web/src/`, not merely outside `runtime/`.
+FORBIDDEN_ANYWHERE_IN_WEB: list[tuple[str, re.Pattern[str]]] = [
+    ("windowControlsOverlay", re.compile(r"\bwindowControlsOverlay\b")),
+]
+
 # `projection/` may not import `react` (Constraint 14) — pure, no React, no IO (spec §5.1).
 # `react-dom` is banned for the same reason even though Constraint 14's prose names only
 # `react`: the ruling's stated purpose ("no React") plainly covers both halves of the package.
@@ -598,6 +611,14 @@ def _check_web_layers(web_src: Path) -> tuple[list[str], int]:
             for label, pattern in FORBIDDEN_OUTSIDE_RUNTIME:
                 if pattern.search(stripped):
                     failures.append(f"{path}: `{label}` may appear only under runtime/ (Constraint 14)")
+
+        for label, pattern in FORBIDDEN_ANYWHERE_IN_WEB:
+            if pattern.search(stripped):
+                failures.append(
+                    f"{path}: `{label}` is forbidden anywhere under web/src/ (electron-shell.md "
+                    "§5.2: the page may read the WCO CSS env vars but must never call "
+                    "navigator.windowControlsOverlay -- that would be host detection)"
+                )
 
         for specifier in _import_specifiers(stripped):
             if layer == "projection" and _REACT_IMPORT_RE.match(specifier):

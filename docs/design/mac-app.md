@@ -365,6 +365,11 @@ scope to add unasked; (b) `App > About` opens a **second**, small, inert window 
 §4.1's "one window, one project" as being about one window per daemon/project, not a ban on any
 auxiliary native window, since the amendment's own brief did not specify About's mechanism.
 
+**Amendment (Task 8, 2026-10-01):** the hidden-but-inset title bar (electron-shell.md §5.2's
+amendment) adds no third channel — the Window Controls Overlay CSS environment variables and the
+`app-region: drag` CSS property are both standard CSS the page resolves itself, never something
+the shell tells it — so this section's "exactly two channels" ruling is unchanged.
+
 ---
 
 ## 4. Dock badge and macOS notifications

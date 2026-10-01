@@ -139,6 +139,14 @@ gui.md §2.1 says "loading the identical build." Three mechanical consequences, 
    ruling already forbids the dev/embedded branch for the same reason; this extends the same
    sentence to the shell. The client cannot tell, and must not ask, which host it is in.
 
+**Amendment (ui-mac-native-plan.md decision 4, Task 8, 2026-10-01).** The macOS restyle's inset
+traffic lights are consistent with item 3 by the same argument, not an exception to it: the CSS
+the page uses to lay out around the traffic-light gap — the Window Controls Overlay environment
+variables (`env(titlebar-area-x, 0px)` and friends) and the `app-region: drag` property — are web
+standards that resolve to an inert fallback in any browser or installed PWA, so reading them is
+not an Electron branch. Nothing was added for the shell to detect; see §5.2's own amendment for
+the mechanism and for the one thing that WOULD count as detection (and is forbidden).
+
 ---
 
 ## 2. Who starts the daemon
@@ -501,6 +509,23 @@ even then the first question is whether the *daemon* should serve it, because th
 the TUI and any future client would need it too. A preload added for one client's convenience is a
 capability the other clients do not have. When it is added, §6's "no build step" ruling falls with
 it (§8.3), so the two are one decision.
+
+**Amendment (ui-mac-native-plan.md decision 4, Task 8, 2026-10-01).** The hidden-but-inset title
+bar — macOS's native traffic lights, inset into the page's own light-grey sidebar — does not
+reopen this ruling or add a channel. The window's chrome (`titleBarStyle`, `trafficLightPosition`,
+`titleBarOverlay`) is a property of the `BrowserWindow` itself, set once at construction
+(`window.js`'s `windowChromeOptions` spread, `chrome.js`) — it is not the main process telling the
+renderer anything, the same distinction §5.6's table already draws for every other boundary the
+shell "inherits but does not touch." The page reserves the traffic-light gap with the Window
+Controls Overlay CSS environment variables (`env(titlebar-area-x, 0px)` and the sibling
+`-y`/`-width`/`-height` vars) and marks its own drag regions with the `app-region: drag` CSS
+property — both ordinary web standards, both inert with a zero fallback in a plain browser tab,
+both identical for an installed PWA using the same overlay. The page neither knows nor asks which
+host it is in (§1.3 item 3): it applies the same CSS unconditionally, and a host with no overlay
+(or none at all) simply resolves the env vars to their fallback. The one thing that WOULD be host
+detection — calling the JS API `navigator.windowControlsOverlay` to ask whether an overlay host
+granted one — is refused outright, not merely discouraged: `scripts/check_boundaries.py`'s web
+half forbids the identifier anywhere under `web/src/`.
 
 ### 5.3 Navigation policy
 

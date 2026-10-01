@@ -5,8 +5,17 @@
 // `protocol.handle`, no `registerSchemesAsPrivileged`: all three are `scripts/check_boundaries.py`'s
 // ELECTRON_FORBIDDEN identifiers (spec §1.1's custom-scheme route, refused), so an attempt to add
 // one here fails the boundary check rather than merely review.
-import { BrowserWindow } from "electron";
+//
+// ui-mac-native-plan.md decision 4, Task 8 (electron-shell.md §5.2 amendment, 2026-10-01) adds the
+// window's own chrome — `chrome.js`'s pure `windowChromeOptions`, spread into the constructor
+// options below, plus a live `nativeTheme` subscription so the background stays correct if the OS
+// theme changes after the window opens — and nothing else: still no preload, no IPC, no
+// `insertCSS`, no `executeJavaScript`. The chrome is a property of the WINDOW, not a new channel to
+// the page; see `chrome.js`'s own header for why that logic is a separate, independently-tested
+// pure module rather than inlined here.
+import { BrowserWindow, nativeTheme } from "electron";
 
+import { windowChromeOptions } from "./chrome.js";
 import { DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH } from "./constants.js";
 
 /**
@@ -24,7 +33,8 @@ const SESSION_PARTITION = "hephaestus-shell";
  * loads `url` into it — either the exact string `spawnGui` (`gui.js`) resolved with, or
  * `failureDocument`'s `data:` URL (Task 4) on a spawn failure. The same `webPreferences` apply to
  * both, per spec §4.5 and §5.1 ("all three, on every window the shell creates, including §4.5's
- * failure window").
+ * failure window"). Task 8 spreads `windowChromeOptions` in alongside them — the same call, for
+ * every window this function creates, since there is only the one constructor call below.
  *
  * @param {string} url
  * @returns {import("electron").BrowserWindow}
@@ -33,6 +43,7 @@ export function createWindow(url) {
   const win = new BrowserWindow({
     width: DEFAULT_WINDOW_WIDTH,
     height: DEFAULT_WINDOW_HEIGHT,
+    ...windowChromeOptions(process.platform, nativeTheme.shouldUseDarkColors),
     webPreferences: {
       // The three flags spec §5.1 calls "unanimous across the corpus" — there is no trade to
       // argue. With `sandbox: true` the renderer is an OS-sandboxed Chromium process with no
@@ -57,6 +68,23 @@ export function createWindow(url) {
       // list — this sentence names them only inside a comment, which the check strips before
       // scanning.)
     },
+  });
+
+  // Task 8: `windowChromeOptions` above set the window's INITIAL `backgroundColor`, read once at
+  // construction. A live OS theme change needs a live `setBackgroundColor` call too, which is
+  // what this subscription is for — reusing the exact same mapping
+  // (`windowChromeOptions(...).backgroundColor`) rather than a second copy of the two hex
+  // constants. `nativeTheme` is a SINGLETON (module-level in Electron's own main process), so the
+  // listener is removed on `closed` — otherwise it would accumulate one per window for the life
+  // of the process (every project switch, every About window).
+  const onThemeUpdated = () => {
+    win.setBackgroundColor(
+      windowChromeOptions(process.platform, nativeTheme.shouldUseDarkColors).backgroundColor,
+    );
+  };
+  nativeTheme.on("updated", onThemeUpdated);
+  win.on("closed", () => {
+    nativeTheme.removeListener("updated", onThemeUpdated);
   });
 
   win.loadURL(url);
