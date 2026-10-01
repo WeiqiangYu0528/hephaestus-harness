@@ -292,13 +292,16 @@ function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
           diff truncated — {diff.omittedFiles} file(s) omitted to fit the size limit ({diff.totalBytes} bytes total)
         </p>
       ) : null}
+      {/* The sanitizer's notes sit on `--tint-bad` (`index.css`'s `[data-sanitize-flag]` rule), and
+          text on a tint is body ink: muted on that tint is only 3.6:1 in the light theme (review
+          B2, ui-mac-native-plan.md D11). The rule's own edge carries the role colour. */}
       {flags.nonAscii ? (
-        <p role="note" data-sanitize-flag="non-ascii" className="text-[11px] text-muted">
+        <p role="note" data-sanitize-flag="non-ascii" className="text-[11px] text-body">
           {NON_ASCII_WARNING}
         </p>
       ) : null}
       {notice !== null ? (
-        <p role="note" data-sanitize-flag="escaped" className="text-[11px] text-muted">
+        <p role="note" data-sanitize-flag="escaped" className="text-[11px] text-body">
           {notice}
         </p>
       ) : null}

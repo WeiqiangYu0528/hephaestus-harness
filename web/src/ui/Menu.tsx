@@ -48,10 +48,12 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
   // closed), the same lifetime `ui/ModelChip.tsx`'s own listeners have.
   //
   // THE ESCAPE LISTENER IS CAPTURE-PHASE AND STOPS PROPAGATION, exactly as `ui/ModelChip.tsx`'s
-  // is (read its comment): `ui/App.tsx`'s Escape listener is a BUBBLE-phase `document` listener
-  // that closes whichever panel is open, so without this a single Escape would close this menu
-  // AND the panel behind it. It is registered on `window` rather than `document`, one step
-  // further out, for a reason ModelChip never had: this menu can be open at the same time as
+  // is (read its comment). `ui/App.tsx`'s Escape listener closes whichever panel or sheet is
+  // open; it is a `window` capture listener too, so `stopPropagation` here cannot hold it back
+  // (same node, same phase) -- it yields instead, to any `role="menu"` on the page
+  // (`escapeClosureFor`), so a single Escape closes this menu and not the panel behind it as
+  // well. This one is registered on `window` rather than `document`, one step further out, for a
+  // reason ModelChip never had: this menu can be open at the same time as
   // `ui/ApprovalTakeover.tsx` (the header is always on screen, ModelChip's composer is not), and
   // the takeover's own capture-phase `document` listener reads Escape as "deny". `window`'s
   // capture phase runs before every `document` listener, and stopping propagation there means

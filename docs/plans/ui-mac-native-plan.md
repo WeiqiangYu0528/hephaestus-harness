@@ -66,6 +66,17 @@ Coordinator defaults. Each is reversible and flagged at handover:
   1. the matching task card's `child.description`
   2. the child's server title
   3. the short id
+
+  **The body is the child's own text, so it is not trusted.** Only the leading header is taken on
+  sight. A later header starts a new block only when it follows a blank line, the session it names
+  is one of the transcript's `task`-card children (`agentMessage.ts`'s `knownChildIdsOf`) and that
+  session has not already been taken earlier in the message. `parseChildResults` takes the set as
+  an optional second argument; without it nothing after the first block splits. (Amended in review
+  B2, 2026-10-01. Before that, any exact header line after a blank line split the message, so one
+  child's final text could draw a second red card under another agent's task description.) What
+  this does not settle: a child's text that names a real sibling not yet taken in the message
+  still splits, because nothing in the bytes tells it from the server's own join. Closing that
+  needs the server to mark the joins it writes.
 - D8. The horizontal heat gauge becomes a **context ring** fed by the same `heat.ts` data
   (t3code: `ContextWindowMeter.tsx`). The ModeChip becomes a **dropdown**: `set_mode` gains an
   optional `target`, and no Shift+Tab shortcut is added because the web client never had one
@@ -80,6 +91,16 @@ Coordinator defaults. Each is reversible and flagged at handover:
   - live and link ≥ 4.5 on page, and ≥ 3.5 on selected
   - good and danger as text ≥ 3.5 on page
   - white on accent, danger and stop ≥ 3.0
+  - body ≥ 4.5 on the three tints (`--tint-accent`, `--tint-bad`, `--tint-good`), mixed in the
+    test by the stylesheet's own `color-mix` formulas (review B2, 2026-10-01)
+
+  **The rule behind the last row: text on a tint or on the selected fill is body or strong ink.**
+  The role colour moves to a leading 6px dot, an icon or a border. As text, accent on
+  `--tint-accent` is about 2.8:1 in the light theme, danger on `--tint-bad` about 2.8:1 and accent
+  on `--surface-selected` about 2.7:1. It applies to the header status chips (a dot), the offline
+  banner (a warning icon), the sanitizer notes (a 3px left edge) and the sidebar's "Needs
+  approval" (a dot). **Prose links keep an underline** (1px, 2px on hover): `--link` against body
+  ink is 2.3:1 light and 1.7:1 dark, so colour alone does not mark a link out.
 
   The light muted, good and faint values were deepened slightly from the sampled ones
   (`#808080`→`#737373`, `#34C759`→`#1F7A34`, `#A8A8A8`→`#9E9E9E`) to meet these floors
@@ -97,12 +118,16 @@ Coordinator defaults. Each is reversible and flagged at handover:
     itself (`ui/sessionCard.ts`'s `visibleSessions`). The count is the number of rows whose
     `parent` is this session. For the active session, take the larger of that and the distinct
     task-card child ids in the transcript, because the list can lag.
-  - **"Working Nm"** uses `turnBySession.since` when the client knows it, and relative
-    `updated_at` otherwise. There is **no runtime tick**. The value reads the clock through
-    `useNowMs` (`ui/Sidebar.tsx`), so it advances whenever anything re-renders, and stream events
-    re-render often during a turn. This keeps the no-live-ticker ruling (stated now in
-    `useNowMs`'s own doc). (Amended 2026-10-01 during execution; the plan first proposed a
-    30-second tick.)
+  - **"Working Nm"** uses `turnBySession.since`. When the client does not know it, the card
+    reads a plain **"Working"**: there is **no `updated_at` fallback**, deliberately. In the
+    acceptance gap (`turn/submit` has answered, `turn_started` has not arrived) `updated_at` is
+    the previous turn's last event, so a duration built from it would be a figure the client
+    invented (Global Constraint 10). A turn under a minute old also reads "Working". (Corrected
+    in review B2, 2026-10-01: the plan first said "relative `updated_at` otherwise", which the
+    code does not do.) There is **no runtime tick**. The value reads the clock through `useNowMs`
+    (`ui/Sidebar.tsx`), so it advances whenever anything re-renders, and stream events re-render
+    often during a turn. This keeps the no-live-ticker ruling (stated now in `useNowMs`'s own
+    doc). (Amended 2026-10-01 during execution; the plan first proposed a 30-second tick.)
   - The provider glyph is a neutral monogram from the roster's `dialect`, not a brand logo.
 - D10. The header subtitle reads `<cwd basename> · Connected | Reconnecting… | Offline`. No
   machine-name field exists.
@@ -286,9 +311,25 @@ This keeps the 16 tests that would otherwise break at zero.
   age, child counts, "Working Nm", monogram, search filter, Settled split. Today's seq, turns
   and model facts move into the card's tooltip.
 - **T5 Transcript.** `Transcript.tsx`, `ToolCard.tsx`, plus pure `workGroups.ts` (runs,
-  auto-open rules, verb labels such as "Read files" / "Edited files" / "Ran commands" /
-  "Searched" / "Used skills" / "Called MCP tools", "Thinking…" condition) and
-  `agentMessage.ts` (header parse), all with tests. Also the blue bubble and plain prose.
+  auto-open rules, verb labels, "Thinking…" condition) and `agentMessage.ts` (header parse), all
+  with tests. Also the blue bubble and plain prose.
+  - A work row's label is one phrase per kind of work, in order of first appearance, joined with
+    ", ". Each phrase is `one` or `many` by how many calls share it, and the tense belongs to the
+    whole group: past once no call is running, present participle while any is.
+
+    | Tools | Past (one / many) | Running (one / many) |
+    |---|---|---|
+    | `read` | "Read a file" / "Read files" | "Reading a file" / "Reading files" |
+    | `write`, `edit` | "Edited a file" / "Edited files" | "Editing a file" / "Editing files" |
+    | `bash` | "Ran a command" / "Ran commands" | "Running a command" / "Running commands" |
+    | `grep`, `glob` | "Searched" | "Searching" |
+    | `todo` | "Updated the plan" | "Updating the plan" |
+    | `memory` | "Updated memory" | "Updating memory" |
+    | `mcp_search`, `mcp_call` | "Used an MCP tool" / "Used MCP tools" | "Using an MCP tool" / "Using MCP tools" |
+    | any other tool | "Used {name}" / "Used tools" | "Using {name}" / "Using tools" |
+
+    (Corrected in review B2, 2026-10-01. The plan first listed "Used skills" and "Called MCP
+    tools"; a skill is a note, not a tool card, so it never joins a work row.)
 - **T6 Composer.**
   - The composer card.
   - `+` attach.
@@ -382,6 +423,29 @@ Measured at `0dbb040` unless a line says otherwise.
 - The safety fix, found by the T4 agent: the approval card's `a` / `A` / `d` / Escape keys were
   decided whatever the event target, so typing "A" into the sidebar search answered a pending
   approval with allow-always. They now skip editable targets (`0dbb040`).
+- Review B2 (2026-10-01), the contrast and keyboard half:
+  - Text on a tint or the selected fill is body ink, with the role colour as a dot, an icon or an
+    edge (D11), and `tokens.test.ts` holds body ink to 4.5:1 on all three tints. Prose links are
+    underlined again. The approval card follows the rule: its two honesty notes are body ink on
+    the 3px danger edge, and Deny's hover is a danger border, not a tint behind its danger ink.
+  - The agent-message split trusts a later header only for a known, unused `task`-card child (D7).
+  - The delete confirm moves focus to "cancel". The model menu takes focus on open and answers
+    the arrow keys, Home and End. The header's status region and the offline banner's are always
+    mounted (empty when there is nothing to say), so a change of status is announced.
+  - `--tint-heat` and `SESSION_STATUS_COLOR`, both without a consumer, are deleted.
+- Review B (2026-10-01), the approval card's keys:
+  - **Arming.** The single-key decisions (`a`, `Shift+A`, `d`, Escape) answer only after 1000 ms
+    with no keydown, counted from the card appearing and from the last key of any kind. The figure
+    is Firefox's `security.dialog_enable_delay` (`KEY_ARM_DELAY_MS`, in `constants.ts`). Clicks are
+    never gated.
+  - The composer's draft survives a takeover: `App` keeps it in a store, so a steer typed before an
+    approval arrived is still there when the composer comes back.
+  - Escape closes an open panel, sheet or menu before it can deny. One Escape closes one layer.
+  - Electron's Approve items click `[data-approval-decision]` instead of sending keys, so they work
+    with a text field focused and inside the quiet second. The old key-sending code is deleted.
+  - **Ruling (coordinator): the arming e2e waits on the page's own `performance.now()` passing the
+    threshold. This is a condition on a specced threshold, not a blind sleep, so it is acceptable
+    under web-client-plan Constraint 23.**
 
 **Owed, none of it claimed.**
 - The packaged `.app` rebuild and smoke (`npm --prefix electron run dist`, the maintainer's).
@@ -395,6 +459,8 @@ Measured at `0dbb040` unless a line says otherwise.
 - A new app icon.
 - A TUI title display (the plan's own follow-up; `crates/tui` took only the test-literal lines).
 - The sandbox test that needs macOS Dark mode (its own chip).
+- A forged child-result header that names a *real, unused* sibling id still splits an agent
+  message into a second card (D7). Closing that needs the server to mark the joins it writes.
 
 ## Risks
 

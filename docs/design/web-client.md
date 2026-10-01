@@ -1250,12 +1250,32 @@ Consequences that must be built, not assumed:
 - **No button is focused by default, and `Enter` is not bound to any decision.** The takeover
   exists so an approval cannot be typed past; auto-focusing "Allow" so that an in-flight
   keystroke answers it would re-open the hole from the other side. The keys are the TUI's
-  legend — `a` allow once, `A` allow always, `d`/`Esc` deny
+  legend — `a` allow once, `Shift+A` allow always, `d`/`Esc` deny
   (`crates/tui/src/screens/approval.rs:190-196`) — plus three buttons. No timed
-  "mis-click guard," because a magic delay would be a constant with no provenance.
+  "mis-click guard" on the buttons: a click is deliberate, so they answer at once, always.
+  - **Amended 2026-10-01 (the macOS restyle's review B): the KEYS wait for a quiet second.**
+    A person typing a steer when an approval arrives has the composer unmounted under their
+    fingers, and their next letter would answer it (a capital `A` was allow-always). The
+    single keys therefore answer only once the keyboard has been silent for 1000 ms, counted
+    from the card appearing and from the last keydown of any kind (a bare modifier key, which
+    is not typing, excepted). The delay is Firefox's `security.dialog_enable_delay` default,
+    which exists for this case, so the earlier "a magic delay would be a constant with no
+    provenance" no longer holds for it; it lives in `web/src/constants.ts` as
+    `KEY_ARM_DELAY_MS`. In plain words: keys work once you have stopped typing for a second;
+    buttons always work. The shortcut sheet says so.
+  - Allow always is the **Shift key**, not the letter's case (Caps Lock made a bare `a`
+    arrive as `A`), and a held key never answers. A key aimed at a text field belongs to that
+    field and answers nothing, so the sidebar's search box stays usable during an approval.
+  - Electron's Approve menu items click the buttons (`[data-approval-decision]`) instead of
+    sending keys, so they work with a field focused and inside the quiet second
+    (mac-app.md §3).
 - **`Esc` means deny while the takeover is up**, not "close the dialog." There is no dismissal
   that leaves the request unanswered; the only exits are a decision, a server-side resolution
-  (§7.5), or the transport dying (§4.5 rule 4).
+  (§7.5), or the transport dying (§4.5 rule 4). One rule sits in front of it (amended
+  2026-10-01): an open panel, sheet or popover menu closes first, because the shell's own
+  `window` capture listener decides before the takeover's `document` one can read the key, so
+  one Esc closes one layer and a layer is never closed by a denial. With nothing open, an
+  armed Esc denies.
 - **The transcript stays scrollable behind it.** A human deciding whether to allow `bash …`
   frequently needs the two messages above it.
 

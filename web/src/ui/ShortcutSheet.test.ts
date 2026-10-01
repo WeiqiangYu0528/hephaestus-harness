@@ -7,7 +7,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { SHORTCUTS, ShortcutSheet, sortedTableEntries } from "./ShortcutSheet";
+import { APPROVAL_KEYS_NOTE, SHORTCUTS, ShortcutSheet, sortedTableEntries } from "./ShortcutSheet";
+import { KEY_ARM_DELAY_MS } from "../constants";
 import { NOT_PORTED, PORTED } from "../notported/tables";
 
 describe("SHORTCUTS", () => {
@@ -27,6 +28,39 @@ describe("SHORTCUTS", () => {
   it("has no duplicate key rows", () => {
     const keys = SHORTCUTS.map((s) => s.keys);
     expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  // The approval takeover's vocabulary (`runtime/approvals.ts`'s `decisionForKeyEvent`): allow-always is
+  // the SHIFT key, never the letter's case (Caps Lock made a bare `a` arrive as `A`), so the sheet
+  // must not teach a bare capital `A`.
+  it("the approval keys: `a` allow once, `Shift+A` allow always, `d / Esc` deny -- and no bare `A` row", () => {
+    const does = (keys: string): string => SHORTCUTS.find((s) => s.keys === keys)?.does ?? "";
+    expect(does("a")).toMatch(/^allow once\b/);
+    expect(does("Shift+A")).toMatch(/^allow always\b/);
+    expect(does("d / Esc")).toMatch(/^deny\b/);
+    for (const keys of ["a", "Shift+A", "d / Esc"]) {
+      expect(does(keys), keys).toContain("approval takeover only");
+    }
+    expect(SHORTCUTS.map((s) => s.keys)).not.toContain("A");
+  });
+});
+
+describe("ShortcutSheet -- the one line that says when the approval keys work", () => {
+  it("says the keys work once you have stopped typing for a second, and that the buttons always work", () => {
+    expect(APPROVAL_KEYS_NOTE).toContain("approval keys work once you have stopped typing for a second");
+    expect(APPROVAL_KEYS_NOTE).toContain("buttons always work");
+  });
+
+  it("'a second' is the takeover's own quiet period: change `KEY_ARM_DELAY_MS` and this sentence has to change with it", () => {
+    expect(KEY_ARM_DELAY_MS).toBe(1000);
+    expect(APPROVAL_KEYS_NOTE).toContain("a second");
+  });
+
+  it("is rendered once, under the key table and above the parity tables", () => {
+    const markup = renderSheet();
+    expect(markup.split(APPROVAL_KEYS_NOTE)).toHaveLength(2);
+    expect(markup.indexOf(APPROVAL_KEYS_NOTE)).toBeGreaterThan(markup.indexOf("</dl>"));
+    expect(markup.indexOf(APPROVAL_KEYS_NOTE)).toBeLessThan(markup.indexOf('aria-label="ported from the TUI"'));
   });
 });
 

@@ -2,12 +2,12 @@
 // Layer-1 tests for `menu.js` (mac-app-plan.md Task 3, coordinator amendment). Pure functions
 // only — `menuTemplate`, `slashSequence`, `DROPPED_ITEMS` — no Electron import, no window, no
 // network, matching `navigation.test.js`'s own split (`fireSlash`/`fireClickHook`/
-// `fireApprovalKey`/`readMenuState` are the impure half, exercised only against a real Electron
+// `readMenuState` are the impure half, exercised only against a real Electron
 // process — this task's own hand-run smoke, not a `node --test` file).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { DROPPED_ITEMS, menuTemplate, slashSequence } from "../src/menu.js";
+import { APPROVAL_DECISION_SELECTORS, DROPPED_ITEMS, menuTemplate, slashSequence } from "../src/menu.js";
 
 /** @param {import("electron").MenuItemConstructorOptions[]} template @param {string} topLabel
  * @returns {import("electron").MenuItemConstructorOptions} */
@@ -206,19 +206,51 @@ test("menuTemplate", async (t) => {
     assert.deepEqual(calls, ["/new", "/compact", "/sessions", "/model", "/skills"]);
   });
 
-  await t.test("Approve clicks each call onApprovalKey with the right key/modifiers", () => {
-    /** @type {Array<{ keyCode: string, modifiers: import("../src/menu.js").InputModifiers }>} */
-    const calls = [];
-    const template = menuTemplate(READY_WITH_APPROVAL, { onApprovalKey: (key) => calls.push(key) });
+  await t.test("Approve clicks each call onClickHook with that decision's own [data-approval-decision] selector (2026-10-01, review B)", () => {
+    /** @type {string[]} */
+    const hooks = [];
+    /** @type {string[]} */
+    const slashes = [];
+    const template = menuTemplate(READY_WITH_APPROVAL, {
+      onClickHook: (selector) => hooks.push(selector),
+      onSlash: (verb) => slashes.push(verb),
+    });
     const approve = findMenu(template, "Approve");
     /** @type {() => void} */ (findItem(approve, "Allow Once").click)();
     /** @type {() => void} */ (findItem(approve, "Allow Always").click)();
     /** @type {() => void} */ (findItem(approve, "Deny").click)();
-    assert.deepEqual(calls, [
-      { keyCode: "A", modifiers: [] },
-      { keyCode: "A", modifiers: ["shift"] },
-      { keyCode: "D", modifiers: [] },
+    assert.deepEqual(hooks, [
+      '[data-approval-decision="allow_once"]',
+      '[data-approval-decision="allow_always"]',
+      '[data-approval-decision="deny"]',
     ]);
+    // ...and nothing typed: the menu has no key-sending action left (`MenuActions.onApprovalKey` and
+    // `fireApprovalKey` were deleted 2026-10-01). A key does nothing while a text field has focus,
+    // and is refused for the first second after the card appears; a click is neither.
+    assert.deepEqual(slashes, []);
+  });
+
+  await t.test("the Approve selectors are exactly the web client's three hooks, one per decision, in menu order", () => {
+    assert.deepEqual(APPROVAL_DECISION_SELECTORS, {
+      allowOnce: '[data-approval-decision="allow_once"]',
+      allowAlways: '[data-approval-decision="allow_always"]',
+      deny: '[data-approval-decision="deny"]',
+    });
+    const template = menuTemplate(READY_WITH_APPROVAL);
+    const approve = findMenu(template, "Approve");
+    const submenu = /** @type {import("electron").MenuItemConstructorOptions[]} */ (approve.submenu);
+    assert.deepEqual(
+      submenu.map((item) => item.label),
+      ["Allow Once", "Allow Always", "Deny"],
+    );
+  });
+
+  await t.test("an Approve click with no onClickHook supplied is a safe no-op, not a throw -- and types nothing", () => {
+    const template = menuTemplate(READY_WITH_APPROVAL, { onSlash: () => assert.fail("a slash verb was typed") });
+    const approve = findMenu(template, "Approve");
+    for (const label of ["Allow Once", "Allow Always", "Deny"]) {
+      assert.doesNotThrow(() => /** @type {() => void} */ (findItem(approve, label).click)(), label);
+    }
   });
 
   await t.test("View > Toggle Bench click calls onClickHook with the exact data-* selector", () => {

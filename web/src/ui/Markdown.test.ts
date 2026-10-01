@@ -223,27 +223,36 @@ describe("Markdown -- the sanitizer's own escape markers survive rendering, verb
   });
 });
 
-describe("Markdown -- links get the link role colour, plain until hovered", () => {
-  // CHANGED EXPECTATION: this pinned `text-accent`. The macOS restyle's colour roles
+describe("Markdown -- links get the link role colour, and an underline at rest", () => {
+  // CHANGED EXPECTATION, twice. First this pinned `text-accent`: the macOS restyle's colour roles
   // (ui-mac-native-plan.md, "Colour roles (binding)") reserve `--accent` for the user's own voice
-  // and the primary action; `--link` is "navigation inside prose", so a prose link is
-  // `text-link hover:underline`. The `underline-offset` pin is unchanged (it is where the hover
-  // underline sits).
-  it("[text](url) renders an <a> with text-link + underline-offset + hover:underline, href preserved", () => {
+  // and the primary action, and `--link` is "navigation inside prose". Then it pinned a link that
+  // was plain until hovered; review B2 restored the underline, because `--link` against the body
+  // ink is only about 2.3:1 (light) and 1.7:1 (dark), so colour alone does not mark a link out.
+  it("[text](url) renders an <a> with text-link, a 1px underline at rest that thickens on hover, href preserved", () => {
     const tree = render("[docs](https://example.com/raw/)");
     const links = findAll(tree, "a");
     expect(links).toHaveLength(1);
     const className = links[0]!.props.className as string;
-    expect(className).toContain("text-link");
-    expect(className).toContain("underline-offset");
-    expect(className).toContain("hover:underline");
+    const tokens = className.split(/\s+/);
+    expect(tokens).toContain("text-link");
     // The role split, pinned from both sides: not the accent blue ...
     expect(className).not.toContain("text-accent");
-    // ... and no standing underline -- `hover:underline` is its own class token, a bare
-    // `underline` token would mean the link is underlined at rest.
-    expect(className.split(/\s+/)).not.toContain("underline");
+    // ... and underlined at rest: a bare `underline` token, 1px, offset clear of descenders, 2px
+    // under the pointer.
+    for (const wanted of ["underline", "decoration-1", "underline-offset-2", "hover:decoration-2"]) {
+      expect(tokens, wanted).toContain(wanted);
+    }
+    // The hover cue is the thickness, not the first appearance of an underline.
+    expect(tokens).not.toContain("hover:underline");
     expect(links[0]!.props.href).toBe("https://example.com/raw/");
     expect(text(links[0]!.children)).toBe("docs");
+  });
+
+  it("a link still opens in a new tab without leaking the opener", () => {
+    const [link] = findAll(render("[docs](https://example.com/raw/)"), "a");
+    expect(link?.props.target).toBe("_blank");
+    expect(link?.props.rel).toBe("noreferrer noopener");
   });
 });
 

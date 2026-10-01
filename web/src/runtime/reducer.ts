@@ -2044,35 +2044,6 @@ export function sessionStatusFor(
   return null;
 }
 
-/** Colour is reserved for act-now/in-motion/broken (spec §6.2): amber approval, indigo input,
- * sky working, red failed, nothing for ready. A total record (Constraint 16(a)'s style) rather
- * than a `switch`, since `SessionStatus` has no generated `kinds.ts` array to census against --
- * it is this file's own closed vocabulary, not a wire type.
- *
- * PROVENANCE: t3code's own convention (`../t3code/apps/web/src/components/Sidebar.tsx:811-866`),
- * named colours rather than hex values on purpose -- a consumer maps each name to this app's own
- * CSS custom properties, so a theme change never needs to touch this file. (No component reads
- * this record today: `ui/menuModel.ts`'s `STATUS_CHIP_TONE` and `ui/Sidebar.tsx`'s `statusNode`
- * carry their own colour-role mappings, and `ui/StatusBar.tsx`, which used this one, is retired.)
- * Not a numeric threshold (Global Constraint 8 is about backoff/timeout budgets), but the
- * provenance census scans every `export const` under `web/src` regardless (F8 fix), so this
- * carries the comment for that reason alone. */
-export const SESSION_STATUS_COLOR: { readonly [K in SessionStatus]: string | null } = {
-  approval: "amber",
-  input: "indigo",
-  working: "sky",
-  failed: "red",
-  // `monitoring` (concurrent-turns-plan.md Task 10): t3code's real source has grown to four hues
-  // over six states (`Sidebar.logic.ts:462-468`, this file's own header doc already cites it),
-  // but the mapping itself is not vendored into this repo to copy verbatim -- no PROVENANCE
-  // figure to cite. `null`, the same as `ready`, is this task's own scope decision: "act-now /
-  // in-motion / broken" (this comment's opening sentence) is reserved for a fact the human should
-  // look at, and a background child quietly running is, by construction, the one state this
-  // pipeline exists to let a human NOT have to watch (concurrent-turns.md §6.1's whole point).
-  monitoring: null,
-  ready: null,
-};
-
 /** Transport loss (Task 16, spec §4.5): "the client fails everything that can no longer
  * complete, keeps everything the user typed, and never queues a send across the gap." Called
  * from the `connection_status` case the instant a previously-`connected` status stops being

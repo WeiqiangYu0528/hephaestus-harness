@@ -19,6 +19,7 @@ import {
   modelChipFacts,
   modelChipHandlers,
   modelRowBadge,
+  openFocusIndex,
   pickModelRow,
   providerMonogram,
   toggleModelMenu,
@@ -272,11 +273,42 @@ function renderMenu(menu: ModelMenuState, currentModelName = "scripted-daemon"):
   );
 }
 
+/** The whole `<div …>…</div>` whose opening tag starts at `start` -- depth-counted, since the rows
+ * nest `<span>`s but never a second kind of block, and a static render closes every tag. */
+function divAt(markup: string, start: number): string {
+  let depth = 0;
+  for (const tag of markup.slice(start).matchAll(/<div\b|<\/div>/g)) {
+    depth += tag[0] === "</div>" ? -1 : 1;
+    if (depth === 0) {
+      return markup.slice(start, start + tag.index + tag[0].length);
+    }
+  }
+  throw new Error("an unbalanced <div> in the static markup");
+}
+
+describe("openFocusIndex -- which row takes focus when the menu opens (APG: a radio menu opens on its checked item)", () => {
+  it("is the current model's row", () => {
+    expect(openFocusIndex(modelChipFacts(ROSTER, "scripted-daemon").rows)).toBe(0);
+    expect(openFocusIndex(modelChipFacts(ROSTER, "local").rows)).toBe(1);
+  });
+
+  it("matches the current model by name OR tag, the same either/or `isCurrent` uses", () => {
+    expect(openFocusIndex(modelChipFacts(ROSTER, "qwen3.8:27b-mlx").rows)).toBe(1);
+  });
+
+  it("is the first row when no row is current (a session whose model is not in the roster), and 0 for an empty list", () => {
+    expect(openFocusIndex(modelChipFacts(ROSTER, "mystery").rows)).toBe(0);
+    expect(openFocusIndex([])).toBe(0);
+  });
+});
+
 describe("ModelMenu -- the open popover's markup", () => {
   const markup = renderMenu({ open: true, pending: null });
 
-  it("keeps data-model-menu, role=menu and the accessible name `model`", () => {
-    expect(markup).toMatch(/^<div data-model-menu="true" role="menu" aria-label="model"/);
+  it("keeps data-model-menu on the popover, with a role=menu named `model` inside it", () => {
+    expect(markup).toMatch(/^<div data-model-menu="true" class="/);
+    expect(markup).toContain('<div role="menu" aria-label="model"');
+    expect(markup.match(/role="menu"/g)).toHaveLength(1);
   });
 
   it("is the popover look: page surface, hairline border, 10px radius, popover shadow, opening upward", () => {
@@ -307,6 +339,41 @@ describe("ModelMenu -- the open popover's markup", () => {
     }
     expect(rows[0]).toContain('aria-checked="true"');
     expect(rows[1]).toContain('aria-checked="false"');
+  });
+
+  // Review B2 (2026-10-01). The arrow keys and the focus move are effects and event handlers, which
+  // a static render never runs; what this level CAN pin is the shape they work on -- every row a
+  // menuitemradio, nothing else owned by the menu -- and `nextMenuIndex` (the model the handler
+  // calls) is pinned in `menuModel.test.ts`.
+  it("the role=menu element holds ONLY the menuitemradio rows: the heading and the confirm strip sit beside it, not in it", () => {
+    const staged = renderMenu({ open: true, pending: "local" });
+    const menu = divAt(staged, staged.lastIndexOf("<div", staged.indexOf('role="menu"')));
+    const buttons = menu.match(/<button[^>]*>/g) ?? [];
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button).toContain('role="menuitemradio"');
+    }
+    expect(menu).not.toContain("data-model-confirm");
+    expect(menu).not.toMatch(/<p[\s>]/);
+    expect(menu).not.toContain("model — fixed per session");
+    // ...but all of it is still inside the popover (`[data-model-menu]`), after the rows
+    expect(staged).toContain("data-model-confirm");
+    expect(staged.indexOf("data-model-confirm")).toBeGreaterThan(staged.indexOf(menu) + menu.length - 1);
+  });
+
+  it("every plain button the menu owned is gone: the only buttons OUTSIDE the role=menu element are the confirm strip's two", () => {
+    const outsideMenu = (html: string): string => html.replace(divAt(html, html.lastIndexOf("<div", html.indexOf('role="menu"'))), "");
+    const staged = outsideMenu(renderMenu({ open: true, pending: "local" }));
+    expect(staged.match(/<button/g)).toHaveLength(2);
+    expect(staged).not.toContain("menuitemradio");
+    // with nothing staged there is no strip, so nothing but the rows is a button at all
+    expect(outsideMenu(renderMenu({ open: true, pending: null })).match(/<button/g)).toBeNull();
+  });
+
+  it("the rows stay in the tab order (no tabindex): Tab is how a keyboard user reaches the confirm strip's buttons", () => {
+    for (const row of markup.match(/<button[^>]*data-model-row="[^"]*"[^>]*>/g) ?? []) {
+      expect(row).not.toContain("tabindex");
+    }
   });
 
   it("puts a check icon on the current row only", () => {

@@ -96,14 +96,20 @@
   --btn-primary-border: var(--accent);
 
   /* tinted fills — state colour mixed over the raised surface; same formula, same N values the
-     prior identity used, just a new input colour per role. `--tint-heat` stays a bare alias of
-     `--tint-accent` — unchanged mechanism, it was never its own `color-mix` call. All five
-     names survive: `traceLanes.test.ts` pins `var(--tint-steel)` (the "draws a settled
-     compaction span as structure" test) and a gradient string containing both it and
-     `var(--surface-page)` (the "builds the TTFT hard-stop gradient" test). `--tint-steel` is
-     built on `--text-muted`: structure is greyscale. */
+     prior identity used, just a new input colour per role. All four tints have a user:
+     `traceLanes.test.ts` pins `var(--tint-steel)` (the "draws a settled compaction span as
+     structure" test) and a gradient string containing both it and `var(--surface-page)` (the
+     "builds the TTFT hard-stop gradient" test). `--tint-steel` is built on `--text-muted`:
+     structure is greyscale.
+
+     THE INK ON A TINT IS BODY INK (review B2, 2026-10-01; ui-mac-native-plan.md D11). A role
+     colour used as TEXT on its own tint is about 2.8:1 in the light theme (accent on
+     `--tint-accent`, danger on `--tint-bad`), and accent on `--surface-selected` is 2.7:1, so text
+     on a tint or on the selected fill is `--text-body` or `--text-strong`, and the role colour
+     moves to a leading dot, an icon or a border. `tokens.test.ts` holds `--text-body` to 4.5:1 on
+     `--tint-accent`, `--tint-bad`, `--tint-good` (mixed by the formulas below) and on
+     `--surface-selected`, in both themes. */
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
-  --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
   --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
@@ -174,7 +180,6 @@
     --btn-primary-border: var(--accent);
 
     --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
-    --tint-heat: var(--tint-accent);
     --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
     --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
     --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
@@ -224,7 +229,6 @@
   --btn-primary-border: var(--accent);
 
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
-  --tint-heat: var(--tint-accent);
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
   --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
@@ -293,7 +297,6 @@
   --color-rule: var(--rule);
   --color-rule-strong: var(--rule-strong);
   --color-tint-accent: var(--tint-accent);
-  --color-tint-heat: var(--tint-heat);
   --color-tint-steel: var(--tint-steel);
   --color-tint-good: var(--tint-good);
   --color-tint-bad: var(--tint-bad);
@@ -408,16 +411,20 @@
 @layer components {
   /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" —
      `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered via
-     `[data-sanitize-flag]`). Failure grammar: `--tint-bad` fill, `--bad` border and text, in
-     the mono label face — these notices literally name `⟨U+xxxx⟩` codepoints, so a monospace
-     rendering is where those markers read most clearly. */
+     `[data-sanitize-flag]`). Failure grammar: `--tint-bad` fill, a `--bad` hairline all round and
+     a 3px `--bad` edge on the left (the callout edge), in the label face. The TEXT is body ink,
+     not `--bad`: danger on `--tint-bad` is only about 2.8:1 in the light theme (review B2,
+     2026-10-01), and these notices name `⟨U+xxxx⟩` codepoints a reader has to be able to read.
+     The role colour is carried by the edge. A utility class on the element (`text-body`,
+     `text-danger`) still wins over this rule, since utilities sit above this layer. */
   [data-sanitize-flag] {
     @apply mt-1.5 border px-2 py-1 text-xs;
     border-radius: var(--radius-chip);
     font-family: var(--font-label);
     border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+    border-left: 3px solid var(--bad);
     background: var(--tint-bad);
-    color: var(--bad);
+    color: var(--text-body);
   }
 
   /* `anser`'s own decoration vocabulary (`projection/ansi.ts`'s `AnsiSegment.decorations`,

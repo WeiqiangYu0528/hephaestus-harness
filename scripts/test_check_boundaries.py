@@ -5,9 +5,10 @@ The script IS the test for the crate half (`check_crates` runs against the real 
 on every invocation) — but the `web/` half's interesting behaviour is what a fixture makes fail,
 and the real tree at any given moment does not contain a failing fixture. These are exactly the
 six scenarios Task 1's own "Tests first" section names, plus one for `WEB_EXTERNAL` and, since
-ui-mac-native-plan.md D4, one for the lucide-only importer rule. Each builds a throwaway
-`web/`-shaped tree under `tempfile.TemporaryDirectory()` — never the real tree — and calls
-`check_web` / `_check_web_layers` directly.
+ui-mac-native-plan.md D4 and T8, one each for the lucide-only importer rule and the
+`windowControlsOverlay` forbidden identifier. Each builds a throwaway `web/`-shaped tree under
+`tempfile.TemporaryDirectory()` — never the real tree — and calls `check_web` /
+`_check_web_layers` directly.
 
 Run with: `python3 scripts/test_check_boundaries.py` or `python3 -m unittest
 scripts/test_check_boundaries.py`. Uses only the standard library, matching `check_boundaries.py`
@@ -205,6 +206,49 @@ class WebLayersTests(unittest.TestCase):
             _write(
                 Path(tmp) / "web" / "src" / "ui" / "icons.ts",
                 'export { Plus as IconPlus } from "lucide-react";\n',
+            )
+            failures = self._check(tmp)
+            self.assertEqual(failures, [])
+
+    def test_window_controls_overlay_is_forbidden_in_every_layer(self) -> None:
+        """ui-mac-native-plan.md T8 / electron-shell.md §5.2 (`FORBIDDEN_ANYWHERE_IN_WEB`): the
+        page may read the Window Controls Overlay CSS env vars but must never call
+        `navigator.windowControlsOverlay` -- reading whether an overlay host granted one is
+        reading which host the page is running in. Unlike the `new WebSocket(` / `setTimeout(`
+        rules there is no layer where the call would be right, so a fixture in `runtime/` (where
+        those two ARE allowed), in `ui/`, in `projection/`, and directly under `web/src/` (the
+        composition root, which is exempt from the cross-layer import rule) each fails, and the
+        failure names the identifier."""
+        fixtures = {
+            "ui": "ui/Header.tsx",
+            "runtime": "runtime/overlay.ts",
+            "projection": "projection/overlay.ts",
+            "the composition root": "main.tsx",
+        }
+        for layer, relative in fixtures.items():
+            with self.subTest(layer=layer):
+                with tempfile.TemporaryDirectory() as tmp:
+                    _write(
+                        Path(tmp) / "web" / "src" / relative,
+                        "export const rect = navigator.windowControlsOverlay.getTitlebarAreaRect();\n",
+                    )
+                    failures = self._check(tmp)
+                    self.assertTrue(
+                        any("windowControlsOverlay" in f and relative in f.replace("\\", "/") for f in failures),
+                        failures,
+                    )
+
+    def test_window_controls_overlay_css_env_vars_and_mentions_do_not_trip_it(self) -> None:
+        """The other half of the same rule: what the page IS allowed to do. The CSS environment
+        variable (`env(titlebar-area-x, 0px)`, inside a string -- how `ui/Header.tsx` and
+        `ui/Sidebar.tsx` read it) is not the identifier, and a comment that names the JS API to
+        forbid it (`_strip_comments` runs first) is not a call."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(
+                Path(tmp) / "web" / "src" / "ui" / "ok.tsx",
+                "// never call navigator.windowControlsOverlay -- the page must not ask which host it is in\n"
+                '/* windowControlsOverlay is host detection */\n'
+                'export const style = { paddingLeft: "max(10px, env(titlebar-area-x, 0px))" };\n',
             )
             failures = self._check(tmp)
             self.assertEqual(failures, [])

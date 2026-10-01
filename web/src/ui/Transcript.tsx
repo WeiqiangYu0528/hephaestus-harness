@@ -43,7 +43,7 @@ import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
-import { agentMessageLabel, outcomeSuffix, parseChildResults } from "./agentMessage";
+import { agentMessageLabel, knownChildIdsOf, outcomeSuffix, parseChildResults } from "./agentMessage";
 import { DiffPanel } from "./DiffPanel";
 import { ICON_SIZE, ICON_STROKE, IconAgents, IconChevronDown, IconChevronRight, IconClose, IconSpinner, IconWarning, IconWork } from "./icons";
 import { Markdown } from "./Markdown";
@@ -729,7 +729,7 @@ function buildRenderers(
       // A background child's result arrives as a follow-up whose text begins with a child-result
       // header (`agentMessage.ts`): one card per child block, each under its own red label. A
       // follow-up that does not parse falls through to the muted note below, as today.
-      const results = item.origin === "follow_up" ? parseChildResults(item.text) : null;
+      const results = item.origin === "follow_up" ? parseChildResults(item.text, knownChildIdsOf(agent.items)) : null;
       if (results !== null) {
         return (
           <div role="listitem" data-chat-kind="origin_note" data-origin="follow_up" className="flex flex-col gap-3">

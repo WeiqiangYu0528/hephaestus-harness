@@ -142,16 +142,32 @@ describe("decisionLabel", () => {
 });
 
 describe("decisionForKey (the four-key vocabulary, Constraint 2's outbound half)", () => {
-  it("maps a/A/d/Escape and nothing else", () => {
-    expect(decisionForKey("a")).toBe("allow_once");
-    expect(decisionForKey("A")).toBe("allow_always");
-    expect(decisionForKey("d")).toBe("deny");
-    expect(decisionForKey("Escape")).toBe("deny");
+  it("maps a/Shift+A/d/Escape and nothing else", () => {
+    expect(decisionForKey("a", false)).toBe("allow_once");
+    expect(decisionForKey("A", true)).toBe("allow_always");
+    expect(decisionForKey("d", false)).toBe("deny");
+    expect(decisionForKey("Escape", false)).toBe("deny");
   });
 
-  it("every other key is a quiet no-op, including Enter and the D/Ctrl+Enter variants", () => {
-    for (const key of ["Enter", "D", "Tab", " ", "Backspace", "1", "y", "n", "Y", "N"]) {
-      expect(decisionForKey(key)).toBeNull();
+  it("allow-once versus allow-always follows the SHIFT KEY, not the letter's case (review B: Caps Lock turned a bare `a` into allow-always)", () => {
+    // Caps Lock on, Shift up: the browser reports the capital letter, but nobody held Shift.
+    expect(decisionForKey("A", false)).toBe("allow_once");
+    // Caps Lock on, Shift held: the browser reports the LOWERCASE letter -- and Shift is down.
+    expect(decisionForKey("a", true)).toBe("allow_always");
+  });
+
+  it("every other key is a quiet no-op, including Enter and the D/Ctrl+Enter variants -- with Shift up or down", () => {
+    for (const shift of [false, true]) {
+      for (const key of ["Enter", "D", "Tab", " ", "Backspace", "1", "y", "n", "Y", "N"]) {
+        expect(decisionForKey(key, shift), `${key} shift=${String(shift)}`).toBeNull();
+      }
+    }
+  });
+
+  it("`d` and Escape deny whatever Shift says: their meaning did not change", () => {
+    for (const shift of [false, true]) {
+      expect(decisionForKey("d", shift)).toBe("deny");
+      expect(decisionForKey("Escape", shift)).toBe("deny");
     }
   });
 });
@@ -159,19 +175,14 @@ describe("decisionForKey (the four-key vocabulary, Constraint 2's outbound half)
 // THE EXHAUSTIVE KEY×MODIFIER SWEEP (Global Constraint 2:
 // `approvals_unserved_produces_no_approval_effect_for_any_key`, `app.rs:2157`, restated for a
 // browser's own modifier vocabulary): swept over every letter, digit, and a representative set
-// of special keys, crossed with every one of the eight Ctrl/Meta/Alt modifier combinations --
-// proving "no key on EITHER path" rather than "not these four keys we happened to think of".
-const NO_MODIFIERS: KeyModifiers = { ctrl: false, meta: false, alt: false };
-const ALL_MODIFIER_COMBINATIONS: readonly KeyModifiers[] = [
-  { ctrl: false, meta: false, alt: false },
-  { ctrl: true, meta: false, alt: false },
-  { ctrl: false, meta: true, alt: false },
-  { ctrl: false, meta: false, alt: true },
-  { ctrl: true, meta: true, alt: false },
-  { ctrl: true, meta: false, alt: true },
-  { ctrl: false, meta: true, alt: true },
-  { ctrl: true, meta: true, alt: true },
-];
+// of special keys, crossed with every one of the sixteen Ctrl/Meta/Alt/Shift modifier combinations
+// -- proving "no key on EITHER path" rather than "not these four keys we happened to think of".
+const NO_MODIFIERS: KeyModifiers = { ctrl: false, meta: false, alt: false, shift: false };
+const ALL_MODIFIER_COMBINATIONS: readonly KeyModifiers[] = [false, true].flatMap((ctrl) =>
+  [false, true].flatMap((meta) =>
+    [false, true].flatMap((alt) => [false, true].map((shift): KeyModifiers => ({ ctrl, meta, alt, shift }))),
+  ),
+);
 const ALL_LETTERS = Array.from({ length: 26 }, (_, i) => String.fromCharCode(97 + i)); // a..z
 const ALL_DIGITS = Array.from({ length: 10 }, (_, i) => String(i));
 const SPECIAL_KEYS = [
@@ -205,20 +216,28 @@ const EVERY_SWEPT_KEY = [
 ];
 
 describe("decisionForKeyEvent (the exhaustive key×modifier sweep)", () => {
-  it("with no modifiers: ONLY a/A/d/Escape produce a decision -- every other swept key is null", () => {
+  it("sweeps all sixteen Ctrl/Meta/Alt/Shift combinations, each exactly once", () => {
+    expect(ALL_MODIFIER_COMBINATIONS).toHaveLength(16);
+    expect(new Set(ALL_MODIFIER_COMBINATIONS.map((m) => JSON.stringify(m))).size).toBe(16);
+  });
+
+  it("with no Ctrl/Meta/Alt, Shift up or down: ONLY a/A/d/Escape produce a decision -- every other swept key is null", () => {
     const decisionKeys = new Set(["a", "A", "d", "Escape"]);
-    for (const key of EVERY_SWEPT_KEY) {
-      const decision = decisionForKeyEvent(key, NO_MODIFIERS);
-      if (decisionKeys.has(key)) {
-        expect(decision, `${key} with no modifiers`).not.toBeNull();
-      } else {
-        expect(decision, `${key} with no modifiers`).toBeNull();
+    for (const shift of [false, true]) {
+      for (const key of EVERY_SWEPT_KEY) {
+        const decision = decisionForKeyEvent(key, { ...NO_MODIFIERS, shift });
+        if (decisionKeys.has(key)) {
+          expect(decision, `${key} shift=${String(shift)}`).not.toBeNull();
+        } else {
+          expect(decision, `${key} shift=${String(shift)}`).toBeNull();
+        }
       }
     }
   });
 
-  it("with ANY of Ctrl/Meta/Alt held, EVERY key -- including a/A/d/Escape -- produces no decision", () => {
+  it("with ANY of Ctrl/Meta/Alt held (Shift up or down), EVERY key -- including a/A/d/Escape -- produces no decision", () => {
     const modifiedCombinations = ALL_MODIFIER_COMBINATIONS.filter((m) => m.ctrl || m.meta || m.alt);
+    expect(modifiedCombinations).toHaveLength(14);
     for (const modifiers of modifiedCombinations) {
       for (const key of [...EVERY_SWEPT_KEY, "a", "A", "d", "Escape"]) {
         expect(decisionForKeyEvent(key, modifiers), `${key} with ${JSON.stringify(modifiers)}`).toBeNull();
@@ -227,15 +246,17 @@ describe("decisionForKeyEvent (the exhaustive key×modifier sweep)", () => {
   });
 
   it("Ctrl+C specifically produces no decision, leaving the browser's own copy untouched", () => {
-    expect(decisionForKeyEvent("c", { ctrl: true, meta: false, alt: false })).toBeNull();
-    expect(decisionForKeyEvent("c", { ctrl: false, meta: true, alt: false })).toBeNull();
+    expect(decisionForKeyEvent("c", { ...NO_MODIFIERS, ctrl: true })).toBeNull();
+    expect(decisionForKeyEvent("c", { ...NO_MODIFIERS, meta: true })).toBeNull();
   });
 
-  it("Shift is NOT blocked -- Shift+a (event.key 'A') still allows-always, exactly like a bare 'A'", () => {
-    // Shift is not modeled in KeyModifiers at all (by design, see the function's own doc): a
-    // real keyboard's Shift+a already arrives as `event.key === "A"`, which `decisionForKey`
-    // maps on its own. This test exists to make that omission a DELIBERATE, checked fact.
-    expect(decisionForKeyEvent("A", NO_MODIFIERS)).toBe("allow_always");
+  it("Shift is NOT a blocker -- it picks the answer: Shift+a allows-always, and the letter's case does not matter", () => {
+    // Shift never blocks (Shift+a is how allow-always is typed), but it is no longer inferred from
+    // `event.key`'s case either: with Caps Lock on, a bare `a` arrives as "A" (review B).
+    expect(decisionForKeyEvent("a", { ...NO_MODIFIERS, shift: true })).toBe("allow_always");
+    expect(decisionForKeyEvent("A", { ...NO_MODIFIERS, shift: true })).toBe("allow_always");
+    expect(decisionForKeyEvent("a", NO_MODIFIERS)).toBe("allow_once");
+    expect(decisionForKeyEvent("A", NO_MODIFIERS)).toBe("allow_once");
   });
 });
 

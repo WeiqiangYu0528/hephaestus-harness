@@ -117,8 +117,8 @@ export function nextMenuIndex(current: number, key: string, count: number): numb
 
 /** PROVENANCE: `ui/ModelChip.tsx`'s own Escape ruling and `ui/ApprovalTakeover.tsx`'s F7 fix
  * (adversarial review 2026-08-29) -- a document-level, CAPTURE-phase `keydown` listener that
- * `stopPropagation`s, so `ui/App.tsx`'s bubble-phase Escape listener never also closes a panel
- * for the same keypress. Named as data, exactly as `TAKEOVER_KEYDOWN_LISTENER_OPTIONS` is, so a
+ * `stopPropagation`s, so `ui/App.tsx`'s Escape listener (which yields to an open menu,
+ * `escapeClosureFor`) never also closes a panel for the same keypress. Named as data, exactly as `TAKEOVER_KEYDOWN_LISTENER_OPTIONS` is, so a
  * test can assert `{ capture: true }` survived with no DOM: an inline literal is the shape a
  * `capture: true` -> `capture: false` edit flips with nothing noticing. */
 export const MENU_KEYDOWN_LISTENER_OPTIONS = { capture: true } as const;
@@ -182,8 +182,9 @@ export interface StatusChip {
  * `ready` is the idle state and a chip that says "ready" on every quiet session is noise. A
  * total record, so a seventh `SessionStatus` variant is a compile error, not a silently
  * unstyled chip. `monitoring` is the plan's "anything else" row: a quietly running background
- * child is not a fact that needs the human's attention the way `working`/`approval` are
- * (`runtime/reducer.ts`'s `SESSION_STATUS_COLOR` makes the identical call). */
+ * child is not a fact that needs the human's attention the way `working`/`approval` are, so its
+ * chip stays greyscale. The tone names a ROLE; `ui/Header.tsx` decides how a role is drawn (a dot
+ * in the role colour, body ink on the tint -- ui-mac-native-plan.md D11). */
 const STATUS_CHIP_TONE: { readonly [K in SessionStatus]: StatusChipTone | null } = {
   approval: "accent",
   input: "accent",

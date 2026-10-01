@@ -37,15 +37,17 @@ import {
   AttachmentStrip,
   Composer,
   ContextRing,
+  DraftComposer,
   IDLE_PLACEHOLDER,
   STEER_BUTTON_TITLE,
   composerActionsFor,
   composerPrimaryLabel,
+  createDraftStore,
   decideEnterAction,
   isFileDrop,
   placeholderFor,
 } from "./Composer";
-import type { ComposerHeat, ComposerProps } from "./Composer";
+import type { ComposerHeat, ComposerProps, DraftComposerProps } from "./Composer";
 import type { HeatReading } from "./heat";
 import { heatReading } from "./heat";
 import { RING_RADIUS, dashFor, dashedTrackFor } from "./ring";
@@ -348,8 +350,8 @@ describe("ContextRing -- the drawing", () => {
     expect(renderRing(READING.warm)).toMatch(/^<span[^>]*class="[^"]*h-\[28px\] w-\[28px\]/);
   });
 
-  it("draws the track in --rule-strong and the arc in the tone's own stroke: muted when idle, live when warm, danger when hot", () => {
-    expect(renderRing(READING.cold)).toContain("stroke-rule-strong");
+  it("draws the track in --text-faint and the arc in the tone's own stroke: muted when idle, live when warm, danger when hot", () => {
+    expect(renderRing(READING.cold)).toContain('class="stroke-faint"');
     expect(renderRing(READING.cold)).toMatch(/data-heat-arc[^>]*class="stroke-muted /);
     expect(renderRing(READING.quenched)).toMatch(/data-heat-arc[^>]*class="stroke-muted /);
     expect(renderRing(READING.warm)).toMatch(/data-heat-arc[^>]*class="stroke-live /);
@@ -397,6 +399,32 @@ describe("ContextRing -- the drawing", () => {
       expect(renderRing(reading)).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|hsl\(/);
     }
   });
+
+  it("THE TRACK CAN BE SEEN (review B): every state draws it in --text-faint at full opacity, never the --rule-strong hairline (~1.1:1) it used to", () => {
+    for (const reading of Object.values(READING)) {
+      const markup = renderRing(reading);
+      // the track is the first circle, the arc (when there is one) the second
+      expect(markup.match(/<circle[^>]*>/)?.[0], reading.state).toContain('class="stroke-faint"');
+      expect(markup).not.toContain("stroke-rule-strong");
+      expect(markup).not.toContain("stroke-rule");
+      // "at full opacity": no opacity utility or attribute on the ring's SVG at all
+      expect(markup).not.toMatch(/stroke-opacity|opacity-|\bopacity=/);
+    }
+  });
+
+  it("the unknown state is that same faint track, DASHED -- visible, and still not a reading of zero", () => {
+    for (const reading of [READING.unknownNoWindow, READING.unknownNoUsage]) {
+      const track = renderRing(reading).match(/<circle[^>]*>/)?.[0] ?? "";
+      expect(track).toContain('class="stroke-faint"');
+      expect(track).toContain(`stroke-dasharray="${dashedTrackFor(RING_RADIUS)}"`);
+    }
+  });
+
+  it("a known 0% is the same faint track, SOLID", () => {
+    const track = renderRing(READING.empty).match(/<circle[^>]*>/)?.[0] ?? "";
+    expect(track).toContain('class="stroke-faint"');
+    expect(track).not.toContain("stroke-dasharray");
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -438,6 +466,8 @@ const NO_HEAT: ComposerHeat = { bodyTokens: null, bodyBudget: null, justCompacte
 
 function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
   return {
+    draft: "",
+    onDraftChange: () => {},
     running: false,
     canStop: false,
     onSubmit: () => true,
@@ -610,6 +640,128 @@ describe("Composer -- the context ring inside the composer", () => {
 
   it("a compaction that just landed reads `quenched`", () => {
     expect(renderComposer({ heat: { bodyTokens: 40, bodyBudget: 100, justCompacted: true, sessionTokens: null } })).toContain('data-heat-state="quenched"');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The draft: controlled, held outside the component (adversarial review B, 2026-10-01). `App`
+// replaces the composer with the approval takeover while an approval is pending, which unmounts it;
+// the text a person had typed must be there when it comes back.
+// ---------------------------------------------------------------------------------------------
+
+describe("Composer -- the draft is controlled: the text in the box is the `draft` prop", () => {
+  it("shows the draft it is handed in the textarea", () => {
+    const markup = renderComposer({ draft: "Actually do not run that" });
+    expect(markup).toMatch(/<textarea[^>]*>Actually do not run that<\/textarea>/);
+    expect(renderComposer({ draft: "" })).toMatch(/<textarea[^>]*><\/textarea>/);
+  });
+
+  it("whether there is anything to send is derived from the draft: Send is a real `disabled` button on an empty or whitespace-only draft, and live on text", () => {
+    for (const draft of ["", "   ", "\n\t "]) {
+      expect(renderComposer({ draft }).match(/<button type="submit"[^>]*>/)?.[0], JSON.stringify(draft)).toContain('disabled=""');
+    }
+    const live = renderComposer({ draft: "hello" }).match(/<button type="submit"[^>]*>/)?.[0] ?? "";
+    expect(live).not.toContain("disabled");
+    expect(live).toContain("bg-accent");
+  });
+
+  it("a running turn with a draft offers Steer (the draft is what makes the button exist)", () => {
+    expect(renderComposer({ running: true, draft: "stop and do X instead" })).toContain('title="Steer the running turn"');
+    expect(renderComposer({ running: true, draft: "" })).not.toContain('aria-label="send message"');
+  });
+
+  it("the slash menu is derived from the draft too: a draft that starts with `/` has it open on the very first render", () => {
+    expect(renderComposer({ draft: "/co" })).toContain('role="listbox"');
+    expect(renderComposer({ draft: "co" })).not.toContain('role="listbox"');
+  });
+});
+
+describe("createDraftStore -- the draft, held outside the component", () => {
+  it("starts empty, or at the text it is given", () => {
+    expect(createDraftStore().get()).toBe("");
+    expect(createDraftStore("half a thought").get()).toBe("half a thought");
+  });
+
+  it("`set` replaces the draft and tells every subscriber, once each, with the new text already readable", () => {
+    const store = createDraftStore();
+    const seen: string[] = [];
+    const other: string[] = [];
+    store.subscribe(() => seen.push(store.get()));
+    store.subscribe(() => other.push(store.get()));
+    store.set("a");
+    store.set("ab");
+    expect(store.get()).toBe("ab");
+    expect(seen).toEqual(["a", "ab"]);
+    expect(other).toEqual(["a", "ab"]);
+  });
+
+  it("setting the text it already holds tells nobody (no render, no caret jump)", () => {
+    const store = createDraftStore("same");
+    let calls = 0;
+    store.subscribe(() => {
+      calls += 1;
+    });
+    store.set("same");
+    expect(calls).toBe(0);
+    store.set("");
+    store.set("");
+    expect(calls).toBe(1);
+  });
+
+  it("an unsubscribed listener is never called again, and one may unsubscribe while the others are being told", () => {
+    const store = createDraftStore();
+    const calls: string[] = [];
+    const stopFirst = store.subscribe(() => calls.push("first"));
+    const stopSecond = store.subscribe(() => {
+      calls.push("second");
+      stopFirst();
+    });
+    store.subscribe(() => calls.push("third"));
+    store.set("x");
+    expect(calls).toEqual(["first", "second", "third"]);
+    store.set("xy");
+    expect(calls).toEqual(["first", "second", "third", "second", "third"]);
+    stopSecond();
+    store.set("xyz");
+    expect(calls).toEqual(["first", "second", "third", "second", "third", "third"]);
+  });
+
+  it("two stores are independent", () => {
+    const one = createDraftStore();
+    const two = createDraftStore();
+    one.set("only here");
+    expect(two.get()).toBe("");
+  });
+});
+
+describe("DraftComposer -- the composer bound to the store: what was typed before an approval is there after it", () => {
+  function renderBound(store: ReturnType<typeof createDraftStore>): string {
+    // `composerProps()` also carries a `draft` and an `onDraftChange` of its own; `DraftComposer`
+    // overrides both with the store's, which is exactly what the tests below rely on.
+    const props: DraftComposerProps = { ...composerProps({ draft: "NOT THE STORE", onDraftChange: () => {} }), draftStore: store };
+    return renderToStaticMarkup(createElement(DraftComposer, props));
+  }
+
+  it("renders the store's text in the textarea", () => {
+    const store = createDraftStore();
+    store.set("Actually do not run that");
+    expect(renderBound(store)).toMatch(/<textarea[^>]*>Actually do not run that<\/textarea>/);
+  });
+
+  it("a composer mounted afresh over the same store -- the one that comes back after a takeover -- shows the same text", () => {
+    const store = createDraftStore();
+    expect(renderBound(store)).toMatch(/<textarea[^>]*><\/textarea>/);
+    store.set("a steer typed before the approval arrived");
+    // the composer unmounts for the takeover; the store, owned by `App`, is untouched by that
+    const afterTheTakeover = renderBound(store);
+    expect(afterTheTakeover).toContain(">a steer typed before the approval arrived</textarea>");
+    store.set("");
+    expect(renderBound(store)).toMatch(/<textarea[^>]*><\/textarea>/);
+  });
+
+  it("keeps every other prop of the composer: the same card, the same names", () => {
+    const markup = renderBound(createDraftStore());
+    expect(markup).toBe(renderComposer({ draft: "" }));
   });
 });
 

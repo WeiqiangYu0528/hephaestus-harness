@@ -44,12 +44,12 @@ import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
-import { ApprovalTakeover } from "./ApprovalTakeover";
+import { ApprovalTakeover, isEditableTarget } from "./ApprovalTakeover";
 import { attachmentStripStateFor } from "./attachment";
 import { BenchPanel } from "./BenchPanel";
 import { benchDataFor } from "./bench/selectors";
 import { BuildStampBanner } from "./BuildStampBanner";
-import { Composer } from "./Composer";
+import { createDraftStore, DraftComposer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
 import { Header } from "./Header";
@@ -153,15 +153,25 @@ function useMediaQuery(query: string): boolean {
  * for its column reads the same as a sheet.
  *
  * The scrim is a plain `aria-hidden` div: a pointer can dismiss by clicking it, and a keyboard
- * dismisses with Escape (`App`'s own document listener) or by pressing the same toggle again --
+ * dismisses with Escape (`App`'s own window-capture listener) or by pressing the same toggle again --
  * so the click target is a convenience, never the only way out, and does not need to be a control
  * a screen reader announces. The sheet itself carries its own labelled close button for the same
  * reason: the plan's responsive behaviour has to work from the keyboard, not only from a mouse.
  *
  * `no-drag` on both: the header strip under them is a window-drag region, and Chromium computes
  * drag regions from geometry, not stacking order -- without the carve-out a click on the scrim
- * over that strip would start a window drag instead of dismissing the sheet. */
-function ShellSheet({
+ * over that strip would start a window drag instead of dismissing the sheet.
+ *
+ * THE LEFT SHEET'S HEADER sits where the window's title bar is, so under the Electron shell's
+ * hidden-inset title bar the traffic lights sit on top of it (adversarial review B, 2026-10-01: the
+ * "Sessions" label and its close button were drawn under them). It therefore does what the sidebar's
+ * own top strip does (`ui/Sidebar.tsx`): its left padding is `env(titlebar-area-x)` -- `0px` in a
+ * browser, where `max(16px, ...)` is just the gutter -- and it is a `drag-region`, so the strip the
+ * lights sit in still moves the window (the close button inside stays clickable through
+ * `index.css`'s base `no-drag` rule). The right sheet's header has no lights under it and stays as
+ * it was. The page only reads a CSS variable; it never asks which host it is in (electron-shell.md
+ * §5.2). */
+export function ShellSheet({
   side,
   label,
   onClose,
@@ -193,7 +203,10 @@ function ShellSheet({
           (side === "left" ? "left-0 border-r border-rule bg-surface-sidebar" : "right-0 border-l border-rule bg-surface-page")
         }
       >
-        <div className="flex items-center justify-between border-b border-rule px-3 py-2">
+        <div
+          className={"flex items-center justify-between border-b border-rule px-3 py-2" + (side === "left" ? " drag-region" : "")}
+          style={side === "left" ? { paddingLeft: "max(16px, env(titlebar-area-x, 0px))" } : undefined}
+        >
           <span className="text-[13px] font-semibold text-strong">{label}</span>
           <button
             type="button"
@@ -278,6 +291,94 @@ export function shellLayoutFor(prefs: ShellPreferences, regimes: ShellRegimes): 
  * (always `false`): closing it unpins, and opening it stores `true`, which survives resizes. */
 export function panelPreference(next: boolean, regimeDefault: boolean): boolean | null {
   return next === regimeDefault ? null : next;
+}
+
+/** What `App`'s Escape listener registers with: the WINDOW, in the CAPTURE phase. Both halves are
+ * the point (adversarial review B, 2026-10-01). The approval takeover answers Escape ("deny") from a
+ * `document` capture listener, so an overlay's Escape handler that ran later -- the bubble phase it
+ * used to sit in -- never saw the key when an approval was pending: Escape on an open Status,
+ * Shortcuts or Settings panel, or on a narrow sheet whose scrim hides the approval card, DENIED the
+ * tool call and left the overlay open. `window`'s capture phase runs before every `document`
+ * listener, so this one decides first -- and stops the event only when it actually closed something
+ * (`escapeClosureFor`), otherwise letting it through to the takeover. Pulled out as a named constant
+ * so `capture: true` surviving is a fact a test can assert with no DOM, the same discipline
+ * `TAKEOVER_KEYDOWN_LISTENER_OPTIONS` (`constants.ts`) and `MENU_KEYDOWN_LISTENER_OPTIONS`
+ * (`menuModel.ts`) follow for their own listeners.
+ *
+ * PROVENANCE: NONE -- `capture` is a correctness requirement (the keyboard-ordering ruling above),
+ * not a tuned value; there is nothing to measure. */
+export const OVERLAY_ESCAPE_LISTENER_OPTIONS = { capture: true } as const;
+
+/** The overlays Escape may close: the three panels (they share `activePanel`) and the two
+ * responsive sheets. A seated COLUMN is not here -- Escape has no business collapsing one. */
+export interface OpenOverlays {
+  readonly activePanel: Panel | null;
+  readonly benchIsSheet: boolean;
+  readonly sidebarIsSheet: boolean;
+}
+
+/** What one Escape closes -- `panel`, `benchSheet` and `sidebarSheet` each say whether to close it. */
+export interface EscapeClosure {
+  readonly panel: boolean;
+  readonly benchSheet: boolean;
+  readonly sidebarSheet: boolean;
+}
+
+/** What else may own an Escape that would otherwise close an overlay -- the two DOM facts
+ * {@link escapeClosureFor} cannot read for itself. */
+export interface EscapeOwners {
+  /** A popover menu is open anywhere on the page (the header's ⋯ menu, the model picker, the
+   * permission dropdown -- every one is `role="menu"`). */
+  readonly menuIsOpen: boolean;
+  /** The key was aimed at a text field inside an overlay that has text in it
+   * ({@link isFilledFieldInOverlay}). */
+  readonly filledFieldInOverlay: boolean;
+}
+
+/** What one Escape should close, or `null` when it is not this shell's to handle -- in which case the
+ * listener must leave the event completely alone, so it reaches whoever does own it (the approval
+ * takeover, a text field, the composer).
+ *
+ *   - A POPOVER MENU that is open owns Escape: each closes itself and stops the event in its own
+ *     capture listener. They would otherwise lose to this one, which runs first (`window` is outside
+ *     `document`) and which `stopPropagation` does not hold back from a listener on the same node;
+ *     so Escape would close the panel behind the menu and, for the ⋯ menu, the menu as well, or
+ *     leave a document-level menu open. One layer per key.
+ *   - A FILLED TEXT FIELD INSIDE THE OVERLAY clears itself first -- the sidebar search in the narrow
+ *     sessions sheet ("Escape clears a non-empty query and stops there; with nothing to clear it
+ *     passes on", `ui/Sidebar.tsx`). That cascade existed while this listener was a bubble-phase one
+ *     behind the field's own handler; running first, this would have closed the sheet on the first
+ *     key instead. With the field empty the key is ours and the sheet closes.
+ *   - Otherwise the three panels, when one is open (they are mutually exclusive).
+ *   - Otherwise the two responsive sheets, together -- never a seated column.
+ *
+ * Pure -- the two DOM facts arrive as `owners` -- so the whole priority is pinned with no DOM. */
+export function escapeClosureFor(open: OpenOverlays, owners: EscapeOwners): EscapeClosure | null {
+  if (owners.menuIsOpen || owners.filledFieldInOverlay) {
+    return null;
+  }
+  if (open.activePanel !== null) {
+    return { panel: true, benchSheet: false, sidebarSheet: false };
+  }
+  if (open.benchIsSheet || open.sidebarIsSheet) {
+    return { panel: false, benchSheet: open.benchIsSheet, sidebarSheet: open.sidebarIsSheet };
+  }
+  return null;
+}
+
+/** Whether `target` is a text field with text in it that sits INSIDE an overlay -- a `role="dialog"`,
+ * which every panel and both sheets are. {@link escapeClosureFor} leaves such a key to the field
+ * (the sidebar search in the sessions sheet clears itself on Escape). A field outside any overlay
+ * is not this function's business: the composer's own Escape (interrupt the turn, clear the draft)
+ * does not outrank an open panel, the panel closes first. Duck-typed on `value`/`closest`, like
+ * {@link isEditableTarget} it builds on, because the layer-1 tests run with no DOM; a real element
+ * carries both. */
+export function isFilledFieldInOverlay(target: EventTarget | null): boolean {
+  if (!isEditableTarget(target)) {
+    return false;
+  }
+  const field = target as { readonly value?: unknown; readonly closest?: (selector: string) => unknown };
+  return typeof field.value === "string" && field.value !== "" && typeof field.closest === "function" && field.closest('[role="dialog"]') !== null;
 }
 
 /** The grid's track list for a layout -- `sidebar | main | [bench]`, with the middle track always
@@ -488,6 +589,12 @@ export function App({ store }: AppProps): ReactElement {
   // 13's DOM-before-paint requirement), so this is state for the Settings sheet to READ and
   // OFFER back, not the thing that first paints the theme.
   const [theme, setTheme] = useState<ThemeChoice>(() => loadTheme());
+  // The composer's draft (adversarial review B, 2026-10-01): created HERE and kept for the life of the
+  // app, because the composer itself does not live that long -- the approval takeover replaces it
+  // while an approval is pending (below), and the text typed before it arrived used to go with it.
+  // A store, not `useState`: a keystroke must not re-render this component and the whole transcript
+  // under it (`createDraftStore`'s doc has the numbers). `DraftComposer` is what subscribes.
+  const [draftStore] = useState(createDraftStore);
 
   // ui-product-pass.md U2, as amended by docs/plans/ui-mac-native-plan.md T3 -- THE SHELL'S
   // LAYOUT, in three values and no more.
@@ -517,37 +624,55 @@ export function App({ store }: AppProps): ReactElement {
   const toggleSidebar = () => setSidebarShown(panelPreference(!sidebarOpen, sidebarRegimeIsColumn));
 
   // Escape closes whichever overlay is open -- the three panels (status/help/settings, which
-  // share `activePanel`) and, once none of those is open, the two responsive sheets. ONE
-  // document-level listener for all five, attached only while something is open, mirroring
-  // `ui/ModelChip.tsx`'s own documented reasoning for why this is a `keydown` listener on
-  // `document` rather than a per-element one. It is a BUBBLE-phase listener on purpose: the
-  // CAPTURE-phase Escape handlers of `ui/ApprovalTakeover.tsx`, `ui/ModelChip.tsx` and the
-  // header's ⋯ menu (`ui/Menu.tsx`) all `stopPropagation`, so an armed approval, an open model
-  // menu or an open ⋯ menu still answers Escape first and this listener never sees that key --
-  // the ordering `session.rs:86-94` fixes for the TUI, preserved here by phase rather than by a
-  // priority list.
+  // share `activePanel`) and, once none of those is open, the two responsive sheets. ONE listener
+  // for all five, attached only while something is open, mirroring `ui/ModelChip.tsx`'s own
+  // documented reasoning for why this is a `keydown` listener on a global target rather than a
+  // per-element one.
+  //
+  // IT IS A WINDOW, CAPTURE-PHASE LISTENER, and it stops the event ONLY WHEN IT CLOSED SOMETHING
+  // (adversarial review B, 2026-10-01; `OVERLAY_ESCAPE_LISTENER_OPTIONS` has the account, `ui/Menu.tsx`
+  // the precedent). It used to sit in the bubble phase, on the theory that the capture-phase handlers
+  // of the takeover, the model menu and the ⋯ menu would stop a key they own before it got here. For
+  // the takeover that theory was backwards: it owns Escape ("deny"), so with an approval pending an
+  // Escape meant for an open panel -- or for a narrow sheet whose scrim hides the card -- denied the
+  // tool call and left the overlay open. Now this runs first: an overlay of ours is closed and the
+  // key stops there, and with nothing of ours to close the key is left alone and reaches the
+  // takeover (which denies, armed), the composer or the field it was aimed at.
+  //
+  // Two things outrank it, and `escapeClosureFor` yields to both. An open POPOVER MENU (the ⋯ menu, the
+  // model picker, the permission dropdown, all `role="menu"`) owns its own Escape, so one key closes
+  // one layer -- the menu -- rather than the menu and the panel behind it. And a FILLED TEXT FIELD
+  // inside the overlay itself (the sidebar search in the sessions sheet) clears first, as it always did.
   useEffect(() => {
     if (activePanel === null && !anySheetOpen) {
       return undefined;
     }
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key !== "Escape") {
+      if (event.key !== "Escape" || event.defaultPrevented) {
         return;
       }
-      if (activePanel !== null) {
-        setActivePanel(null);
+      const closure = escapeClosureFor(
+        { activePanel, benchIsSheet, sidebarIsSheet },
+        { menuIsOpen: document.querySelector('[role="menu"]') !== null, filledFieldInOverlay: isFilledFieldInOverlay(event.target) },
+      );
+      if (closure === null) {
         return;
+      }
+      if (closure.panel) {
+        setActivePanel(null);
       }
       // Only the sheets -- never a seated column, which Escape has no business collapsing.
-      if (benchIsSheet) {
+      if (closure.benchSheet) {
         setBenchShown(null);
       }
-      if (sidebarIsSheet) {
+      if (closure.sidebarSheet) {
         setSidebarShown(null);
       }
+      event.preventDefault();
+      event.stopPropagation();
     }
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, OVERLAY_ESCAPE_LISTENER_OPTIONS);
+    return () => window.removeEventListener("keydown", handleKeyDown, OVERLAY_ESCAPE_LISTENER_OPTIONS);
   }, [activePanel, anySheetOpen, benchIsSheet, sidebarIsSheet]);
 
   /** The Settings sheet's own theme row: updates the local (for re-render), the DOM attribute
@@ -802,7 +927,8 @@ export function App({ store }: AppProps): ReactElement {
           PLAN panel (`ui/BenchPanel.tsx`), which is the right-hand column todo-plan.md Task 7's
           own placement note said did not exist yet. Same component, same auto-hide, same hooks
           -- one mount, in its new home. */}
-      <Composer
+      <DraftComposer
+        draftStore={draftStore}
         running={turnIsRunning(state)}
         canStop={canStopButton(state)}
         onSubmit={handleSubmit}
@@ -934,7 +1060,11 @@ export function App({ store }: AppProps): ReactElement {
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted
                 // alongside `ApprovalTakeover`.
-                <ApprovalTakeover pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} />
+                // `key`: one mount PER APPROVAL, so each queued approval gets its own fresh quiet
+                // second before a key can answer it (`ApprovalTakeover`'s arming rule starts at
+                // mount) -- without it the second approval would inherit the first one's clock and
+                // a keystroke typed as it appeared could answer it unseen.
+                <ApprovalTakeover key={pending.approval} pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} />
               ) : noComposerNotice !== null ? (
                 // Out of this ruling's scope (the maintainer's own fence): `TurnExecution`
                 // unserved still renders `EmptyState` INSTEAD of the composer, unchanged.

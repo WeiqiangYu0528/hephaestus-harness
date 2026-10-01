@@ -29,7 +29,6 @@ export {
   initialState,
   isOrdinarySlotBusy,
   noComposerNoticeFor,
-  SESSION_STATUS_COLOR,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,

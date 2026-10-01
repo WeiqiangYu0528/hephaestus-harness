@@ -135,16 +135,24 @@ export function answerFront(queue: ApprovalQueue): AnswerOutcome | null {
   return { queue: queue.slice(1), approval: front.approval };
 }
 
-/** The four-key vocabulary the takeover answers on (`approval.rs:55-65`'s `handle_key`, key
- * codes only -- `Enter`/`Cmd+Enter` are deliberately absent, per Task 13's own ruling that no
- * button is focused and no key defaults to a decision). Every other key is a quiet no-op. `null`
- * for a key with no meaning here. */
-export function decisionForKey(key: string): ApprovalDecision | null {
+/** The four-key vocabulary the takeover answers on (`approval.rs:55-65`'s `handle_key` --
+ * `Enter`/`Cmd+Enter` are deliberately absent, per Task 13's own ruling that no button is focused
+ * and no key defaults to a decision). Every other key is a quiet no-op. `null` for a key with no
+ * meaning here.
+ *
+ * ALLOW ONCE VERSUS ALLOW ALWAYS IS DECIDED BY `shift`, NOT BY THE LETTER'S CASE (adversarial
+ * review B, 2026-10-01). The Rust original keys off the character (`Char('a')` / `Char('A')`),
+ * which is right in a terminal and wrong in a browser: with Caps Lock on, a bare `a` arrives as
+ * `event.key === "A"`, so a person who only meant "yes, once" granted a standing permission. A
+ * browser says whether Shift is actually down (`KeyboardEvent.shiftKey`), so the letter either
+ * way answers allow-always only with it: `a`/`A` without Shift is allow once, with Shift allow
+ * always. `d` and `Escape` keep their meaning unchanged (`D` -- Shift+d, or `d` under Caps Lock --
+ * still means nothing, the safe answer to an ambiguous keypress). */
+export function decisionForKey(key: string, shift: boolean): ApprovalDecision | null {
   switch (key) {
     case "a":
-      return "allow_once";
     case "A":
-      return "allow_always";
+      return shift ? "allow_always" : "allow_once";
     case "d":
     case "Escape":
       return "deny";
@@ -161,19 +169,22 @@ export interface KeyModifiers {
   readonly ctrl: boolean;
   readonly meta: boolean;
   readonly alt: boolean;
+  /** `KeyboardEvent.shiftKey`. Unlike the three above it never blocks an answer; it CHANGES one:
+   * it is what makes `a` allow-always instead of allow-once ({@link decisionForKey}). */
+  readonly shift: boolean;
 }
 
 /** `decisionForKey`, gated by modifiers: Ctrl/Cmd/Alt held with ANYTHING is a quiet no-op --
  * Ctrl+A/Cmd+A ("select all") must not be read as "allow once" merely because `event.key`
  * reports the same letter a bare `a` keypress would, and Ctrl+C (copy) must reach the browser
- * untouched. Shift is NOT in this list on purpose: Shift+a producing `event.key === "A"` is
- * exactly how a real keyboard types "Allow Always" -- blocking Shift would make that
- * combination unreachable, not safer. */
+ * untouched. Shift is NOT in that list on purpose: Shift+a is exactly how a real keyboard types
+ * "Allow Always" -- blocking Shift would make that combination unreachable, not safer. It is
+ * passed through instead, as the one modifier that picks between the two allow answers. */
 export function decisionForKeyEvent(key: string, modifiers: KeyModifiers): ApprovalDecision | null {
   if (modifiers.ctrl || modifiers.meta || modifiers.alt) {
     return null;
   }
-  return decisionForKey(key);
+  return decisionForKey(key, modifiers.shift);
 }
 
 // ---------------------------------------------------------------------------------------

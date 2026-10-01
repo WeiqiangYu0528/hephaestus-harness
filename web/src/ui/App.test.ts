@@ -15,11 +15,15 @@ import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import {
+  OVERLAY_ESCAPE_LISTENER_OPTIONS,
+  ShellSheet,
   activeSummaryOf,
   childSessionIdsOf,
   dataAttributesFor,
   dialectForModel,
+  escapeClosureFor,
   gridTemplateColumnsFor,
+  isFilledFieldInOverlay,
   panelPreference,
   sessionKeysFor,
   shellLayoutFor,
@@ -456,6 +460,152 @@ describe("dialectForModel -- the Sidebar's provider-monogram lookup", () => {
 });
 
 // ---------------------------------------------------------------------------------------
+// Adversarial review B (2026-10-01), finding 2: `App`'s Escape listener moved from the bubble phase
+// of `document` to the capture phase of `window`, so an Escape meant for an open panel or sheet is
+// decided BEFORE the approval takeover's own capture listener can read it as "deny". Whether the
+// listener sits in the right phase is a fact about a constant (no DOM here, Global Constraint 13);
+// WHAT one Escape closes is a pure function of three booleans and one DOM fact. The ordering itself
+// -- the panel closes and the approval stays -- is `tests/e2e/approvals.spec.ts` flow 3e.
+// ---------------------------------------------------------------------------------------
+
+describe("OVERLAY_ESCAPE_LISTENER_OPTIONS -- the Escape listener's phase, as data", () => {
+  it("is the CAPTURE phase: it decides before the takeover's document-level capture listener can see the key", () => {
+    expect(OVERLAY_ESCAPE_LISTENER_OPTIONS).toEqual({ capture: true });
+    expect(OVERLAY_ESCAPE_LISTENER_OPTIONS.capture).toBe(true);
+  });
+});
+
+describe("escapeClosureFor -- what one Escape closes, or null when it is not the shell's to handle", () => {
+  const NONE = { activePanel: null, benchIsSheet: false, sidebarIsSheet: false } as const;
+  const CLOSES_NOTHING = { panel: false, benchSheet: false, sidebarSheet: false } as const;
+  const UNOWNED = { menuIsOpen: false, filledFieldInOverlay: false } as const;
+
+  it("is null with nothing open: the key must reach the takeover (which denies, armed), the composer, or the field it was aimed at", () => {
+    expect(escapeClosureFor(NONE, UNOWNED)).toBeNull();
+    expect(escapeClosureFor(NONE, { menuIsOpen: true, filledFieldInOverlay: true })).toBeNull();
+  });
+
+  it("an open panel closes -- each of the three -- and takes no sheet with it", () => {
+    for (const activePanel of ["status", "help", "settings"] as const) {
+      expect(escapeClosureFor({ ...NONE, activePanel }, UNOWNED), activePanel).toEqual({ ...CLOSES_NOTHING, panel: true });
+      // even with both sheets open behind it: one layer per key, the panel first
+      expect(escapeClosureFor({ activePanel, benchIsSheet: true, sidebarIsSheet: true }, UNOWNED), activePanel).toEqual({
+        ...CLOSES_NOTHING,
+        panel: true,
+      });
+    }
+  });
+
+  it("with no panel, the open responsive sheets close -- the bench's, the sidebar's, or both together as before", () => {
+    expect(escapeClosureFor({ ...NONE, benchIsSheet: true }, UNOWNED)).toEqual({ ...CLOSES_NOTHING, benchSheet: true });
+    expect(escapeClosureFor({ ...NONE, sidebarIsSheet: true }, UNOWNED)).toEqual({ ...CLOSES_NOTHING, sidebarSheet: true });
+    expect(escapeClosureFor({ ...NONE, benchIsSheet: true, sidebarIsSheet: true }, UNOWNED)).toEqual({
+      ...CLOSES_NOTHING,
+      benchSheet: true,
+      sidebarSheet: true,
+    });
+  });
+
+  it("an open popover menu owns Escape: the shell yields (null) over a panel and over a sheet alike, so one key closes one layer", () => {
+    const menuOpen = { ...UNOWNED, menuIsOpen: true };
+    expect(escapeClosureFor({ ...NONE, activePanel: "status" }, menuOpen)).toBeNull();
+    expect(escapeClosureFor({ ...NONE, benchIsSheet: true }, menuOpen)).toBeNull();
+    expect(escapeClosureFor({ activePanel: "settings", benchIsSheet: true, sidebarIsSheet: true }, menuOpen)).toBeNull();
+  });
+
+  it("a filled text field inside the overlay clears itself first: the shell yields, so the sessions sheet's search keeps its Escape cascade", () => {
+    const filledField = { ...UNOWNED, filledFieldInOverlay: true };
+    expect(escapeClosureFor({ ...NONE, sidebarIsSheet: true }, filledField)).toBeNull();
+    expect(escapeClosureFor({ ...NONE, activePanel: "status" }, filledField)).toBeNull();
+    // ...and once the field is empty the very next key is the shell's, and closes the sheet
+    expect(escapeClosureFor({ ...NONE, sidebarIsSheet: true }, UNOWNED)).toEqual({ ...CLOSES_NOTHING, sidebarSheet: true });
+  });
+
+  it("never closes a seated column: a layout with both panels as COLUMNS offers Escape nothing", () => {
+    const layout = shellLayoutFor({ benchShown: true, sidebarShown: true }, { benchRegimeIsColumn: true, sidebarRegimeIsColumn: true });
+    expect(layout.benchIsColumn && layout.sidebarIsColumn).toBe(true);
+    expect(escapeClosureFor({ activePanel: null, benchIsSheet: layout.benchIsSheet, sidebarIsSheet: layout.sidebarIsSheet }, UNOWNED)).toBeNull();
+  });
+});
+
+describe("isFilledFieldInOverlay -- Escape aimed at a text field with text in it, inside a dialog", () => {
+  /** A plain object shaped like the DOM node a keydown was aimed at: `closest` answers whether it sits inside `ancestor`. */
+  function field(shape: { readonly tagName: string; readonly type?: string; readonly value?: string; readonly inside?: string }): EventTarget {
+    const { inside, ...properties } = shape;
+    return { ...properties, closest: (selector: string) => (inside !== undefined && selector.includes(inside) ? {} : null), getAttribute: () => null } as unknown as EventTarget;
+  }
+
+  it("is true for a search box (or any text field) with a query, inside a role=dialog -- the sessions sheet", () => {
+    expect(isFilledFieldInOverlay(field({ tagName: "INPUT", type: "search", value: "fix", inside: 'role="dialog"' }))).toBe(true);
+    expect(isFilledFieldInOverlay(field({ tagName: "TEXTAREA", value: "x", inside: 'role="dialog"' }))).toBe(true);
+  });
+
+  it("is false once the field is empty: there is nothing to clear, so the key is the shell's", () => {
+    expect(isFilledFieldInOverlay(field({ tagName: "INPUT", type: "search", value: "", inside: 'role="dialog"' }))).toBe(false);
+  });
+
+  it("is false for a filled field OUTSIDE an overlay: the composer's own Escape does not outrank an open panel", () => {
+    expect(isFilledFieldInOverlay(field({ tagName: "TEXTAREA", value: "a draft" }))).toBe(false);
+    expect(isFilledFieldInOverlay(field({ tagName: "INPUT", type: "search", value: "fix" }))).toBe(false);
+  });
+
+  it("is false for anything that is not a text field -- a button, a checkbox with its default `on` value, the page body, nothing at all", () => {
+    expect(isFilledFieldInOverlay(field({ tagName: "BUTTON", value: "x", inside: 'role="dialog"' }))).toBe(false);
+    expect(isFilledFieldInOverlay(field({ tagName: "INPUT", type: "checkbox", value: "on", inside: 'role="dialog"' }))).toBe(false);
+    expect(isFilledFieldInOverlay(field({ tagName: "BODY", inside: 'role="dialog"' }))).toBe(false);
+    expect(isFilledFieldInOverlay(null)).toBe(false);
+    expect(isFilledFieldInOverlay({} as unknown as EventTarget)).toBe(false);
+  });
+
+  it("never throws on a node with no `closest` or no `value`", () => {
+    expect(isFilledFieldInOverlay({ tagName: "INPUT", type: "text", value: "x" } as unknown as EventTarget)).toBe(false);
+    expect(isFilledFieldInOverlay({ tagName: "INPUT", type: "text", closest: () => ({}) } as unknown as EventTarget)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// Review B, finding 7: the left sheet's header sat under the Electron shell's traffic lights.
+// `ShellSheet` is exported so its markup can be pinned with no DOM.
+// ---------------------------------------------------------------------------------------
+
+describe("ShellSheet -- the left sheet's header clears the traffic lights and drags the window", () => {
+  function renderSheet(side: "left" | "right"): string {
+    return renderToStaticMarkup(createElement(ShellSheet, { side, label: side === "left" ? "Sessions" : "Bench", onClose: () => {}, children: null }));
+  }
+  /** The header row's opening tag: the `<div>` that holds the label and the close button. */
+  function headerTag(markup: string): string {
+    return markup.match(/<div[^>]*>(?=<span[^>]*>(?:Sessions|Bench)<\/span>)/)?.[0] ?? "";
+  }
+
+  it("the left header's left padding is the Window Controls Overlay variable, with a 16px gutter as the floor", () => {
+    const header = headerTag(renderSheet("left"));
+    expect(header).toContain("padding-left:max(16px, env(titlebar-area-x, 0px))");
+  });
+
+  it("the left header is a window drag region (the strip the lights sit in still moves the window), keeping its own look", () => {
+    const header = headerTag(renderSheet("left"));
+    expect(header).toContain("drag-region");
+    for (const token of ["flex", "items-center", "justify-between", "border-b", "border-rule", "px-3", "py-2"]) {
+      expect(header).toContain(token);
+    }
+  });
+
+  it("the right (Bench) sheet's header is unchanged: no lights under it, so no padding variable and no drag region", () => {
+    const header = headerTag(renderSheet("right"));
+    expect(header).not.toContain("drag-region");
+    expect(header).not.toContain("titlebar-area-x");
+    expect(header).not.toContain("padding-left");
+  });
+
+  it("the sheet itself and its scrim stay `no-drag`, and the close button keeps its accessible name", () => {
+    const markup = renderSheet("left");
+    expect(markup).toMatch(/<div aria-hidden="true" class="no-drag fixed inset-0 z-30/);
+    expect(markup).toMatch(/<div role="dialog" aria-label="Sessions" data-shell-sheet="left"[^>]*class="no-drag fixed inset-y-0 z-40/);
+    expect(markup).toContain('aria-label="close Sessions"');
+  });
+});
+
+// ---------------------------------------------------------------------------------------
 // `Header.tsx`'s markup, statically rendered (`react-dom/server`, the pattern `ModeChip.test.ts`
 // uses): the facts the shell, Electron and the e2e suite depend on. The ⋯ menu is closed in a
 // static render (its open state is a `useState` default), so its rows are `menuModel.test.ts`'s.
@@ -557,49 +707,6 @@ describe("Header -- the 44px strip", () => {
   });
 });
 
-describe("Header -- the status chip, only for a status worth saying", () => {
-  it("renders no chip with no session, or for an idle one", () => {
-    expect(renderHeader({ status: null })).not.toContain('role="status"');
-    expect(renderHeader({ status: "ready" })).not.toContain('role="status"');
-  });
-
-  // The polish pass (2026-10-01): the labels are in sentence case, like the sidebar card's. The
-  // `data-session-status` attribute is the raw state and stays lower-case -- it is what the e2e
-  // suite and Electron read, never the chip's text.
-  it("working: `bg-tint-accent text-live`, labelled `Working`, mirroring data-session-status", () => {
-    const markup = renderHeader({ status: "working" });
-    expect(markup).toMatch(/<span[^>]*role="status"[^>]*data-session-status="working"[^>]*>Working<\/span>/);
-    expect(markup).toContain("bg-tint-accent text-live");
-  });
-
-  it("needs approval and needs input: `bg-tint-accent text-accent`", () => {
-    for (const [status, label] of [
-      ["approval", "Needs approval"],
-      ["input", "Needs input"],
-    ] as const) {
-      const markup = renderHeader({ status });
-      expect(markup).toContain(`>${label}</span>`);
-      expect(markup).toContain(`data-session-status="${status}"`);
-      expect(markup).toContain("bg-tint-accent text-accent");
-    }
-  });
-
-  it("failed: `bg-tint-bad text-danger`", () => {
-    const markup = renderHeader({ status: "failed" });
-    expect(markup).toContain(">Failed</span>");
-    expect(markup).toContain("bg-tint-bad text-danger");
-  });
-
-  it("anything else (monitoring): `bg-surface-field text-muted`", () => {
-    const markup = renderHeader({ status: "monitoring" });
-    expect(markup).toContain(">Monitoring</span>");
-    expect(markup).toContain("bg-surface-field text-muted");
-  });
-
-  it("is a small pill: rounded-full, px-2 py-px, 11px medium", () => {
-    const markup = renderHeader({ status: "working" });
-    for (const token of ["rounded-full", "px-2", "py-px", "text-[11px]", "font-medium"]) {
-      expect(markup).toContain(token);
-    }
-  });
-});
+// The status chip's markup -- its always-mounted live region, body ink on the tint, the role colour
+// as a dot -- is `Header.test.ts`'s (review B2, 2026-10-01). The describe that used to sit here
+// asserted the old chip (role colour as TEXT, no live region while idle) and was superseded by it.

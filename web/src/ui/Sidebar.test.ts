@@ -3,7 +3,7 @@ import { createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { Sidebar, SidebarRow, sidebarHandlers } from "./Sidebar";
+import { Sidebar, SidebarRow, focusOnMount, sidebarHandlers } from "./Sidebar";
 import type { SidebarProps, SidebarRowProps } from "./Sidebar";
 import { cardTooltip, sidebarRowFields } from "./sessionCard";
 import type { SessionStatus } from "../runtime/store";
@@ -241,6 +241,38 @@ describe("SidebarRow markup (gui.md §8 item 8's UI half)", () => {
     expect(cancelled).toBe(true);
   });
 
+  // Review B2 (2026-10-01): arming the delete unmounts the "delete" button that held focus, so focus
+  // fell to the page. It goes to "cancel" -- the safe end of a two-step delete. The mechanism is a
+  // callback ref, not `useRef` + `useEffect`, because `SidebarRow` is called directly here with no
+  // renderer and a hook would throw; what the layer-1 suite can pin is the wiring and the identity.
+  it("arming the delete moves focus to cancel: only the cancel button carries the focus-on-mount ref", () => {
+    const tree = SidebarRow(rowProps({ confirmingDelete: true }));
+    expect(findByAttr(tree, "data-session-delete-cancel")?.ref).toBe(focusOnMount);
+    expect(findByAttr(tree, "data-session-delete-confirm")?.ref).toBeUndefined();
+    expect(findByAttr(tree, "data-session-delete-confirm")).toBeDefined();
+  });
+
+  it("the ref is the SAME function on every render: React calls a callback ref again when its identity changes, which would pull focus back from confirm in the middle of a Tab", () => {
+    const first = findByAttr(SidebarRow(rowProps({ confirmingDelete: true })), "data-session-delete-cancel")?.ref;
+    const second = findByAttr(SidebarRow(rowProps({ confirmingDelete: true, nowMs: 3 * 60_000, status: "working" })), "data-session-delete-cancel")?.ref;
+    expect(typeof first).toBe("function");
+    expect(second).toBe(first);
+  });
+
+  it("focusOnMount focuses the element it is given, once, and does nothing for the null React passes at unmount", () => {
+    let focused = 0;
+    focusOnMount({ focus: () => { focused += 1; } } as unknown as HTMLElement);
+    expect(focused).toBe(1);
+    expect(() => focusOnMount(null)).not.toThrow();
+    expect(focused).toBe(1);
+  });
+
+  it("a row that is not armed renders no cancel button, and nothing else on the card takes focus on mount", () => {
+    const tree = SidebarRow(rowProps());
+    expect(findByAttr(tree, "data-session-delete-cancel")).toBeUndefined();
+    expect(buttonsIn(tree).filter((button) => propsOf(button).ref === focusOnMount)).toHaveLength(0);
+  });
+
   it("a hidden session carries the data-session-hidden-tag annotation; a non-hidden one does not", () => {
     const hiddenTree = SidebarRow(rowProps({ summary: summary({ hidden: true }) }));
     expect(findByAttr(hiddenTree, "data-session-hidden-tag")).toBeDefined();
@@ -405,11 +437,24 @@ describe("SidebarRow -- the session card (ui-mac-native-plan.md T4)", () => {
       expect(markup).not.toContain("Working 3h");
     });
 
-    it("approval reads 'Needs approval' in the accent, with no spinner", () => {
+    // Review B2 (2026-10-01): accent text on the selected fill is ~2.7:1 in the light theme, and
+    // the active card IS the selected fill, so the label is body ink and the accent is a 6px dot.
+    it("approval reads 'Needs approval' in body ink with a 6px accent dot in front, with no spinner", () => {
       const markup = rowMarkup({ status: "approval", active: true });
-      expect(markup).toContain("Needs approval");
-      expect(markup).toContain("text-accent");
+      expect(markup).toMatch(/<span class="ml-auto flex shrink-0 items-center gap-1\.5 font-medium text-body[^"]*"><span aria-hidden="true" class="h-\[6px\] w-\[6px\] shrink-0 rounded-full bg-accent"><\/span>Needs approval<\/span>/);
       expect(markup).not.toContain("animate-spin");
+    });
+
+    it("approval's label is NOT set in the accent: text on the selected fill is body ink, and the dot is the accent", () => {
+      for (const active of [true, false]) {
+        const markup = rowMarkup({ status: "approval", active });
+        expect(markup, String(active)).not.toMatch(/\btext-accent\b/);
+        expect(markup.match(/\bbg-accent\b/g)?.length, String(active)).toBe(2); // the folder square and the dot
+      }
+    });
+
+    it("the active card is the selected fill, which is where body ink is held to 4.5:1 (`tokens.test.ts`)", () => {
+      expect(rowMarkup({ status: "approval", active: true })).toContain("bg-surface-selected");
     });
 
     it("monitoring reads 'Monitoring'", () => {

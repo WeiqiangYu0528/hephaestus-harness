@@ -370,6 +370,13 @@ amendment) adds no third channel — the Window Controls Overlay CSS environment
 `app-region: drag` CSS property are both standard CSS the page resolves itself, never something
 the shell tells it — so this section's "exactly two channels" ruling is unchanged.
 
+**Amendment (2026-10-01, restyle review B):** the Approve items now click `[data-approval-decision]`
+(`"allow_once"` / `"allow_always"` / `"deny"`, channel 2) instead of sending the `a` / `Shift+A` / `d`
+keys — the takeover ignores a key aimed at a text field and refuses single keys for the first second
+after it appears or after any other key was typed, so the key path did nothing with a field focused and
+a click does not depend on focus or timing; this retires the "can still fire for the approval keys"
+residue of F4 above and leaves channel 1's slash typing as the only `sendInputEvent` use.
+
 ---
 
 ## 4. Dock badge and macOS notifications

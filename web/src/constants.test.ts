@@ -243,3 +243,29 @@ describe("every export const under web/src carries a PROVENANCE: comment (F8's w
     expect(missingProvenance(fixture)).toEqual(["ARGUMENT_WRAP_WIDTH"]);
   });
 });
+
+// ---------------------------------------------------------------------------------------
+// The approval takeover's key-arming delay moved here from `ui/ApprovalTakeover.tsx` (the
+// 2026-10-01 closure, F8's precedent above: a threshold lives in the one auditable module and the
+// census reads it). The census already proves SOME provenance comment sits over it; these two pin
+// WHICH one, and that no second copy of the number grows back beside the component that reads it.
+// ---------------------------------------------------------------------------------------
+
+describe("KEY_ARM_DELAY_MS -- the takeover's quiet period lives in constants.ts, with Firefox as its provenance", () => {
+  const constantsSource = readFileSync(fileURLToPath(new URL("./constants.ts", import.meta.url)), "utf8");
+
+  it("is declared here, under a real PROVENANCE comment naming `security.dialog_enable_delay` (not `NONE`)", () => {
+    const declaration = exportedConstDeclarations(constantsSource).find(({ name }) => name === "KEY_ARM_DELAY_MS");
+    expect(declaration).toBeDefined();
+    const comment = precedingCommentText(constantsSource, declaration?.line ?? 0);
+    expect(comment).toContain("PROVENANCE:");
+    expect(comment).toContain("security.dialog_enable_delay");
+    expect(comment).not.toContain("PROVENANCE: NONE");
+  });
+
+  it("is imported by `ui/ApprovalTakeover.tsx`, never declared again there", () => {
+    const component = readFileSync(fileURLToPath(new URL("./ui/ApprovalTakeover.tsx", import.meta.url)), "utf8");
+    expect(component).toMatch(/import \{[^}]*\bKEY_ARM_DELAY_MS\b[^}]*\} from "\.\.\/constants";/);
+    expect(component).not.toMatch(/\bconst KEY_ARM_DELAY_MS\b/);
+  });
+});

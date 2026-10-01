@@ -15,7 +15,7 @@
 // `{ sessionStatus: "none", approval: "none" }` when the page has neither attribute, which is
 // exactly true of `failureDocument`'s own inert `data:` page), then refresh its `enabled` flags
 // on a poll tick. See `menu.js`'s own header for the two-channel mechanism this wiring drives
-// (`fireSlash`/`fireClickHook`/`fireApprovalKey`).
+// (`fireSlash`/`fireClickHook`).
 //
 // mac-app-plan.md Task 7 (mac-app.md §4, 2026-09-04) adds the dock badge and macOS
 // notifications, and — per the coordinator's brief ("there must be exactly one setInterval in
@@ -38,7 +38,7 @@ import { app, dialog, Menu, Notification } from "electron";
 import { applyBadgeState, BADGE_POLL_INTERVAL_MS, pollLoop } from "./badge.js";
 import { failureDocument } from "./failure.js";
 import { spawnGui } from "./gui.js";
-import { fireApprovalKey, fireClickHook, fireSlash, menuTemplate, readMenuState } from "./menu.js";
+import { fireClickHook, fireSlash, menuTemplate, readMenuState } from "./menu.js";
 import { wire } from "./navigation.js";
 import { addRecentProject, chooseProjectDirectory, loadRecents, saveRecents } from "./project.js";
 import { createWindow } from "./window.js";
@@ -197,9 +197,6 @@ function installMenu(win) {
     },
     onClickHook: (selector) => {
       fireClickHook(win, selector).catch(() => {});
-    },
-    onApprovalKey: (key) => {
-      fireApprovalKey(win, key);
     },
   };
 

@@ -132,6 +132,22 @@ export interface SidebarRowProps {
   readonly onCancelDelete: () => void;
 }
 
+/** The `ref` of the "cancel" button while a delete is armed: focuses it the moment the confirm
+ * strip mounts. Arming swaps "delete" for "confirm"/"cancel", so the button that held focus is
+ * unmounted and focus falls to the page; this puts it on "cancel", the safe end of a two-step
+ * delete, where Enter backs out and Tab reaches "confirm".
+ *
+ * It is a module-level FUNCTION, not an inline arrow and not `useRef` + `useEffect`, for two
+ * reasons. (1) React calls a callback ref again whenever its identity changes, and `Sidebar`
+ * re-renders on every streamed event (`useNowMs`), so an inline ref would pull focus back to
+ * "cancel" from "confirm" in the middle of a Tab. This one never changes identity, so React calls it
+ * exactly when the strip mounts (with the button) and when it goes (with `null`). (2) `SidebarRow`
+ * is a hook-free function component that `Sidebar.test.ts` calls directly; a hook in it would throw
+ * outside a render. No timer is involved: the ref fires in the commit, after the button exists. */
+export function focusOnMount(element: HTMLElement | null): void {
+  element?.focus();
+}
+
 /** The two pills in the top strip (the new-session pill is 54px wide, the sidebar toggle 28px):
  * a hairline ring and a white fill on the grey sidebar, with the one shadow the sidebar has. */
 const STRIP_PILL_CLASS =
@@ -158,6 +174,12 @@ const STATUS_YIELDS_TO_ACTIONS =
  * walker in `Sidebar.test.ts` can see them. `--live` is something happening right now (the
  * spinner and "Working Nm", "Monitoring"), `--accent` is the thing the human must act on ("Needs
  * approval"); a plain age is structure, so it stays greyscale. A total switch over the kinds.
+ *
+ * "Needs approval" is set in BODY ink with the accent as a 6px dot in front of it, not in accent
+ * ink: the active card is `--surface-selected`, and accent text on it is about 2.7:1 in the light
+ * theme (review B2, ui-mac-native-plan.md D11 -- text on a tint or the selected fill is body ink).
+ * `--live` text on the same fill stays, at 4.3:1 or better in both themes.
+ *
  * `yieldsToActions` is whether the card's close/delete buttons are showing in its place on hover
  * ({@link STATUS_YIELDS_TO_ACTIONS}) -- false while the delete is armed, when they are not rendered. */
 function statusNode(status: CardStatus, yieldsToActions: boolean): ReactNode {
@@ -171,7 +193,12 @@ function statusNode(status: CardStatus, yieldsToActions: boolean): ReactNode {
         </span>
       );
     case "approval":
-      return <span className={"ml-auto shrink-0 font-medium text-accent" + swap}>{status.label}</span>;
+      return (
+        <span className={"ml-auto flex shrink-0 items-center gap-1.5 font-medium text-body" + swap}>
+          <span aria-hidden="true" className="h-[6px] w-[6px] shrink-0 rounded-full bg-accent" />
+          {status.label}
+        </span>
+      );
     case "monitoring":
       return <span className={"ml-auto shrink-0 text-live" + swap}>{status.label}</span>;
     case "age":
@@ -331,8 +358,9 @@ export function SidebarRow({
             gui.md §7.4's own ruling: hiding a closed session is the common case -- via a two-step
             INLINE confirm, never the browser's own `confirm()` (this row's own `confirmingDelete`
             doc has why): one click swaps "delete" for "confirm"/"cancel" in place, so hiding a
-            session always takes two deliberate clicks. There is no trash icon in `ui/icons.ts`, so
-            delete stays the word the old row used. */}
+            session always takes two deliberate clicks, and focus lands on "cancel"
+            ({@link focusOnMount}) instead of falling to the page when "delete" unmounts. There is
+            no trash icon in `ui/icons.ts`, so delete stays the word the old row used. */}
         {confirmingDelete ? (
           <div className="absolute right-[12px] bottom-[6px] flex items-center gap-1">
             <button
@@ -348,6 +376,7 @@ export function SidebarRow({
               type="button"
               data-session-delete-cancel={summary.id}
               aria-label={`cancel delete session ${fields.shortId}`}
+              ref={focusOnMount}
               onClick={onCancelDelete}
               className="flex h-[18px] items-center rounded-[7px] px-2 text-[11px] text-muted hover:text-strong"
             >
@@ -575,8 +604,11 @@ export function Sidebar({
       {/* SEARCH. A `<label>` so a click on the magnifier focuses the field; the ring is on the
           wrapper (`focus-within`), the input's own outline is off so it does not draw a second
           one inside the rounded field. No autofocus -- the composer owns that. Escape clears a
-          non-empty query and stops there; with nothing to clear it passes on, so it still closes
-          the sidebar sheet (`ui/App.tsx`'s document listener).
+          non-empty query and stops there; with nothing left to clear it is the shell's, and closes
+          the sidebar sheet. `ui/App.tsx`'s Escape listener sits on `window` in the CAPTURE phase, so
+          it runs BEFORE this handler; it yields while the field has text in it
+          (`isFilledFieldInOverlay`), which is what lets the query clear first, and takes the next
+          Escape once the field is empty.
 
           It stays usable while an approval is pending. `ui/ApprovalTakeover.tsx` answers on bare
           `a`, `A`, `d` and Escape from a document-level capture-phase listener, but it leaves a

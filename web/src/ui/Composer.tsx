@@ -8,7 +8,12 @@
 //
 // Task 13's own ruling (spec §7.1): a pending approval REPLACES this component entirely --
 // `ui/App.tsx` is the one place that decides whether `Composer` or `ApprovalTakeover` renders,
-// so this file has no approval-awareness of its own at all.
+// so this file has no approval-awareness of its own at all. What it DOES have, since adversarial
+// review B (2026-10-01), is a draft that outlives it: the text in the box is not this component's
+// own state any more. It is a controlled `draft` / `onDraftChange` pair, supplied by a
+// {@link DraftStore} that `ui/App.tsx` creates and keeps (see {@link DraftComposer}) -- so a
+// half-typed steer is still there when the takeover goes away and the composer comes back, instead
+// of vanishing with the unmounted state.
 //
 // THE macOS-NATIVE CARD (docs/plans/ui-mac-native-plan.md T6): one large rounded card
 // (`--surface-card`, a hairline border, the soft composer shadow), centred in the transcript's own
@@ -40,7 +45,7 @@
 // so N sequential dispatches from one `Promise.all` resolution stage N entries in the reducer's
 // `pendingAttachments`, in that exact order, with no interleaving possible from anything else.
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
 import type { SkillsCatalog } from "../runtime/store";
@@ -289,9 +294,12 @@ const RING_ARC_CLASS: { readonly [K in Exclude<RingTone, "unknown">]: string } =
 
 /** THE CONTEXT RING (docs/plans/ui-mac-native-plan.md D8/T6; it replaced the horizontal heat
  * gauge) -- a 16px SVG circle with a 2px stroke showing how much of the context window the
- * session has used: a quiet track (`--rule-strong`) with an arc over it, drawn clockwise from 12
- * o'clock. What it shows is decided in `ui/heat.ts` (the reading) and `ui/ring.ts` (fraction,
- * tone, dash arithmetic, wording); this draws that and decides nothing.
+ * session has used: a track with an arc over it, drawn clockwise from 12 o'clock. The track is
+ * `--text-faint` at FULL opacity (`stroke-faint`). It was `--rule-strong`, a hairline colour about
+ * 1.1:1 against the card, so a ring at 0% -- and the dashed one for an unknown window -- could not
+ * be seen at all (adversarial review B, 2026-10-01); faint ink is the quietest ink that still
+ * reads as a mark. What it shows is decided in `ui/heat.ts` (the reading) and `ui/ring.ts`
+ * (fraction, tone, dash arithmetic, wording); this draws that and decides nothing.
  *
  *   - `data-heat-gauge` + `data-heat-state` are the named hooks (Constraint 23 mechanism 3:
  *     Playwright targets attributes, never scraped copy; `compaction.spec.ts` reads both), on
@@ -334,7 +342,7 @@ export function ContextRing({ reading, readout }: { readonly reading: HeatReadin
           fill="none"
           strokeWidth={RING_STROKE}
           strokeDasharray={ring.tone === "unknown" ? dashedTrackFor(RING_RADIUS) : undefined}
-          className="stroke-rule-strong"
+          className="stroke-faint"
         />
         {dash !== null && ring.tone !== "unknown" ? (
           <circle
@@ -486,6 +494,14 @@ function AttachmentChip({
 }
 
 export interface ComposerProps {
+  /** The text in the box -- CONTROLLED, owned by `ui/App.tsx` through a {@link DraftStore} (adversarial
+   * review B, 2026-10-01). It used to be this component's own `useState`, which an approval takeover
+   * destroyed: App unmounts the composer for as long as an approval is pending, so a steer typed
+   * before the approval arrived was gone when the composer came back. */
+  readonly draft: string;
+  /** Every edit to the draft: a keystroke, a slash-menu pick, Escape clearing it, and `""` once a
+   * submit was accepted (and ONLY then -- a refused submit leaves the text where it is). */
+  readonly onDraftChange: (text: string) => void;
   /** `turnIsRunning(state)` (F9 fix) -- true whenever a turn is genuinely running, whether THIS
    * client's own slot is occupied or another connected client started it. */
   readonly running: boolean;
@@ -587,7 +603,75 @@ export interface ComposerHeat extends HeatInput {
   readonly sessionTokens: { readonly input: number; readonly output: number } | null;
 }
 
+/** THE COMPOSER'S DRAFT, HELD OUTSIDE THE COMPONENT (adversarial review B, 2026-10-01).
+ *
+ * WHY IT MUST OUTLIVE `Composer`: `ui/App.tsx` replaces the composer with the approval takeover for
+ * as long as an approval is pending (Task 13's ruling), which UNMOUNTS it. With the text in the
+ * component's own `useState` a steer typed before the approval arrived was destroyed with it -- and,
+ * with focus falling to <body>, the next keystrokes of that very steer could answer the approval
+ * (`ui/ApprovalTakeover.tsx`'s arming rule is the other half of that fix).
+ *
+ * WHY A STORE AND NOT `useState` IN `App`: a keystroke would then re-render `App`, and with it the
+ * whole transcript -- none of `ui/` is memoised, so every assistant message goes back through
+ * `react-markdown` on every character typed. Measured 2026-10-01 in node on a synthetic transcript:
+ * about 18 ms per full re-render at 20 messages, 27 ms at 50, 37 ms at 100, and growing -- per
+ * keystroke, for a box whose text no other component reads. Here only the thing that shows the
+ * draft ({@link DraftComposer}) subscribes, so typing re-renders the composer alone, exactly as it
+ * did when the state was local, while `App` owns the store and so the text survives the unmount.
+ *
+ * It has the `subscribe`/`get` shape `useSyncExternalStore` takes (Global Constraint 20's one React
+ * binding, which `ui/useStore.ts` already uses for the app store). `set` notifies synchronously and
+ * only on a real change, which is what keeps a controlled `<textarea>` from jumping its caret. */
+export interface DraftStore {
+  /** The current draft. */
+  readonly get: () => string;
+  /** Replaces the draft; listeners run synchronously, and not at all when `text` is unchanged. */
+  readonly set: (text: string) => void;
+  /** Registers `listener`; the returned function unregisters it. */
+  readonly subscribe: (listener: () => void) => () => void;
+}
+
+export function createDraftStore(initial = ""): DraftStore {
+  let draft = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => draft,
+    set: (text) => {
+      if (text === draft) {
+        return;
+      }
+      draft = text;
+      // A snapshot of the listeners: one may unsubscribe (its component unmounting) while this runs.
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+export type DraftComposerProps = Omit<ComposerProps, "draft" | "onDraftChange"> & {
+  /** The store `ui/App.tsx` created and keeps for the life of the app. */
+  readonly draftStore: DraftStore;
+};
+
+/** {@link Composer} bound to a {@link DraftStore}: it subscribes to the store and passes the text
+ * and the setter down as the controlled pair. It is the only component the draft re-renders. The
+ * third argument is the server snapshot `renderToStaticMarkup` (the layer-1 tests) asks for -- the
+ * same current text, since there is no hydration here to disagree with. */
+export function DraftComposer({ draftStore, ...props }: DraftComposerProps): ReactElement {
+  const draft = useSyncExternalStore(draftStore.subscribe, draftStore.get, draftStore.get);
+  return <Composer {...props} draft={draft} onDraftChange={draftStore.set} />;
+}
+
 export function Composer({
+  draft: text,
+  onDraftChange: setText,
   running,
   canStop,
   onSubmit,
@@ -608,7 +692,10 @@ export function Composer({
   onOpenSkillMenu,
   heat,
 }: ComposerProps): ReactElement {
-  const [text, setText] = useState("");
+  // `text` / `setText` are the controlled `draft` / `onDraftChange` pair (the destructuring above),
+  // kept under their old names so everything below -- the slash menu's query, Enter, Escape, the
+  // pick and the clear-on-accepted-submit -- reads exactly as it did when the state was local.
+
   // The drag-and-drop drop-target visual (`data-drop-active`, this batch's own brief) -- purely
   // local render state, the same "never store state" reasoning `menuDismissed` above already
   // gives: hovering a drag over the form puts no byte on the wire by itself, only an eventual

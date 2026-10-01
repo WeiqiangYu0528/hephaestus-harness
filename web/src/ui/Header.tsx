@@ -30,8 +30,9 @@ export interface HeaderProps {
   readonly title: string;
   /** `<cwd basename> · <connection>`, or the connection word alone with no session. */
   readonly subtitle: string;
-  /** `sessionStatus(state)` for the session on screen, `null` with none. Decides whether the
-   * status chip renders at all (`statusChipFor`: not for idle, not for none). */
+  /** `sessionStatus(state)` for the session on screen, `null` with none. Decides what the status
+   * chip says (`statusChipFor`: nothing for idle, nothing for none). The chip's live region is
+   * mounted whatever this is, so a change TO a status is announced. */
   readonly status: SessionStatus | null;
   /** Whether the sidebar is currently seated in the grid as a column. When it is NOT (hidden at
    * a wide width, or a sheet below the breakpoint) this strip grows the traffic-light spacer and
@@ -45,16 +46,21 @@ export interface HeaderProps {
   readonly onOpenPanel: (panel: MenuPanel) => void;
 }
 
-/** The chip's class string per tone -- presentation, kept beside the markup it styles;
+/** What the chip looks like per tone -- presentation, kept beside the markup it styles;
  * `menuModel.ts`'s `statusChipFor` owns which status gets which tone. Semantic token utilities
  * only (no raw hex): `--live` is "happening", `--accent` is the thing the human must act on,
  * `--danger` is failure, and a quiet background fact stays greyscale. A total record, so a fifth
- * tone is a compile error, not an unstyled chip. */
-const CHIP_TONE_CLASS: { readonly [K in StatusChipTone]: string } = {
-  live: "bg-tint-accent text-live",
-  accent: "bg-tint-accent text-accent",
-  bad: "bg-tint-bad text-danger",
-  neutral: "bg-surface-field text-muted",
+ * tone is a compile error, not an unstyled chip.
+ *
+ * `chip` is the pill's fill and ink. The ink on a tint is BODY ink, never the role colour: accent
+ * on `--tint-accent` and danger on `--tint-bad` are about 2.8:1 in the light theme (review B2,
+ * ui-mac-native-plan.md D11). The role colour moves to `dot`, a 6px round mark in front of the
+ * label (`null` for the quiet tone, which carries no role). */
+const CHIP_TONE_LOOK: { readonly [K in StatusChipTone]: { readonly chip: string; readonly dot: string | null } } = {
+  live: { chip: "bg-tint-accent text-body", dot: "bg-live" },
+  accent: { chip: "bg-tint-accent text-body", dot: "bg-accent" },
+  bad: { chip: "bg-tint-bad text-body", dot: "bg-danger" },
+  neutral: { chip: "bg-surface-field text-muted", dot: null },
 };
 
 /** The two round header buttons' shared look: 28px, a hairline ring, muted ink, filling on hover.
@@ -85,6 +91,9 @@ export function Header({
   const anchorRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const chip = statusChipFor(status);
+  // What the chip looks like and says, or `null` while there is nothing to say (no session, or an
+  // idle one): the live region below is mounted either way.
+  const look = chip === null ? null : { ...CHIP_TONE_LOOK[chip.tone], label: chip.label };
 
   // Referentially stable on purpose: `ui/Menu.tsx` re-attaches its document listeners whenever
   // this changes. Returning focus to ⋯ is what makes "Escape / pick / Tab" land somewhere
@@ -118,25 +127,36 @@ export function Header({
         </div>
       )}
       {/* `min-w-0` down the chain is what lets `truncate` engage on a long title instead of the
-          strip growing past the window. The chip rides the title's own row, never the buttons'. */}
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+          strip growing past the window. The chip rides the title's own row, never the buttons'. No
+          `gap` here: the chip carries its own left margin, so the always-mounted live region
+          below costs the row nothing while it is empty. */}
+      <div className="flex min-w-0 flex-1 items-center">
         <div className="min-w-0">
           <h1 className="truncate text-[13px] leading-[17px] font-semibold text-strong">{title}</h1>
           <p className="truncate text-[11px] leading-[14px] text-muted">{subtitle}</p>
         </div>
-        {chip !== null ? (
-          // `role="status"`: the retired status bar was the page's polite announcer for "Working"
-          // / "Needs approval"; the chip inherits that job. `data-session-status` is the plan's
-          // hook for it (the page ROOT's own `data-session-status`, from `dataAttributesFor`, is
-          // the one Electron's badge and the e2e suite read -- this one only mirrors it).
-          <span
-            role="status"
-            data-session-status={status}
-            className={"shrink-0 rounded-full px-2 py-px text-[11px] font-medium " + CHIP_TONE_CLASS[chip.tone]}
-          >
-            {chip.label}
-          </span>
-        ) : null}
+        {/* THE LIVE REGION IS ALWAYS MOUNTED; only its text changes. `role="status"`: the retired
+            status bar was the page's polite announcer for "Working" / "Needs approval", and the
+            chip inherits that job -- but a screen reader announces a CHANGE to a live region that
+            is already in the page, not a region that arrives carrying its text (that is just new
+            content, and goes unread). So the span renders even when there is nothing to say, as an
+            empty, unstyled, zero-width element, and the chip's fill, dot and label appear inside
+            it. `data-session-status` is the plan's hook for the chip (the page ROOT's own
+            `data-session-status`, from `dataAttributesFor`, is the one Electron's badge and the
+            e2e suite read -- this one only mirrors it), so it is present only while the chip is. */}
+        <span
+          role="status"
+          data-session-status={look === null ? undefined : (status ?? undefined)}
+          className={look === null ? undefined : "ml-2 inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-px text-[11px] font-medium " + look.chip}
+        >
+          {look === null ? null : (
+            <>
+              {/* The role colour, as a mark and not as ink. Decorative: the label says the same. */}
+              {look.dot === null ? null : <span aria-hidden="true" className={"h-[6px] w-[6px] shrink-0 rounded-full " + look.dot} />}
+              {look.label}
+            </>
+          )}
+        </span>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         {/* THE BENCH TOGGLE. `data-bench-toggle` must be on exactly ONE element on the page:

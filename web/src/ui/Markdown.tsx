@@ -10,9 +10,10 @@
 // the size and leading come down from the page (`index.css`'s `body`) and the transcript's own
 // wrapper rather than being restated per element here, so a smaller wrapper (a thinking block's)
 // is never overridden by this module. Headings are 16/14/13px at weight 600; code is `font-mono`
-// 12px (`--font-label` is the sans stack now, so it is NOT a code face); links are `--link`,
-// plain until hovered (the colour roles: `--accent` is the user's own voice, `--link` is
-// navigation inside prose).
+// 12px (`--font-label` is the sans stack now, so it is NOT a code face); links are `--link` and
+// underlined at rest (the colour roles: `--accent` is the user's own voice, `--link` is
+// navigation inside prose). The underline is not decoration: `--link` against `--text-body` is only
+// about 2.3:1 in the light theme, so colour alone would not mark a link out of the text around it.
 //
 // No HTML sink (Global Constraint 22 stays true): `remark-gfm` is the only plugin, and no
 // `rehype-raw`/`allowDangerousHtml` is wired in anywhere -- `react-markdown`'s default
@@ -137,11 +138,20 @@ const components: Components = {
     return <pre className={mergeClassName(PRE, className)} {...rest} />;
   },
   // `--link` (never `--accent`): the colour roles keep the accent blue for the user's own voice
-  // and the primary action. Plain until hovered, the way a link reads in the macOS reference;
-  // `underline-offset-2` is what the hover underline sits at.
+  // and the primary action. Underlined at rest, 1px, thickening to 2px under the pointer: link
+  // against body ink is about 2.3:1 in the light theme and 1.7:1 in the dark, so the underline is
+  // what tells a link from the words around it, not the hue. `underline-offset-2` keeps it clear of
+  // descenders.
   a: (props) => {
     const { className, rest } = splitProps(props);
-    return <a className={mergeClassName("text-link underline-offset-2 hover:underline", className)} target="_blank" rel="noreferrer noopener" {...rest} />;
+    return (
+      <a
+        className={mergeClassName("text-link underline decoration-1 underline-offset-2 hover:decoration-2", className)}
+        target="_blank"
+        rel="noreferrer noopener"
+        {...rest}
+      />
+    );
   },
   h1: heading("h1"),
   h2: heading("h2"),

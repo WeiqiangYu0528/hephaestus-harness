@@ -18,13 +18,13 @@
 // notice (`reducer.test.ts`'s own "/model switching" describe block proves both, exhaustively).
 // `modelChipHandlers` below dispatches the SAME `AppEvent` that ends up creating: reusing that
 // path, not building a second one, is the whole point of this component being this thin.
-import type { ReactElement } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
 import type { Store } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import { ICON_SIZE, ICON_STROKE, IconCheck, IconChevronDown } from "./icons";
-import { MENU_KEYDOWN_LISTENER_OPTIONS } from "./menuModel";
+import { MENU_KEYDOWN_LISTENER_OPTIONS, nextMenuIndex } from "./menuModel";
 
 /** Every fact one roster row renders, and nothing else -- traced straight back to
  * `ModelProfileView` plus the two badges the design calls out ("current"/"default"), so a test
@@ -96,6 +96,14 @@ export function modelChipFacts(models: readonly ModelProfileView[], currentName:
     currentMonogram: providerMonogram(rows.find((row) => row.isCurrent)?.dialect, currentName),
     rows,
   };
+}
+
+/** Which row takes focus when the menu opens: the current model's -- WAI-ARIA APG's menu button
+ * pattern opens a radio menu on its checked item, which is what lets the arrow keys work with no
+ * further Tab -- and the first row when none is current (a session whose model is not in the roster
+ * at all). `0` for an empty list too, where there is no row to focus and nothing reads it. */
+export function openFocusIndex(rows: readonly Pick<ModelRowFacts, "isCurrent">[]): number {
+  return Math.max(0, rows.findIndex((row) => row.isCurrent));
 }
 
 /** The badge text a row's name carries (design: `"· current"`, `"· default"`, both together, or
@@ -200,27 +208,57 @@ export interface ModelMenuProps {
   readonly onCancel: () => void;
 }
 
-/** The popover itself, as a presentational component (props in, callbacks out) so
- * `ModelChip.test.ts` can render its markup statically with no DOM -- `ModelChip` below owns the
- * state, the listeners and the focus handling, this draws a `ModelMenuState`.
+/** The popover itself: props in, callbacks out, so `ModelChip.test.ts` can render its markup
+ * statically with no DOM -- `ModelChip` below owns the open/staged state and the document
+ * listeners, this draws a `ModelMenuState` and owns the one thing that is local to the list, which
+ * row has focus. It is mounted only while the menu is open, so "on mount" IS "on open".
  *
  * Popover look (docs/plans/ui-mac-native-plan.md T6): page surface, a hairline border, 10px
  * radius, the popover shadow; 13px rows with the name in strong ink and the detail line 12px
- * muted; a check on the current row. Each row is a real `<button role="menuitemradio">`, so the
- * list is reachable by keyboard (Tab walks it, Enter/Space picks) -- it was mouse-only as a `div`.
- * The hooks the e2e suite reads (`data-model-menu`, `data-model-row`, `data-model-current`,
- * `data-model-confirm`) and the visible "current"/"default" badge text are unchanged. */
+ * muted; a check on the current row.
+ *
+ * THE KEYBOARD (review B2, 2026-10-01): WAI-ARIA APG's menu button pattern, as `ui/Menu.tsx` and
+ * `ui/ModeChip.tsx` build it. Focus lands on the current row when the menu opens
+ * ({@link openFocusIndex}); ArrowUp/ArrowDown step between rows and wrap, Home/End jump
+ * (`menuModel.ts`'s `nextMenuIndex`, the shared model); Enter and Space pick through each row's own
+ * native `<button>` click; Escape closes (`ModelChip`'s capture-phase document listener). The rows
+ * stay tab stops, unlike the other two menus' roving rows: Tab is how a keyboard user reaches the
+ * confirm strip's two buttons once a different model is staged.
+ *
+ * THE ARIA SHAPE. The element with `role="menu"` holds ONLY the `menuitemradio` rows -- an ARIA
+ * menu's owned elements are its items, so the heading and the confirm strip (a sentence and two
+ * plain buttons) sit beside it inside the popover, not in it. `data-model-menu` stays on the
+ * popover itself, so everything the e2e suite reads is still inside it; `data-model-row`,
+ * `data-model-current`, `data-model-confirm` and the visible "current"/"default" badge text are
+ * unchanged. */
 export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: ModelMenuProps): ReactElement {
+  const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  // The row that was current at the moment the menu opened. A ref, not a dependency: focus moves
+  // ONCE, on open, and a later change of `facts` (a roster refresh) must not pull focus back.
+  const openedOn = useRef(openFocusIndex(facts.rows));
+
+  useEffect(() => {
+    rowRefs.current[openedOn.current]?.focus();
+  }, []);
+
+  function handleMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
+    const current = rowRefs.current.findIndex((row) => row !== null && row === document.activeElement);
+    const next = nextMenuIndex(current, event.key, facts.rows.length);
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    rowRefs.current[next]?.focus();
+  }
+
   return (
     <div
       data-model-menu
-      role="menu"
-      aria-label="model"
       className="absolute bottom-full left-0 z-20 mb-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-[10px] border border-rule bg-surface-page shadow-popover"
     >
       <div className="px-3 pt-2 pb-1 text-[11px] leading-[14px] text-muted">model — fixed per session</div>
-      <div className="px-1 pb-1">
-        {facts.rows.map((row) => {
+      <div role="menu" aria-label="model" onKeyDown={handleMenuKeyDown} className="px-1 pb-1">
+        {facts.rows.map((row, index) => {
           const badge = modelRowBadge(row);
           const staged = menu.pending === row.name;
           return (
@@ -231,6 +269,9 @@ export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: Model
               aria-checked={row.isCurrent}
               data-model-row={row.name}
               data-model-current={row.isCurrent ? "true" : "false"}
+              ref={(element) => {
+                rowRefs.current[index] = element;
+              }}
               onClick={() => onPickRow(row)}
               className={
                 "flex w-full items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left outline-none transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected focus-visible:bg-surface-selected " +

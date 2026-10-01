@@ -118,6 +118,19 @@ not fire for either exercised path in this manual run, though the approval-key p
 was not exercised (no pending approval in the smoke session) and remains F4's most likely site,
 per `shortcuts.md` §5. Full text: `scratchpad/mac-app/AMENDMENT-task3.md`.
 
+**Amendment (2026-10-01, the macOS restyle's review B) — the approval keys left the menu.** The
+Approve items no longer send `a` / `Shift+A` / `d` through `sendInputEvent`. Each clicks its own
+button, by `[data-approval-decision="allow_once"]`, `"allow_always"` or `"deny"` (channel 2,
+`electron/src/menu.js`'s `APPROVAL_DECISION_SELECTORS`), and the old key-sending code
+(`fireApprovalKey`, `onApprovalKey`) is deleted. That retires the approval-key path as F4's "most
+likely site" above: channel 1's slash typing is now the only `sendInputEvent` use left. Why the keys
+had to go: the takeover's keys are `a` = allow once, `Shift+A` = allow always, `d` / `Esc` = deny, and
+they answer only once you have stopped typing for a second (Firefox's `security.dialog_enable_delay`,
+1000 ms, `web/src/constants.ts`'s `KEY_ARM_DELAY_MS`), and never when a text field has focus. A
+synthetic key sent from the menu would have done nothing in either case. **Keys work once you have
+stopped typing for a second; buttons always work**, and a menu click is a button click. `mac-app.md`
+§3 carries the same amendment; `web-client.md` §7.1 has the web side.
+
 ---
 
 ## 3. Dock badge and notifications observe the page via a read-only DOM poll, not a bridge

@@ -43,11 +43,18 @@
 //       typed slash line plus Enter always SUBMITS what was typed rather than being swallowed by
 //       the `/` menu's own pick-on-Enter behavior — see `slashSequence` below.
 //   (2) CLICK-THROUGH on the page's own existing `data-*` hooks, via `executeJavaScript`, for
-//       View items (`[data-bench-toggle]`) — and, for the Approve items, the same `a`/`Shift+A`/
-//       `d` keys `shortcuts.md`'s inventory already found real (`runtime/approvals.ts`'s
-//       `decisionForKeyEvent`), sent via ordinary `sendInputEvent` (no `executeJavaScript`
-//       needed for these three — the approval takeover's listener is a `document`-level capture
-//       listener with no focus prerequisite, `shortcuts.md` §3).
+//       View items (`[data-bench-toggle]`) — and, since 2026-10-01 (adversarial review B), for the
+//       Approve items too: each clicks its own button, `[data-approval-decision="allow_once"]`,
+//       `"allow_always"` or `"deny"` (`web/src/ui/ApprovalTakeover.tsx`). They used to send the
+//       `a`/`Shift+A`/`d` keys `shortcuts.md`'s inventory found real, via `sendInputEvent`, on the
+//       theory that the takeover's `document`-level capture listener has no focus prerequisite
+//       (`shortcuts.md` §3). That stopped being true twice over: the takeover now ignores a key
+//       aimed at a text field (`isEditableTarget`), so with the sidebar's search box or any other
+//       field focused the three items did nothing, and its single-key shortcuts are DISARMED until
+//       the keyboard has been quiet for a second (`KEY_ARM_DELAY_MS`), so a menu choice made right
+//       after the card appeared would have been refused as a stray keystroke. A click has neither
+//       problem and none of the ambiguity: a menu choice is deliberate, so it bypasses the arming
+//       by design, and the hook names the decision itself instead of a key.
 //
 // No preload, no `contextBridge`, no IPC, no new protocol method, no `web/src/` change — Global
 // Constraint 1 and Constraint 17 stay intact in the sense that matter most: NOTHING is added to
@@ -59,9 +66,11 @@
 // own JavaScript state (the one-way "read a value back out" shape Constraint 17 is really
 // protecting stays true: these calls report only `true`/`false`, "did I find the element").
 // F4 (mac-app.md §0 — `sendInputEvent`'s synthetic keydown may not reach React) is narrowed by
-// this amendment rather than eliminated: it can still fire for the `a`/`Shift+A`/`d` approval
-// keys, which is exactly what `packaged.spec.ts`/this task's own hand-run smoke must prove
-// against the BUILT app, not assumed from source (`shortcuts.md` §5's own warning).
+// this amendment rather than eliminated: it could still fire for the `a`/`Shift+A`/`d` approval
+// keys, which `packaged.spec.ts`/this task's own hand-run smoke had to prove against the BUILT
+// app, not assume from source (`shortcuts.md` §5's own warning). Since 2026-10-01 the Approve
+// items no longer send keys at all (channel 2, above), and the one place this file still drives
+// the page with `sendInputEvent` is the slash-command typing of channel 1.
 //
 // A menu item whose action has neither an existing slash verb nor an existing `data-*` hook is
 // DROPPED, not invented — see {@link DROPPED_ITEMS}.
@@ -142,14 +151,35 @@ export function slashSequence(verb) {
  *   onSwitchProject?: () => void,
  *   onSlash?: (verb: string) => void,
  *   onClickHook?: (selector: string) => void,
- *   onApprovalKey?: (key: { keyCode: string, modifiers: InputModifiers }) => void,
  * }} MenuActions
+ *
+ * There is no key-sending action: since 2026-10-01 the Approve items call `onClickHook` with a
+ * `[data-approval-decision="…"]` selector (`APPROVAL_DECISION_SELECTORS`), and the old
+ * `onApprovalKey` member and `fireApprovalKey` sender are deleted.
  */
 
 /** @param {() => void} [fn] @returns {() => void} */
 function orNoop(fn) {
   return fn ?? (() => {});
 }
+
+/**
+ * The click-through selector of each Approve item: the page's own `data-approval-decision` hook on
+ * the takeover's three buttons (`web/src/ui/ApprovalTakeover.tsx`'s `DecisionRow`), whose value is
+ * the wire's `ApprovalDecision` string. Literal strings, like every other selector in this file,
+ * for the reason the slash verbs above are: Constraint 5 forbids importing from `web/`. Exactly one
+ * element matches each while an approval is pending, and none otherwise — which is also why
+ * `fireClickHook`'s "no such element" `false` is the right answer to a click that raced the card
+ * going away.
+ *
+ * PROVENANCE: NONE — hook names dictated by the web client (`DecisionRow`), not chosen here; the
+ * web side's `ApprovalTakeover.test.ts` pins them from its end.
+ */
+export const APPROVAL_DECISION_SELECTORS = {
+  allowOnce: '[data-approval-decision="allow_once"]',
+  allowAlways: '[data-approval-decision="allow_always"]',
+  deny: '[data-approval-decision="deny"]',
+};
 
 /**
  * Pure. Builds Electron's `MenuItemConstructorOptions[]` shape WITHOUT touching any Electron
@@ -199,7 +229,6 @@ export function menuTemplate(state, actions = {}) {
   const onSwitchProject = orNoop(actions.onSwitchProject);
   const onSlashRaw = actions.onSlash ?? (() => {});
   const onClickHookRaw = actions.onClickHook ?? (() => {});
-  const onApprovalKeyRaw = actions.onApprovalKey ?? (() => {});
 
   return [
     {
@@ -269,22 +298,24 @@ export function menuTemplate(state, actions = {}) {
       submenu: [
         // Enabled only when `[data-approval]` reads other than `"none"` (i.e. `"open"` —
         // `App.tsx`'s own two-value vocabulary for this attribute).
+        //
+        // Each item CLICKS its own button (channel 2, `fireClickHook`), by the hook that names the
+        // decision (`APPROVAL_DECISION_SELECTORS`) — not a key (2026-10-01, review B; the header's
+        // channel-2 paragraph has the account). A click works whichever element has focus, and
+        // it bypasses the takeover's key-arming delay, which is correct: a menu choice is
+        // deliberate, never a stray keystroke. It also settles the old "Escape-first dance"
+        // (`shortcuts.md` §2): nothing here depends on which handler happens to see a key first.
         {
           label: "Allow Once",
           enabled: approvalOpen,
-          click: () => onApprovalKeyRaw({ keyCode: "A", modifiers: [] }),
+          click: () => onClickHookRaw(APPROVAL_DECISION_SELECTORS.allowOnce),
         },
         {
           label: "Allow Always",
           enabled: approvalOpen,
-          click: () => onApprovalKeyRaw({ keyCode: "A", modifiers: ["shift"] }),
+          click: () => onClickHookRaw(APPROVAL_DECISION_SELECTORS.allowAlways),
         },
-        // "D", not Escape: `shortcuts.md` §2's own "Escape-first dance" finding — a synthetic
-        // Escape sent while the composer's `/` menu happens to be open would only close THAT
-        // menu, not deny the approval (Escape's handler ordering is state-dependent, which
-        // mac-app.md §3.3 already names as out of `sendInputEvent`'s fire-and-forget reach). "D"
-        // has no such ambiguity in `runtime/approvals.ts`'s own listener.
-        { label: "Deny", enabled: approvalOpen, click: () => onApprovalKeyRaw({ keyCode: "D", modifiers: [] }) },
+        { label: "Deny", enabled: approvalOpen, click: () => onClickHookRaw(APPROVAL_DECISION_SELECTORS.deny) },
       ],
     },
     {
@@ -410,8 +441,9 @@ export async function fireSlash(win, verb) {
 }
 
 /**
- * Channel (2), the click-through half: clicks the first element matching `selector` if one
- * exists. `selector` is always one of this file's own literal `data-*` strings (never page
+ * Channel (2): clicks the first element matching `selector` if one exists — the View items'
+ * `[data-bench-toggle]` and, since 2026-10-01, the three Approve items' `[data-approval-decision]`
+ * buttons. `selector` is always one of this file's own literal `data-*` strings (never page
  * content, never model output) — `menuTemplate`'s own `click` closures are the only caller.
  *
  * @param {import("electron").BrowserWindow} win
@@ -425,19 +457,4 @@ export async function fireClickHook(win, selector) {
     return false;
   })()`;
   return /** @type {Promise<boolean>} */ (win.webContents.executeJavaScript(script));
-}
-
-/**
- * Channel (2), the approval-key half: a matching `keyDown`/`keyUp` pair for one of the
- * `a`/`Shift+A`/`d` keys `runtime/approvals.ts`'s `decisionForKeyEvent` reads. No focus step —
- * the approval takeover's own listener is `document`-level capture with no focus prerequisite
- * (`shortcuts.md` §3).
- *
- * @param {import("electron").BrowserWindow} win
- * @param {{ keyCode: string, modifiers: InputModifiers }} key
- * @returns {void}
- */
-export function fireApprovalKey(win, key) {
-  win.webContents.sendInputEvent({ type: "keyDown", keyCode: key.keyCode, modifiers: key.modifiers });
-  win.webContents.sendInputEvent({ type: "keyUp", keyCode: key.keyCode, modifiers: key.modifiers });
 }

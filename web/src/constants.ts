@@ -179,3 +179,16 @@ export const AUTO_SCROLL_NEAR_BOTTOM_PX = 48;
  * PROVENANCE: NONE -- `capture` is a correctness requirement (the keyboard-ownership ordering
  * ruling above), not a tuned value; there is nothing to measure. */
 export const TAKEOVER_KEYDOWN_LISTENER_OPTIONS = { capture: true } as const;
+
+/** How long the keyboard must have been SILENT before the approval takeover's single-key
+ * shortcuts (a / Shift+A / d / Esc) may answer: counted from the card appearing AND from the last
+ * keydown of any kind (`ui/ApprovalTakeover.tsx`'s `makeTakeoverKeyHandler`). It gates keys only --
+ * the three buttons, and Electron's Approve menu, which clicks them, answer at once, always. It
+ * lived in `ui/ApprovalTakeover.tsx` until the 2026-10-01 closure moved it here, the F8 precedent
+ * above: a threshold sits in the one auditable module, under the census in `constants.test.ts`.
+ *
+ * PROVENANCE: Firefox's `security.dialog_enable_delay` preference, default 1000 ms -- the delay
+ * before a security-sensitive dialog's buttons take input, which exists for exactly this
+ * keystroke-jacking case: a prompt that appears under someone who is already typing must not take
+ * their next keystroke as its answer. Same value, same reason; nothing here is tuned. */
+export const KEY_ARM_DELAY_MS = 1000;

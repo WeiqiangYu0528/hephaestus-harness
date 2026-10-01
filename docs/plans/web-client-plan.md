@@ -1201,7 +1201,10 @@ Consequences that must be **built**, not assumed:
   a quiet no-op** (`crates/tui/src/screens/approval.rs:55-65`; the rendered legend is at
   `:192`, on a row the layout reserves at the bottom, `:187`, so it can never be the thing pushed
   off screen). Plus three buttons. **No timed "mis-click guard,"** because a magic delay would be
-  a constant with no provenance (Constraint 8).
+  a constant with no provenance (Constraint 8). *(Amended 2026-10-01: the buttons still have no
+  guard, but the KEYS now wait for a quiet second, `KEY_ARM_DELAY_MS`, which has its provenance in
+  Firefox's `security.dialog_enable_delay`; allow-always is `Shift+A`. `design/web-client.md` §7.1
+  has the account.)*
 - **`Esc` means deny while the takeover is up**, not "close the dialog." There is no dismissal
   that leaves the request unanswered.
 - **The takeover owns the keyboard while it is open** — it is checked before the overlay, before

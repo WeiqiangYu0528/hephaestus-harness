@@ -15,18 +15,26 @@
 // with the case-sensitive regexes `/allow once/`, `/allow always/` and `/deny/`), the unchanged
 // arguments block, and the card's look. A static render runs no effects, so the document-level
 // keydown listener below is still pinned as DATA (`TAKEOVER_KEYDOWN_LISTENER_OPTIONS`).
+//
+// Adversarial review B (2026-10-01) put the safety wiring under test: `takeoverDecisionFor` (which
+// key, which target, held keys, Shift versus Caps Lock) and `makeTakeoverKeyHandler` (WHEN a key may
+// answer -- disarmed for a quiet second after the card appears and after every other keydown),
+// driven with fake events; `DecisionRow` renders the disarmed look and the `data-approval-decision`
+// hooks Electron's Approve menu clicks. The same claims against a REAL keyboard stream are
+// `tests/e2e/approvals.spec.ts` flows 3b-3g.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { ARGUMENT_BLOCK_STYLE, TAKEOVER_KEYDOWN_LISTENER_OPTIONS } from "../constants";
+import { ARGUMENT_BLOCK_STYLE, KEY_ARM_DELAY_MS, TAKEOVER_KEYDOWN_LISTENER_OPTIONS } from "../constants";
 import type { PendingApproval } from "../runtime/store";
 import { sanitize } from "../runtime/store";
+import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
-import { ApprovalPanel, ApprovalTakeover, isEditableTarget, takeoverDecisionFor } from "./ApprovalTakeover";
-import type { ApprovalPanelProps } from "./ApprovalTakeover";
+import { ApprovalPanel, ApprovalTakeover, DecisionRow, isEditableTarget, makeTakeoverKeyHandler, takeoverDecisionFor } from "./ApprovalTakeover";
+import type { ApprovalPanelProps, TakeoverKeyEvent } from "./ApprovalTakeover";
 
 describe("the approval panel's props (Task 12 attack table item 8, against Task 13's real consumer)", () => {
   it("cannot be satisfied by a raw, un-sanitized string with no cast (compile-time only; see the line above this test)", () => {
@@ -170,27 +178,52 @@ describe("isEditableTarget -- is this keystroke typing into something?", () => {
   });
 });
 
-describe("takeoverDecisionFor -- the whole of what the document listener decides", () => {
+describe("takeoverDecisionFor -- which key answers, before the arming rule is asked", () => {
   const press = (
     key: string,
     target: EventTarget | null,
-    modifiers: { readonly ctrlKey?: boolean; readonly metaKey?: boolean; readonly altKey?: boolean } = {},
-  ) => ({ key, ctrlKey: false, metaKey: false, altKey: false, target, ...modifiers });
+    modifiers: {
+      readonly ctrlKey?: boolean;
+      readonly metaKey?: boolean;
+      readonly altKey?: boolean;
+      readonly shiftKey?: boolean;
+      readonly repeat?: boolean;
+    } = {},
+  ) => ({ key, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false, target, ...modifiers });
   const body = node({ tagName: "BODY" });
 
-  it("off any field -- the page body, a focused button, no target at all -- a / A / d / Escape answer: allow once, allow always, deny, deny", () => {
+  it("off any field -- the page body, a focused button, no target at all -- a / Shift+A / d / Escape answer: allow once, allow always, deny, deny", () => {
     for (const target of [body, node({ tagName: "BUTTON" }), null]) {
       expect(takeoverDecisionFor(press("a", target))).toBe("allow_once");
-      expect(takeoverDecisionFor(press("A", target))).toBe("allow_always");
+      expect(takeoverDecisionFor(press("A", target, { shiftKey: true }))).toBe("allow_always");
       expect(takeoverDecisionFor(press("d", target))).toBe("deny");
       expect(takeoverDecisionFor(press("Escape", target))).toBe("deny");
     }
   });
 
+  it("allow-always follows the Shift KEY, not the letter's case: Caps Lock turns a bare `a` into `A`, and that is still allow once (review B)", () => {
+    // Caps Lock on, Shift up -> `event.key === "A"`.
+    expect(takeoverDecisionFor(press("A", body))).toBe("allow_once");
+    // Caps Lock on, Shift held -> `event.key === "a"`, and Shift IS down.
+    expect(takeoverDecisionFor(press("a", body, { shiftKey: true }))).toBe("allow_always");
+    // Shift held on a plain keyboard -> "A".
+    expect(takeoverDecisionFor(press("A", body, { shiftKey: true }))).toBe("allow_always");
+  });
+
+  it("a held key never answers: `event.repeat` is a quiet no-op for every key that would otherwise (review B: holding `a` answered every queued approval, unseen)", () => {
+    for (const key of ["a", "A", "d", "Escape"]) {
+      for (const shiftKey of [false, true]) {
+        expect(takeoverDecisionFor(press(key, body, { repeat: true, shiftKey })), `${key} shift=${String(shiftKey)}`).toBeNull();
+      }
+    }
+    // ...and the same key without the repeat flag still does, so the null above is the flag's doing.
+    expect(takeoverDecisionFor(press("d", body))).toBe("deny");
+  });
+
   it("typed into a text field, NONE of the four answers anything -- a capital A in the sidebar search is not `allow always`", () => {
     const search = node({ tagName: "INPUT", type: "search" });
     for (const key of ["a", "A", "d", "Escape"]) {
-      expect(takeoverDecisionFor(press(key, search)), key).toBeNull();
+      expect(takeoverDecisionFor(press(key, search, { shiftKey: key === "A" })), key).toBeNull();
     }
   });
 
@@ -204,14 +237,14 @@ describe("takeoverDecisionFor -- the whole of what the document listener decides
     ];
     for (const target of targets) {
       for (const key of ["a", "A", "d", "Escape"]) {
-        expect(takeoverDecisionFor(press(key, target)), key).toBeNull();
+        expect(takeoverDecisionFor(press(key, target, { shiftKey: key === "A" })), key).toBeNull();
       }
     }
   });
 
   it("a checkbox or a radio in focus still answers: the carve-out is for typing, not for focus (typing a letter there types nothing)", () => {
     for (const type of ["checkbox", "radio", "range"]) {
-      expect(takeoverDecisionFor(press("A", node({ tagName: "INPUT", type }))), type).toBe("allow_always");
+      expect(takeoverDecisionFor(press("A", node({ tagName: "INPUT", type }), { shiftKey: true })), type).toBe("allow_always");
     }
   });
 
@@ -219,6 +252,7 @@ describe("takeoverDecisionFor -- the whole of what the document listener decides
     for (const modifier of ["ctrlKey", "metaKey", "altKey"] as const) {
       for (const key of ["a", "A", "d", "Escape"]) {
         expect(takeoverDecisionFor(press(key, body, { [modifier]: true })), `${modifier}+${key}`).toBeNull();
+        expect(takeoverDecisionFor(press(key, body, { [modifier]: true, shiftKey: true })), `${modifier}+shift+${key}`).toBeNull();
       }
     }
   });
@@ -227,6 +261,255 @@ describe("takeoverDecisionFor -- the whole of what the document listener decides
     for (const key of ["Enter", "b", "D", " ", "Tab"]) {
       expect(takeoverDecisionFor(press(key, body)), key).toBeNull();
     }
+  });
+});
+
+// THE ARMING RULE (adversarial review B, finding 1). `makeTakeoverKeyHandler` is the whole of the
+// document listener but its two DOM verbs, so every rule about WHEN a key may answer is driven here
+// with fake events: plain objects carrying the fields it reads and a counter on the two methods it
+// may call. Times are on `event.timeStamp`'s clock (milliseconds); the handler is told when the card
+// mounted. A refused key must be left COMPLETELY alone -- neither `preventDefault` nor
+// `stopPropagation` -- exactly like a key aimed at a text field.
+
+type KeyOverrides = Partial<Pick<TakeoverKeyEvent, "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat" | "target">>;
+
+/** A fake `keydown` at time `at`, aimed at the page body unless `overrides` says otherwise. */
+function fakeKey(key: string, at: number, overrides: KeyOverrides = {}): { readonly event: TakeoverKeyEvent; readonly counts: { prevented: number; stopped: number } } {
+  const counts = { prevented: 0, stopped: 0 };
+  const event: TakeoverKeyEvent = {
+    key,
+    timeStamp: at,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    repeat: false,
+    target: node({ tagName: "BODY" }),
+    ...overrides,
+    preventDefault: () => {
+      counts.prevented += 1;
+    },
+    stopPropagation: () => {
+      counts.stopped += 1;
+    },
+  };
+  return { event, counts };
+}
+
+/** A handler mounted at `mountedAt`, plus the answers it gave and what it reported about arming. */
+function mountedHandler(mountedAt = 0) {
+  const decisions: ApprovalDecision[] = [];
+  const armed: boolean[] = [];
+  const handler = makeTakeoverKeyHandler({ decide: (decision) => decisions.push(decision), mountedAt, onArmedChange: (value) => armed.push(value) });
+  /** Presses `key` at `at`; returns the event's two counters. */
+  const press = (key: string, at: number, overrides: KeyOverrides = {}) => {
+    const { event, counts } = fakeKey(key, at, overrides);
+    handler(event);
+    return counts;
+  };
+  return { press, decisions, armed };
+}
+
+const SEARCH_BOX = node({ tagName: "INPUT", type: "search" });
+
+describe("makeTakeoverKeyHandler -- the shortcuts start disarmed (review B finding 1)", () => {
+  it("the delay is Firefox's `security.dialog_enable_delay` default: 1000 ms", () => {
+    expect(KEY_ARM_DELAY_MS).toBe(1000);
+  });
+
+  it("within the delay of the card appearing, NO key answers -- and the refused key is left alone (no preventDefault, no stopPropagation)", () => {
+    for (const [key, shiftKey] of [["a", false], ["A", true], ["d", false], ["Escape", false]] as const) {
+      // a fresh card per key: the refused key is itself a keydown and would push the clock
+      const { press, decisions } = mountedHandler(5_000);
+      const counts = press(key, 5_000 + KEY_ARM_DELAY_MS - 1, { shiftKey });
+      expect(decisions, `${key} at mount + 999 ms`).toEqual([]);
+      expect(counts, `${key} is left untouched`).toEqual({ prevented: 0, stopped: 0 });
+    }
+    // the very first key, at the instant of mounting
+    const { press, decisions } = mountedHandler(5_000);
+    expect(press("a", 5_000)).toEqual({ prevented: 0, stopped: 0 });
+    expect(decisions).toEqual([]);
+  });
+
+  it("at exactly the delay after mounting a key DOES answer (>=, not >), and is consumed: preventDefault and stopPropagation once each", () => {
+    const { press, decisions } = mountedHandler(5_000);
+    const counts = press("a", 5_000 + KEY_ARM_DELAY_MS);
+    expect(decisions).toEqual(["allow_once"]);
+    expect(counts).toEqual({ prevented: 1, stopped: 1 });
+  });
+
+  it("armed, each of a / Shift+A / d / Escape answers once with its own decision", () => {
+    const cases = [
+      ["a", false, "allow_once"],
+      ["A", true, "allow_always"],
+      ["d", false, "deny"],
+      ["Escape", false, "deny"],
+    ] as const;
+    for (const [key, shiftKey, decision] of cases) {
+      const { press, decisions } = mountedHandler(0);
+      const counts = press(key, 10_000, { shiftKey });
+      expect(decisions, key).toEqual([decision]);
+      expect(counts, key).toEqual({ prevented: 1, stopped: 1 });
+    }
+  });
+
+  it("Escape is gated like the letters: too early it denies nothing, armed it denies", () => {
+    const early = mountedHandler(0);
+    early.press("Escape", 200);
+    expect(early.decisions).toEqual([]);
+    const late = mountedHandler(0);
+    late.press("Escape", 2_000);
+    expect(late.decisions).toEqual(["deny"]);
+  });
+
+  it("within the delay of the LAST keydown nothing answers: a key just typed keeps the shortcuts disarmed (the in-flight steer)", () => {
+    const { press, decisions } = mountedHandler(0);
+    press("x", 5_000); // armed, but not a decision key
+    press("a", 5_000 + KEY_ARM_DELAY_MS - 1);
+    expect(decisions).toEqual([]);
+  });
+
+  it("every keydown while disarmed pushes the arm time forward again, so typing straight through never arms it -- and a pause does", () => {
+    // the card appears 300 ms before the first letter of a steer that is already being typed
+    const { press, decisions } = mountedHandler(4_700);
+    // "Actually, don't" -- a key every 300 ms, a capital A first
+    const typed = "Actually, don't".split("");
+    typed.forEach((key, index) => press(key, 5_000 + index * 300));
+    expect(decisions).toEqual([]);
+    const lastAt = 5_000 + (typed.length - 1) * 300;
+    // 999 ms of silence is not enough...
+    press("a", lastAt + KEY_ARM_DELAY_MS - 1);
+    expect(decisions).toEqual([]);
+    // ...and that refused `a` was itself a keydown, so the quiet second restarts from IT
+    press("a", lastAt + KEY_ARM_DELAY_MS - 1 + KEY_ARM_DELAY_MS - 1);
+    expect(decisions).toEqual([]);
+    press("a", lastAt + 2 * (KEY_ARM_DELAY_MS - 1) + KEY_ARM_DELAY_MS);
+    expect(decisions).toEqual(["allow_once"]);
+  });
+
+  it("a held key keeps the shortcuts disarmed: its repeats are keydowns, and none of them answers", () => {
+    const { press, decisions } = mountedHandler(0);
+    press("a", 10_000); // armed: answers once (the first press is not a repeat)
+    expect(decisions).toEqual(["allow_once"]);
+    for (let step = 1; step <= 20; step += 1) {
+      const counts = press("a", 10_000 + step * 33, { repeat: true });
+      expect(counts, `repeat ${String(step)} is left alone`).toEqual({ prevented: 0, stopped: 0 });
+    }
+    // released and pressed again soon after: still inside the quiet second of the last repeat
+    press("a", 10_000 + 20 * 33 + 400);
+    expect(decisions).toEqual(["allow_once"]);
+  });
+
+  it("a repeat never answers even when it is the first key seen after a long silence", () => {
+    const { press, decisions } = mountedHandler(0);
+    const counts = press("a", 20_000, { repeat: true });
+    expect(decisions).toEqual([]);
+    expect(counts).toEqual({ prevented: 0, stopped: 0 });
+  });
+
+  it("two answers need a quiet second between them: letters typed straight after one decision do not answer the queued ones", () => {
+    const { press, decisions } = mountedHandler(0);
+    press("a", 10_000);
+    press("a", 10_150);
+    press("d", 10_300);
+    expect(decisions).toEqual(["allow_once"]);
+  });
+
+  it("a keydown aimed at a text field is typing too: it pushes the clock, so a key on the page right after it is refused", () => {
+    const { press, decisions } = mountedHandler(0);
+    press("s", 5_000, { target: SEARCH_BOX });
+    press("a", 5_400); // focus left the box; 400 ms after the last keystroke
+    expect(decisions).toEqual([]);
+    press("a", 5_400 + KEY_ARM_DELAY_MS);
+    expect(decisions).toEqual(["allow_once"]);
+  });
+
+  it("a pure modifier key is not typing: Shift goes down just before the A, and Shift+A after a quiet second still answers allow-always", () => {
+    const { press, decisions } = mountedHandler(0);
+    const shiftDown = press("Shift", 10_000, { shiftKey: true });
+    expect(shiftDown).toEqual({ prevented: 0, stopped: 0 });
+    press("A", 10_060, { shiftKey: true });
+    expect(decisions).toEqual(["allow_always"]);
+  });
+
+  it("...but an ordinary key IS typing: the same Shift+A fifty milliseconds after any other key is refused", () => {
+    const { press, decisions } = mountedHandler(0);
+    press("x", 10_000);
+    press("Shift", 10_040, { shiftKey: true });
+    press("A", 10_060, { shiftKey: true });
+    expect(decisions).toEqual([]);
+  });
+
+  it("every modifier key is exempt from the clock, so a Control/Alt/Meta/CapsLock tap does not disarm a pause that was long enough", () => {
+    for (const modifier of ["Alt", "AltGraph", "CapsLock", "Control", "Meta", "Shift"]) {
+      const { press, decisions } = mountedHandler(0);
+      press("x", 5_000);
+      press(modifier, 6_000); // exactly one quiet second after `x` -- the modifier tap itself must not restart it
+      press("a", 6_020);
+      expect(decisions, modifier).toEqual(["allow_once"]);
+    }
+  });
+
+  it("Ctrl, Cmd or Alt held never answers, even armed; the chord's keydown is typing, but the answer is simply null", () => {
+    for (const modifier of ["ctrlKey", "metaKey", "altKey"] as const) {
+      for (const [key, shiftKey] of [["a", false], ["A", true], ["d", false], ["Escape", false]] as const) {
+        const { press, decisions } = mountedHandler(0);
+        const counts = press(key, 10_000, { [modifier]: true, shiftKey });
+        expect(decisions, `${modifier}+${key}`).toEqual([]);
+        expect(counts, `${modifier}+${key}`).toEqual({ prevented: 0, stopped: 0 });
+      }
+    }
+  });
+
+  it("a key aimed at a text field never answers, even armed -- and the field gets it untouched", () => {
+    for (const [key, shiftKey] of [["a", false], ["A", true], ["d", false], ["Escape", false]] as const) {
+      const { press, decisions } = mountedHandler(0);
+      const counts = press(key, 10_000, { target: SEARCH_BOX, shiftKey });
+      expect(decisions, key).toEqual([]);
+      expect(counts, key).toEqual({ prevented: 0, stopped: 0 });
+    }
+  });
+
+  it("Caps Lock: a bare `a` that arrives as `A` (no Shift) answers allow ONCE, and Shift held over Caps Lock (`a`, Shift) answers allow always", () => {
+    const capsLockOnly = mountedHandler(0);
+    capsLockOnly.press("A", 10_000, { shiftKey: false });
+    expect(capsLockOnly.decisions).toEqual(["allow_once"]);
+    const capsLockAndShift = mountedHandler(0);
+    capsLockAndShift.press("a", 10_000, { shiftKey: true });
+    expect(capsLockAndShift.decisions).toEqual(["allow_always"]);
+  });
+
+  it("an event with no usable timestamp never arms (it fails closed), and is left out of the clock: the next well-formed key is judged on its own", () => {
+    for (const at of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const { press, decisions } = mountedHandler(0);
+      const counts = press("a", at);
+      expect(decisions, String(at)).toEqual([]);
+      expect(counts, String(at)).toEqual({ prevented: 0, stopped: 0 });
+      press("a", 20_000); // armed: a quiet second since mounting and since any WELL-FORMED key
+      expect(decisions, `${String(at)} then 20_000`).toEqual(["allow_once"]);
+    }
+  });
+
+  it("keys with no meaning here stay quiet whether armed or not, and still move the clock", () => {
+    const { press, decisions } = mountedHandler(0);
+    for (const key of ["Enter", "b", "D", " ", "Tab"]) {
+      const counts = press(key, 10_000);
+      expect(counts, key).toEqual({ prevented: 0, stopped: 0 });
+    }
+    expect(decisions).toEqual([]);
+    // Enter at 10_000 was typing: a bare `a` 500 ms later is refused
+    press("a", 10_500);
+    expect(decisions).toEqual([]);
+  });
+
+  it("reports, for every keydown, whether the shortcuts were armed for it -- the card's hint reads this", () => {
+    const { press, armed } = mountedHandler(0);
+    press("x", 100); // too early
+    press("x", 5_000); // armed (long quiet second)
+    press("x", 5_300); // typing resumed
+    press("Shift", 9_000, { shiftKey: true }); // modifier tap after a long pause: armed
+    press("a", 9_100); // answers; armed too (Shift was not typing)
+    expect(armed).toEqual([false, true, false, true, true]);
   });
 });
 
@@ -304,6 +587,68 @@ describe("ApprovalTakeover -- the hooks that must survive the restyle", () => {
     expect(markup.match(/<button type="button"/g)).toHaveLength(3);
     expect(markup.match(/<button/g)).toHaveLength(3);
   });
+
+  it("each button carries `data-approval-decision` naming its own decision -- the hook Electron's Approve menu clicks (review B)", () => {
+    const buttons = decisionButtons(markup);
+    const hooks = buttons.map((button) => button.match(/data-approval-decision="([^"]*)"/)?.[1] ?? "");
+    expect(hooks).toEqual(["allow_once", "allow_always", "deny"]);
+    // a click-through finds EXACTLY one element per selector on the page
+    for (const decision of ["allow_once", "allow_always", "deny"]) {
+      expect(markup.match(new RegExp(`data-approval-decision="${decision}"`, "g"))).toHaveLength(1);
+    }
+    expect(markup.match(/data-approval-decision=/g)).toHaveLength(3);
+  });
+
+  it("every hook is a real ApprovalDecision, and no hook is placed on anything but a button", () => {
+    const decisions: readonly ApprovalDecision[] = ["allow_once", "allow_always", "deny"];
+    for (const match of markup.matchAll(/<(\w+)[^>]*data-approval-decision="([^"]*)"/g)) {
+      expect(match[1]).toBe("button");
+      expect(decisions).toContain(match[2]);
+    }
+  });
+
+  it("a freshly mounted card shows the key hints and no 'keys arm' line (the hint only appears after a refused key)", () => {
+    expect(markup).not.toContain("Keys arm when you stop typing");
+    expect(markup).not.toContain("keys-hint");
+    expect(markup).not.toContain("invisible");
+  });
+});
+
+describe("DecisionRow -- the disarmed look (review B finding 1)", () => {
+  function renderRow(keysArmed: boolean): string {
+    return renderToStaticMarkup(createElement(DecisionRow, { keysArmed, onDecide: () => {} }));
+  }
+
+  it("armed: the three key hints show and there is no hint line", () => {
+    const markup = renderRow(true);
+    expect(markup).not.toContain("invisible");
+    expect(markup).not.toContain("Keys arm when you stop typing");
+    expect(markup.match(/<kbd/g)).toHaveLength(3);
+  });
+
+  it("disarmed: the key hints stay in the layout but are hidden, and a quiet 11px faint line says why, under the buttons", () => {
+    const markup = renderRow(false);
+    expect(markup.match(/<kbd class="[^"]*\binvisible\b[^"]*"/g)).toHaveLength(3);
+    const hint = markup.match(/<p[^>]*data-approval-role="keys-hint"[^>]*>[^<]*<\/p>/)?.[0] ?? "";
+    expect(hint).toContain(">Keys arm when you stop typing</p>");
+    for (const token of ["text-[11px]", "text-faint"]) {
+      expect(hint).toContain(token);
+    }
+    // under the buttons: after the decision group closes, not inside it
+    expect(markup.indexOf("keys-hint")).toBeGreaterThan(markup.lastIndexOf("</button>"));
+  });
+
+  it("the buttons are identical either way -- same names, same hooks, still clickable (a click is deliberate, never gated)", () => {
+    for (const keysArmed of [true, false]) {
+      const buttons = decisionButtons(renderRow(keysArmed));
+      expect(buttons).toHaveLength(3);
+      expect(buttons.map((button) => button.match(/aria-label="([^"]*)"/)?.[1])).toEqual(["a — allow once", "A — allow always", "d/Esc — deny"]);
+      for (const button of buttons) {
+        expect(button).not.toContain("disabled");
+        expect(button).not.toContain("aria-disabled");
+      }
+    }
+  });
 });
 
 describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () => {
@@ -378,6 +723,19 @@ describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () =>
     expect(deny).toContain(">d / esc</kbd>");
   });
 
+  // Danger ink on `--tint-bad` is about 2.8:1 in the light theme (review B2, ui-mac-native-plan.md
+  // D11), and Deny's label and `d / esc` hint are danger ink -- so its hover must not put that tint
+  // behind them. The hovered button answers with its border turning danger instead.
+  it("Deny's hover is its border turning danger, never a tint behind its danger ink", () => {
+    const [, allowAlways = "", deny = ""] = decisionButtons(markup);
+    expect(deny).toContain("hover:border-danger");
+    // no hover FILL of any kind (a regex, not a class-name literal: Tailwind scans test files too,
+    // and a literal would emit a dead rule into the bundle)
+    expect(deny).not.toMatch(/\bhover:bg-/);
+    // the other secondary keeps its own hover, which has no danger ink to protect
+    expect(allowAlways).toContain("hover:bg-surface-selected");
+  });
+
   it("the visible words are contained in their aria-labels (WCAG 2.5.3, label in name)", () => {
     for (const button of decisionButtons(markup)) {
       const label = (button.match(/aria-label="([^"]*)"/)?.[1] ?? "").toLowerCase();
@@ -419,13 +777,17 @@ describe("ApprovalPanel -- the honesty warnings", () => {
     expect(renderPanel()).not.toContain("data-sanitize-flag");
   });
 
-  it("renders each note under its established hook, as a tinted-red 8px-rounded 12px note", () => {
+  // The red is the 3px left edge `index.css`'s `[data-sanitize-flag]` rule draws (the hook below is
+  // what selects it); the TEXT is body ink, because danger on `--tint-bad` is about 2.8:1 in the
+  // light theme (review B2, ui-mac-native-plan.md D11) and these notes name `⟨U+xxxx⟩` codepoints.
+  it("renders each note under its established hook, as a tinted 8px-rounded 12px note in BODY ink (the red is the rule's left edge)", () => {
     const markup = renderPanel({ escapedNotice: "1 character escaped", nonAsciiWarning: true });
     for (const flag of ["non-ascii", "escaped"]) {
       const note = markup.match(new RegExp(`<p role="note" data-sanitize-flag="${flag}"[^>]*>`))?.[0] ?? "";
-      for (const token of ["rounded-[8px]", "bg-tint-bad", "text-danger", "text-[12px]", "px-2.5", "py-1.5"]) {
+      for (const token of ["rounded-[8px]", "bg-tint-bad", "text-body", "text-[12px]", "px-2.5", "py-1.5"]) {
         expect(note, flag).toContain(token);
       }
+      expect(note, flag).not.toContain("text-danger");
     }
     expect(markup).toContain("1 character escaped");
   });

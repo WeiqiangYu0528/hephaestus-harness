@@ -1,9 +1,13 @@
 // @ts-check
-// Every timeout, bound and fixed measurement this shell defines lives HERE and nowhere else, so
+// Every SHARED or TUNABLE timeout, bound and fixed measurement this shell defines lives HERE, so
 // Global Constraint 12 ("constants cite provenance") is auditable by reading one file -- the same discipline
 // `web/src/constants.ts` applies for the web client and `crates/core/src/config.rs` applies for
 // the Rust workspace (its `every_constant_has_a_provenance_comment` test is the precedent this
-// file has no equivalent test for yet, being empty).
+// file has no equivalent test for yet, being empty). A value PRIVATE to one module may stay beside
+// its one use: `badge.js`, `gui.js` and `project.js` each keep a few (a poll interval, a URL
+// pattern, a recents cap). This header used to say "and nowhere else", which those modules never
+// honoured; amended 2026-10-01 (adversarial review B) to say what the tree actually does, with no
+// code moved.
 //
 // Each constant added here must carry a `PROVENANCE:` comment naming the harness, incident, or
 // measurement it came from; where none exists, the comment says `PROVENANCE: NONE.` and explains

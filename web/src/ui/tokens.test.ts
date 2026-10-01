@@ -9,16 +9,19 @@
 //   2. twin identity: the two dark blocks are verbatim twins;
 //   3. reduced motion: the `prefers-reduced-motion` `:root` block collapses the durations and
 //      comes after the light `:root` block, so it wins on equal specificity;
-//   4. contrast floors per text role (D11), in both themes;
+//   4. contrast floors per text role (D11), in both themes -- including body ink on the three
+//      tints and the selected fill, which are MIXED here by the stylesheet's own `color-mix`
+//      formulas rather than read as hex;
 //   5. pinned values: every token's exact light and dark value, so a typo in any token fails;
 //   6. the handful of utility names other files already pin (`traceLanes.test.ts`,
 //      `Markdown.test.ts`) still exist in the `@theme` mapping.
 //
-// No new dependency: the brace-matching block extractor and the WCAG contrast function below
-// are both hand-rolled, deliberately -- this file IS the test for whether `index.css` parses the
-// way this suite assumes, so pulling in a real CSS parser would just move the risk rather than
-// remove it, and the file is small and regular enough (nothing nests but `color-mix(...)`, which
-// uses parens, not braces) that a depth-counting brace matcher is sufficient.
+// No new dependency: the brace-matching block extractor, the `color-mix` resolver and the WCAG
+// contrast function below are all hand-rolled, deliberately -- this file IS the test for whether
+// `index.css` parses the way this suite assumes, so pulling in a real CSS parser would just move
+// the risk rather than remove it, and the file is small and regular enough (nothing nests but
+// `color-mix(...)`, which uses parens, not braces) that a depth-counting brace matcher is
+// sufficient.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -167,6 +170,66 @@ function contrastRatio(hexA: string, hexB: string): number {
 }
 
 // ------------------------------------------------------------------------------------------
+// Resolving a token's declared VALUE to a hex colour. A contrast floor names tokens, and a token
+// is declared as a hex, as `var(--other)`, or as the tint formula `color-mix(in srgb, A N%, B)`:
+// N% of A over the rest, B. The tints are the colours text actually sits on, so the floors have
+// to be computed over them; the percentages are READ from the stylesheet and never restated here,
+// so retuning one in `index.css` moves its floor with it.
+// ------------------------------------------------------------------------------------------
+
+function rgbToHex(r: number, g: number, b: number): string {
+  return "#" + [r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("");
+}
+
+/** `pct`% of `a` over the rest `b`, in sRGB, channel by channel, rounded to the 8-bit value a
+ * browser paints. CSS Color 4 mixes in gamma-encoded sRGB, so this is plain linear interpolation
+ * of the 0-255 channels (both inputs here are opaque, so premultiplying changes nothing). */
+function mixSrgb(a: string, pct: number, b: string): string {
+  const [ar, ag, ab] = hexToRgb(a);
+  const [br, bg, bb] = hexToRgb(b);
+  const channel = (x: number, y: number): number => Math.round((x * pct + y * (100 - pct)) / 100);
+  return rgbToHex(channel(ar, br), channel(ag, bg), channel(ab, bb));
+}
+
+const NAMED_COLORS: ReadonlyMap<string, string> = new Map([
+  ["black", "#000000"],
+  ["white", "#ffffff"],
+]);
+const VAR_REFERENCE = /^var\(--([a-zA-Z0-9-]+)\)$/;
+const COLOR_MIX = /^color-mix\(in srgb,\s*(.+?)\s+(\d+(?:\.\d+)?)%\s*,\s*(.+)\)$/;
+
+/** Resolves a declared value against the theme block it came from: a 6-digit hex, `black`/`white`,
+ * `var(--name)` (followed, so `--bad` -> `--danger`), or `color-mix(in srgb, A N%, B)`. Throws on
+ * anything else (`transparent`, an `rgb()`, an undeclared token, a cycle) -- a floor must never
+ * pass because a colour quietly resolved to nothing. */
+function resolveColor(tokens: ReadonlyMap<string, string>, value: string, via: readonly string[] = []): string {
+  const text = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(text)) {
+    return text.toLowerCase();
+  }
+  const named = NAMED_COLORS.get(text);
+  if (named !== undefined) {
+    return named;
+  }
+  const reference = VAR_REFERENCE.exec(text)?.[1];
+  if (reference !== undefined) {
+    if (via.includes(reference)) {
+      throw new Error(`tokens.test.ts: --${reference} refers to itself (${[...via, reference].join(" -> ")})`);
+    }
+    const declared = tokens.get(reference);
+    if (declared === undefined) {
+      throw new Error(`tokens.test.ts: --${reference} not declared in the block under test`);
+    }
+    return resolveColor(tokens, declared, [...via, reference]);
+  }
+  const mix = COLOR_MIX.exec(text);
+  if (mix?.[1] !== undefined && mix[2] !== undefined && mix[3] !== undefined) {
+    return mixSrgb(resolveColor(tokens, mix[1], via), Number(mix[2]), resolveColor(tokens, mix[3], via));
+  }
+  throw new Error(`tokens.test.ts: cannot resolve ${JSON.stringify(value)} to a hex colour`);
+}
+
+// ------------------------------------------------------------------------------------------
 // 1. Parity -- same set of custom property names in light vs. each dark block, except the tokens
 //    that do not vary by theme, which `index.css` declares ONCE, in `:root` only: the motion
 //    tokens (`--dur-*`, `--ease`). A dark block matches at specificity (0,2,0) and would
@@ -252,11 +315,16 @@ describe("reduced motion collapses the durations in every theme", () => {
 //    weakest tier, held only to a floor that keeps it visible), and the filled message colours
 //    trade contrast for fidelity to the reference screenshot -- D11's documented trade, the same
 //    one Apple's Messages makes.
+//
+//    A role colour as TEXT on a tint is not held to a floor, because it is not allowed: accent on
+//    `--tint-accent` and danger on `--tint-bad` are about 2.8:1 in the light theme and accent on
+//    `--surface-selected` is about 2.7:1 (review B2, 2026-10-01). Text on a tint or the selected
+//    fill is body ink, held to 4.5:1 below, and the role colour moves to a dot, an icon or an edge.
 // ------------------------------------------------------------------------------------------
 
 interface ContrastRow {
   readonly fgs: readonly string[]; // token names, resolved against the theme block under test
-  readonly bgs: readonly string[]; // token names, resolved against the same theme block
+  readonly bgs: readonly string[]; // token names (a tint is mixed by its own formula), same block
   readonly floor: number;
 }
 
@@ -279,14 +347,16 @@ const CONTRAST_FLOORS: readonly ContrastRow[] = [
   { fgs: ["good", "danger"], bgs: ["surface-page"], floor: 3.5 },
   // the ink ON a filled accent / danger / stop surface -- D11's documented trade
   { fgs: ["on-accent"], bgs: ["accent", "danger", "stop"], floor: 3.0 },
+  // body ink ON the three tints: full AA. This is where status text sits (the header chips, the
+  // offline banner, the sanitizer's notes); the role colour is carried by a dot, an icon or an
+  // edge, never by the text. The fourth fill the rule names, the selected one (a card's "Needs
+  // approval"), is the first row's `surface-selected`.
+  { fgs: ["text-body"], bgs: ["tint-accent", "tint-bad", "tint-good"], floor: 4.5 },
 ];
 
+/** A token's colour as hex, resolved through `var()` and `color-mix` against its own theme block. */
 function hexOf(tokens: ReadonlyMap<string, string>, name: string): string {
-  const value = tokens.get(name);
-  if (value === undefined) {
-    throw new Error(`tokens.test.ts: --${name} not declared in the block under test`);
-  }
-  return value;
+  return resolveColor(tokens, `var(--${name})`);
 }
 
 describe.each([
@@ -305,6 +375,54 @@ describe.each([
       }
     }
   }
+});
+
+// The floors above are only as good as the colours they compute, so the tints are pinned to what a
+// browser actually paints. MEASURED in Chromium (a probe page reading `getComputedStyle(el)
+// .backgroundColor` for each formula, 2026-10-01), which reports the unrounded mix as
+// `color(srgb r g b)`; times 255 and rounded to the 8-bit value that reaches the screen:
+//   light  accent 12% over #f3f3f3 -> srgb(0.866353 0.901647 0.954353) -> #dde6f3
+//   light  good   14% over #f3f3f3 -> srgb(0.836549 0.886510 0.848078) -> #d5e2d8
+//   light  danger 14% over #f3f3f3 -> srgb(0.949098 0.859059 0.866745) -> #f2dbdd
+//   dark   accent 12% over #2a2a2c -> srgb(0.172706 0.208000 0.267608) -> #2c3544
+//   dark   good   14% over #2a2a2c -> srgb(0.168000 0.256392 0.196706) -> #2b4132
+//   dark   danger 14% over #2a2a2c -> srgb(0.267373 0.181176 0.190667) -> #442e31
+describe("the tint resolver matches what a browser paints", () => {
+  const THEME_BLOCK = { light: LIGHT_ROOT, dark: DARK_ATTR } as const;
+  const MEASURED: ReadonlyArray<readonly [theme: keyof typeof THEME_BLOCK, token: string, hex: string]> = [
+    ["light", "tint-accent", "#dde6f3"],
+    ["light", "tint-good", "#d5e2d8"],
+    ["light", "tint-bad", "#f2dbdd"],
+    ["dark", "tint-accent", "#2c3544"],
+    ["dark", "tint-good", "#2b4132"],
+    ["dark", "tint-bad", "#442e31"],
+  ];
+
+  it.each(MEASURED)("%s --%s mixes to %s", (theme, token, hex) => {
+    expect(hexOf(declarations(THEME_BLOCK[theme]), token)).toBe(hex);
+  });
+
+  it("follows var() through an alias: --tint-bad is built on --bad, which is --danger", () => {
+    const tokens = declarations(LIGHT_ROOT);
+    expect(hexOf(tokens, "bad")).toBe(hexOf(tokens, "danger"));
+    expect(mixSrgb(hexOf(tokens, "danger"), 14, hexOf(tokens, "surface-card"))).toBe(hexOf(tokens, "tint-bad"));
+  });
+
+  it("mixes N% of the FIRST colour over the rest: 100% is the first, 0% is the second", () => {
+    expect(mixSrgb("#ff0000", 100, "#0000ff")).toBe("#ff0000");
+    expect(mixSrgb("#ff0000", 0, "#0000ff")).toBe("#0000ff");
+    expect(mixSrgb("#000000", 50, "#ffffff")).toBe("#808080");
+  });
+
+  it("refuses a value it cannot resolve, an undeclared token and a cycle, instead of passing a floor on nothing", () => {
+    const tokens = new Map([
+      ["loop-a", "var(--loop-b)"],
+      ["loop-b", "var(--loop-a)"],
+    ]);
+    expect(() => resolveColor(tokens, "transparent")).toThrow(/cannot resolve/);
+    expect(() => resolveColor(tokens, "var(--missing)")).toThrow(/not declared/);
+    expect(() => resolveColor(tokens, "var(--loop-a)")).toThrow(/refers to itself/);
+  });
 });
 
 // ------------------------------------------------------------------------------------------
@@ -372,7 +490,6 @@ const DERIVED_TOKENS: readonly Pinned[] = [
     "color-mix(in srgb, var(--accent) 12%, var(--surface-card))",
     "color-mix(in srgb, var(--accent) 12%, var(--surface-card))",
   ],
-  ["--tint-heat", "var(--tint-accent)", "var(--tint-accent)"],
   [
     "--tint-good",
     "color-mix(in srgb, var(--good) 14%, var(--surface-card))",

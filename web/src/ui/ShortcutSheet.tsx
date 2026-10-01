@@ -42,6 +42,17 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { keys: "d / Esc", does: "deny (approval takeover only)" },
 ];
 
+/** The one plain line under the key table that says WHEN the approval keys (`a`, `Shift+A`,
+ * `d` / `Esc`) work, because for a second after the card appears, and after any other key, they do
+ * not: they could otherwise answer an approval with the next letter of a steer the person was
+ * still typing (`ui/ApprovalTakeover.tsx`'s `makeTakeoverKeyHandler`; adversarial review B,
+ * 2026-10-01). The buttons are never gated. "A second" is `KEY_ARM_DELAY_MS` (`constants.ts`),
+ * pinned against this sentence in `ShortcutSheet.test.ts`.
+ *
+ * PROVENANCE: NONE -- documentation content, not a tuned value; the number behind it has its own
+ * (`KEY_ARM_DELAY_MS`: Firefox's `security.dialog_enable_delay`). */
+export const APPROVAL_KEYS_NOTE = "The approval keys work once you have stopped typing for a second. The buttons always work.";
+
 /** `Object.entries` order over a plain-string-keyed object IS insertion order in JS, but Global
  * Constraint 9 forbids leaning on that for anything rendered regardless (it wants an EXPLICIT
  * comparator, not an implicit guarantee that survives only until someone reorders the source
@@ -97,6 +108,7 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
           </div>
         ))}
       </dl>
+      <p className="mt-2 text-[11px] leading-[15px] text-muted">{APPROVAL_KEYS_NOTE}</p>
       {/* The two parity-table headings are small muted sentence-case titles, like every other
           section title in this client; the sheet's one display heading is the title above. */}
       <section aria-label="ported from the TUI" className="mt-4 border-t border-rule pt-3">

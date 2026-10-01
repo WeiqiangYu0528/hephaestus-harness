@@ -16,6 +16,13 @@
 // `agentMessage.test.ts` reads those two Rust sources and fails when either string drifts from
 // what is matched here, so a wording change on the Rust side cannot quietly turn every agent
 // message back into a plain note.
+//
+// THE BODY IS NOT TRUSTED. It is the child's own final text, and a child can write anything --
+// including a line that is character for character a header. The bytes alone cannot tell the
+// server's joins from a child's quotation, so {@link parseChildResults} splits after the first
+// block only where the transcript itself vouches for the header: the child it names is one this
+// transcript's `task` cards spawned ({@link knownChildIdsOf}), and its result has not already
+// been taken earlier in the same message.
 import type { ChatItem } from "../runtime/store";
 import type { ChildOutcome } from "../wire/generated/ChildOutcome";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -53,33 +60,66 @@ function parseHeader(line: string): { readonly session: string; readonly outcome
 /** Splits a follow-up message into its child-result blocks, or `null` when it is not one.
  *
  * `null` unless the text STARTS with a valid header line -- a header-like line further down is
- * body text, never a reason to treat the message as an agent message. After that, every header
- * line starts a new block. A header only counts at the start of a line that follows a blank line:
- * that is how the producer joins blocks, and it keeps a child's own text that happens to quote a
- * header mid-paragraph from splitting the message. `body` is trimmed (and may be empty: a child
- * that ended with no final text still produced a header). */
-export function parseChildResults(text: string): ChildResult[] | null {
+ * body text, never a reason to treat the message as an agent message. That leading header is the
+ * server's own, so it is taken on sight. Every LATER header line starts a new block only when all
+ * three hold:
+ *
+ *  1. it follows a blank line -- that is how the producer joins blocks, and it keeps a child's own
+ *     text that happens to quote a header mid-paragraph from splitting the message;
+ *  2. the session it names is in `knownChildIds` -- a child this transcript's `task` cards spawned
+ *     ({@link knownChildIdsOf}), so a header naming a session the transcript never heard of is
+ *     only text;
+ *  3. that session has not already been taken earlier in this message, the leading header's
+ *     included -- one child settles once, so a second header for it can only be a quotation.
+ *
+ * A header that fails any of the three stays in the current block's body, verbatim. Without
+ * `knownChildIds` (the default) NO later header qualifies and a message is always one block: that
+ * is the safe direction, because the alternative -- trusting every header-shaped line -- lets one
+ * child's final text draw a second red card under another agent's name.
+ *
+ * WHAT THIS DOES NOT SETTLE. A child's text can still name a real sibling whose result has not
+ * come up earlier in the message, and that header splits. Nothing in the bytes tells it from the
+ * server's own join; closing that needs the server to mark the boundaries it writes. `body` is
+ * trimmed (and may be empty: a child that ended with no final text still produced a header). */
+export function parseChildResults(text: string, knownChildIds?: ReadonlySet<string>): ChildResult[] | null {
   const lines = text.split("\n");
   const first = parseHeader(lines[0] ?? "");
   if (first === null) {
     return null;
   }
   const results: ChildResult[] = [];
+  const taken = new Set<string>([first.session]);
   let current = first;
   let body: string[] = [];
   for (let i = 1; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     const header = lines[i - 1] === "" ? parseHeader(line) : null;
-    if (header === null) {
+    if (header === null || knownChildIds?.has(header.session) !== true || taken.has(header.session)) {
       body.push(line);
       continue;
     }
     results.push({ ...current, body: body.join("\n").trim() });
+    taken.add(header.session);
     current = header;
     body = [];
   }
   results.push({ ...current, body: body.join("\n").trim() });
   return results;
+}
+
+/** The ids of every child session the `task` cards in `items` spawned -- the `knownChildIds` a
+ * transcript hands {@link parseChildResults}. A non-null `child` only ever belongs to a `task` call
+ * (`ToolCard.child`'s own doc), the same test `ui/App.tsx`'s `childSessionIdsOf` makes; this is a
+ * set because the caller asks "is this id one of ours", never "in what order". */
+export function knownChildIdsOf(items: readonly ChatItem[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    const session = item.kind === "tool" ? item.card.child?.session : undefined;
+    if (session !== undefined) {
+      ids.add(session);
+    }
+  }
+  return ids;
 }
 
 /** The label row's small suffix for an outcome that is not the ordinary one: nothing for
