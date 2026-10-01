@@ -765,6 +765,18 @@ export interface TranscriptProps {
    * dispatched by `ui/App.tsx` -- see {@link buildRenderers}'s own doc for why this is a bare
    * callback rather than a third context object. */
   readonly onWatch: (session: SessionId) => void;
+  // The two props below arrive with the macOS-native restyle's T3 (docs/plans/ui-mac-native-plan.md),
+  // threaded through `ui/App.tsx` AHEAD of the Transcript restyle (T5) so that task never has to
+  // touch the shell. Both are OPTIONAL and nothing in this file reads them yet.
+  /** `turnIsRunning(state)` for the session on screen -- true whenever a turn is genuinely
+   * running, whether THIS client's own slot is occupied or another connected client started it.
+   * The restyled transcript's muted "Thinking…" line reads it (shown while running with no
+   * streamed text yet). */
+  readonly running?: boolean;
+  /** The roster title of the given session, or `null` while the server has none
+   * (`SessionSummary.title`, T1; `ui/App.tsx` reads `AppState.sessions`). The agent-message
+   * card's label falls back to it, after the matching `task` card's own description (D7). */
+  readonly titleFor?: (id: SessionId) => string | null;
   /** Fix pass (observability.md §4.1, the view-switch defect): `ui/App.tsx` keeps BOTH
    * `Transcript` and `TracePane` mounted across a view switch now, toggling this instead of
    * remounting -- see that file's own `middleBody` doc. Rendered verbatim as the DOM `hidden`

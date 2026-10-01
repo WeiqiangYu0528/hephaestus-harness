@@ -489,6 +489,12 @@ export interface ComposerProps {
   /** Dispatches `set_mode` (`runtime/reducer.ts`) -- the same `AppEvent` `ModeChip`'s own click/
    * keyboard toggle always produces, never a second path. */
   readonly onToggleMode: () => void;
+  /** Picks a permission mode BY NAME (ui-mac-native-plan.md T3, D8): dispatches `set_mode` with
+   * `target`, the picker form `runtime/reducer.ts` gained in T1b -- the same request path and
+   * guards as the cycle above, but naming the mode already in effect is a silent no-op. OPTIONAL
+   * and nothing reads it yet: the restyled mode dropdown (T6) is what calls it, and `ui/App.tsx`
+   * threads it now so that task never has to touch the shell. */
+  readonly onSetMode?: (target: PermissionMode) => void;
   /** skills-plan.md Task 16 (skills.md §10.2): the last `skill/list` reply for the active
    * session, `null` before the `/` menu has ever opened this session -- threaded down from
    * `state.skills` (`ui/App.tsx`, Constraint 14). */

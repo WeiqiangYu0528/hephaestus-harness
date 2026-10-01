@@ -3,13 +3,30 @@
 // of it -- the `data-*` contract this task declares once (spec §10.3 mechanism 3) -- and is
 // exactly what a layer-1 test CAN assert against with no DOM at all: this file imports it
 // straight out of the `.tsx` module (no JSX needed here) and checks its output directly.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { DATA_ATTRIBUTES } from "../constants";
 import { initialState } from "../runtime/store";
-import type { AppState } from "../runtime/store";
+import type { AppState, ChatItem } from "../runtime/store";
+import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
-import { dataAttributesFor, sessionKeysFor } from "./App";
+import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { ToolCallId } from "../wire/generated/ToolCallId";
+import {
+  activeSummaryOf,
+  childSessionIdsOf,
+  dataAttributesFor,
+  dialectForModel,
+  gridTemplateColumnsFor,
+  panelPreference,
+  sessionKeysFor,
+  shellLayoutFor,
+  titleOfSession,
+} from "./App";
+import { Header } from "./Header";
+import type { HeaderProps } from "./Header";
 
 function stateWith(overrides: Partial<AppState>): AppState {
   return { ...initialState(), ...overrides };
@@ -179,5 +196,380 @@ describe("sessionKeysFor", () => {
     const keys = sessionKeysFor(null);
     expect(keys.transcript).toBe("transcript-no-session");
     expect(keys.trace).toBe("trace-no-session");
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// The macOS-native restyle's T3 (docs/plans/ui-mac-native-plan.md): the shell's layout decisions
+// and the lookups it threads to the Sidebar/Transcript/Composer. `App`'s own render is
+// Playwright's territory; everything below is a pure function of its arguments, asserted with no
+// DOM (Global Constraint 13).
+// ---------------------------------------------------------------------------------------
+
+/** A full `SessionSummary` -- `readyOn` above builds the same shape inline for the one test that
+ * needs a ready entry; these tests need rows with their own ids, models and titles. */
+function summaryFor(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: id as SessionId,
+    cwd: "/repo",
+    model: "m",
+    created_at: 0 as never,
+    updated_at: 0 as never,
+    next_seq: 0 as never,
+    closed: false,
+    parent: null,
+    forked_from: null,
+    last_turn: null,
+    last_step: null,
+    hidden: false,
+    context_window: null,
+    title: null,
+    mode: null,
+    ...overrides,
+  };
+}
+
+describe("shellLayoutFor -- `sidebar | main | [bench]`, the bench closed until asked for", () => {
+  const WIDE = { benchRegimeIsColumn: true, sidebarRegimeIsColumn: true };
+  const NARROW = { benchRegimeIsColumn: false, sidebarRegimeIsColumn: false };
+  const UNASKED = { benchShown: null, sidebarShown: null };
+
+  it("THE BENCH IS CLOSED BY DEFAULT in a wide window (it used to open wherever it fitted as a column)", () => {
+    const layout = shellLayoutFor(UNASKED, WIDE);
+    expect(layout.benchOpen).toBe(false);
+    expect(layout.benchIsColumn).toBe(false);
+    expect(layout.benchIsSheet).toBe(false);
+  });
+
+  it("...and in a narrow one", () => {
+    const layout = shellLayoutFor(UNASKED, NARROW);
+    expect(layout.benchOpen).toBe(false);
+    expect(layout.benchIsColumn).toBe(false);
+    expect(layout.benchIsSheet).toBe(false);
+  });
+
+  it("an explicitly opened bench is a column where the grid has room for one, a sheet where it does not", () => {
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: null }, WIDE)).toMatchObject({ benchOpen: true, benchIsColumn: true, benchIsSheet: false });
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: null }, NARROW)).toMatchObject({ benchOpen: true, benchIsColumn: false, benchIsSheet: true });
+  });
+
+  it("an explicitly opened bench survives a resize -- the same preference, either regime, stays open", () => {
+    const prefs = { benchShown: true, sidebarShown: null };
+    expect(shellLayoutFor(prefs, WIDE).benchOpen).toBe(true);
+    expect(shellLayoutFor(prefs, NARROW).benchOpen).toBe(true);
+  });
+
+  it("the bench is column-capable at >= 1100px only: the bench regime and the sidebar regime are independent", () => {
+    const layout = shellLayoutFor({ benchShown: true, sidebarShown: null }, { benchRegimeIsColumn: false, sidebarRegimeIsColumn: true });
+    expect(layout).toMatchObject({ benchIsSheet: true, sidebarIsColumn: true });
+  });
+
+  it("THE SIDEBAR IS OPEN BY DEFAULT as a column in a wide window, exactly as before", () => {
+    expect(shellLayoutFor(UNASKED, WIDE)).toMatchObject({ sidebarOpen: true, sidebarIsColumn: true, sidebarIsSheet: false });
+  });
+
+  it("...and closed by default as a sheet in a narrow one (a sheet over every narrow load would be wrong)", () => {
+    expect(shellLayoutFor(UNASKED, NARROW)).toMatchObject({ sidebarOpen: false, sidebarIsColumn: false, sidebarIsSheet: false });
+  });
+
+  it("the sidebar can now be hidden at a wide width too: an explicit `false` leaves neither a column nor a sheet", () => {
+    expect(shellLayoutFor({ benchShown: null, sidebarShown: false }, WIDE)).toMatchObject({
+      sidebarOpen: false,
+      sidebarIsColumn: false,
+      sidebarIsSheet: false,
+    });
+  });
+
+  it("an explicitly opened sidebar in a narrow window is a sheet", () => {
+    expect(shellLayoutFor({ benchShown: null, sidebarShown: true }, NARROW)).toMatchObject({ sidebarIsColumn: false, sidebarIsSheet: true });
+  });
+
+  it("`anySheetOpen` is true exactly when either panel is floated", () => {
+    expect(shellLayoutFor(UNASKED, WIDE).anySheetOpen).toBe(false);
+    expect(shellLayoutFor(UNASKED, NARROW).anySheetOpen).toBe(false);
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: null }, NARROW).anySheetOpen).toBe(true);
+    expect(shellLayoutFor({ benchShown: null, sidebarShown: true }, NARROW).anySheetOpen).toBe(true);
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: true }, WIDE).anySheetOpen).toBe(false);
+  });
+});
+
+describe("panelPreference -- what a show/hide request stores", () => {
+  it("storing the regime's own default stores `null` (unpinned), so a dismissed SHEET never collapses the column it becomes at a wider width", () => {
+    expect(panelPreference(false, false)).toBeNull(); // closing a sheet (or the bench) lands back on the default
+    expect(panelPreference(true, true)).toBeNull(); // re-showing a hidden column does too
+  });
+
+  it("anything else is stored as a real boolean, which survives a resize", () => {
+    expect(panelPreference(true, false)).toBe(true); // the human opened the (default-closed) bench
+    expect(panelPreference(false, true)).toBe(false); // the human collapsed the (default-open) sidebar column
+  });
+
+  it("the bench's regime default is `false`: opening it stores `true`, closing it unpins -- the round trip leaves no residue", () => {
+    const afterOpen = panelPreference(true, false);
+    expect(afterOpen).toBe(true);
+    expect(shellLayoutFor({ benchShown: afterOpen, sidebarShown: null }, { benchRegimeIsColumn: true, sidebarRegimeIsColumn: true }).benchOpen).toBe(true);
+    const afterClose = panelPreference(false, false);
+    expect(afterClose).toBeNull();
+    expect(shellLayoutFor({ benchShown: afterClose, sidebarShown: null }, { benchRegimeIsColumn: true, sidebarRegimeIsColumn: true }).benchOpen).toBe(false);
+  });
+});
+
+describe("gridTemplateColumnsFor -- the plan's track list", () => {
+  it("the main column alone is `minmax(0, 1fr)` -- never a bare 1fr, which would refuse to shrink below its content", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: false, benchIsColumn: false })).toBe("minmax(0, 1fr)");
+  });
+
+  it("a sidebar column is `clamp(260px, 24vw, 340px)`", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: false })).toBe("clamp(260px, 24vw, 340px) minmax(0, 1fr)");
+  });
+
+  it("a bench column is 360px", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: false, benchIsColumn: true })).toBe("minmax(0, 1fr) 360px");
+  });
+
+  it("both, in DOM order: sidebar | main | bench", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: true })).toBe("clamp(260px, 24vw, 340px) minmax(0, 1fr) 360px");
+  });
+});
+
+describe("activeSummaryOf -- the session the header describes", () => {
+  it("is null until the entry sequence reaches `ready`: nothing is on screen to describe", () => {
+    expect(activeSummaryOf(stateWith({}))).toBeNull();
+  });
+
+  it("is the roster's row for the active session -- T1b keeps its title filled there", () => {
+    const state = stateWith({
+      entry: { kind: "ready", models: [], summary: summaryFor("s1", { title: null }) },
+      sessions: [summaryFor("s0"), summaryFor("s1", { title: "Fix image loading" })],
+    });
+    expect(activeSummaryOf(state)?.title).toBe("Fix image loading");
+  });
+
+  it("falls back to the entry's own summary while the roster has not caught up with a brand-new session", () => {
+    const state = stateWith({
+      entry: { kind: "ready", models: [], summary: summaryFor("s9", { cwd: "/Users/max/code/commander" }) },
+      sessions: [summaryFor("s0")],
+    });
+    expect(activeSummaryOf(state)?.cwd).toBe("/Users/max/code/commander");
+  });
+});
+
+describe("titleOfSession -- the Transcript's `titleFor` lookup", () => {
+  const sessions = [summaryFor("a", { title: "First" }), summaryFor("b", { title: null })];
+
+  it("is the roster title of the named session", () => {
+    expect(titleOfSession(sessions, "a" as SessionId)).toBe("First");
+  });
+
+  it("is null while the server has no title for it, and for a session the roster does not list", () => {
+    expect(titleOfSession(sessions, "b" as SessionId)).toBeNull();
+    expect(titleOfSession(sessions, "missing" as SessionId)).toBeNull();
+  });
+});
+
+describe("childSessionIdsOf -- the distinct child sessions of the active transcript's `task` cards", () => {
+  function toolItem(call: string, child: string | null): ChatItem {
+    return {
+      kind: "tool",
+      card: {
+        call: call as ToolCallId,
+        name: child === null ? "bash" : "task",
+        summary: "s",
+        state: { kind: "running" },
+        index: 1,
+        durationMs: null,
+        exitCode: null,
+        child: child === null ? null : { session: child as SessionId, description: "d", status: "running" },
+        ranUnaskedInAuto: false,
+      },
+    };
+  }
+
+  it("is empty for an empty transcript", () => {
+    expect(childSessionIdsOf([])).toEqual([]);
+  });
+
+  it("collects each task card's child session id, in order of first appearance", () => {
+    expect(childSessionIdsOf([toolItem("c1", "kid-a"), toolItem("c2", "kid-b")])).toEqual(["kid-a", "kid-b"]);
+  });
+
+  it("is distinct: two cards naming the same child count once", () => {
+    expect(childSessionIdsOf([toolItem("c1", "kid-a"), toolItem("c2", "kid-a"), toolItem("c3", "kid-b")])).toEqual(["kid-a", "kid-b"]);
+  });
+
+  it("skips tool cards that never spawned a child, and every non-tool item", () => {
+    const items: ChatItem[] = [
+      { kind: "notice", text: "hello" },
+      toolItem("c1", null),
+      toolItem("c2", "kid-a"),
+      { kind: "user", text: "hi", echo: "confirmed", images: [] },
+    ];
+    expect(childSessionIdsOf(items)).toEqual(["kid-a"]);
+  });
+});
+
+describe("dialectForModel -- the Sidebar's provider-monogram lookup", () => {
+  const roster: ModelProfileView[] = [
+    { name: "fast", model_tag: "gpt-x-mini", dialect: "openai", base_url: "http://127.0.0.1:11434" },
+    { name: "claude-sonnet", model_tag: "claude-sonnet", dialect: "anthropic", base_url: "https://api.anthropic.com" },
+  ];
+
+  it("is the dialect of the profile whose NAME the session's model reads back as", () => {
+    expect(dialectForModel(roster, "fast")).toBe("openai");
+    expect(dialectForModel(roster, "claude-sonnet")).toBe("anthropic");
+  });
+
+  it("is null for a model the roster does not know, and for an empty roster", () => {
+    expect(dialectForModel(roster, "retired-model")).toBeNull();
+    expect(dialectForModel([], "fast")).toBeNull();
+  });
+
+  it("matches by name alone: a session whose model is another profile's raw `model_tag` borrows no dialect", () => {
+    expect(dialectForModel(roster, "gpt-x-mini")).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// `Header.tsx`'s markup, statically rendered (`react-dom/server`, the pattern `ModeChip.test.ts`
+// uses): the facts the shell, Electron and the e2e suite depend on. The ⋯ menu is closed in a
+// static render (its open state is a `useState` default), so its rows are `menuModel.test.ts`'s.
+// ---------------------------------------------------------------------------------------
+
+function renderHeader(overrides: Partial<HeaderProps> = {}): string {
+  return renderToStaticMarkup(
+    createElement(Header, {
+      title: "Cloudflare in project",
+      subtitle: "commander · Connected",
+      status: null,
+      sidebarIsColumn: true,
+      onShowSidebar: () => {},
+      benchOpen: false,
+      onToggleBench: () => {},
+      view: "transcript",
+      onSelectView: () => {},
+      onOpenPanel: () => {},
+      ...overrides,
+    }),
+  );
+}
+
+describe("Header -- the 44px strip", () => {
+  it("is the window drag region: 44px tall, 26px side padding, page surface, no bottom border", () => {
+    const markup = renderHeader();
+    for (const token of ["drag-region", "h-[44px]", "px-[26px]", "bg-surface-page", "items-center", "gap-3", "shrink-0"]) {
+      expect(markup).toContain(token);
+    }
+    expect(markup).not.toContain("border-b");
+  });
+
+  it("shows the title (bold, 13px) over the subtitle (grey, 11px)", () => {
+    const markup = renderHeader();
+    expect(markup).toContain(">Cloudflare in project<");
+    expect(markup).toContain(">commander · Connected<");
+    expect(markup).toMatch(/<h1[^>]*text-\[13px\][^>]*font-semibold[^>]*text-strong[^>]*>/);
+    expect(markup).toMatch(/<p[^>]*text-\[11px\][^>]*text-muted[^>]*>/);
+  });
+
+  it("THE BENCH TOGGLE is the one element on the page carrying data-bench-toggle (Electron's ⌘B clicks it), reading `closed`", () => {
+    const markup = renderHeader({ benchOpen: false });
+    expect(markup.match(/data-bench-toggle/g)?.length).toBe(1);
+    expect(markup).toContain('data-bench-toggle="closed"');
+    expect(markup).toMatch(/<button[^>]*data-bench-toggle[^>]*aria-label="bench"[^>]*aria-pressed="false"/);
+  });
+
+  it("...and `open`, aria-pressed=true, once the bench is open -- still exactly one", () => {
+    const markup = renderHeader({ benchOpen: true });
+    expect(markup.match(/data-bench-toggle/g)?.length).toBe(1);
+    expect(markup).toContain('data-bench-toggle="open"');
+    expect(markup).toContain('aria-pressed="true"');
+  });
+
+  it("the ⋯ button is named `more`, opens a menu (aria-haspopup), and starts collapsed with no menu in the DOM", () => {
+    const markup = renderHeader();
+    expect(markup).toMatch(/<button[^>]*aria-label="more"[^>]*aria-haspopup="menu"[^>]*aria-expanded="false"/);
+    expect(markup).not.toContain('role="menu"');
+  });
+
+  it("both right-hand buttons are 28px round hairline buttons with 16px icons", () => {
+    const markup = renderHeader();
+    expect(markup.match(/h-\[28px\] w-\[28px\]/g)?.length).toBe(2);
+    expect(markup.match(/rounded-full border border-rule/g)?.length).toBe(2);
+    expect(markup.match(/hover:bg-surface-field/g)?.length).toBe(2);
+    expect(markup.match(/width="16"/g)?.length).toBe(2);
+  });
+
+  it("with the sidebar seated as a column the strip has no spacer and no `show sessions` toggle", () => {
+    const markup = renderHeader({ sidebarIsColumn: true });
+    expect(markup).not.toContain("show sessions");
+    expect(markup).not.toContain("titlebar-area-x");
+  });
+
+  it("with the sidebar NOT a column: a spacer as wide as `env(titlebar-area-x)` (clear of the traffic lights), then the `show sessions` toggle", () => {
+    const markup = renderHeader({ sidebarIsColumn: false });
+    expect(markup).toContain("env(titlebar-area-x, 0px)");
+    expect(markup).toMatch(/<button[^>]*data-shell-sessions-open[^>]*aria-label="show sessions"/);
+    expect(markup.indexOf("titlebar-area-x")).toBeLessThan(markup.indexOf("show sessions"));
+  });
+
+  it("the header's interactive elements are, in DOM order: show sessions (when shown), bench, more", () => {
+    const markup = renderHeader({ sidebarIsColumn: false });
+    const order = ['aria-label="show sessions"', 'aria-label="bench"', 'aria-label="more"'].map((needle) => markup.indexOf(needle));
+    expect(order.every((position) => position >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    // and the buttons are the ONLY buttons: nothing else interactive hides in the strip
+    expect(markup.match(/<button/g)?.length).toBe(3);
+    expect(renderHeader({ sidebarIsColumn: true }).match(/<button/g)?.length).toBe(2);
+  });
+
+  it("carries none of the retired status bar's controls: no tablist, no Bench/Status/Help/Settings links", () => {
+    const markup = renderHeader();
+    expect(markup).not.toContain('role="tablist"');
+    expect(markup).not.toContain('role="tab"');
+    for (const word of [">status<", ">help<", ">settings<", ">Bench<", ">Sessions<"]) {
+      expect(markup).not.toContain(word);
+    }
+  });
+});
+
+describe("Header -- the status chip, only for a status worth saying", () => {
+  it("renders no chip with no session, or for an idle one", () => {
+    expect(renderHeader({ status: null })).not.toContain('role="status"');
+    expect(renderHeader({ status: "ready" })).not.toContain('role="status"');
+  });
+
+  it("working: `bg-tint-accent text-live`, labelled `working`, mirroring data-session-status", () => {
+    const markup = renderHeader({ status: "working" });
+    expect(markup).toMatch(/<span[^>]*role="status"[^>]*data-session-status="working"[^>]*>working<\/span>/);
+    expect(markup).toContain("bg-tint-accent text-live");
+  });
+
+  it("needs approval and needs input: `bg-tint-accent text-accent`", () => {
+    for (const [status, label] of [
+      ["approval", "needs approval"],
+      ["input", "needs input"],
+    ] as const) {
+      const markup = renderHeader({ status });
+      expect(markup).toContain(`>${label}</span>`);
+      expect(markup).toContain("bg-tint-accent text-accent");
+    }
+  });
+
+  it("failed: `bg-tint-bad text-danger`", () => {
+    const markup = renderHeader({ status: "failed" });
+    expect(markup).toContain(">failed</span>");
+    expect(markup).toContain("bg-tint-bad text-danger");
+  });
+
+  it("anything else (monitoring): `bg-surface-field text-muted`", () => {
+    const markup = renderHeader({ status: "monitoring" });
+    expect(markup).toContain(">monitoring</span>");
+    expect(markup).toContain("bg-surface-field text-muted");
+  });
+
+  it("is a small pill: rounded-full, px-2 py-px, 11px medium", () => {
+    const markup = renderHeader({ status: "working" });
+    for (const token of ["rounded-full", "px-2", "py-px", "text-[11px]", "font-medium"]) {
+      expect(markup).toContain(token);
+    }
   });
 });

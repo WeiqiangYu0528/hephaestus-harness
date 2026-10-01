@@ -461,6 +461,32 @@ export interface SidebarProps {
    * render, on their own ordinary slot. Hiding children dispatches nothing: that direction needs
    * no data this client lacks. */
   readonly onRevealChildren: () => void;
+  // The six props below arrive with the macOS-native restyle's T3 (docs/plans/ui-mac-native-plan.md),
+  // threaded through `ui/App.tsx` AHEAD of the Sidebar restyle (T4) so that task never has to touch
+  // the shell. All are OPTIONAL and nothing here reads them yet: an absent one must leave today's
+  // render unchanged, and the restyled card/strip/footer is what gives each of them a use.
+  /** Hides/shows the sidebar -- what the sidebar's own top-strip toggle calls. `ui/App.tsx` owns
+   * the layout preference (`panelPreference`): at a wide width it collapses/restores the column,
+   * below the breakpoint it closes/opens the sheet. The header's "show sessions" button calls the
+   * very same handler. */
+  readonly onToggleSidebar?: () => void;
+  /** Opens the Settings panel (`ui/App.tsx`'s `activePanel`) -- the footer's gear icon. */
+  readonly onOpenSettings?: () => void;
+  /** Opens the keyboard-shortcuts panel (`activePanel` `"help"`) -- the footer's keyboard icon. */
+  readonly onOpenShortcuts?: () => void;
+  /** When the given session's current turn started (epoch ms, from `AppState.turnBySession`'s
+   * `since`), or `null` -- not running, or a session this client has never subscribed to. The
+   * card's "Working Nm" reads it; the roster's `updated_at` is the fallback when it is `null`
+   * (D9: no runtime tick, the value is read at render time through `useNowMs`). */
+  readonly turnSinceFor?: (id: SessionId) => number | null;
+  /** The wire dialect (`"openai"` / `"anthropic"`) of the roster profile the given model name
+   * selects, or `null` when the roster does not know it -- the card's neutral provider monogram.
+   * Matched by `ModelProfileView.name`, which is what `SessionSummary.model` reads back. */
+  readonly dialectFor?: (model: string) => string | null;
+  /** The distinct child-session ids of the `task` cards in the ACTIVE transcript. The active
+   * card's "N agents" count is the larger of this length and the roster's own count of rows whose
+   * `parent` is the active session, because the roster can lag a `task` call mid-turn. */
+  readonly activeChildIds?: readonly SessionId[];
 }
 
 export function Sidebar({

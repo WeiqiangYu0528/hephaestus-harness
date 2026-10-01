@@ -1,19 +1,27 @@
-// The shell: the connection banner, the `data-*` root (`constants.ts`'s `DATA_ATTRIBUTES`, spec
-// §10.3 mechanism 3), and the chat-first entry sequence's own screen, the transcript, and the
-// composer -- REPLACED by the approval takeover while a request is pending (Task 13's own
-// ruling, spec §7.1). No gate screen, no cwd/model prompt (spec §6.1 as amended by gui.md §7.6):
-// the app loads straight into a conversation, or into one of the honest-empty notices
-// `runtime/entry.ts`/`runtime/reducer.ts` compute -- never a picker.
+// The shell: the header strip (`ui/Header.tsx`) with the connection banners under it, the
+// `data-*` root (`constants.ts`'s `DATA_ATTRIBUTES`, spec §10.3 mechanism 3), and the chat-first
+// entry sequence's own screen, the transcript, and the composer -- REPLACED by the approval
+// takeover while a request is pending (Task 13's own ruling, spec §7.1). No gate screen, no
+// cwd/model prompt (spec §6.1 as amended by gui.md §7.6): the app loads straight into a
+// conversation, or into one of the honest-empty notices `runtime/entry.ts`/`runtime/reducer.ts`
+// compute -- never a picker.
+//
+// The macOS-native restyle (docs/plans/ui-mac-native-plan.md, T3) made the shell two columns and
+// an optional third -- `sidebar | main | [bench]` -- with the bench CLOSED until asked for, and
+// retired the status bar: the header carries the title, the connection and the two toggles, and
+// Transcript/Trace/Status/Keyboard shortcuts/Settings live in its ⋯ menu (`ui/Menu.tsx`).
 //
 // `dataAttributesFor` stays a pure function of `AppState`, split out so it can be asserted on
-// directly with no DOM (the coordinator's Batch W3 addendum #7); `App`'s own render is
-// Playwright's territory (`web/tests/e2e/entry.spec.ts`, `chat.spec.ts`, `approvals.spec.ts`,
+// directly with no DOM (the coordinator's Batch W3 addendum #7); so are the layout and prop
+// helpers below (`shellLayoutFor`, `panelPreference`, `gridTemplateColumnsFor`,
+// `activeSummaryOf`, `childSessionIdsOf`, `dialectForModel`). `App`'s own render is Playwright's
+// territory (`web/tests/e2e/entry.spec.ts`, `chat.spec.ts`, `approvals.spec.ts`,
 // `steering.spec.ts`).
 import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 import { DATA_ATTRIBUTES } from "../constants";
-import type { AppState, ParsedCommand, Store } from "../runtime/store";
+import type { AppState, ChatItem, ParsedCommand, Store } from "../runtime/store";
 import {
   activeTurnRunningSince,
   approvalsForActiveSession,
@@ -29,11 +37,14 @@ import {
   resolveSlashLine,
   sessionStatus,
   sessionStatusFor,
+  sessionTurnState,
   turnIsRunning,
 } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
+import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
+import type { SessionSummary } from "../wire/generated/SessionSummary";
 import { ApprovalTakeover } from "./ApprovalTakeover";
 import { attachmentStripStateFor } from "./attachment";
 import { BenchPanel } from "./BenchPanel";
@@ -42,12 +53,14 @@ import { BuildStampBanner } from "./BuildStampBanner";
 import { Composer } from "./Composer";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
+import { Header } from "./Header";
+import { ICON_SIZE, ICON_STROKE, IconClose } from "./icons";
+import { headerCopyFor } from "./menuModel";
+import type { MenuPanel, TraceView } from "./menuModel";
 import { modelChipHandlers } from "./ModelChip";
 import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
-import { StatusBar } from "./StatusBar";
-import type { TraceView } from "./StatusBar";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
@@ -60,23 +73,27 @@ import { useStore } from "./useStore";
 /** The three overlay panels this shell can show, one at a time (mutually exclusive: opening any
  * one closes whichever other was open). Replaces the previous pair of independent `useState`
  * booleans (`statusOpen`/`helpOpen`) now that a third panel exists -- two independent flags
- * cannot express "at most one," three would only make that worse. */
-type Panel = "status" | "help" | "settings";
+ * cannot express "at most one," three would only make that worse. The ⋯ menu
+ * (`ui/menuModel.ts`) is what asks to open them, so it names the same union. */
+type Panel = MenuPanel;
 
-/** Where the bench stops being a column (ui-product-pass.md's Layout section: "below **1100px**
- * the bench collapses into a toggle").
+/** Where the bench stops being a column and becomes a sheet.
  *
- * PROVENANCE: the plan's own number, verbatim -- not a device width and not a measured
- * breakpoint. Named here rather than written as a Tailwind `min-[1100px]:` variant because this
- * shell decides the layout in ONE place (see {@link useMediaQuery}'s own doc for why the grid is
- * driven from JS rather than from two parallel class sets). */
+ * PROVENANCE: docs/plans/ui-mac-native-plan.md's Layout section ("The inspector is 360px and only
+ * present when toggled") plus T3's brief ("the bench stays column-capable at >= 1100px"). The
+ * 1100 itself is carried over unchanged from ui-product-pass.md's Layout ("below **1100px** the
+ * bench collapses into a toggle") -- not a device width and not a measured breakpoint. Named here
+ * rather than written as a Tailwind `min-[1100px]:` variant because this shell decides the layout
+ * in ONE place (see {@link useMediaQuery}'s own doc for why the grid is driven from JS rather
+ * than from two parallel class sets). */
 const BENCH_MIN_WIDTH_PX = 1100;
 
-/** Where the sidebar stops being a column and becomes a sheet (the same Layout section: "below
- * **720px** the sidebar becomes a sheet").
+/** Where the sidebar stops being a column and becomes a sheet.
  *
- * PROVENANCE: the plan's own number, verbatim -- see {@link BENCH_MIN_WIDTH_PX}. */
-const SIDEBAR_MIN_WIDTH_PX = 720;
+ * PROVENANCE: docs/plans/ui-mac-native-plan.md's Layout section ("Below 900px the sidebar becomes
+ * an overlay sheet; reuse `ShellSheet`"). It was 720 under ui-product-pass.md; the plan raises it
+ * to 900 without a stated reason -- a plan number, not a measured breakpoint. */
+const SIDEBAR_MIN_WIDTH_PX = 900;
 
 /** The plan's own column widths, in the grid's own units. `minmax(0, 1fr)` for the transcript --
  * NOT a bare `1fr` -- because a grid track's default `min-width: auto` refuses to shrink below
@@ -84,10 +101,24 @@ const SIDEBAR_MIN_WIDTH_PX = 720;
  * already carries for flexbox: without it a long unbroken line in the transcript widens the whole
  * page instead of scrolling inside its own column.
  *
- * PROVENANCE: the plan's Layout section ("Sidebar (left, 232px)", "bench (right, 280px)"). */
-const SIDEBAR_COLUMN = "232px";
-/** See {@link SIDEBAR_COLUMN}. */
-const BENCH_COLUMN = "280px";
+ * PROVENANCE: docs/plans/ui-mac-native-plan.md's Layout section ("Sidebar is `clamp(260px, 24vw,
+ * 340px)`"), measured ~263px at a 950px window -- where 24vw is only 228px, so the 260px floor
+ * is the term that applies and reproduces the measurement to within a few pixels. */
+const SIDEBAR_COLUMN = "clamp(260px, 24vw, 340px)";
+/** See {@link SIDEBAR_COLUMN}.
+ *
+ * PROVENANCE: the same Layout section ("The inspector is 360px"). */
+const BENCH_COLUMN = "360px";
+
+/** Whether the bench is open when the human has not asked either way: never -- in a wide window
+ * as much as a narrow one. The bench is a hidden inspector now (ui-mac-native-plan.md decision
+ * 2: "closed by default and toggled by one header icon"); it used to default to open wherever it
+ * fitted as a column.
+ *
+ * PROVENANCE: that decision, verbatim. The sidebar has no such constant: its default is its
+ * regime (a column is open by default, a sheet is closed), which is why `shellLayoutFor` reads it
+ * off the media query. */
+const BENCH_DEFAULT_OPEN = false;
 
 /** Whether a CSS media query currently matches, as a subscription rather than a one-shot read.
  *
@@ -116,14 +147,21 @@ function useMediaQuery(query: string): boolean {
 }
 
 /** A panel the shell floats over the page instead of seating in the grid -- the sidebar below
- * 720px, the bench below 1100px. One component for both, mirrored by `side`, so the scrim, the
- * dialog semantics and the close affordance cannot drift apart between them.
+ * 900px, the bench below 1100px. One component for both, mirrored by `side`, so the scrim, the
+ * dialog semantics and the close affordance cannot drift apart between them. It wears the same
+ * surface and the same hairline its column twin does (`bg-surface-sidebar` + `border-r` for the
+ * sidebar, `bg-surface-page` + `border-l` for the bench) and the same width, so a panel designed
+ * for its column reads the same as a sheet.
  *
  * The scrim is a plain `aria-hidden` div: a pointer can dismiss by clicking it, and a keyboard
  * dismisses with Escape (`App`'s own document listener) or by pressing the same toggle again --
  * so the click target is a convenience, never the only way out, and does not need to be a control
  * a screen reader announces. The sheet itself carries its own labelled close button for the same
- * reason: the plan's responsive behaviour has to work from the keyboard, not only from a mouse. */
+ * reason: the plan's responsive behaviour has to work from the keyboard, not only from a mouse.
+ *
+ * `no-drag` on both: the header strip under them is a window-drag region, and Chromium computes
+ * drag regions from geometry, not stacking order -- without the carve-out a click on the scrim
+ * over that strip would start a window drag instead of dismissing the sheet. */
 function ShellSheet({
   side,
   label,
@@ -139,32 +177,157 @@ function ShellSheet({
     <>
       {/* The page surface at 70 %, mixed through a token rather than a raw rgba -- no hex in TSX
           (`ui/README.md`), and it re-tints itself in the light twin for free. */}
-      <div aria-hidden="true" onClick={onClose} className="fixed inset-0 z-30 bg-[color-mix(in_srgb,var(--surface-page)_70%,transparent)]" />
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="no-drag fixed inset-0 z-30 bg-[color-mix(in_srgb,var(--surface-page)_70%,transparent)]"
+      />
       <div
         role="dialog"
         aria-label={label}
         data-shell-sheet={side}
+        // The column widths, inline for the same reason `gridTemplateColumnsFor` is: a dynamic
+        // value with no colour in it.
+        style={{ width: side === "left" ? SIDEBAR_COLUMN : BENCH_COLUMN }}
         className={
-          "fixed inset-y-0 z-40 flex w-[280px] max-w-[85vw] flex-col bg-surface-page " + (side === "left" ? "left-0" : "right-0")
+          "no-drag fixed inset-y-0 z-40 flex max-w-[85vw] flex-col " +
+          (side === "left" ? "left-0 border-r border-rule bg-surface-sidebar" : "right-0 border-l border-rule bg-surface-page")
         }
       >
         <div className="flex items-center justify-between border-b border-rule px-3 py-2">
-          <span className="font-label text-[10px] tracking-[0.14em] text-body uppercase">{label}</span>
+          <span className="text-[13px] font-semibold text-strong">{label}</span>
           <button
             type="button"
             onClick={onClose}
             aria-label={`close ${label}`}
-            // `font-label` for the glyph: the mono system stack needs no network fetch (T5's own
-            // finding, `ui/StatusPopover.tsx`'s close button carries the same note).
-            className="rounded-chip px-1.5 font-label text-body transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-well hover:text-strong"
+            className="flex h-[28px] w-[28px] items-center justify-center rounded-full text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-field hover:text-strong"
           >
-            ✕
+            <IconClose size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
         </div>
         <div className="min-h-0 flex-1">{children}</div>
       </div>
     </>
   );
+}
+
+/** What the human asked for within a layout regime, as `boolean | null` where `null` means "I have
+ * not asked, use the default". That third state is the whole reason a plain boolean will not do
+ * (`App`'s own layout comment has the account): the sidebar's default differs by regime (a column
+ * is open, a sheet is closed), so a single `false` would either take the sidebar away from every
+ * wide window or open a sheet over every narrow one on load. */
+export interface ShellPreferences {
+  readonly benchShown: boolean | null;
+  readonly sidebarShown: boolean | null;
+}
+
+/** Which regime the window is in, per panel: `true` when it is wide enough for the panel to be a
+ * grid column, `false` when the same panel would be a floating sheet. */
+export interface ShellRegimes {
+  readonly benchRegimeIsColumn: boolean;
+  readonly sidebarRegimeIsColumn: boolean;
+}
+
+/** The shell's layout, decided: for each panel whether it is open at all, and -- if so -- whether
+ * it is seated in the grid (`*IsColumn`) or floated over the page (`*IsSheet`). */
+export interface ShellLayout {
+  readonly benchOpen: boolean;
+  readonly sidebarOpen: boolean;
+  readonly benchIsColumn: boolean;
+  readonly sidebarIsColumn: boolean;
+  readonly benchIsSheet: boolean;
+  readonly sidebarIsSheet: boolean;
+  readonly anySheetOpen: boolean;
+}
+
+/** Folds the two preferences and the two regimes into the layout. THE BENCH IS CLOSED BY DEFAULT
+ * IN BOTH REGIMES ({@link BENCH_DEFAULT_OPEN}: `benchShown ?? false`); the sidebar is open by
+ * default only where it fits as a column (`sidebarShown ?? sidebarRegimeIsColumn`), as before. A
+ * panel is a COLUMN only when its regime says so AND it is open -- below the breakpoint the same
+ * panel, same component, same `data-*` hooks, becomes a `ShellSheet`. Pure, so the default that
+ * changed (the bench) is pinned with no DOM. */
+export function shellLayoutFor(prefs: ShellPreferences, regimes: ShellRegimes): ShellLayout {
+  const benchOpen = prefs.benchShown ?? BENCH_DEFAULT_OPEN;
+  const sidebarOpen = prefs.sidebarShown ?? regimes.sidebarRegimeIsColumn;
+  const benchIsColumn = benchOpen && regimes.benchRegimeIsColumn;
+  const sidebarIsColumn = sidebarOpen && regimes.sidebarRegimeIsColumn;
+  const benchIsSheet = benchOpen && !regimes.benchRegimeIsColumn;
+  const sidebarIsSheet = sidebarOpen && !regimes.sidebarRegimeIsColumn;
+  return { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen: benchIsSheet || sidebarIsSheet };
+}
+
+/** What to store when the human asks for a panel to be shown (`next` true) or hidden (`next`
+ * false) -- `null` (unpinned) whenever the answer they picked is already `regimeDefault`. That
+ * normalisation is what keeps a dismissed SHEET from silently collapsing the COLUMN the same panel
+ * becomes at a wider window: closing a sheet lands on `null`, which reads as "open" again the
+ * moment the grid has room, while deliberately collapsing a column at a wide width stores a real
+ * `false` and survives a resize. For the bench `regimeDefault` is {@link BENCH_DEFAULT_OPEN}
+ * (always `false`): closing it unpins, and opening it stores `true`, which survives resizes. */
+export function panelPreference(next: boolean, regimeDefault: boolean): boolean | null {
+  return next === regimeDefault ? null : next;
+}
+
+/** The grid's track list for a layout -- `sidebar | main | [bench]`, with the middle track always
+ * present. Built here as a string, not a Tailwind class, because Tailwind v4 detects utilities by
+ * SCANNING SOURCE TEXT: a class name assembled at runtime is a class name it never emits, so a
+ * `grid-cols-[...]` built from these booleans would silently produce no CSS at all. An inline
+ * `style` is the correct mechanism for a value this genuinely dynamic (the same reason
+ * `ui/ApprovalTakeover.tsx` keeps `ARGUMENT_BLOCK_STYLE` inline), and it carries no colour, so the
+ * no-raw-hex rule is untouched. */
+export function gridTemplateColumnsFor(layout: Pick<ShellLayout, "sidebarIsColumn" | "benchIsColumn">): string {
+  return [layout.sidebarIsColumn ? SIDEBAR_COLUMN : null, "minmax(0, 1fr)", layout.benchIsColumn ? BENCH_COLUMN : null]
+    .filter((track) => track !== null)
+    .join(" ");
+}
+
+/** The roster row for the session on screen -- its `title` and `cwd` are what the header shows.
+ * `AppState.sessions` first (T1b keeps its titles filled from the first human message), then the
+ * entry's own summary for a session the roster has not caught up with yet (a brand-new session is
+ * ready before the next `session/list` lands). `null` before the entry sequence reaches `ready`:
+ * there is no session on screen to describe. */
+export function activeSummaryOf(state: Pick<AppState, "entry" | "sessions">): SessionSummary | null {
+  const entry = state.entry;
+  if (entry.kind !== "ready") {
+    return null;
+  }
+  return state.sessions.find((session) => session.id === entry.summary.id) ?? entry.summary;
+}
+
+/** The roster title of one session -- `Transcript`'s `titleFor`: `AppState.sessions`' row for `id`,
+ * or `null` while the server has none (`SessionSummary.title`, T1) or the roster does not list the
+ * session at all. */
+export function titleOfSession(sessions: readonly SessionSummary[], id: SessionId): string | null {
+  return sessions.find((session) => session.id === id)?.title ?? null;
+}
+
+/** The distinct child-session ids in a transcript, in order of first appearance -- one per `task`
+ * card that has seen its `ChildSpawned` (`ToolCard.child`'s own doc: only a `task` call ever
+ * acquires a `child`, so a non-null `child` IS the `task`-card test and the tool name is not
+ * re-checked). The sidebar's "N agents" count takes the larger of this and the roster's own count
+ * of rows whose `parent` is the active session, because the roster can lag a `task` call
+ * (docs/plans/ui-mac-native-plan.md D9). */
+export function childSessionIdsOf(items: readonly ChatItem[]): readonly SessionId[] {
+  const ids: SessionId[] = [];
+  for (const item of items) {
+    if (item.kind !== "tool" || item.card.child === null) {
+      continue;
+    }
+    const id = item.card.child.session;
+    if (!ids.includes(id)) {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/** The wire dialect (`"openai"` / `"anthropic"`) of the roster profile a session's `model` names,
+ * or `null` when the roster does not know it. `SessionSummary.model` reads back the selection key
+ * -- `ModelProfileView.name` (that type's own doc: "exactly what `session/create { model }`
+ * accepts, and what `SessionSummary::model` will read back") -- so the match is by name alone; a
+ * session on a model since dropped from the config simply has no glyph, rather than borrowing a
+ * different profile's through a shared `model_tag`. The sidebar's provider monogram reads this. */
+export function dialectForModel(models: readonly ModelProfileView[], model: string): string | null {
+  return models.find((profile) => profile.name === model)?.dialect ?? null;
 }
 
 /** `view` defaults to `"transcript"` (Global Constraint 4's own honest default) so every
@@ -204,7 +367,8 @@ export function dataAttributesFor(state: AppState, view: TraceView = "transcript
 /** `TracePane`'s own data (observability.md §4.1, observability-plan.md Task 6), computed once
  * per render from state this shell already holds -- `benchDataFor`'s own shape
  * (`ui/bench/selectors.ts`), inlined here rather than split into a second selectors file since
- * this task's own file list names only `ui/App.tsx`/`ui/StatusBar.tsx`. `state.trace`'s type
+ * that task's own file list named only `ui/App.tsx` and the status bar (retired since, by the
+ * macOS-native restyle's T3). `state.trace`'s type
  * (`TraceLog`) and `state.tokens`'s (`TraceTokenTotals`'s own shape) are both inferred straight
  * off `AppState` -- Constraint 14's `ui/` row: "`wire/` for TYPES only" extends by the same
  * reasoning to the ONE non-`wire/` type this needs, and this function needs no `projection/
@@ -247,8 +411,8 @@ export interface AppProps {
 
 /** Classifies one composer submission and carries out the non-wire halves itself (Task 15,
  * spec §6.4): `"ui"` never reaches the store at all -- opening a panel that is otherwise
- * always-visible (`sessions`, already the sidebar) or already reachable (`status`/`help`, the
- * two buttons `ui/StatusBar.tsx` renders) is presentation state, not application state a
+ * always-visible (`sessions`, already the sidebar) or already reachable (`status`/`help`, two of
+ * the rows in the header's ⋯ menu, `ui/Menu.tsx`) is presentation state, not application state a
  * layer-1 test over the wire needs to see. Every OTHER kind becomes exactly one `AppEvent`, so
  * `runtime/reducer.ts` stays the one place a chat item is ever pushed (Global Constraint 20). */
 function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel: "status" | "help") => void): void {
@@ -312,40 +476,43 @@ export function App({ store }: AppProps): ReactElement {
   // OFFER back, not the thing that first paints the theme.
   const [theme, setTheme] = useState<ThemeChoice>(() => loadTheme());
 
-  // ui-product-pass.md U2 -- THE SHELL'S LAYOUT, in three values and no more.
+  // ui-product-pass.md U2, as amended by docs/plans/ui-mac-native-plan.md T3 -- THE SHELL'S
+  // LAYOUT, in three values and no more.
   //
   // The two breakpoints say which REGIME the window is in; the two `*Shown` states say what the
   // human asked for WITHIN that regime, as `boolean | null` where `null` means "I have not asked,
-  // use this regime's default". That third state is the whole reason a plain boolean will not do:
-  // the default differs by regime (a column is open by default, a sheet is closed by default), so
-  // a single `false` would either take the bench away from every wide window or open a sheet over
-  // every narrow one on load. `?? regime` reads the default; an explicit toggle pins the other
-  // answer and keeps it across a resize, which is the behaviour a person who deliberately
-  // collapsed the bench expects.
+  // use the default" (`shellLayoutFor` folds them; `ShellPreferences`' own doc has the reason a
+  // plain boolean will not do). The BENCH's default is closed in both regimes; the SIDEBAR's is
+  // open as a column and closed as a sheet. An explicit toggle pins the other answer and keeps it
+  // across a resize, which is the behaviour a person who deliberately collapsed the sidebar (or
+  // opened the bench) expects. A panel is a COLUMN only when its regime says so AND it is open;
+  // below the breakpoint the same panel, same component, same `data-*` hooks, becomes a
+  // `ShellSheet`.
   const benchRegimeIsColumn = useMediaQuery(`(min-width: ${BENCH_MIN_WIDTH_PX}px)`);
   const sidebarRegimeIsColumn = useMediaQuery(`(min-width: ${SIDEBAR_MIN_WIDTH_PX}px)`);
   const [benchShown, setBenchShown] = useState<boolean | null>(null);
   const [sidebarShown, setSidebarShown] = useState<boolean | null>(null);
-  const benchOpen = benchShown ?? benchRegimeIsColumn;
-  const sidebarOpen = sidebarShown ?? sidebarRegimeIsColumn;
-  // Seated in the grid, or floated over the page: a panel is a COLUMN only when its regime says
-  // so AND it is open. Below the breakpoint the same panel, same component, same `data-*` hooks,
-  // becomes a `ShellSheet`.
-  const benchIsColumn = benchOpen && benchRegimeIsColumn;
-  const sidebarIsColumn = sidebarOpen && sidebarRegimeIsColumn;
-  const benchIsSheet = benchOpen && !benchRegimeIsColumn;
-  const sidebarIsSheet = sidebarOpen && !sidebarRegimeIsColumn;
-  const anySheetOpen = benchIsSheet || sidebarIsSheet;
+  const layout = shellLayoutFor({ benchShown, sidebarShown }, { benchRegimeIsColumn, sidebarRegimeIsColumn });
+  const { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen } = layout;
+  /** The header's bench icon and the application menu's "Toggle Bench" (`[data-bench-toggle]`).
+   * The regime default is the bench's own (closed), not its regime's, so a closed bench stays
+   * unpinned and an opened one is a real `true` that survives a resize. */
+  const toggleBench = () => setBenchShown(panelPreference(!benchOpen, BENCH_DEFAULT_OPEN));
+  /** The sidebar's own top-strip toggle (T4) AND the header's "show sessions" button, one
+   * handler: at a wide width it hides/shows the column (hiding stores a real `false`), below the
+   * breakpoint it opens/closes the sheet (closing lands back on the unpinned default). */
+  const toggleSidebar = () => setSidebarShown(panelPreference(!sidebarOpen, sidebarRegimeIsColumn));
 
   // Escape closes whichever overlay is open -- the three panels (status/help/settings, which
   // share `activePanel`) and, once none of those is open, the two responsive sheets. ONE
   // document-level listener for all five, attached only while something is open, mirroring
   // `ui/ModelChip.tsx`'s own documented reasoning for why this is a `keydown` listener on
-  // `document` rather than a per-element one. It is a BUBBLE-phase listener on purpose: both
-  // `ui/ApprovalTakeover.tsx` and `ui/ModelChip.tsx` register CAPTURE-phase Escape handlers that
-  // `stopPropagation`, so an armed approval or an open model menu still answers Escape first and
-  // this listener never sees that key -- the ordering `session.rs:86-94` fixes for the TUI,
-  // preserved here by phase rather than by a priority list.
+  // `document` rather than a per-element one. It is a BUBBLE-phase listener on purpose: the
+  // CAPTURE-phase Escape handlers of `ui/ApprovalTakeover.tsx`, `ui/ModelChip.tsx` and the
+  // header's ⋯ menu (`ui/Menu.tsx`) all `stopPropagation`, so an armed approval, an open model
+  // menu or an open ⋯ menu still answers Escape first and this listener never sees that key --
+  // the ordering `session.rs:86-94` fixes for the TUI, preserved here by phase rather than by a
+  // priority list.
   useEffect(() => {
     if (activePanel === null && !anySheetOpen) {
       return undefined;
@@ -370,15 +537,6 @@ export function App({ store }: AppProps): ReactElement {
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [activePanel, anySheetOpen, benchIsSheet, sidebarIsSheet]);
 
-  /** Records a show/hide the human actually asked for -- storing `null` (unpinned) whenever the
-   * answer they picked is already this regime's own default. That normalisation is what keeps a
-   * dismissed SHEET from silently collapsing the COLUMN the same panel becomes at a wider window:
-   * closing a sheet lands on `null`, which reads as "open" again the moment the grid has room,
-   * while deliberately collapsing a column at a wide width stores a real `false` and survives. */
-  function preferPanel(set: (next: boolean | null) => void, next: boolean, regimeDefault: boolean): void {
-    set(next === regimeDefault ? null : next);
-  }
-
   /** The Settings sheet's own theme row: updates the local (for re-render), the DOM attribute
    * (immediate effect, no reload), and the persisted value (survives a reload) -- in that order,
    * matching `theme.ts`'s own "state machine, then thin wrappers" split. */
@@ -394,9 +552,21 @@ export function App({ store }: AppProps): ReactElement {
   // sidebar row can honestly show, closed over `state` here rather than passed as `state` itself
   // (`ui/Sidebar.tsx` never touches `AppState`, per Global Constraint 14's `ui/` row).
   const rowStatusFor = (id: SessionId): "working" | "monitoring" | null => sessionStatusFor(state, id);
-  // T5 (ui-redesign-plan.md T2 handoff): the mockups' header title -- the active session's cwd
-  // basename, handed to `StatusBar` as presentation-only text (no application-state meaning).
-  const activeSessionName = state.sessions.find((session) => session.id === activeId)?.cwd.split("/").filter(Boolean).at(-1) ?? null;
+  // The header's two text lines (`menuModel.ts`'s `headerCopyFor`, pure and tested): the active
+  // session's title over `<cwd basename> · <connection>`, or "Hephaestus" over the connection
+  // word alone before the entry sequence reaches `ready`. Presentation-only text -- no
+  // application-state meaning. The session is its roster row (T1b keeps `title` filled there),
+  // or the entry's own summary until the roster catches up (`activeSummaryOf`).
+  const headerCopy = headerCopyFor(activeSummaryOf(state), state.connection);
+  // Per-session lookups the later restyle tasks' components read, closed over `state` here for
+  // the same reason `rowStatusFor` is above: `ui/Sidebar.tsx`/`ui/Transcript.tsx` never touch
+  // `AppState` (Constraint 14), so the one place that holds it answers their questions. All are
+  // pure reads -- nothing here dispatches. `turnSinceFor`: when that session's turn started (epoch
+  // ms) while it is running, `null` otherwise or when this client has never subscribed to it --
+  // the sidebar's "Working Nm". `titleFor`: the roster title, `null` while the server has none --
+  // the agent-message card's label fallback. `dialectFor`: the provider monogram's source.
+  const turnSinceFor = (id: SessionId): number | null => sessionTurnState(state.turnBySession, id).since;
+  const titleFor = (id: SessionId): string | null => titleOfSession(state.sessions, id);
   const sidebar = sidebarHandlers(store);
   const modelChip = modelChipHandlers(store);
   // `ui/ModelChip.tsx`'s own gate (Constraint 2): an empty roster here renders no chip at all --
@@ -407,6 +577,7 @@ export function App({ store }: AppProps): ReactElement {
   // narrowed prop instead of a raw `EntryState` (Constraint 14).
   const models = state.entry.kind === "ready" ? state.entry.models : [];
   const currentModelName = state.entry.kind === "ready" ? state.entry.summary.model : "";
+  const dialectFor = (model: string): string | null => dialectForModel(models, model);
   // gui.md §8 item 7 (batch G2): `ui/Transcript.tsx` never imports `Connected`/`Capabilities`/
   // `AppState.blobObjectUrls` itself (Constraint 14) -- this is the one place that reads both
   // and hands the component a narrow, already-decided context instead.
@@ -590,6 +761,8 @@ export function App({ store }: AppProps): ReactElement {
         imageContext={imageContext}
         diffContext={diffContext}
         onWatch={onWatchChild}
+        running={turnIsRunning(state)}
+        titleFor={titleFor}
         hidden={view !== "transcript"}
       />
       <TracePane
@@ -633,6 +806,7 @@ export function App({ store }: AppProps): ReactElement {
         modePendingTo={state.modePendingTo}
         modeChipDisabled={isOrdinarySlotBusy(state)}
         onToggleMode={() => store.dispatch({ type: "set_mode" })}
+        onSetMode={(target) => store.dispatch({ type: "set_mode", target })}
         skillsCatalog={state.skills}
         onOpenSkillMenu={() => store.dispatch({ type: "open_skill_menu" })}
         heat={heat}
@@ -640,18 +814,15 @@ export function App({ store }: AppProps): ReactElement {
     </>
   );
 
-  // The three columns' own grid track list, built here rather than as a Tailwind class because
-  // Tailwind v4 detects utilities by SCANNING SOURCE TEXT -- a class name assembled at runtime is
-  // a class name it never emits, so a `grid-cols-[...]` built from these booleans would silently
-  // produce no CSS at all. An inline `style` is the correct mechanism for a value this genuinely
-  // dynamic (the same reason `ui/ApprovalTakeover.tsx` keeps `ARGUMENT_BLOCK_STYLE` inline), and
-  // it carries no colour, so the no-raw-hex rule is untouched.
-  const gridTemplateColumns = [sidebarIsColumn ? SIDEBAR_COLUMN : null, "minmax(0, 1fr)", benchIsColumn ? BENCH_COLUMN : null]
-    .filter((track) => track !== null)
-    .join(" ");
   // gui.md §8 item 8's UI half: `hiddenShown` is a derived read of `AppState.sessionListFilter`
   // (not a `sidebarHandlers` callback -- it names no dispatch), so it is passed here directly
   // rather than folded into that helper's own `Pick<SidebarProps, ...>` return.
+  //
+  // The six props after it (ui-mac-native-plan.md T3) are threaded now so the Sidebar restyle
+  // never has to touch this file: the three callbacks the sidebar's own top strip and footer
+  // icons call, and the three lookups its cards read -- see `SidebarProps` for each one's
+  // contract. `activeChildIds` is the transcript's distinct child sessions (`childSessionIdsOf`),
+  // the figure the active card's "N agents" takes the larger of against the roster's own count.
   const sidebar_ = (
     <Sidebar
       sessions={state.sessions}
@@ -659,46 +830,52 @@ export function App({ store }: AppProps): ReactElement {
       activeStatus={activeStatus}
       rowStatusFor={rowStatusFor}
       hiddenShown={state.sessionListFilter !== "exclude"}
+      onToggleSidebar={toggleSidebar}
+      onOpenSettings={() => setActivePanel("settings")}
+      onOpenShortcuts={() => setActivePanel("help")}
+      turnSinceFor={turnSinceFor}
+      dialectFor={dialectFor}
+      activeChildIds={childSessionIdsOf(chatItems)}
       {...sidebar}
     />
   );
   const bench_ = <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} />;
 
   return (
-    // THE SHELL (ui-product-pass.md's Layout section): a fixed-height column -- banners on top --
-    // over the plan's three-column grid, `sessions | transcript | bench`. `min-h-0` on every flex
+    // THE SHELL (docs/plans/ui-mac-native-plan.md's Layout, over ui-product-pass.md's): a
+    // fixed-height column over the plan's grid, `sidebar | main | [bench]`. `min-h-0` on every flex
     // ancestor down to the scrolling transcript is load-bearing: without it a flex child's default
     // `min-height: auto` refuses to shrink below its content and the whole page scrolls instead of
     // just the transcript pane (Chromium's own flexbox default, not a Tailwind quirk). The grid's
     // `minmax(0, 1fr)` middle track is the same fix one axis over -- see {@link SIDEBAR_COLUMN}.
     //
-    // RESPONSIVE, per the plan: below 1100px the bench leaves the grid and becomes a drawer the
-    // status bar's `Bench` toggle opens; below 720px the sidebar does the same as a left sheet.
-    // Both are ONE render of ONE component moved between two placements, never a second copy
-    // (`useMediaQuery`'s own doc), so every `data-*` hook stays unique on the page at every width.
+    // RESPONSIVE: below 1100px the bench cannot be a column and becomes a drawer the header's
+    // bench icon opens; below 900px the sidebar does the same as a left sheet, opened by the
+    // header's "show sessions" button. Both are ONE render of ONE component moved between two
+    // placements, never a second copy (`useMediaQuery`'s own doc), so every `data-*` hook stays
+    // unique on the page at every width.
     <div {...dataAttributesFor(state, view)} className="flex h-dvh flex-col bg-surface-page font-body text-body">
-      <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
-      <BuildStampBanner stale={state.buildStampStale} />
-      <div className="grid min-h-0 flex-1" style={{ gridTemplateColumns }}>
-        {sidebarIsColumn ? <div className="min-h-0 min-w-0">{sidebar_}</div> : null}
-        {/* The middle column stacks the status bar over the scrolling workbench, so the status
-            bar itself never scrolls with the transcript beneath it. */}
-        <div className="flex min-h-0 min-w-0 flex-col">
-          <StatusBar
+      <div className="grid min-h-0 flex-1" style={{ gridTemplateColumns: gridTemplateColumnsFor(layout) }}>
+        {sidebarIsColumn ? <div className="min-h-0 min-w-0 border-r border-rule bg-surface-sidebar">{sidebar_}</div> : null}
+        {/* The main column stacks the header over the banners over the scrolling workbench, so the
+            header itself never scrolls with the transcript beneath it. The two banners live HERE,
+            under the header, not across the top of the page: a full-width banner would run under
+            the inset traffic lights. */}
+        <div className="flex min-h-0 min-w-0 flex-col bg-surface-page">
+          <Header
+            title={headerCopy.title}
+            subtitle={headerCopy.subtitle}
             status={activeId !== null ? activeStatus : null}
-            sessionName={activeId !== null ? activeSessionName : null}
-            onOpenStatus={() => setActivePanel("status")}
-            onOpenHelp={() => setActivePanel("help")}
-            onOpenSettings={() => setActivePanel("settings")}
+            sidebarIsColumn={sidebarIsColumn}
+            onShowSidebar={toggleSidebar}
             benchOpen={benchOpen}
-            onToggleBench={() => preferPanel(setBenchShown, !benchOpen, benchRegimeIsColumn)}
-            // Only where the sidebar is NOT already a column: at wide widths the sessions ledger
-            // is on screen and there is nothing for a button to open (spec §6.4's own ruling that
-            // `/sessions` "becomes the sidebar" rather than a control).
-            onOpenSessions={sidebarRegimeIsColumn ? undefined : () => preferPanel(setSidebarShown, !sidebarOpen, sidebarRegimeIsColumn)}
+            onToggleBench={toggleBench}
             view={view}
             onSelectView={setView}
+            onOpenPanel={setActivePanel}
           />
+          <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
+          <BuildStampBanner stale={state.buildStampStale} />
           {activePanel === "status" ? <StatusPopover connected={state.connected} onClose={() => setActivePanel(null)} /> : null}
           {activePanel === "help" ? <ShortcutSheet onClose={() => setActivePanel(null)} /> : null}
           {activePanel === "settings" ? (
@@ -754,11 +931,12 @@ export function App({ store }: AppProps): ReactElement {
           )}
         </div>
         {/* The bench, third column of the plan's shell (ui-product-pass.md U4 built its panels;
-            U2 seats them). It renders AFTER the transcript column in DOM order deliberately: the
-            Changes panel mounts the same `ui/DiffPanel.tsx` the transcript does, and
-            `tests/e2e/diff.spec.ts` scopes its assertions to the FIRST
-            `[data-chat-kind="workspace_snapshotted"]`, which stays the transcript's own row. */}
-        {benchIsColumn ? <div className="min-h-0 min-w-0">{bench_}</div> : null}
+            U2 seats them; the macOS-native restyle's T3 closes it until asked for). It renders
+            AFTER the transcript column in DOM order deliberately: the Changes panel mounts the
+            same `ui/DiffPanel.tsx` the transcript does, and `tests/e2e/diff.spec.ts` scopes its
+            assertions to the FIRST `[data-chat-kind="workspace_snapshotted"]`, which stays the
+            transcript's own row. */}
+        {benchIsColumn ? <div className="min-h-0 min-w-0 border-l border-rule bg-surface-page">{bench_}</div> : null}
       </div>
       {/* The two responsive placements. Rendered outside the grid, as fixed overlays, so opening
           one re-flows nothing -- a sheet appearing must not reshape the transcript underneath it. */}

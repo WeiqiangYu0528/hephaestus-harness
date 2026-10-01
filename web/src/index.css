@@ -69,6 +69,11 @@
   /* `--bad` stays a valid alias of `--danger` (not deprecated — kept permanently): every
      pre-existing `bg-bad`/`text-bad`/`var(--bad)` use keeps resolving, unchanged. */
   --bad: var(--danger);
+  /* the ink ON a filled accent / danger / stop surface — the user bubble, the agent-message card,
+     the send and stop glyphs: white in BOTH themes (the same value in all three blocks, so the
+     parity test holds), named as a token so no component spells `text-white`
+     (ui-mac-native-plan.md T3; D11 is the contrast trade this ink makes on those fills). */
+  --on-accent: #ffffff;
 
   /* DEPRECATED — deleted at T10. Kept only so a component this task does not touch (layout is
      a later task's job) still compiles and renders. Defined ONCE, here, not repeated in the
@@ -155,6 +160,7 @@
     --stop: #ff453a;
     --good: #30d158;
     --bad: var(--danger);
+    --on-accent: #ffffff;
 
     --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
 
@@ -209,6 +215,7 @@
   --stop: #ff453a;
   --good: #30d158;
   --bad: var(--danger);
+  --on-accent: #ffffff;
 
   --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
 
@@ -266,7 +273,9 @@
   --radius-control: 10px;
   --radius-chip: 8px;
   --radius-bubble: 18px;
-  --radius-composer: 20px;
+  /* the composer shell, re-measured 2026-10-01 from the reference screenshot: 16px (the first
+     pass, from an earlier estimate, said 20px) — ui-mac-native-plan.md Type. */
+  --radius-composer: 16px;
 
   /* semantic colour utilities — every one a reference into the token layer above */
   --color-surface-page: var(--surface-page);
@@ -285,6 +294,7 @@
   --color-link: var(--link);
   --color-danger: var(--danger);
   --color-stop: var(--stop);
+  --color-on-accent: var(--on-accent);
   /* DEPRECATED utilities (`text-heat`, `bg-heat-core`, `text-steel`, …) — deleted at T10
      alongside the root aliases they read. */
   --color-heat: var(--heat);
@@ -343,8 +353,11 @@
     background: var(--surface-page);
     color: var(--text-body);
     font-family: var(--font-body);
-    font-size: 15px;
-    line-height: 22px;
+    /* 13px / 18px: re-measured 2026-10-01 against the reference screenshot (traffic lights as the
+       12pt ruler) — the first pass, from an earlier estimate, said 15px / 22px. See
+       ui-mac-native-plan.md's Type section. */
+    font-size: 13px;
+    line-height: 18px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }

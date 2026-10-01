@@ -105,14 +105,14 @@ Coordinator defaults. Each is reversible and flagged at handover:
   - The inspector is 360px and only present when toggled.
   - Below 900px the sidebar becomes an overlay sheet; reuse `ShellSheet`.
 - Sidebar, top to bottom:
-  - A 52px drag strip. Its left padding is `env(titlebar-area-x, 0px)` to clear the traffic
+  - A 44px drag strip. Its left padding is `env(titlebar-area-x, 0px)` to clear the traffic
     lights. On the right sit the New-session pill (aria-label `new session`) and the
     sidebar-toggle icon.
   - The Search field.
   - Cards, then a divider, then "Settled · N", which collapses.
   - Footer icons: Settings, Shortcuts, Show hidden.
 - Main:
-  - Header strip, 52px, also a drag region: title (semibold) over subtitle (secondary). On the
+  - Header strip, 44px, also a drag region: title (semibold) over subtitle (secondary). On the
     right, the inspector toggle (`data-bench-toggle`) and the ⋯ menu.
   - Transcript column: max 860px, centered, 40px side padding.
   - Composer card pinned at the bottom.
@@ -146,7 +146,7 @@ Keep every **utility/token name the vitest suite pins**: `bg-surface-well`, `rou
 `font-label`, `border-rule`, `text-accent`, `--tint-steel`, `--surface-page`. Only their values
 change. `--tint-*` stays `color-mix(... var(--surface-card))`. `--heat` and `--steel` become
 aliases of `--live` and `--text-muted` until no use remains, and are then deleted. Shape:
-- radii: card 12px, bubble 18px, composer 20px, chip 8px.
+- radii: card 12px, bubble 18px, composer 16px, chip 8px.
 - composer shadow: `0 1px 2px rgb(0 0 0 / .06), 0 4px 16px rgb(0 0 0 / .06)`.
 
 ### Colour roles (binding)
@@ -158,13 +158,24 @@ aliases of `--live` and `--text-muted` until no use remains, and are then delete
 > else. Structure is greyscale (`--text-muted`, `--text-faint`, `--rule`, the surfaces) and is
 > never coloured. This replaces ui-product-pass.md's heat/steel rule.
 
-### Type
-- Body 15px/22px.
-- Secondary 13px.
-- Card title 15px/500.
-- Header title 15px/600, subtitle 12px.
-- Code 12.5px SF Mono.
+### Type (re-measured 2026-10-01: traffic lights as the 12pt ruler, ~1.7 image px per pt)
+- Body/prose 13px/18px; paragraphs 10px apart.
+- Card title 13px/400 `text-strong`.
+- Project label, card status, "N agents" and the Settled label: 11px.
+- Header title 13px/600, subtitle 11px.
+- Tool work rows 13px muted.
+- Composer placeholder 13px. Bottom-row chips 12px, with the model name semibold.
+- Code 12px SF Mono.
 - No uppercase eyebrows. No letter-spaced mono labels.
+- Measured geometry:
+  - header and sidebar strip 44px; traffic lights at about `{x:16,y:16}`
+  - sidebar ≈ 263px at a 950px window
+  - transcript side padding ≈ 26px
+  - session card ≈ 54px tall, 12px radius
+  - search field 24px tall
+  - user bubble ≈ 27px tall (pill)
+  - composer ≈ 92px tall, 16px radius, 15px above the bottom edge
+  - the round ⋯/stop buttons ≈ 28px
 
 ### Component mapping
 
@@ -280,7 +291,7 @@ This keeps the 16 tests that would otherwise break at zero.
   renamed and its tests updated.
 - **T8 Electron.**
   - New pure `electron/src/chrome.js` with node tests: `titleBarStyle:"hiddenInset"`,
-    `trafficLightPosition:{x:16,y:18}`, `titleBarOverlay:true`, and a `backgroundColor` from
+    `trafficLightPosition:{x:16,y:16}`, `titleBarOverlay:true`, and a `backgroundColor` from
     `nativeTheme`.
   - `window.js` uses it.
   - `failure.js` gets a drag strip.
