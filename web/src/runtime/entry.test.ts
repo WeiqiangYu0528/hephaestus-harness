@@ -44,6 +44,9 @@ function session(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_step: null,
     hidden: false,
     context_window: null,
+    // ui-mac-native-plan.md T1: `SessionSummary.title`, `null` the same "not measured by this
+    // fixture" default -- a fresh session has no human prompt to derive one from yet.
+    title: null,
     // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
     // honest default here too, the same "not measured by this fixture" shape `context_window`'s
     // own default already uses.

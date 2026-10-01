@@ -13,7 +13,18 @@ use crossterm::event::KeyEvent;
 use hephaestus_protocol::ServerMessage;
 
 /// Everything that can wake the UI (tui-crate.md §3, verbatim).
+///
+/// `#[allow(clippy::large_enum_variant)]`: `AppEvent` is a short-lived `mpsc` message — one is
+/// built per server frame, moved once into the channel and drained by the main thread every
+/// tick, never stored in a collection — so the size of its largest variant is paid for only
+/// briefly. `Frame` crossed the lint's threshold (clippy: the enum at least 264 bytes, the
+/// second-largest variant, `BadFrame`, at least 48) when `SessionSummary` gained
+/// `title: Option<String>` (`docs/plans/ui-mac-native-plan.md` T1). Boxing it would add one heap
+/// allocation per server frame and touch all 13 `Frame` sites in this crate (constructions,
+/// match arms and test helpers) for no measured benefit. If a measurement ever shows the size
+/// matters, box `Frame` then and delete the attribute.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum AppEvent {
     /// A decoded frame from the server (response or notification).
     Frame(ServerMessage),

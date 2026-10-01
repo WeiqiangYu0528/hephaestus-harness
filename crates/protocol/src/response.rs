@@ -565,6 +565,21 @@ pub struct SessionSummary {
     /// deserializing to `None` unchanged, with no fixture edit required.
     #[serde(default)]
     pub context_window: Option<u32>,
+    /// The first line of the session's first **human-origin** `UserMessage`, derived at
+    /// response time from the log and never persisted — the same pattern `context_window`
+    /// above already set: never read from SQL, filled in by `dispatch.rs` before any of the
+    /// three summary-carrying responses is emitted (ui-mac-native-plan.md T1,
+    /// docs/design/server-crate.md §5.5). `None` covers three honest cases, not one: no human
+    /// prompt has reached the log yet (always true of `Response::SessionCreated` — a
+    /// brand-new session has no turn on it), an image-only first prompt (nothing textual to
+    /// title with), or a failed read — which never fails the request itself, the same standing
+    /// rule `context_window`'s own `None` already follows for a model with no known window.
+    /// `#[serde(default)]`, exactly `context_window`'s shape, for the same reason: the
+    /// hand-typed JSON fixtures that predate this field (`crates/cli/src/session.rs`,
+    /// `crates/cli/src/repl.rs`, `crates/tui/src/screens/overlay.rs`) keep deserializing to
+    /// `None` unchanged, no fixture edit required.
+    #[serde(default)]
+    pub title: Option<String>,
     /// The session's permission mode (docs/design/permission-modes.md §5.2, Ruling P7).
     /// `#[serde(default)]`, exactly `context_window`'s shape, with the one difference stated
     /// here rather than left for a reader to infer: `None` is not "unknown" the way
@@ -651,6 +666,7 @@ mod tests {
             last_step: Some(StepId::new(1, 0)),
             hidden: false,
             context_window: None,
+            title: None,
             mode: None,
         }
     }
@@ -1018,6 +1034,86 @@ mod tests {
 
         let summary: SessionSummary = serde_json::from_value(json).unwrap();
         assert_eq!(summary.context_window, None);
+    }
+
+    /// ui-mac-native-plan.md T1: `title: None` and `title: Some("Investigate system
+    /// gaps".into())` both survive `serde_json` through a bare `SessionSummary` AND through
+    /// every summary-carrying `Response` variant (`SessionCreated`, `SessionResumed`,
+    /// `Sessions`) — the identical proof
+    /// `context_window_round_trips_through_every_summary_carrying_response` runs immediately
+    /// above, for the field this task adds beside it. Also pins the `#[serde(default)]` choice
+    /// from the other direction: a JSON object with no `"title"` key at all (the shape the
+    /// three pre-existing hand-typed fixtures — `crates/cli/src/session.rs`,
+    /// `crates/cli/src/repl.rs`, `crates/tui/src/screens/overlay.rs` — build) still
+    /// deserializes to `None`, not an error.
+    #[test]
+    fn title_round_trips_through_every_summary_carrying_response() {
+        for title in [None, Some("Investigate system gaps".to_string())] {
+            let summary = SessionSummary {
+                title: title.clone(),
+                ..sample_session_summary()
+            };
+
+            let json = serde_json::to_value(&summary).unwrap();
+            assert_eq!(
+                json.get("title").cloned(),
+                Some(serde_json::to_value(&title).unwrap()),
+                "expected title: {title:?} in {json}"
+            );
+            let round_tripped: SessionSummary = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped.title, title);
+
+            let created = Response::SessionCreated {
+                summary: summary.clone(),
+            };
+            let created_json = serde_json::to_value(&created).unwrap();
+            let created_back: Response = serde_json::from_value(created_json).unwrap();
+            match created_back {
+                Response::SessionCreated { summary } => {
+                    assert_eq!(summary.title, title)
+                }
+                other => panic!("expected SessionCreated, got {other:?}"),
+            }
+
+            let resumed = Response::SessionResumed {
+                summary: summary.clone(),
+                repaired: vec![],
+            };
+            let resumed_json = serde_json::to_value(&resumed).unwrap();
+            let resumed_back: Response = serde_json::from_value(resumed_json).unwrap();
+            match resumed_back {
+                Response::SessionResumed { summary, .. } => {
+                    assert_eq!(summary.title, title)
+                }
+                other => panic!("expected SessionResumed, got {other:?}"),
+            }
+
+            let sessions = Response::Sessions {
+                sessions: vec![summary],
+            };
+            let sessions_json = serde_json::to_value(&sessions).unwrap();
+            let sessions_back: Response = serde_json::from_value(sessions_json).unwrap();
+            match sessions_back {
+                Response::Sessions { sessions } => {
+                    assert_eq!(sessions[0].title, title)
+                }
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        }
+    }
+
+    /// The other direction of the `#[serde(default)]` choice: a `SessionSummary` JSON object
+    /// built with no `"title"` key at all — the exact shape
+    /// `context_window_defaults_to_none_when_key_is_absent_from_json` exercises for that field
+    /// — still deserializes, defaulting `title` to `None` rather than failing to parse.
+    #[test]
+    fn title_defaults_to_none_when_key_is_absent_from_json() {
+        let mut json = serde_json::to_value(sample_session_summary()).unwrap();
+        json.as_object_mut().unwrap().remove("title");
+        assert!(json.get("title").is_none(), "key must be absent: {json}");
+
+        let summary: SessionSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(summary.title, None);
     }
 
     /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2, Ruling P7): the

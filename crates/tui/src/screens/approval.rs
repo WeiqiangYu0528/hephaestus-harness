@@ -299,6 +299,7 @@ mod tests {
             last_step: None,
             hidden: false,
             context_window: None,
+            title: None,
             mode: None,
         }
     }

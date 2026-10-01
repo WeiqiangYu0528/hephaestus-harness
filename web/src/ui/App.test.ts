@@ -35,6 +35,7 @@ function readyOn(session: SessionId): AppState["entry"] {
       last_step: null,
       hidden: false,
       context_window: null,
+      title: null,
       mode: null,
     },
   };

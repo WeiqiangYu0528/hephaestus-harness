@@ -31,6 +31,7 @@ import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
+import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
@@ -43,6 +44,7 @@ import type { SkillView } from "../wire/generated/SkillView";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
+import type { UserOrigin } from "../wire/generated/UserOrigin";
 
 function sessionId(value: string): SessionId {
   return value as SessionId;
@@ -115,6 +117,9 @@ function readyState(): AppState {
     last_step: null,
     hidden: false,
     context_window: null,
+    // ui-mac-native-plan.md T1: `SessionSummary.title`, `null` the same "not measured by this
+    // fixture" default -- a fresh session has no human prompt to derive one from yet.
+    title: null,
     // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
     // honest default here too, the same "not measured by this fixture" shape `context_window`'s
     // own default already uses.
@@ -1371,6 +1376,172 @@ describe("the sidebar's row is derived from the event stream once a turn runs an
   });
 });
 
+// ui-mac-native-plan.md T1b: `rosterRowFromEvent` keeps one MORE fact on the row current from the
+// stream -- `SessionSummary.title`, the first line of the session's first human prompt. The server
+// answers it on `session/create`/`resume`/`list` (`crates/server/src/title.rs`), and a brand-new
+// session's row arrives with `null`, so without this fold the sidebar would show no task title
+// until some later refresh. The rule itself (`projection/title.ts`'s `sessionTitle`) is pinned in
+// `title.test.ts`; THESE tests pin which events may apply it and when a title must be left alone.
+
+/** A `UserMessage` surface event of the given `origin` -- `session` defaults to `"s1"`,
+ * `readyState()`'s own active session, like `todoUpdatedEvent`/`turnStartedEvent`. */
+function userMessageEvent(
+  seq: number,
+  origin: UserOrigin,
+  content: ContentBlock[],
+  session: SessionId = sessionId("s1"),
+): Event {
+  return {
+    seq: seq as never,
+    session,
+    at: 0 as never,
+    body: { surface: { type: "user_message", step: { turn: 0 as never, step: 0 }, slot: 0, origin, content } },
+  };
+}
+
+describe("the sidebar row's title is filled from the first human UserMessage (ui-mac-native-plan.md T1b)", () => {
+  const text = (value: string): ContentBlock => ({ type: "text", text: value });
+  const image = (): ContentBlock => ({ type: "image", hash: "a".repeat(64), mime: "image/png", width: 1, height: 1 });
+
+  /** `readyState()` with its own session present in the roster and, unless a test says otherwise,
+   * UNTITLED -- the shape `session/create` hands back for a session with no prompt yet. */
+  function untitled(overrides: Partial<SessionSummary> = {}): AppState {
+    return { ...readyState(), sessions: [summary({ id: sessionId("s1"), title: null, ...overrides })] };
+  }
+
+  function titleOf(state: AppState, id: SessionId = sessionId("s1")): string | null {
+    const found = state.sessions.find((s) => s.id === id);
+    if (found === undefined) {
+      throw new Error(`the fixture's roster has no row for ${id}`);
+    }
+    return found.title;
+  }
+
+  function apply(state: AppState, event: Event): AppState {
+    const [next, effects] = update(state, { type: "stream_event", event });
+    // Deriving a title is local: it must never put a request on the wire.
+    expect(effects).toEqual([]);
+    return next;
+  }
+
+  it("a fresh session's null title is filled from its first human message", () => {
+    let state = untitled();
+    // Nothing before the human message may name the session -- neither the preamble nor the turn
+    // opening.
+    state = apply(state, preambleEvent(0));
+    state = apply(state, turnStartedEvent(1));
+    expect(titleOf(state)).toBeNull();
+
+    state = apply(state, userMessageEvent(2, "human", [text("Investigate system gaps")]));
+    expect(titleOf(state)).toBe("Investigate system gaps");
+  });
+
+  it("applies projection/title.ts's rule: the first non-blank line, capped, nothing else", () => {
+    expect(titleOf(apply(untitled(), userMessageEvent(1, "human", [text("\n\n  Fix the flaky test\nthen run everything")])))).toBe(
+      "Fix the flaky test",
+    );
+    expect(titleOf(apply(untitled(), userMessageEvent(1, "human", [text("x".repeat(80))])))).toBe("x".repeat(50));
+  });
+
+  it("a second human message does not replace it", () => {
+    let state = untitled();
+    state = apply(state, userMessageEvent(1, "human", [text("first prompt")]));
+    state = apply(state, userMessageEvent(2, "human", [text("second prompt")]));
+    expect(titleOf(state)).toBe("first prompt");
+  });
+
+  it("a replayed backlog names the row from its FIRST human message, not its last", () => {
+    // `stream/subscribe` replays the log from Seq(0): the whole conversation arrives in order
+    // after a reattach, and the row must settle on the first prompt it passes.
+    let state = untitled();
+    for (const [seq, prompt] of [
+      [1, "first prompt"],
+      [2, "second prompt"],
+      [3, "third prompt"],
+    ] as const) {
+      state = apply(state, userMessageEvent(seq, "human", [text(prompt)]));
+    }
+    expect(titleOf(state)).toBe("first prompt");
+  });
+
+  it("a title the server sent is never overwritten, even by a human message", () => {
+    const state = apply(untitled({ title: "Named by the server" }), userMessageEvent(1, "human", [text("something else entirely")]));
+    expect(titleOf(state)).toBe("Named by the server");
+  });
+
+  it("a skill-origin message does not set it -- the catalog and the expansion precede the human's own line", () => {
+    let state = untitled();
+    state = apply(state, userMessageEvent(1, "skill", [text("Available skills: code-review")]));
+    state = apply(state, userMessageEvent(2, "skill", [text("Review the diff: src/auth.rs")]));
+    expect(titleOf(state)).toBeNull();
+
+    state = apply(state, userMessageEvent(3, "human", [text("please go")]));
+    expect(titleOf(state)).toBe("please go");
+  });
+
+  it("a steer-origin message does not set it, though the chat projection groups steer with human", () => {
+    const state = apply(untitled(), userMessageEvent(1, "steer", [text("actually, stop and do this instead")]));
+    expect(titleOf(state)).toBeNull();
+  });
+
+  it.each(["follow_up", "project_instructions", "synthetic"] as const)("a %s-origin message does not set it either", (origin) => {
+    const state = apply(untitled(), userMessageEvent(1, origin, [text("text that would make a perfectly good title")]));
+    expect(titleOf(state)).toBeNull();
+  });
+
+  it("an image-only human message leaves it null", () => {
+    const state = apply(untitled(), userMessageEvent(1, "human", [image()]));
+    expect(titleOf(state)).toBeNull();
+  });
+
+  it("a human message only reaches the row of the session it names", () => {
+    const both: AppState = {
+      ...readyState(),
+      sessions: [summary({ id: sessionId("s1") }), summary({ id: sessionId("s2") })],
+    };
+    const state = apply(both, userMessageEvent(1, "human", [text("for s2 only")], sessionId("s2")));
+    expect(titleOf(state, sessionId("s2"))).toBe("for s2 only");
+    expect(titleOf(state, sessionId("s1"))).toBeNull();
+  });
+
+  it("a human message for a session with no row changes nothing and allocates nothing", () => {
+    const state = untitled();
+    const next = apply(state, userMessageEvent(1, "human", [text("nobody's row")], sessionId("s2")));
+    expect(next.sessions).toBe(state.sessions);
+  });
+
+  it("keeps the no-allocation fast path: a human message that moves nothing returns the same array", () => {
+    // A row already past this event on every counter (a backlog replayed over a fresher summary,
+    // exactly the monotonic test above), so the only thing that COULD move is the title.
+    const ahead = { next_seq: 40 as never, updated_at: 9000 as never, last_turn: 7 as never };
+    const alreadyTitled = untitled({ ...ahead, title: "kept" });
+    expect(apply(alreadyTitled, userMessageEvent(2, "human", [text("replayed")])).sessions).toBe(alreadyTitled.sessions);
+
+    // An image-only prompt derives `null`, which is what the row already holds: still no copy.
+    const imageOnly = untitled(ahead);
+    expect(apply(imageOnly, userMessageEvent(2, "human", [image()])).sessions).toBe(imageOnly.sessions);
+  });
+
+  it("fills the title even when nothing else about the row moves -- the title is a fact of its own", () => {
+    // A row already past this event on every counter, but still untitled (the server's own answer
+    // can be `null` -- `title`'s doc names a failed read as one honest case). The title fill must
+    // not ride on `next_seq`/`updated_at`/`last_turn` moving with it.
+    const state = untitled({ next_seq: 40 as never, updated_at: 9000 as never, last_turn: 7 as never });
+    const next = apply(state, userMessageEvent(2, "human", [text("replayed first prompt")]));
+    expect(next.sessions).not.toBe(state.sessions);
+    expect(titleOf(next)).toBe("replayed first prompt");
+    expect(next.sessions[0]).toEqual({ ...state.sessions[0], title: "replayed first prompt" });
+  });
+
+  it("a title that does fill changes the row in a new array and leaves the old array alone", () => {
+    const before = untitled();
+    const after = apply(before, userMessageEvent(1, "human", [text("fresh title")]));
+    expect(after.sessions).not.toBe(before.sessions);
+    expect(titleOf(before)).toBeNull();
+    expect(titleOf(after)).toBe("fresh title");
+  });
+});
+
 describe("canStopButton (F6: the Stop-button gate, extracted and independently testable)", () => {
   it("is false with no turn running at all, even with Steering served", () => {
     const idle = { ...readyState(), connected: connectedWithControls(), turn: "idle" as const };
@@ -1418,6 +1589,8 @@ function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
     last_step: null,
     hidden: false,
     context_window: null,
+    // ui-mac-native-plan.md T1: `SessionSummary.title`, `null` by default (see `readyState()`).
+    title: null,
     // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
     // honest default here too, the same "not measured by this fixture" shape `context_window`'s
     // own default already uses.
@@ -3429,6 +3602,143 @@ describe("set_mode (permission-modes-plan.md Task 9, auto-mode-plan.md Task 9, p
 });
 
 // ---------------------------------------------------------------------------------------
+// `set_mode` WITH a `target` (ui-mac-native-plan.md T1b): the picker's direct request. It must go
+// through the same request path and the same guards as the chip's cycle above, differing only in
+// WHICH mode it asks for and in treating "the mode already in effect" as a no-op.
+// ---------------------------------------------------------------------------------------
+
+describe("set_mode with a target (ui-mac-native-plan.md T1b)", () => {
+  const MODES: readonly PermissionMode[] = ["ask", "auto", "plan"];
+
+  function setModeRequest(mode: PermissionMode) {
+    return { type: "send_request", body: { method: "session/setMode", params: { session: sessionId("s1"), mode } } };
+  }
+
+  function noticeCount(state: AppState): number {
+    return state.chat.items().filter((i) => i.kind === "notice").length;
+  }
+
+  it("requests exactly the target -- not the cycle's next mode (ask asking for plan skips auto)", () => {
+    const state = readyStateWithMode("ask");
+    const [cycled, cycleEffects] = update(state, { type: "set_mode" });
+    const [picked, pickedEffects] = update(state, { type: "set_mode", target: "plan" });
+
+    expect(cycleEffects).toEqual([setModeRequest("auto")]);
+    expect(pickedEffects).toEqual([setModeRequest("plan")]);
+    // One request path: the same one-shot intent, so the reply is handled identically.
+    expect(picked.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+    expect(picked.pendingIntent).toEqual(cycled.pendingIntent);
+  });
+
+  it("every ordered pair of DIFFERENT modes sends exactly that target, once", () => {
+    for (const current of MODES) {
+      for (const target of MODES.filter((m) => m !== current)) {
+        const [state, effects] = update(readyStateWithMode(current), { type: "set_mode", target });
+        expect(effects, `${current} -> ${target}`).toEqual([setModeRequest(target)]);
+        expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+      }
+    }
+  });
+
+  it("naming the mode already in effect sends nothing, says nothing and takes no slot -- for every mode", () => {
+    for (const current of MODES) {
+      const before = readyStateWithMode(current);
+      const [state, effects] = update(before, { type: "set_mode", target: current });
+      expect(effects, current).toEqual([]);
+      expect(state.pendingIntent, current).toBeNull();
+      expect(state.mode, current).toBe(current);
+      expect(noticeCount(state), current).toBe(0);
+    }
+  });
+
+  it("without a target the same state still cycles -- the picker form did not change the chip's behaviour", () => {
+    for (const [current, next] of [
+      ["ask", "auto"],
+      ["auto", "plan"],
+      ["plan", "ask"],
+    ] as const) {
+      const [, effects] = update(readyStateWithMode(current), { type: "set_mode" });
+      expect(effects, current).toEqual([setModeRequest(next)]);
+    }
+  });
+
+  it("is refused while the ordinary slot is busy -- a turn running -- with the usual notice, sending nothing", () => {
+    const busy: AppState = { ...readyStateWithMode("ask"), turn: "running" };
+    const [state, effects] = update(busy, { type: "set_mode", target: "plan" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("is refused while another ordinary request is in flight, the same way", () => {
+    const busy: AppState = { ...readyStateWithMode("ask"), pendingIntent: { kind: "awaiting_compact" } };
+    const [state, effects] = update(busy, { type: "set_mode", target: "plan" });
+    expect(effects).toEqual([]);
+    // The request already in flight keeps the slot; the refusal must not clobber it.
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_compact" });
+    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("already in flight"))).toBe(true);
+  });
+
+  it("naming the mode already in effect while the slot is busy is silent -- there was nothing to refuse", () => {
+    const busy: AppState = { ...readyStateWithMode("ask"), turn: "running" };
+    const [state, effects] = update(busy, { type: "set_mode", target: "ask" });
+    expect(effects).toEqual([]);
+    expect(noticeCount(state)).toBe(0);
+  });
+
+  it("is a no-op with no session yet, target or not", () => {
+    const [state, effects] = update(initialState(), { type: "set_mode", target: "plan" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  it("is a no-op while the session's own mode is not loaded yet (Ruling P7's null window), same guard as the cycle", () => {
+    const [state, effects] = update(readyState(), { type: "set_mode", target: "plan" });
+    expect(effects).toEqual([]);
+    expect(state.pendingIntent).toBeNull();
+  });
+
+  // The server decides idempotence against the EFFECTIVE target -- the mode in force overlaid by
+  // an outstanding `pending: true` request (`decide_set_mode`, Rulings P9/P9a) -- so "the mode
+  // already in effect" is the same overlay here. `ui/ModeChip.tsx` labels this state with the
+  // pending target ("plan · next turn"), so the target is also what a surface mirroring the chip
+  // would show as current.
+  describe("with a change already pending (a mid-turn choice that has not taken effect)", () => {
+    const pendingPlan: AppState = { ...readyStateWithMode("ask"), modePendingTo: "plan" };
+
+    it("re-naming the outstanding target is a no-op, as it is on the server", () => {
+      const [state, effects] = update(pendingPlan, { type: "set_mode", target: "plan" });
+      expect(effects).toEqual([]);
+      expect(state.pendingIntent).toBeNull();
+      expect(state.modePendingTo).toBe("plan");
+    });
+
+    it("naming the mode still IN FORCE sends: that is the server's cancellation (Ruling P9a), not a no-op", () => {
+      const [state, effects] = update(pendingPlan, { type: "set_mode", target: "ask" });
+      expect(effects).toEqual([setModeRequest("ask")]);
+      expect(state.pendingIntent).toEqual({ kind: "awaiting_set_mode" });
+    });
+
+    it("naming a third mode sends it, replacing the outstanding one", () => {
+      const [, effects] = update(pendingPlan, { type: "set_mode", target: "auto" });
+      expect(effects).toEqual([setModeRequest("auto")]);
+    });
+  });
+
+  it("the reply to a targeted request is folded exactly like the cycle's: mode_set { pending: false } advances the mode", () => {
+    const [sent] = update(readyStateWithMode("ask"), { type: "set_mode", target: "plan" });
+    const [after, effects] = update(sent, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "mode_set", session: sessionId("s1"), mode: "plan", pending: false } },
+    });
+    expect(effects).toEqual([]);
+    expect(after.pendingIntent).toBeNull();
+    expect(after.mode).toBe("plan");
+    expect(after.modePendingTo).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------------------
 // `AppState.mode`'s own FOLD (permission-modes.md §5.3: "`to` if `!pending`, unchanged if
 // `pending`"), driven off `JournalEvent::PermissionModeChanged` -- mirrors `AppState.todos`'s own
 // describe block (`todoUpdatedEvent`'s twin, gated to the active session the same way).
@@ -3604,6 +3914,8 @@ describe("open_skill_menu (skills.md §10.2, skills-plan.md Task 16)", () => {
       last_step: null,
       hidden: false,
       context_window: null,
+      // ui-mac-native-plan.md T1: `SessionSummary.title`, `null` by default (see `readyState()`).
+      title: null,
       // permission-modes-plan.md Task 5/8 (permission-modes.md §5.2, Ruling P7): `null` is the
       // honest default here too, the same "not measured by this fixture" shape
       // `context_window`'s own default already uses.

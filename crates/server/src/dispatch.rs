@@ -3244,6 +3244,11 @@ impl Server {
                                 summary.context_window = self
                                     .ingredients
                                     .context_window(Path::new(&summary.cwd), &summary.model);
+                                // ui-mac-native-plan.md T1: unlike `context_window`, `title_for`
+                                // takes the session id, not `cwd`/`model` — `first_human_message`
+                                // reads the log, which `ResumeSession` just resumed, so there is no
+                                // "read it back off the summary" indirection to mirror here.
+                                summary.title = self.title_for(&session);
                                 // permission-modes-plan.md Task 4 (docs/design/permission-modes.md
                                 // §5.2, Ruling P7): `Response::SessionResumed` always carries
                                 // `Some`, the same standing `finish_create_session` gives
@@ -3305,6 +3310,12 @@ impl Server {
                             summary.context_window = self
                                 .ingredients
                                 .context_window(Path::new(&summary.cwd), &summary.model);
+                            // ui-mac-native-plan.md T1: unlike `mode` (left `None` here by
+                            // design — `session_summary`'s own doc), `title` IS filled for a
+                            // `session/list` row: `SessionStore::first_human_message` works for
+                            // a non-resident session, so every row's own id answers this, one
+                            // query per row, the same shape `context_window` just took above.
+                            summary.title = self.title_for(&summary.id);
                         }
                         emit(ok(Some(id), Response::Sessions { sessions }));
                     }
@@ -3813,6 +3824,24 @@ impl Server {
         ));
     }
 
+    /// `SessionSummary.title` (ui-mac-native-plan.md T1, docs/design/server-crate.md §5.5):
+    /// reads `id`'s first human-origin `UserMessage` through `SessionStore::
+    /// first_human_message` — an ordinary store read, resident or not (see that method's own
+    /// doc) — and derives the title with `title::session_title`. Unlike `context_window`
+    /// (config-derived, always answerable) and `mode` (log-derived but only for a resident,
+    /// just-loaded log — `session_summary`'s own doc), this is log-derived yet answerable for
+    /// every `session/list` row too, which is why all three summary-carrying call sites below
+    /// use it, `ListSessions` included. Any `Err` folds to `None` — the title's own doc already
+    /// states a failed read never fails the request, and a sidebar card title is cosmetic copy,
+    /// never a value correctness depends on.
+    fn title_for(&self, id: &SessionId) -> Option<String> {
+        self.store()
+            .first_human_message(id)
+            .ok()
+            .flatten()
+            .and_then(|blocks| crate::title::session_title(&blocks))
+    }
+
     /// `session/create`'s second half (Task 10 plan step 6): authors the session's one real
     /// `Preamble` — `core` owns the system prompt and tool catalog now (cli-crate.md §9), so
     /// `new` stops sending its own `log/append` and this becomes part of the single
@@ -3985,6 +4014,11 @@ impl Server {
                 summary.context_window = self
                     .ingredients
                     .context_window(Path::new(cwd), &summary.model);
+                // ui-mac-native-plan.md T1: goes through the same `title_for` helper every
+                // summary-carrying site uses, for uniformity — stays `None` naturally here,
+                // since a session this function just created has no human message on it yet
+                // (spec's own "stays None" note).
+                summary.title = self.title_for(&session);
                 // permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2,
                 // Ruling P7): `Response::SessionCreated` always carries `Some` — this summary
                 // IS built from a loaded log (the session `session_summary` just read back is
@@ -19128,6 +19162,130 @@ mod tests {
         match expect_result(&out) {
             Response::SessionResumed { summary, .. } => {
                 assert_eq!(summary.context_window, Some(128_000));
+            }
+            other => panic!("expected SessionResumed, got {other:?}"),
+        }
+    }
+
+    // ---- ui-mac-native-plan.md T1: SessionSummary.title, filled at the three
+    // summary-carrying sites exactly like context_window just above ----
+
+    /// `SessionCreated`'s own case: a brand-new session has no human message on it yet, so
+    /// `title_for` (via `SessionStore::first_human_message`) honestly answers `None` — the
+    /// spec's own "stays `None` naturally" note for this site, proven rather than assumed.
+    #[test]
+    fn session_created_carries_no_title_yet() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        let out = server.handle(msg(2, create_session_request()));
+        match expect_result(&out) {
+            Response::SessionCreated { summary } => {
+                assert_eq!(
+                    summary.title, None,
+                    "a brand-new session has no human message yet"
+                );
+            }
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    /// After a human turn, both `session/resume` and `session/list` carry the first line of
+    /// that turn's content — the two enrichment sites `title_for` reaches through
+    /// `first_human_message` rather than a request-supplied field (`ResumeSession` carries only
+    /// the session id; `ListSessions` never loads the session at all).
+    #[test]
+    fn session_resumed_and_listed_carry_the_first_line_after_a_human_turn() {
+        let mut server = echo_server(Path::new(":memory:"));
+        server.handle(initialize(1));
+        // A real cwd, not `create_session_request`'s `/repo`: this test submits a turn, and
+        // `turn/submit` resolves the session cwd as the sandbox's writable root, which fails
+        // `-32005` on a path that does not exist (`expect_session_created_with_real_cwd`'s doc).
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text(
+                    "Investigate system gaps\nmore detail below",
+                )],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+
+        let resumed = server.handle(msg(
+            4,
+            Request::ResumeSession {
+                session: session.clone(),
+            },
+        ));
+        match expect_result(&resumed) {
+            Response::SessionResumed { summary, .. } => {
+                assert_eq!(summary.title.as_deref(), Some("Investigate system gaps"));
+            }
+            other => panic!("expected SessionResumed, got {other:?}"),
+        }
+
+        let listed = server.handle(msg(
+            5,
+            Request::ListSessions {
+                limit: 10,
+                cwd: None,
+                hidden: HiddenFilter::Exclude,
+            },
+        ));
+        match expect_result(&listed) {
+            Response::Sessions { sessions } => {
+                assert_eq!(sessions.len(), 1, "expected the one session: {sessions:?}");
+                assert_eq!(
+                    sessions[0].title.as_deref(),
+                    Some("Investigate system gaps")
+                );
+            }
+            other => panic!("expected Sessions, got {other:?}"),
+        }
+    }
+
+    /// `title` is derived from the log at response time, never cached anywhere durable of its
+    /// own — this proves it survives a process restart exactly like every other derived summary
+    /// field, by reopening the SAME on-disk database in a fresh `Server` (the same restart shape
+    /// `last_turn_survives_reload` (`store.rs`) and this file's own disconnect-durability tests
+    /// use throughout).
+    #[test]
+    fn title_survives_a_store_reopen() {
+        let path = temp_db_path();
+        let mut server = echo_server(&path);
+        server.handle(initialize(1));
+        // A real cwd, not `create_session_request`'s `/repo`: this test submits a turn, and
+        // `turn/submit` resolves the session cwd as the sandbox's writable root, which fails
+        // `-32005` on a path that does not exist (`expect_session_created_with_real_cwd`'s doc).
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("Investigate system gaps")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        drop(server);
+
+        let mut reopened = echo_server(&path);
+        reopened.handle(initialize(1));
+        let out = reopened.handle(msg(2, Request::ResumeSession { session }));
+        match expect_result(&out) {
+            Response::SessionResumed { summary, .. } => {
+                assert_eq!(summary.title.as_deref(), Some("Investigate system gaps"));
             }
             other => panic!("expected SessionResumed, got {other:?}"),
         }

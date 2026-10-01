@@ -222,7 +222,22 @@ pub use view::*;
 /// response variant, notification, capability or error variant. Census deltas: `Request::
 /// METHODS` +0, `Response::VARIANTS` +0, `Notification::METHODS` +0, `Capability`'s arm count
 /// +0, `ErrorData::VARIANTS` +0.
-pub const PROTOCOL_VERSION: u32 = 22;
+///
+/// 22 -> 23 (ui-mac-native-plan.md Task 1, docs/design/server-crate.md §5.5): `SessionSummary`
+/// gains `title: Option<String>` — the first line of the session's first human-origin
+/// `UserMessage`, derived at response time from the log via a new `SessionStore::
+/// first_human_message` plus `server::title::session_title`, never persisted,
+/// `#[serde(default)]` so the change is additive to the wire. Not a new `Response` variant,
+/// the same shape `context_window` took at 17 -> 18: a plain struct field riding the three
+/// EXISTING summary-carrying variants (`SessionCreated`, `SessionResumed`, `Sessions`). A
+/// client built before this change has no field to read a session's title off any of those
+/// three responses, and so has no honest way to show anything but the cwd basename the
+/// restyled sidebar's task card replaces — exactly the skew this constant exists to refuse.
+/// This spec's delta to the protocol census is zero on every other axis: `Request::METHODS`
+/// +0, `Notification::METHODS` +0, `Capability`'s arm count +0, `ErrorData::VARIANTS` +0,
+/// `Response::VARIANTS` +0. `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both
+/// unchanged too: the title is read, never written — no new column, no new event.
+pub const PROTOCOL_VERSION: u32 = 23;
 
 #[cfg(test)]
 mod tests {
@@ -572,14 +587,37 @@ mod tests {
     /// value this constant carried immediately before this task landed
     /// (concurrent-turns-plan.md Task 6's own result), so this asserts the DELTA, not an
     /// absolute post-bump number — the same discipline as every test above.
+    ///
+    /// *Amended by ui-mac-native-plan.md T1 (2026-10-01):* PROTOCOL_VERSION +1 (22 -> 23) for
+    /// `SessionSummary.title`, so this can no longer assert against the LIVE `crate::PROTOCOL_
+    /// VERSION` — the same fate the tests above recorded for themselves one bump earlier. Kept
+    /// as a static historical record of auto-mode-plan.md Task 4's own bump, exactly as that
+    /// task's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_auto_mode() {
         let before = 21;
         assert_eq!(
+            before + 1,
+            22,
+            "historical record of auto-mode-plan.md Task 4's own bump, kept as a delta rather \
+             than rewritten now that ui-mac-native-plan.md T1 has moved the constant again"
+        );
+    }
+
+    /// ui-mac-native-plan.md T1 (docs/design/server-crate.md §5.5): `PROTOCOL_VERSION` moves by
+    /// exactly one, once, for `SessionSummary.title` — not a new `Response` variant, a field on
+    /// a struct that already rides three existing variants, the same shape `context_window`
+    /// took at 17 -> 18. `before` is the value this constant carried immediately before this
+    /// task landed (auto-mode-plan.md Task 4's own result), so this asserts the DELTA, not an
+    /// absolute post-bump number — the same discipline as every test above.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_session_title() {
+        let before = 22;
+        assert_eq!(
             crate::PROTOCOL_VERSION,
             before + 1,
-            "auto-mode-plan.md Task 4 (docs/design/auto-mode.md §8.1, §9) bumps \
-             PROTOCOL_VERSION by exactly one for PermissionMode::Auto"
+            "ui-mac-native-plan.md T1 (docs/design/server-crate.md §5.5) bumps \
+             PROTOCOL_VERSION by exactly one for SessionSummary.title"
         );
     }
 

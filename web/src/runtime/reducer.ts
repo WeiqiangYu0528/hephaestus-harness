@@ -19,6 +19,7 @@ import type { ChatImage, ChatItem, EchoState } from "../projection/chat";
 // fresh snapshot exists) -- so it is imported as a VALUE here exactly the way `ChatLog` is,
 // not merely a type.
 import { TraceLog } from "../projection/trace";
+import { sessionTitle } from "../projection/title";
 import { LOG_EXPORT_PAGE_SIZE } from "../constants";
 import { advance, entryNoticeFor, initialEntryState, start } from "./entry";
 import type { EntryNotice, EntryState } from "./entry";
@@ -812,8 +813,20 @@ export type AppEvent =
    * `ui/ModeChip.tsx` stays a dumb render of whatever `AppState.mode` already says, exactly the
    * split `switch_model`'s own resolution-in-the-reducer already uses. A silent no-op with no
    * session yet, or with {@link AppState.mode} still `null` (nothing loaded to cycle from,
-   * Ruling P7) -- there is nothing to send. */
-  | { readonly type: "set_mode" }
+   * Ruling P7) -- there is nothing to send.
+   *
+   * `target` (ui-mac-native-plan.md T1b) is the picker form: a surface that offers the three
+   * modes by name asks for one of them directly instead of stepping the cycle. It goes through
+   * the SAME request path and the SAME guards as the cycle (a session, a loaded mode, a free
+   * ordinary slot -- refused with the usual notice, never queued), and differs in exactly two
+   * ways. The mode asked for is `target` rather than {@link NEXT_MODE}'s entry; and naming the
+   * mode already in effect is a silent no-op that sends nothing. "In effect" is the EFFECTIVE
+   * TARGET, `modePendingTo ?? mode`, the same overlay the server's own idempotence check uses
+   * (`decide_set_mode`, Rulings P9/P9a): re-naming an outstanding `pending: true` change is the
+   * no-op, while naming the mode still in force when a DIFFERENT one is pending is not -- that
+   * is the cancellation the server defines, and swallowing it here would leave a picker unable
+   * to take back a mid-turn choice. Omitted, the cycle runs exactly as before. */
+  | { readonly type: "set_mode"; readonly target?: PermissionMode }
   /** The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): dispatched by
    * `ui/Composer.tsx` every time the menu transitions from closed to open (the first time the
    * draft starts with `/` for this session, and again on every re-open) -- issues `skill/list` on
@@ -1149,7 +1162,20 @@ function upsertSession(sessions: readonly SessionSummary[], summary: SessionSumm
  * and a row must never move backwards because of one. Returns `sessions` unchanged -- the same
  * array, not a copy -- when the event names a session this client has no row for (a child
  * session the roster is filtering out, say) or when nothing about the row would move, so the
- * ordinary event has no allocation cost at all. */
+ * ordinary event has no allocation cost at all.
+ *
+ * A FOURTH fact is filled the same way (ui-mac-native-plan.md T1b): `SessionSummary.title`. The
+ * server derives it from the session's first human prompt (`crates/server/src/title.rs`) and
+ * answers it on `session/create`/`resume`/`list`, so a brand-new session's row arrives with
+ * `title: null` and would stay untitled until some later refresh. The first human `UserMessage`
+ * to stream in fills it here instead, through {@link sessionTitle} -- the same rule, ported, so
+ * the next server answer agrees with what the row already says. Only `origin: "human"` counts:
+ * the server's own `first_human_message` filters on exactly that, so a `skill` catalog or
+ * expansion, a `steer`, a `follow_up` and the rest never set it (`projection/chat.ts` groups
+ * `steer` with `human` for ECHO reconciliation, a different question from "whose words name
+ * the session"). A non-null title is never touched, whether the server sent it or an earlier
+ * event filled it, so this fold is monotonic like the other three. A first prompt with no text
+ * (image-only) derives `null` and leaves the row as it was. */
 function rosterRowFromEvent(sessions: readonly SessionSummary[], event: Event): readonly SessionSummary[] {
   const index = sessions.findIndex((s) => s.id === event.session);
   const row = sessions[index];
@@ -1163,11 +1189,17 @@ function rosterRowFromEvent(sessions: readonly SessionSummary[], event: Event): 
   const startedTurn = "journal" in body && body.journal.type === "turn_started" ? body.journal.turn : null;
   const lastTurn =
     startedTurn !== null && (row.last_turn === null || startedTurn > row.last_turn) ? startedTurn : row.last_turn;
-  if (nextSeq === row.next_seq && updatedAt === row.updated_at && lastTurn === row.last_turn) {
+  // The `row.title === null` test comes first so a titled row (the steady state) costs one
+  // comparison per event and never reaches `sessionTitle`'s string work.
+  const title =
+    row.title === null && "surface" in body && body.surface.type === "user_message" && body.surface.origin === "human"
+      ? sessionTitle(body.surface.content)
+      : row.title;
+  if (nextSeq === row.next_seq && updatedAt === row.updated_at && lastTurn === row.last_turn && title === row.title) {
     return sessions;
   }
   const next = [...sessions];
-  next[index] = { ...row, next_seq: nextSeq, updated_at: updatedAt, last_turn: lastTurn };
+  next[index] = { ...row, next_seq: nextSeq, updated_at: updatedAt, last_turn: lastTurn, title };
   return next;
 }
 
@@ -3329,9 +3361,19 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // (nothing on the server blocks waiting for a client's answer to a mode change, that file's
     // own doc). A silent no-op with no session yet, or with {@link AppState.mode} still `null`
     // (Ruling P7's brief not-yet-loaded window) -- there is nothing to cycle from.
+    //
+    // `event.target` (ui-mac-native-plan.md T1b): the picker's direct request, through this SAME
+    // path -- the session/mode guard and the busy guard both apply to it unchanged. Naming the
+    // mode already in effect (`modePendingTo ?? mode`, see the event's own doc for why the
+    // pending overlay is part of "in effect") sends nothing and says nothing, and is decided
+    // BEFORE the busy check: a request that was never going to need the slot should not be
+    // answered with "a request is already in flight".
     case "set_mode": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       if (state.entry.kind !== "ready" || state.mode === null) {
+        return [applied, []];
+      }
+      if (event.target !== undefined && event.target === (state.modePendingTo ?? state.mode)) {
         return [applied, []];
       }
       if (isOrdinarySlotBusy(applied)) {
@@ -3342,7 +3384,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       const session = state.entry.summary.id;
-      const target = NEXT_MODE[state.mode];
+      const target = event.target ?? NEXT_MODE[state.mode];
       const effects = requestEffects([{ method: "session/setMode", params: { session, mode: target } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_set_mode" } }, effects];
     }

@@ -78,6 +78,22 @@ hidden: boolean,
  */
 context_window: number | null, 
 /**
+ * The first line of the session's first **human-origin** `UserMessage`, derived at
+ * response time from the log and never persisted — the same pattern `context_window`
+ * above already set: never read from SQL, filled in by `dispatch.rs` before any of the
+ * three summary-carrying responses is emitted (ui-mac-native-plan.md T1,
+ * docs/design/server-crate.md §5.5). `None` covers three honest cases, not one: no human
+ * prompt has reached the log yet (always true of `Response::SessionCreated` — a
+ * brand-new session has no turn on it), an image-only first prompt (nothing textual to
+ * title with), or a failed read — which never fails the request itself, the same standing
+ * rule `context_window`'s own `None` already follows for a model with no known window.
+ * `#[serde(default)]`, exactly `context_window`'s shape, for the same reason: the
+ * hand-typed JSON fixtures that predate this field (`crates/cli/src/session.rs`,
+ * `crates/cli/src/repl.rs`, `crates/tui/src/screens/overlay.rs`) keep deserializing to
+ * `None` unchanged, no fixture edit required.
+ */
+title: string | null, 
+/**
  * The session's permission mode (docs/design/permission-modes.md §5.2, Ruling P7).
  * `#[serde(default)]`, exactly `context_window`'s shape, with the one difference stated
  * here rather than left for a reader to infer: `None` is not "unknown" the way

@@ -25,6 +25,11 @@ pub mod recovery;
 pub mod schema;
 pub mod store;
 pub mod subscriptions;
+// ui-mac-native-plan.md T1: crate-private, the same visibility `delegate`/`hooks`/`turnsink`
+// above have — `dispatch.rs`'s `title_for` is this module's only caller, and nothing outside
+// this crate needs to name `crate::title::session_title` or `SESSION_TITLE_MAX_CHARS`
+// (`SessionSummary.title` itself, on the wire, is how a client learns the result).
+mod title;
 pub mod transport;
 // concurrent-turns-plan.md Task 2: the MODULE stays crate-private, the same visibility
 // `delegate`/`compaction_map` above have — nothing outside this crate ever writes
