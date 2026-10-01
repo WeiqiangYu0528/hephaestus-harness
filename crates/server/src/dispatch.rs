@@ -3245,7 +3245,7 @@ impl Server {
                                     .ingredients
                                     .context_window(Path::new(&summary.cwd), &summary.model);
                                 // ui-mac-native-plan.md T1: unlike `context_window`, `title_for`
-                                // takes the session id, not `cwd`/`model` — `first_human_message`
+                                // takes the session id, not `cwd`/`model` — `find_human_message`
                                 // reads the log, which `ResumeSession` just resumed, so there is no
                                 // "read it back off the summary" indirection to mirror here.
                                 summary.title = self.title_for(&session);
@@ -3312,7 +3312,7 @@ impl Server {
                                 .context_window(Path::new(&summary.cwd), &summary.model);
                             // ui-mac-native-plan.md T1: unlike `mode` (left `None` here by
                             // design — `session_summary`'s own doc), `title` IS filled for a
-                            // `session/list` row: `SessionStore::first_human_message` works for
+                            // `session/list` row: `SessionStore::find_human_message` works for
                             // a non-resident session, so every row's own id answers this, one
                             // query per row, the same shape `context_window` just took above.
                             summary.title = self.title_for(&summary.id);
@@ -3825,21 +3825,22 @@ impl Server {
     }
 
     /// `SessionSummary.title` (ui-mac-native-plan.md T1, docs/design/server-crate.md §5.5):
-    /// reads `id`'s first human-origin `UserMessage` through `SessionStore::
-    /// first_human_message` — an ordinary store read, resident or not (see that method's own
-    /// doc) — and derives the title with `title::session_title`. Unlike `context_window`
-    /// (config-derived, always answerable) and `mode` (log-derived but only for a resident,
-    /// just-loaded log — `session_summary`'s own doc), this is log-derived yet answerable for
-    /// every `session/list` row too, which is why all three summary-carrying call sites below
-    /// use it, `ListSessions` included. Any `Err` folds to `None` — the title's own doc already
-    /// states a failed read never fails the request, and a sidebar card title is cosmetic copy,
-    /// never a value correctness depends on.
+    /// walks `id`'s human-origin `UserMessage`s through `SessionStore::find_human_message` — an
+    /// ordinary store read, resident or not (see that method's own doc) — and takes the first
+    /// one `title::session_title` can name. An image-only or blank first prompt is skipped, so
+    /// a later text prompt titles the session; the web client's `rosterRowFromEvent` applies
+    /// the same rule, so a title does not change at the next `session/list`. Unlike
+    /// `context_window` (config-derived, always answerable) and `mode` (log-derived but only
+    /// for a resident, just-loaded log — `session_summary`'s own doc), this is log-derived yet
+    /// answerable for every `session/list` row too, which is why all three summary-carrying
+    /// call sites below use it, `ListSessions` included. Any `Err` folds to `None` — the
+    /// title's own doc already states a failed read never fails the request, and a sidebar card
+    /// title is cosmetic copy, never a value correctness depends on.
     fn title_for(&self, id: &SessionId) -> Option<String> {
         self.store()
-            .first_human_message(id)
+            .find_human_message(id, |blocks| crate::title::session_title(&blocks))
             .ok()
             .flatten()
-            .and_then(|blocks| crate::title::session_title(&blocks))
     }
 
     /// `session/create`'s second half (Task 10 plan step 6): authors the session's one real
@@ -19171,7 +19172,7 @@ mod tests {
     // summary-carrying sites exactly like context_window just above ----
 
     /// `SessionCreated`'s own case: a brand-new session has no human message on it yet, so
-    /// `title_for` (via `SessionStore::first_human_message`) honestly answers `None` — the
+    /// `title_for` (via `SessionStore::find_human_message`) honestly answers `None` — the
     /// spec's own "stays `None` naturally" note for this site, proven rather than assumed.
     #[test]
     fn session_created_carries_no_title_yet() {
@@ -19192,7 +19193,7 @@ mod tests {
 
     /// After a human turn, both `session/resume` and `session/list` carry the first line of
     /// that turn's content — the two enrichment sites `title_for` reaches through
-    /// `first_human_message` rather than a request-supplied field (`ResumeSession` carries only
+    /// `find_human_message` rather than a request-supplied field (`ResumeSession` carries only
     /// the session id; `ListSessions` never loads the session at all).
     #[test]
     fn session_resumed_and_listed_carry_the_first_line_after_a_human_turn() {
@@ -19249,6 +19250,89 @@ mod tests {
             }
             other => panic!("expected Sessions, got {other:?}"),
         }
+    }
+
+    /// Review A: an image-only first prompt does not leave the session untitled. `session/list`
+    /// skips it and titles the session from the next human prompt that has text — the same rule
+    /// the web client's `rosterRowFromEvent` applies to the stream, so the sidebar title no
+    /// longer flickers to `null` when a `session/list` answer replaces what the stream filled.
+    /// Both prompts go through the real `turn/submit`, the image after a real `blob/put`,
+    /// exactly as a client sends them.
+    #[test]
+    fn list_title_skips_an_image_only_first_prompt() {
+        let mut server = echo_server(Path::new(":memory:"));
+        server.handle(initialize(1));
+        // A real cwd, not `create_session_request`'s `/repo`: this test submits turns, and
+        // `turn/submit` resolves the session cwd as the sandbox's writable root, which fails
+        // `-32005` on a path that does not exist (`expect_session_created_with_real_cwd`'s doc).
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let put = server.handle(msg(
+            3,
+            Request::PutBlob {
+                data: base64_encode(TEST_PNG_1X1),
+            },
+        ));
+        let hash = match expect_result(&put) {
+            Response::BlobStored { hash, .. } => hash,
+            other => panic!("expected BlobStored, got {other:?}"),
+        };
+
+        let list_title = |server: &mut Server, id: u64| -> Option<String> {
+            let listed = server.handle(msg(
+                id,
+                Request::ListSessions {
+                    limit: 10,
+                    cwd: None,
+                    hidden: HiddenFilter::Exclude,
+                },
+            ));
+            match expect_result(&listed) {
+                Response::Sessions { sessions } => {
+                    assert_eq!(sessions.len(), 1, "expected the one session: {sessions:?}");
+                    sessions[0].title.clone()
+                }
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        };
+
+        let out = server.handle(msg(
+            4,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::Image {
+                    hash,
+                    mime: "image/png".to_string(),
+                    width: 1,
+                    height: 1,
+                }],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        // The only human prompt so far has no text, so there is nothing to title with yet.
+        assert_eq!(list_title(&mut server, 5), None);
+
+        let out = server.handle(msg(
+            6,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("Fix the flaky test\nthen rerun")],
+                skills: vec![],
+            },
+        ));
+        match expect_result(&out) {
+            Response::TurnSubmitted { .. } => {}
+            other => panic!("expected TurnSubmitted, got {other:?}"),
+        }
+        // The text prompt is not the FIRST human message, and it still titles the session.
+        assert_eq!(
+            list_title(&mut server, 7).as_deref(),
+            Some("Fix the flaky test")
+        );
     }
 
     /// `title` is derived from the log at response time, never cached anywhere durable of its

@@ -1494,6 +1494,19 @@ describe("the sidebar row's title is filled from the first human UserMessage (ui
     expect(titleOf(state)).toBeNull();
   });
 
+  it("an image-only human message, then a text one: the text one names the session", () => {
+    // The rule both sides share (`projection/title.ts`'s header): the title comes from the first
+    // human message whose derived title is non-null. The server's `SessionStore::find_human_message`
+    // walks the human messages the same way, so the next `session/list` answer agrees with this row
+    // instead of flickering it back to null.
+    let state = untitled();
+    state = apply(state, userMessageEvent(1, "human", [image()]));
+    expect(titleOf(state)).toBeNull();
+
+    state = apply(state, userMessageEvent(2, "human", [text("Fix the flaky test\nthen run everything")]));
+    expect(titleOf(state)).toBe("Fix the flaky test");
+  });
+
   it("a human message only reaches the row of the session it names", () => {
     const both: AppState = {
       ...readyState(),

@@ -1,10 +1,17 @@
 // `SessionSummary.title`'s client-side twin (ui-mac-native-plan.md T1b): the one rule that turns
-// a session's first human prompt into the short string the restyled sidebar and header show.
+// a session's human prompts into the short string the restyled sidebar and header show.
+//
+// THE SHARED RULE, the same on both sides: a session's title is the title of the FIRST human
+// message whose derived title is non-null. A prompt with no usable text (an image alone, or only
+// whitespace) derives `null`, so it is skipped and a later prompt can name the session. The
+// server walks the human messages in log order (`SessionStore::find_human_message`, with
+// `session_title` as its picker); this client's `rosterRowFromEvent` leaves the row `null`
+// through such a prompt and takes the next human message that derives a title.
 //
 // The SERVER owns the rule and answers `SessionSummary.title` on `session/create`,
 // `session/resume` and `session/list` (`crates/server/src/title.rs::session_title`, never
 // persisted). This module exists for the one moment the server's answer is stale on the client: a
-// brand-new session's `title` is `null` until its first human `UserMessage` lands in the log, and
+// brand-new session's `title` is `null` until a human `UserMessage` with text lands in the log, and
 // `runtime/reducer.ts`'s `rosterRowFromEvent` fills the row from that streamed event rather than
 // spending the single ordinary slot on a `session/list` refresh (the same derive-don't-poll
 // stance that function's own doc states for `updated_at`/`next_seq`/`last_turn`). Both sides must
@@ -67,7 +74,7 @@ function rustTrim(text: string): string {
   return text.slice(start, end);
 }
 
-/** `SessionSummary.title` for one first human `UserMessage`'s content blocks, or `null` when
+/** `SessionSummary.title` for one human `UserMessage`'s content blocks, or `null` when
  * nothing usable remains -- `crates/server/src/title.rs::session_title`, ported line for line:
  *
  * 1. Join every `text` block with `" "` (thinking and image blocks excluded) -- {@link textOf},
@@ -85,7 +92,8 @@ function rustTrim(text: string): string {
  *    sequence is NOT kept whole -- Rust counts scalar values, not grapheme clusters, and so
  *    does this.
  * 4. `null` if no non-blank line exists (whitespace-only text, no text block at all, or an
- *    image-only prompt). */
+ *    image-only prompt). `null` is not final for the session: the caller moves on to the next
+ *    human message, so the title is the first human message this answers non-null for. */
 export function sessionTitle(blocks: readonly ContentBlock[]): string | null {
   for (const line of textOf(blocks).split(/[\r\n]/)) {
     const trimmed = rustTrim(line);

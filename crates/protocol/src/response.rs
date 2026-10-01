@@ -565,15 +565,16 @@ pub struct SessionSummary {
     /// deserializing to `None` unchanged, with no fixture edit required.
     #[serde(default)]
     pub context_window: Option<u32>,
-    /// The first line of the session's first **human-origin** `UserMessage`, derived at
+    /// The first line of the first **human-origin** `UserMessage` that has any text, derived at
     /// response time from the log and never persisted — the same pattern `context_window`
     /// above already set: never read from SQL, filled in by `dispatch.rs` before any of the
     /// three summary-carrying responses is emitted (ui-mac-native-plan.md T1,
-    /// docs/design/server-crate.md §5.5). `None` covers three honest cases, not one: no human
-    /// prompt has reached the log yet (always true of `Response::SessionCreated` — a
-    /// brand-new session has no turn on it), an image-only first prompt (nothing textual to
-    /// title with), or a failed read — which never fails the request itself, the same standing
-    /// rule `context_window`'s own `None` already follows for a model with no known window.
+    /// docs/design/server-crate.md §5.5). A human prompt with no text (an image alone, or only
+    /// whitespace) is skipped, so a later one can name the session. `None` covers two honest
+    /// cases, not one: no human prompt with text has reached the log yet (always true of
+    /// `Response::SessionCreated` — a brand-new session has no turn on it), or a failed read —
+    /// which never fails the request itself, the same standing rule `context_window`'s own
+    /// `None` already follows for a model with no known window.
     /// `#[serde(default)]`, exactly `context_window`'s shape, for the same reason: the
     /// hand-typed JSON fixtures that predate this field (`crates/cli/src/session.rs`,
     /// `crates/cli/src/repl.rs`, `crates/tui/src/screens/overlay.rs`) keep deserializing to

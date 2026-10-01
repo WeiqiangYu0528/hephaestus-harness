@@ -22,13 +22,13 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value};
 
 use hephaestus_events::{
     AppendError, BlobBytes, BlobHash, BlobSource, ChildOutcome, ContentBlock, Event, EventBody,
     EventLog, EventRow, JournalEvent, LogViolation, ModelContext, ParentLink, Seq,
     SessionEndReason, SessionId, StepId, SurfaceEvent, SurfaceRange, SystemPrompt, Timestamp,
-    TurnEndReason, TurnId, UserMessage,
+    TurnEndReason, TurnId,
 };
 use hephaestus_protocol::{EventDraft, HiddenFilter, RepairAction, SessionSummary};
 
@@ -464,7 +464,7 @@ fn finish_summary(raw: RawSummaryRow) -> Result<SessionSummary, StoreError> {
         // `dispatch.rs`'s own `title_for` helper for ALL THREE summary-carrying responses
         // (`SessionCreated`, `SessionResumed`, `Sessions`) — unlike `mode` immediately below,
         // which a `session/list` row leaves `None` by design, `title` is log-derived through
-        // `SessionStore::first_human_message`, which works for a non-resident session too (that
+        // `SessionStore::find_human_message`, which works for a non-resident session too (that
         // method's own doc), so every `session/list` row gets a real title fill, not a
         // placeholder left in place.
         title: None,
@@ -1680,12 +1680,43 @@ impl SessionStore {
         Ok(events)
     }
 
-    /// `SessionSummary.title` (ui-mac-native-plan.md T1, docs/design/server-crate.md §5.5): the
-    /// content of `session`'s first human-origin `UserMessage`, if one has been appended —
-    /// `None` when no human message has reached the log yet (always true right after
-    /// `session/create`), covering both a session that genuinely has none yet and one this
-    /// store has never heard of at all, which `title`'s own doc already folds into the same
-    /// honest `None`.
+    /// Walks `session`'s human-origin `UserMessage`s in `Seq` order, hands each one's content to
+    /// `pick`, and returns the first `Some` it answers — `None` if `pick` accepts none, which
+    /// covers a session with no human message yet (always true right after `session/create`)
+    /// and one this store has never heard of, folded into the same honest `None`. This is the
+    /// read behind `SessionSummary.title` (ui-mac-native-plan.md T1, docs/design/server-crate.md
+    /// §5.5): `dispatch.rs`'s `title_for` passes `title::session_title` as `pick`, so the title
+    /// comes from the first human prompt that has any text, and an image-only first prompt does
+    /// not leave the session untitled forever.
+    ///
+    /// Vocabulary-blind by design, the way `SessionStore` is config-blind: it knows which rows
+    /// are human prompts and when to stop, and nothing about titles — what counts as usable is
+    /// `pick`'s call, so the title rule lives in `title.rs` alone. It is also lazy: rows are
+    /// stepped and decoded one at a time and the walk ends at the first `Some`, so the usual
+    /// case (the first human prompt has text) reads ONE row. The worst case, a session with no
+    /// usable prompt, reads every `user_message` row it has — a count of user messages, not of
+    /// events.
+    ///
+    /// What the index does. `INDEXED BY events_kind` (`schema.rs`: `CREATE INDEX events_kind ON
+    /// events(session, kind, seq)`) makes SQLite probe `session = ?1 AND kind = 'user_message'`
+    /// and read the matches already in `seq` order: no other event is visited and nothing is
+    /// sorted. It does NOT serve the `json_extract(body, '$.surface.origin')` filter — `body`
+    /// is not in the index — so that runs per `user_message` row, after the row is fetched. The
+    /// hint is there because nothing in this crate runs `ANALYZE`: with no `sqlite_stat1`,
+    /// SQLite plans `session = ?1` off the primary key and walks the session's events from seq
+    /// 0, checking `kind` on each (batch-A review, 3k events: 0.09 ms that way, 0.01 ms through
+    /// the index) — a full scan per `session/list` row for a session with no human message.
+    /// The hint also makes the index required: if `events_kind` is dropped or reshaped,
+    /// `prepare` fails ("no such index" / "no query solution") instead of silently going back
+    /// to that scan.
+    ///
+    /// Filtering on origin, not just kind, is required: turn 0 can carry a skill-catalog
+    /// `UserMessage` (`UserOrigin::Skill`) appended BEFORE the human's own (`dispatch.rs`'s
+    /// skill injection) — taking the first `user_message` row would return the skill prelude's
+    /// content instead. `json_extract` follows the same SQL-reads-JSON precedent `schema.rs`'s
+    /// `metrics` view already sets, rather than inventing a second one: `EventBody` is
+    /// externally tagged (`event.rs`'s own doc), so a `UserMessage`'s `body` column is shaped
+    /// `{"surface": {"type": "user_message", ..., "origin": "human", ...}}`.
     ///
     /// Deliberately does NOT require `session` to be in `self.open` — see `get_events`'s own
     /// doc immediately above for why that is safe here too: this reads disk directly through
@@ -1695,43 +1726,33 @@ impl SessionStore {
     /// entry on CLAUDE.md's "Server and client" dispatch-thread IO list, which enumerates
     /// child-process/network IO on the dispatch thread, not the SQLite reads dispatch already
     /// performs synchronously through this store on every request.
-    ///
-    /// The `events_kind` index (`schema.rs`: `CREATE INDEX events_kind ON events(session, kind,
-    /// seq)`) serves the `kind = 'user_message'` probe. `json_extract(body,
-    /// '$.surface.origin')` follows the same SQL-reads-JSON precedent `schema.rs`'s `metrics`
-    /// view already sets, rather than inventing a second one: `EventBody` is externally tagged
-    /// (`event.rs`'s own doc), so a `UserMessage`'s `body` column is shaped `{"surface":
-    /// {"type": "user_message", ..., "origin": "human", ...}}`. Filtering on origin, not just
-    /// kind, is required: turn 0 can carry a skill-catalog `UserMessage`
-    /// (`UserOrigin::Skill`) appended BEFORE the human's own (`dispatch.rs`'s skill injection,
-    /// ~line 11910) — an unfiltered `ORDER BY seq LIMIT 1` would return the skill prelude's
-    /// content instead.
-    pub fn first_human_message(
+    pub fn find_human_message<T>(
         &self,
         session: &SessionId,
-    ) -> Result<Option<Vec<ContentBlock>>, StoreError> {
-        let row: Option<(i64, i64, String)> = self
-            .conn
-            .query_row(
-                "SELECT seq, at, body FROM events \
-                 WHERE session = ?1 AND kind = 'user_message' \
-                   AND json_extract(body, '$.surface.origin') = 'human' \
-                 ORDER BY seq LIMIT 1",
-                params![session.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((seq, at, body_json)) = row else {
-            return Ok(None);
-        };
-        let event =
-            hephaestus_events::row_to_event(seq as u64, session.as_str(), at as u64, &body_json)?;
-        Ok(match event.body {
-            EventBody::Surface(SurfaceEvent::UserMessage(UserMessage { content, .. })) => {
-                Some(content)
+        mut pick: impl FnMut(Vec<ContentBlock>) -> Option<T>,
+    ) -> Result<Option<T>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, body FROM events INDEXED BY events_kind \
+             WHERE session = ?1 AND kind = 'user_message' \
+               AND json_extract(body, '$.surface.origin') = 'human' \
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session.as_str()], |row| {
+            let seq: i64 = row.get(0)?;
+            let at: i64 = row.get(1)?;
+            let body: String = row.get(2)?;
+            Ok((seq as u64, at as u64, body))
+        })?;
+        for row in rows {
+            let (seq, at, body_json) = row?;
+            let event = hephaestus_events::row_to_event(seq, session.as_str(), at, &body_json)?;
+            if let EventBody::Surface(SurfaceEvent::UserMessage(message)) = event.body
+                && let Some(found) = pick(message.content)
+            {
+                return Ok(Some(found));
             }
-            _ => None,
-        })
+        }
+        Ok(None)
     }
 
     /// Resolves specific seqs against the loaded log — provenance, `source_deltas`,
@@ -2509,14 +2530,15 @@ mod tests {
         assert_eq!(summary.last_step, Some(StepId::new(0, 0)));
     }
 
-    /// ui-mac-native-plan.md T1: the golden path, and the test that pins `first_human_message`'s
+    /// ui-mac-native-plan.md T1: the golden path, and the test that pins `find_human_message`'s
     /// `json_extract(body, '$.surface.origin')` path against REAL `serde_json` output — the
     /// message is appended through the normal `append` path (`user_message_draft`, like every
     /// other append test in this module), not hand-typed as a JSON string, so this proves the
     /// query string actually matches what `EventBody`'s externally-tagged serialization
-    /// produces, not a guess at its shape.
+    /// produces, not a guess at its shape. It also runs the `INDEXED BY events_kind` clause
+    /// through `prepare`, which fails outright if that index cannot serve the query.
     #[test]
-    fn first_human_message_pins_the_json_path_against_a_real_append() {
+    fn find_human_message_pins_the_json_path_against_a_real_append() {
         let mut store = open_memory_store(1_000);
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         store
@@ -2532,18 +2554,18 @@ mod tests {
             .unwrap();
 
         let content = store
-            .first_human_message(&session)
+            .find_human_message(&session, Some)
             .unwrap()
             .expect("a human UserMessage was appended");
         assert_eq!(content, vec![ContentBlock::text("hi")]);
     }
 
-    /// Spec test "unloaded session": `first_human_message` reads straight off `self.conn`, not
+    /// Spec test "unloaded session": `find_human_message` reads straight off `self.conn`, not
     /// `self.open` — proven the same way `last_turn_survives_reload` proves it for `last_turn`
     /// immediately above: create and append in one `SessionStore`, drop it, then query a FRESH
     /// store that has never loaded this session at all.
     #[test]
-    fn first_human_message_works_for_an_unloaded_session() {
+    fn find_human_message_works_for_an_unloaded_session() {
         let path = temp_db_path();
         let session = {
             let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
@@ -2565,7 +2587,7 @@ mod tests {
 
         let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
         let content = fresh_store
-            .first_human_message(&session)
+            .find_human_message(&session, Some)
             .unwrap()
             .expect("a human UserMessage was appended");
         assert_eq!(content, vec![ContentBlock::text("hi")]);
@@ -2573,10 +2595,10 @@ mod tests {
 
     /// Spec test: a skill-catalog/expansion `UserMessage` (`UserOrigin::Skill`) can precede the
     /// human's own in turn 0's Prelude lane (`dispatch.rs`'s skill-catalog injection, the shape
-    /// proven end to end at `dispatch.rs` ~11893-11932) — `first_human_message` must skip it and
+    /// proven end to end at `dispatch.rs` ~11893-11932) — `find_human_message` must skip it and
     /// return the human one, not whichever came first by `seq`.
     #[test]
-    fn first_human_message_skips_a_skill_prelude_before_the_human_message() {
+    fn find_human_message_skips_a_skill_prelude_before_the_human_message() {
         let mut store = open_memory_store(1_000);
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         store
@@ -2609,7 +2631,7 @@ mod tests {
             .unwrap();
 
         let content = store
-            .first_human_message(&session)
+            .find_human_message(&session, Some)
             .unwrap()
             .expect("the human message, not the skill prelude");
         assert_eq!(content, vec![ContentBlock::text("please review")]);
@@ -2619,7 +2641,7 @@ mod tests {
     /// `Steer`/`FollowUp` origin (no `Human` turn yet) has no title source — the origin filter
     /// in the SQL, not just the `kind = 'user_message'` probe, is what this pins.
     #[test]
-    fn first_human_message_is_none_for_steer_and_follow_up_only() {
+    fn find_human_message_is_none_for_steer_and_follow_up_only() {
         let mut store = open_memory_store(1_000);
         let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
         store
@@ -2651,7 +2673,111 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.first_human_message(&session).unwrap(), None);
+        assert_eq!(store.find_human_message(&session, Some).unwrap(), None);
+    }
+
+    /// Review A: an image-only human prompt must not end the walk. `pick` is offered it, finds
+    /// no text, answers `None`, and the walk moves on to the next human message. The old
+    /// `LIMIT 1` query returned the image-only message and nothing after it, so a session whose
+    /// first prompt was a pasted image stayed untitled forever. The `pick` here is the same
+    /// "is there a text block" test `title::session_title` applies, written out rather than
+    /// called, because this module stays vocabulary-blind and does not know about titles.
+    #[test]
+    fn find_human_message_skips_an_image_only_first_prompt() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    step_started_draft(3, StepId::new(0, 0)),
+                    image_user_message_draft(
+                        4,
+                        StepId::new(0, 0),
+                        BlobHash::new("a".repeat(64)),
+                        "image/png".to_string(),
+                        1,
+                        1,
+                    ),
+                    EventDraft {
+                        at: Timestamp(5),
+                        body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                            step: StepId::new(0, 0),
+                            slot: 1,
+                            origin: UserOrigin::Human,
+                            content: vec![ContentBlock::text("then some words")],
+                        })),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut offered: Vec<Vec<ContentBlock>> = Vec::new();
+        let found = store
+            .find_human_message(&session, |blocks| {
+                offered.push(blocks.clone());
+                blocks.into_iter().find_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text),
+                    ContentBlock::Thinking { .. } | ContentBlock::Image { .. } => None,
+                })
+            })
+            .unwrap();
+
+        assert_eq!(found.as_deref(), Some("then some words"));
+        assert_eq!(
+            offered.len(),
+            2,
+            "the image-only prompt is offered first and declined, then the text one: {offered:?}"
+        );
+        assert!(
+            matches!(offered[0].as_slice(), [ContentBlock::Image { .. }]),
+            "the first offer is the image-only prompt: {offered:?}"
+        );
+    }
+
+    /// The walk is lazy: it ends at the first `Some` instead of decoding every human message.
+    /// A `pick` that counts its calls and accepts everything must be called exactly once, with
+    /// the FIRST human message, though a second one is on disk behind it.
+    #[test]
+    fn find_human_message_stops_at_the_first_match() {
+        let mut store = open_memory_store(1_000);
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store
+            .append(
+                &session,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    step_started_draft(3, StepId::new(0, 0)),
+                    user_message_draft(4, StepId::new(0, 0), 0),
+                    EventDraft {
+                        at: Timestamp(5),
+                        body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                            step: StepId::new(0, 0),
+                            slot: 1,
+                            origin: UserOrigin::Human,
+                            content: vec![ContentBlock::text("a second human prompt")],
+                        })),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut calls = 0;
+        let content = store
+            .find_human_message(&session, |blocks| {
+                calls += 1;
+                Some(blocks)
+            })
+            .unwrap();
+
+        assert_eq!(
+            calls, 1,
+            "pick must not be called again once it has accepted a message"
+        );
+        assert_eq!(content, Some(vec![ContentBlock::text("hi")]));
     }
 
     /// Task 1a test 4: a corrupted `sessions.last_turn` is detected on `load`.

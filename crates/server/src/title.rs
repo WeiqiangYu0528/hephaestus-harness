@@ -1,11 +1,18 @@
-//! `SessionSummary.title` (ui-mac-native-plan.md T1): derives a session's title from the first
-//! line of its first human-origin `UserMessage`, at response time, never persisted — the same
-//! pattern `AgentIngredients::context_window` set for `SessionSummary.context_window`
-//! (`crates/server/src/dispatch.rs`'s own doc on that field). `SessionStore` stays
-//! config-and-vocabulary-blind (its own module doc); this module is the one place that
-//! content is turned into a short string, and it has no side effects and no IO of its own —
-//! `dispatch.rs`'s `title_for` supplies the blocks, read off disk by
-//! `SessionStore::first_human_message`.
+//! `SessionSummary.title` (ui-mac-native-plan.md T1): derives a session's title at response
+//! time, never persisted — the same pattern `AgentIngredients::context_window` set for
+//! `SessionSummary.context_window` (`crates/server/src/dispatch.rs`'s own doc on that field).
+//!
+//! The rule: a session's title is the first line of the FIRST human-origin `UserMessage` that
+//! has any text. A prompt with no text (an image alone, or only whitespace) has no title of its
+//! own, so it is skipped and a later prompt can name the session. The web client applies the
+//! same rule to the event stream (`web/src/projection/title.ts`), so a title does not change
+//! under the sidebar when the next `session/list` answer arrives.
+//!
+//! `SessionStore` stays config-and-vocabulary-blind; this module is the one place that
+//! content is turned into a short string, and it has no side effects and no IO of its own.
+//! `dispatch.rs`'s `title_for` passes `session_title` to `SessionStore::find_human_message`
+//! as its `pick` closure: the store reads the human messages off disk in log order, one at a
+//! time, and stops at the first one `session_title` answers `Some` for.
 
 use hephaestus_events::ContentBlock;
 
@@ -34,10 +41,10 @@ use hephaestus_events::ContentBlock;
 /// child-count copy the same card also renders (D9).
 pub(crate) const SESSION_TITLE_MAX_CHARS: usize = 50;
 
-/// Derives `SessionSummary.title` from one session's first human-origin `UserMessage` content —
-/// `None` if nothing usable remains. Pure: no IO, no clock
-/// (`SessionStore::first_human_message` is the caller that reads the blocks off disk; this just
-/// turns them into a string).
+/// Derives `SessionSummary.title` from one human-origin `UserMessage`'s content — `None` if
+/// nothing usable remains. Pure: no IO, no clock (`SessionStore::find_human_message` is the
+/// caller that reads the blocks off disk and offers them one message at a time; this just
+/// turns one message's blocks into a string).
 ///
 /// 1. Join every `ContentBlock::Text` block's text with `" "`, excluding `Thinking`/`Image` —
 ///    verbatim the join `crates/tui/src/chat.rs`'s `text_of` and
@@ -49,7 +56,9 @@ pub(crate) const SESSION_TITLE_MAX_CHARS: usize = 50;
 ///    char boundary by construction, never mid multi-byte codepoint — with no ellipsis; the
 ///    client truncates visually (the sidebar card already clips overflow with CSS).
 /// 4. `None` if nothing remains after trimming (whitespace-only input, or no `Text` block at
-///    all — an image-only first prompt).
+///    all — an image-only prompt). `None` is not final for the session: `find_human_message`
+///    moves on to the next human message, so the title is the first human message this
+///    answers `Some` for.
 pub(crate) fn session_title(blocks: &[ContentBlock]) -> Option<String> {
     let joined: String = blocks
         .iter()

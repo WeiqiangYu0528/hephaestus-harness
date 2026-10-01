@@ -805,11 +805,13 @@ pub struct SessionSummary {
     /// (`AgentIngredients::context_window`) — never persisted, so `DB_SCHEMA_VERSION` is
     /// unchanged by it.
     pub context_window: Option<u32>,
-    /// The first line of the session's first human-origin `UserMessage`, or `None` before one
-    /// has been appended (ui-mac-native-plan.md T1, `PROTOCOL_VERSION` 22 → 23). Derived at
-    /// response time from the log via `SessionStore::first_human_message` plus
-    /// `server::title::session_title` — never persisted, the identical placeholder-then-fill
-    /// shape `context_window` set immediately above.
+    /// The first line of the first human-origin `UserMessage` that has any text, or `None`
+    /// before one has been appended (ui-mac-native-plan.md T1, `PROTOCOL_VERSION` 22 → 23).
+    /// A human prompt with no text (an image alone, or only whitespace) is skipped, so a later
+    /// one can name the session. Derived at response time from the log via
+    /// `SessionStore::find_human_message` plus `server::title::session_title` — never
+    /// persisted, the identical placeholder-then-fill shape `context_window` set immediately
+    /// above.
     pub title: Option<String>,
 }
 
@@ -1600,7 +1602,7 @@ table's four rows above:
 |---|---|
 | `SessionSummary.context_window: Option<u32>` (§5.5) | ctx-window-plan.md Tasks 1-3: the configured context window, exposed so the web client's heat gauge can compute a real budget instead of staying `unknown` forever. `PROTOCOL_VERSION` 17 → 18. Never persisted — derived at response time from the session's stored `model` via `AgentIngredients::context_window` (a new trait method, default body reuses `build`, `LiveIngredients` overrides it with a direct profile lookup). |
 | Every `Server` collapsed onto `Capabilities::v1_with_controls()` (§6.4.6) | server-collapse-plan.md Tasks 1-2, 2026-09-04: `Server::with_controls` deleted, folded into `new`/`with_ingredients` (21 call sites rewritten); `not_yet_served` empty by construction for every build; `ChannelApprover` gains a `fallback: Box<dyn Approver>` so a genuine `Ask` with no connection to hear it denies immediately instead of blocking `APPROVAL_TIMEOUT`. `protocol::PROTOCOL_VERSION` **+0**, `events::SCHEMA_VERSION` **+0**, `server::DB_SCHEMA_VERSION` **+0** — `Capabilities` the struct and `Capability`'s 12 arms are unchanged; only which split a given build advertises (now always the same one) changed. |
-| `SessionSummary.title: Option<String>` (§5.5) | ui-mac-native-plan.md Task 1: the first line of the session's first human-origin `UserMessage`, for the restyled sidebar's task-title card. `PROTOCOL_VERSION` 22 → 23. Never persisted — derived at response time from the log via a new `SessionStore::first_human_message` (one indexed SQL query, works for a non-resident session) plus `server::title::session_title` (join `ContentBlock::Text`, first non-blank line, capped at `SESSION_TITLE_MAX_CHARS` characters on a char boundary). `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` both **+0**. |
+| `SessionSummary.title: Option<String>` (§5.5) | ui-mac-native-plan.md Task 1: the first line of the first human-origin `UserMessage` that has any text, for the restyled sidebar's task-title card — an image-only or blank prompt is skipped, so a later one can name the session. `PROTOCOL_VERSION` 22 → 23. Never persisted — derived at response time from the log via a new `SessionStore::find_human_message` (a lazy walk over the human messages in log order, one row at a time, `INDEXED BY events_kind`; works for a non-resident session) with `server::title::session_title` as its picker (join `ContentBlock::Text`, first non-blank line, capped at `SESSION_TITLE_MAX_CHARS` characters on a char boundary). `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` both **+0**. |
 
 Interrupt semantics, restated once for clients: an interrupt is honored at the **next step
 boundary** — a mid-flight provider stream or tool call completes first (`EXEC_TIMEOUT` bounds
