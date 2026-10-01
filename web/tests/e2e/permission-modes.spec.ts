@@ -10,15 +10,21 @@
 // fixture (`--plan plans/echo.json`, no turn needed) exactly the way `session-delete.spec.ts`'s
 // own daemon does for `session/delete`.
 //
-// One thing the first flow below does NOT assert, and why:
-//
-// - **No popover.** The plan's own original text ("click -> popover -> pick `plan`") predates
-//   Task 9's actual shape: `ui/ModeChip.tsx`'s own header doc explains that a fixed cycle needs
-//   no roster to pick FROM, so the chip is a plain cycle button -- a click (or Enter/Space) asks
-//   the reducer's `set_mode` case for the NEXT arm in the cycle directly. auto-mode-plan.md
-//   Task 9 later widened that cycle to three arms (`ask -> auto -> plan -> ask`) without
-//   changing this shape at all -- see this file's own "the chip cycles ask -> auto -> plan ->
-//   ask" test at the bottom for the Auto arm's own proof, including its tooltip text.
+// THE CONTROL CHANGED, THE CLAIMS DID NOT (2026-10-01, ui-mac-native-plan.md T6/T9). This file's
+// first version recorded that there was NO popover: `ui/ModeChip.tsx` was a plain cycle button, a
+// fixed cycle needing no roster to pick FROM, so a click (or Enter/Space) asked the reducer's
+// `set_mode` case for the NEXT arm directly (`ask -> auto -> plan -> ask` since auto-mode-plan.md
+// Task 9). The macOS-native restyle replaced it with a dropdown: `[data-mode-chip]` is now a menu
+// trigger (`aria-haspopup="menu"`) that keeps `data-mode`, `data-mode-pending` and `title`, a
+// click opens a `menu` named "permission mode" holding one `menuitemradio` per arm
+// (`[data-mode-option="ask"|"plan"|"auto"]`, listed ask, plan, auto), and choosing a row sends
+// `session/setMode` with THAT target. Nothing is cycled any more. Every flow below therefore
+// changes mode through `chooseMode` (`./helpers`) and asserts what it always asserted -- the
+// chip's `data-mode`, the `permission_mode_changed` journal row, the daemon-side `Plan` denial,
+// Auto's honesty wording -- and the third flow additionally pins the dropdown itself: that
+// opening it changes nothing, its row order and checked state, and where Auto's wording now
+// lives (the chip's `title` is unchanged; each menu row repeats its mode's sentence as its own
+// `title`, and Auto's row also carries the one-line description "sandboxed, no network").
 //
 // The denial case IS asserted, in the second flow below: Task 6 (the server-side `ModePolicy`
 // composed into BOTH `dispatch_submit_turn` paths), Task 7 (child inheritance) and Task 11 (the
@@ -34,6 +40,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
+import { chooseMode } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const WRITE_FILE_PLAN = join(HERE, "..", "plans", "write-file.json");
@@ -45,7 +52,7 @@ async function submit(page: import("@playwright/test").Page, text: string): Prom
   await composer.press("Enter");
 }
 
-test.describe("permission modes: the chip toggles a real session/setMode round trip and survives a fresh page load", () => {
+test.describe("permission modes: the dropdown drives a real session/setMode round trip and survives a fresh page load", () => {
   test("ask -> plan -> a fresh load keeps plan -> plan -> ask, with a permission_mode_changed row each time", async ({
     page,
     daemon,
@@ -69,11 +76,11 @@ test.describe("permission modes: the chip toggles a real session/setMode round t
     const modeRows = page.locator('[data-chat-kind="permission_mode_changed"]');
     await expect(modeRows).toHaveCount(0);
 
-    // ---- click #1: no turn is running (`isOrdinarySlotBusy` is false), so this is a real,
-    // immediate `session/setMode { mode: "plan" }` -- `Response::ModeSet { pending: false }` --
-    // never the mid-turn `pending: true` case (that needs Task 6/11's turn-capture wiring, out
-    // of this task's scope per the plan's own Global Constraint 17 note).
-    await chip.click();
+    // ---- pick #1: no turn is running (`isOrdinarySlotBusy` is false), so choosing Plan from the
+    // dropdown is a real, immediate `session/setMode { mode: "plan" }` -- `Response::ModeSet {
+    // pending: false }` -- never the mid-turn `pending: true` case (that needs Task 6/11's
+    // turn-capture wiring, out of this task's scope per the plan's own Global Constraint 17 note).
+    await chooseMode(page, "plan");
     await expect(chip).toHaveAttribute("data-mode", "plan");
     await expect(chip).toHaveAttribute("data-mode-pending", "false");
     await expect(chip).toHaveText("plan");
@@ -118,9 +125,10 @@ test.describe("permission modes: the chip toggles a real session/setMode round t
     // `Seq(0)` by the same `stream/subscribe` the entry sequence always issues.
     await expect(page.locator('[data-chat-kind="permission_mode_changed"]')).toHaveCount(1);
 
-    // ---- click #2: toggle back. Same mechanism, opposite direction -- proves the toggle reads
-    // the CURRENT mode rather than a hard-coded target.
-    await chip.click();
+    // ---- pick #2: back to Ask. Same mechanism, opposite direction -- and the row it logs below
+    // reads `plan -> ask`, so its `from` is the mode the fresh load just restored, not a
+    // client-side default.
+    await chooseMode(page, "ask");
     await expect(chip).toHaveAttribute("data-mode", "ask");
     await expect(chip).toHaveAttribute("data-mode-pending", "false");
     await expect(chip).toHaveText("ask");
@@ -165,7 +173,7 @@ test("a write call is denied once the session is in Plan mode, with no approval 
 
     const chip = page.locator("[data-mode-chip]");
     await expect(chip).toHaveAttribute("data-mode", "ask");
-    await chip.click();
+    await chooseMode(page, "plan");
     await expect(chip).toHaveAttribute("data-mode", "plan");
     await expect(chip).toHaveAttribute("data-mode-pending", "false");
 
@@ -219,10 +227,18 @@ test("a write call is denied once the session is in Plan mode, with no approval 
 });
 
 // auto-mode-plan.md Task 9's own "written here, run by the coordinator once per pipeline" line:
-// the three-arm cycle end to end, plus the Auto tooltip's exact honesty text. Reuses the shared
-// `daemon` fixture (`plans/echo.json`) exactly like this file's first flow -- `session/setMode`
-// needs no turn.
-test("the chip cycles ask -> auto -> plan -> ask on three clicks, and Auto's own tooltip names no network and the local-history gap", async ({
+// the three arms end to end, plus Auto's exact honesty text. Reuses the shared `daemon` fixture
+// (`plans/echo.json`) exactly like this file's first flow -- `session/setMode` needs no turn.
+//
+// RETITLED 2026-10-01 (ui-mac-native-plan.md T9): this was "the chip cycles ask -> auto -> plan
+// -> ask on three clicks". The chip no longer cycles -- a click opens the dropdown, and a pick
+// names its own target -- but the loop it walks is unchanged, now as three explicit picks, and
+// every `data-mode` value, the return to where it started and Auto's wording are still asserted.
+// What moved is WHERE Auto's wording is read: the chip's `title` (`MODE_TITLE`, auto-mode.md
+// §8.6) carries it exactly as before, and the dropdown's Auto row now carries it too -- as its
+// own `title` (the same sentence, minus the chip's "click to change" hint) and as the visible
+// one-line description "sandboxed, no network" (`MODE_BLURB`).
+test("the permission dropdown sets ask -> auto -> plan -> ask, and Auto's own tooltip and menu row name no network and the local-history gap", async ({
   page,
   daemon,
 }) => {
@@ -233,23 +249,56 @@ test("the chip cycles ask -> auto -> plan -> ask on three clicks, and Auto's own
   const chip = page.locator("[data-mode-chip]");
   await expect(chip).toHaveAttribute("data-mode", "ask");
 
-  // click #1: ask -> auto.
+  // ---- the dropdown itself. A click OPENS it and sets nothing (the click used to cycle) ...
   await chip.click();
+  const menu = page.getByRole("menu", { name: "permission mode", exact: true });
+  await expect(menu).toBeVisible();
+  await expect(chip).toHaveAttribute("aria-expanded", "true");
+  await expect(chip).toHaveAttribute("data-mode", "ask");
+
+  // ... offers the three arms in READING order -- the safe default first, the widening arm last
+  // (`ModeChip.tsx`'s `MODE_MENU_ORDER`), which is deliberately not the old click cycle's order
+  // ...
+  await expect(menu.getByRole("menuitemradio")).toHaveCount(3);
+  const optionOrder = await menu.locator("[data-mode-option]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-mode-option")));
+  expect(optionOrder).toEqual(["ask", "plan", "auto"]);
+
+  // ... and checks exactly the mode in force.
+  await expect(menu.locator('[data-mode-option="ask"]')).toHaveAttribute("aria-checked", "true");
+  await expect(menu.locator('[data-mode-option="plan"]')).toHaveAttribute("aria-checked", "false");
+  await expect(menu.locator('[data-mode-option="auto"]')).toHaveAttribute("aria-checked", "false");
+
+  // Auto's own row states what Auto is, on the row, before anyone picks it: the sandbox summary,
+  // the one honesty statement this spec repeats at every surface that describes Auto, and the
+  // short description printed under its name.
+  const autoRow = menu.locator('[data-mode-option="auto"]');
+  await expect(autoRow).toHaveAttribute("title", /no network/);
+  await expect(autoRow).toHaveAttribute("title", /Pushed work is safe; local history is not protected/);
+  await expect(autoRow).toContainText("sandboxed, no network");
+
+  // Escape dismisses the menu without choosing anything.
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  await expect(chip).toHaveAttribute("data-mode", "ask");
+
+  // ---- pick #1: ask -> auto.
+  await chooseMode(page, "auto");
   await expect(chip).toHaveAttribute("data-mode", "auto");
   await expect(chip).toHaveText("auto");
 
-  // The Auto tooltip (`ModeChip.tsx`'s `MODE_TITLE`, auto-mode.md §8.6): the sandbox summary and
-  // the one honesty statement this spec repeats at every surface that describes Auto.
+  // The Auto tooltip on the chip itself (`ModeChip.tsx`'s `MODE_TITLE`, auto-mode.md §8.6): the
+  // sandbox summary and the one honesty statement this spec repeats at every surface that
+  // describes Auto.
   await expect(chip).toHaveAttribute("title", /no network/);
   await expect(chip).toHaveAttribute("title", /Pushed work is safe; local history is not protected/);
 
-  // click #2: auto -> plan.
-  await chip.click();
+  // pick #2: auto -> plan.
+  await chooseMode(page, "plan");
   await expect(chip).toHaveAttribute("data-mode", "plan");
   await expect(chip).toHaveText("plan");
 
-  // click #3: plan -> ask, closing the loop.
-  await chip.click();
+  // pick #3: plan -> ask, closing the loop.
+  await chooseMode(page, "ask");
   await expect(chip).toHaveAttribute("data-mode", "ask");
   await expect(chip).toHaveText("ask");
 });

@@ -5,8 +5,18 @@
 // and is what the rest of them turned out to need too, once every serve-driven daemon started
 // threading its turns.
 //
+// The second half of the file (2026-10-01, ui-mac-native-plan.md T9) is the macOS-native shell's
+// navigation: the ⋯ menu, the Bench toggle and the permission dropdown. They replaced the retired
+// tablist, the Status/Help/Settings links and the click-to-cycle mode chip, and a spec that needs
+// one of them goes through `openMore`/`selectView`/`openPanel`/`openBench`/`chooseMode`, so the
+// next shell change is a one-file edit. They locate by role + accessible name and by `data-*`
+// hooks, never by class (`ui/Menu.tsx`, `ui/Header.tsx`, `ui/ModeChip.tsx` and `ui/menuModel.ts`
+// own the contracts they read).
+//
 // This is a helper module, not a spec: Playwright's own runner collects `*.spec.ts`, so a file
 // named `helpers.ts` beside them is imported, never executed as a test file of its own.
+import type { Locator, Page } from "@playwright/test";
+
 import { expect } from "../harness";
 
 /** Fills the composer and presses Enter. Deliberately does NOT await the submission's own
@@ -83,4 +93,74 @@ export async function submitAndAwaitAccepted(page: import("@playwright/test").Pa
   await submit(page, text);
   const echoRow = page.locator('[data-chat-kind="user"]', { hasText: text }).last();
   await expect(echoRow).toHaveAttribute("data-echo", "confirmed", { timeout: 15_000 });
+}
+
+/** The two views of the ⋯ menu's `View` radio group (`ui/menuModel.ts`'s `TraceView`; the page
+ * root's `data-view` carries the same word). */
+export type ViewName = "transcript" | "trace";
+
+/** The three panels the ⋯ menu opens, named by their `data-menu-item` id ("Keyboard shortcuts"
+ * is `shortcuts`). */
+export type PanelName = "status" | "shortcuts" | "settings";
+
+/** `[data-mode-option]`'s values: the three arms of the permission dropdown. */
+export type ModeName = "ask" | "plan" | "auto";
+
+/** Each panel's own `data-testid`, which is what "the panel is open" means. */
+const PANEL_TEST_ID: { readonly [K in PanelName]: string } = {
+  status: "status-popover",
+  shortcuts: "shortcut-sheet",
+  settings: "settings-sheet",
+};
+
+/** Opens the header's ⋯ menu and returns it, leaving it open if it already is. */
+export async function openMore(page: Page): Promise<Locator> {
+  // `exact`: a bare "more" is a case-insensitive substring match.
+  const trigger = page.getByRole("button", { name: "more", exact: true });
+  const menu = page.getByRole("menu", { name: "more", exact: true });
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+    await trigger.click();
+  }
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Switches the middle column through the ⋯ menu's View radios, then waits for the root's
+ * `data-view` to read `view`. */
+export async function selectView(page: Page, view: ViewName): Promise<void> {
+  const menu = await openMore(page);
+  await menu.locator(`[data-menu-item="view-${view}"]`).click();
+  await expect(page.locator("[data-conn]")).toHaveAttribute("data-view", view);
+}
+
+/** Opens a shell panel from the ⋯ menu and returns it once visible; its own close button
+ * (`close status`, `close shortcuts`, `close settings`) is the way out. */
+export async function openPanel(page: Page, panel: PanelName): Promise<Locator> {
+  const menu = await openMore(page);
+  await menu.locator(`[data-menu-item="${panel}"]`).click();
+  const sheet = page.getByTestId(PANEL_TEST_ID[panel]);
+  await expect(sheet).toBeVisible();
+  return sheet;
+}
+
+/** Opens the Bench through the header's "bench" toggle, a no-op if it is already open. */
+export async function openBench(page: Page): Promise<void> {
+  // The Bench is closed on every cold load and not mounted while closed, so `[data-todo-panel]`
+  // and the rest of its contents exist only after this.
+  const toggle = page.getByRole("button", { name: "bench", exact: true });
+  if ((await toggle.getAttribute("data-bench-toggle")) !== "open") {
+    await toggle.click();
+  }
+  await expect(toggle).toHaveAttribute("data-bench-toggle", "open");
+}
+
+/** Picks `mode` from the composer's permission dropdown and waits for the menu to close. */
+export async function chooseMode(page: Page, mode: ModeName): Promise<void> {
+  // The pick sends `session/setMode` with that target but this does not wait for the daemon's
+  // answer: the caller asserts the chip's `data-mode`, which only changes once it has replied.
+  await page.locator("[data-mode-chip]").click();
+  const menu = page.getByRole("menu", { name: "permission mode", exact: true });
+  await expect(menu).toBeVisible();
+  await menu.locator(`[data-mode-option="${mode}"]`).click();
+  await expect(menu).toHaveCount(0);
 }

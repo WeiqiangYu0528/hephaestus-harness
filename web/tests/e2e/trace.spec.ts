@@ -83,12 +83,24 @@
 //     `scrollTop` is byte-identical after the round trip back. The COMPOSER draft half of
 //     assertion 11 was always real (`composer` is a sibling of `middleBody`, not a branch of it)
 //     and stays exactly as it was.
+//
+// THE VIEW SWITCH MOVED (2026-10-01, ui-mac-native-plan.md T3/T9). Everything above describes the
+// `Transcript | Trace` TAB STRIP (`role="tablist"` name "view", two `role="tab"`s) the retired
+// `ui/StatusBar.tsx` drew; the macOS-native header has no tabs. The same two views are now the
+// `View` radio group (`menuitemradio` "Transcript" and "Trace", `aria-checked` on the one on
+// screen) of the header's ⋯ menu (`ui/Menu.tsx`, `ui/menuModel.ts`), and the page root's
+// `data-view` is unchanged. Assertion 1 therefore reads the menu instead of a tablist, and the two
+// switches in assertions 2 and 11 go through `selectView` (`./helpers`), which opens ⋯, clicks the
+// radio and waits for `data-view`. "Clicking Trace" in the prose above now means choosing it from
+// that menu. Both views are still mounted at all times (`hidden` on the inactive one), so the
+// scroll-position and composer-draft claims of assertion 11 are unaffected by how the switch is
+// made.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, spawnDaemon, test } from "../harness";
-import { submit, submitAndAwaitIdle } from "./helpers";
+import { openMore, selectView, submit, submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TRACE_SESSION_PLAN = join(HERE, "..", "plans", "trace-session.json");
@@ -126,7 +138,7 @@ function parseFormattedDuration(text: string): number {
 }
 
 test.describe("trace: cold load, before any turn is submitted (assertion 1)", () => {
-  test("the tab strip is present with two tabs, data-view starts \"transcript\"", async ({ page }) => {
+  test("the ⋯ menu offers the View radios with Transcript checked, and data-view starts \"transcript\"", async ({ page }) => {
     const daemon = await spawnDaemon({ plan: TRACE_SESSION_PLAN });
     try {
       await page.goto(daemonUrl(daemon));
@@ -134,12 +146,21 @@ test.describe("trace: cold load, before any turn is submitted (assertion 1)", ()
       await expect(root).toHaveAttribute("data-conn", "connected");
       await expect(root).toHaveAttribute("data-view", "transcript");
 
-      const tablist = page.getByRole("tablist", { name: "view" });
-      await expect(tablist).toBeVisible();
-      const tabs = tablist.getByRole("tab");
-      await expect(tabs).toHaveCount(2);
-      await expect(page.getByRole("tab", { name: "Transcript" })).toHaveAttribute("aria-selected", "true");
-      await expect(page.getByRole("tab", { name: "Trace" })).toHaveAttribute("aria-selected", "false");
+      // No tab strip any more -- the retired status bar's `tablist` and its two `tab`s are gone
+      // (the old assertion 1 asserted their PRESENCE, so this is its mirror, not a new claim).
+      await expect(page.getByRole("tablist")).toHaveCount(0);
+      await expect(page.getByRole("tab")).toHaveCount(0);
+
+      // The two views are the `View` radio group of the header's ⋯ menu, Transcript checked.
+      const menu = await openMore(page);
+      const viewGroup = menu.getByRole("group", { name: "View" });
+      await expect(viewGroup.getByRole("menuitemradio")).toHaveCount(2);
+      await expect(viewGroup.getByRole("menuitemradio", { name: "Transcript", exact: true })).toHaveAttribute("aria-checked", "true");
+      await expect(viewGroup.getByRole("menuitemradio", { name: "Trace", exact: true })).toHaveAttribute("aria-checked", "false");
+
+      // The menu's other three rows are the panel openers; opening the menu switched nothing.
+      await expect(menu.getByRole("menuitem")).toHaveText(["Status", "Keyboard shortcuts", "Settings"]);
+      await expect(root).toHaveAttribute("data-view", "transcript");
     } finally {
       await daemon.stop();
     }
@@ -223,8 +244,8 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       });
       await expect.poll(() => transcriptSection.evaluate((el) => el.scrollTop)).toBe(0);
 
-      // ---- Assertion 2 (part 2): click Trace, data-view flips.
-      await page.getByRole("tab", { name: "Trace" }).click();
+      // ---- Assertion 2 (part 2): choose Trace from the ⋯ menu, data-view flips.
+      await selectView(page, "trace");
       await expect(root).toHaveAttribute("data-view", "trace");
       const tracePane = page.locator("[data-trace-pane]");
       await expect(tracePane).toBeVisible();
@@ -436,7 +457,7 @@ test.describe("trace: the full session, driving Task 7's trace-session.json (ass
       // scroll position the reader left before ever clicking Trace (this file's own header doc
       // has the mechanism -- both `Transcript` and `TracePane` stayed mounted the whole time,
       // toggling `hidden`, never remounted).
-      await page.getByRole("tab", { name: "Transcript" }).click();
+      await selectView(page, "transcript");
       await expect(root).toHaveAttribute("data-view", "transcript");
       await expect(composer).toHaveValue(DRAFT);
       // A remount would reset `atBottomRef` to `true` and the arrival effect would snap straight

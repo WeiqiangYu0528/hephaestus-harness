@@ -25,10 +25,20 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { daemonUrl, expect, readMethodLog, spawnDaemon, test } from "../harness";
-import { submitAndAwaitIdle } from "./helpers";
+import { openBench, submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TODO_TURNS_PLAN = join(HERE, "..", "plans", "todo-turns.json");
+
+// THE PANEL LIVES IN THE BENCH NOW (2026-10-01, ui-mac-native-plan.md T3/T7/T9). `TodoPanel` used
+// to sit in an always-visible right-hand column; it is the Bench's "Plan" section, and the Bench
+// is CLOSED on every cold load and not mounted at all while closed, so `[data-todo-panel]` does not
+// exist until the header's "bench" button opens it. This flow opens it once, after the first
+// turn, through `openBench` (`./helpers`) and leaves it open for the other two. That adds a
+// second claim to the wire-side assertion below at no cost: opening the Bench is a pure client
+// action, so `assertNoUnexpectedMethod` running after `openBench` also proves it put nothing on
+// the wire. The auto-hide assertion at the end is only meaningful with the Bench still open --
+// otherwise "no panel" would be true for the wrong reason -- so that is asserted first.
 
 /** Every method the ordinary entry sequence plus a `turn/submit` round trip may legitimately put
  * on the wire (`runtime/entry.ts`'s own sequence, `web/src/runtime/methods.ts`'s own doc for
@@ -56,7 +66,7 @@ function assertNoUnexpectedMethod(daemon: Parameters<typeof readMethodLog>[0]): 
 // all and `[data-tool-name="todo"]` never had a second element to find.
 
 test.describe("todo: the tool card, the panel, and the no-request wire proof (Task 8)", () => {
-  test("three sequential todo calls populate, update, then auto-hide the panel, with no request ever made", async ({
+  test("three sequential todo calls populate, update, then auto-hide the Bench's plan panel, with no request ever made", async ({
     page,
   }) => {
     const daemon = await spawnDaemon({ plan: TODO_TURNS_PLAN, methodLog: true });
@@ -73,7 +83,9 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       await expect(firstCard).toHaveAttribute("data-tool-state", "ok");
       await expect(root).toHaveAttribute("data-turn", "idle");
 
-      // THE PANEL: drawn from the mirror event alone (`TodoPanel.tsx`, `data-todo-panel`).
+      // THE PANEL: drawn from the mirror event alone (`TodoPanel.tsx`, `data-todo-panel`) -- in
+      // the Bench, which starts closed (this file's own note above), so open it first.
+      await openBench(page);
       const panel = page.locator("[data-todo-panel]");
       await expect(panel).toBeVisible();
       const rows = panel.locator("[data-todo-status]");
@@ -83,7 +95,8 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       await expect(rows.nth(2)).toHaveAttribute("data-todo-status", "pending");
       await expect(panel).toContainText("0 of 3 done");
 
-      // THE WIRE-SIDE ASSERTION: no request beyond the ordinary entry sequence + turn/submit.
+      // THE WIRE-SIDE ASSERTION: no request beyond the ordinary entry sequence + turn/submit --
+      // which now includes the Bench having just been opened.
       assertNoUnexpectedMethod(daemon);
 
       // --- Call 2: the first item marked completed ------------------------------------------
@@ -109,6 +122,8 @@ test.describe("todo: the tool card, the panel, and the no-request wire proof (Ta
       await expect(thirdCard).toHaveAttribute("data-tool-state", "ok");
       await expect(root).toHaveAttribute("data-turn", "idle");
 
+      // The Bench is STILL open: the panel auto-hid inside it, it was not hidden with it.
+      await expect(page.locator("[data-bench-toggle]")).toHaveAttribute("data-bench-toggle", "open");
       await expect(panel).toHaveCount(0);
 
       // A third time -- the panel disappearing was a pure client-side reaction to the SAME
