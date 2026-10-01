@@ -27,19 +27,26 @@ import {
   nextMenuIndex,
   statusChipFor,
 } from "./menuModel";
+import { cardStatusFor, sanitizedTitle } from "./sessionCard";
 
 describe("SESSION_STATUS_LABEL (spec §6.2's own vocabulary, widened to six by concurrent-turns-plan.md Task 10)", () => {
   it("names exactly the six states, no seventh, no dropped one", () => {
     expect(Object.keys(SESSION_STATUS_LABEL).sort()).toEqual(["approval", "failed", "input", "monitoring", "ready", "working"].sort());
   });
 
-  it("uses the spec's own words verbatim", () => {
-    expect(SESSION_STATUS_LABEL.approval).toBe("needs approval");
-    expect(SESSION_STATUS_LABEL.input).toBe("needs input");
-    expect(SESSION_STATUS_LABEL.working).toBe("working");
-    expect(SESSION_STATUS_LABEL.failed).toBe("failed");
-    expect(SESSION_STATUS_LABEL.monitoring).toBe("monitoring");
-    expect(SESSION_STATUS_LABEL.ready).toBe("ready");
+  it("uses the spec's own words, in sentence case (the polish pass: the chip now matches the sidebar card's 'Needs approval')", () => {
+    expect(SESSION_STATUS_LABEL.approval).toBe("Needs approval");
+    expect(SESSION_STATUS_LABEL.input).toBe("Needs input");
+    expect(SESSION_STATUS_LABEL.working).toBe("Working");
+    expect(SESSION_STATUS_LABEL.failed).toBe("Failed");
+    expect(SESSION_STATUS_LABEL.monitoring).toBe("Monitoring");
+    expect(SESSION_STATUS_LABEL.ready).toBe("Ready");
+  });
+
+  it("is sentence case throughout: a capital first letter, and no other capital in any label", () => {
+    for (const [status, label] of Object.entries(SESSION_STATUS_LABEL)) {
+      expect(label, status).toMatch(/^[A-Z][a-z]*(?: [a-z]+)*$/);
+    }
   });
 });
 
@@ -56,20 +63,29 @@ describe("statusChipFor -- the header chip: only for a status worth saying, in t
   });
 
   it("working is the `live` register -- something is happening right now", () => {
-    expect(statusChipFor("working")).toEqual({ label: "working", tone: "live" });
+    expect(statusChipFor("working")).toEqual({ label: "Working", tone: "live" });
   });
 
   it("needs approval and needs input are the `accent` register -- the thing the human must act on", () => {
-    expect(statusChipFor("approval")).toEqual({ label: "needs approval", tone: "accent" });
-    expect(statusChipFor("input")).toEqual({ label: "needs input", tone: "accent" });
+    expect(statusChipFor("approval")).toEqual({ label: "Needs approval", tone: "accent" });
+    expect(statusChipFor("input")).toEqual({ label: "Needs input", tone: "accent" });
   });
 
   it("failed is the `bad` register", () => {
-    expect(statusChipFor("failed")).toEqual({ label: "failed", tone: "bad" });
+    expect(statusChipFor("failed")).toEqual({ label: "Failed", tone: "bad" });
   });
 
   it("monitoring -- the plan's `anything else` -- is the quiet `neutral` register", () => {
-    expect(statusChipFor("monitoring")).toEqual({ label: "monitoring", tone: "neutral" });
+    expect(statusChipFor("monitoring")).toEqual({ label: "Monitoring", tone: "neutral" });
+  });
+
+  it("every chip label is in sentence case, as the sidebar card's own labels are -- the same words for the same status in both places", () => {
+    const statuses: SessionStatus[] = ["approval", "input", "working", "failed", "monitoring"];
+    const labels = statuses.map((status) => statusChipFor(status)?.label);
+    expect(labels).toEqual(["Needs approval", "Needs input", "Working", "Failed", "Monitoring"]);
+    // the card says "Needs approval" and "Monitoring" -- one status, one spelling
+    expect(cardStatusFor("approval", 0, null, 0).label).toBe(statusChipFor("approval")?.label);
+    expect(cardStatusFor("monitoring", 0, null, 0).label).toBe(statusChipFor("monitoring")?.label);
   });
 
   it("every chip's label is the spec's own word for that status -- reusing SESSION_STATUS_LABEL, never a second vocabulary", () => {
@@ -158,6 +174,40 @@ describe("headerCopyFor -- the header's two text lines", () => {
 
   it("a cwd with no folder name falls back to the connection word alone rather than ` · Connected`", () => {
     expect(headerCopyFor({ title: "t", cwd: "" }, connected).subtitle).toBe("Connected");
+  });
+
+  // The polish pass (2026-10-01): the title is text a model may have written (the first human
+  // prompt; for a child session, the one the parent MODEL wrote), so the header sanitizes it the
+  // way the sidebar's card does -- `sessionCard.ts`'s `sanitizedTitle`.
+  it("a title written by a model is sanitized: a bidi override becomes a visible marker, never reaching the header", () => {
+    const { title } = headerCopyFor({ title: "fix ‮gnp.exe", cwd: "/repo" }, connected);
+    expect(title).toBe("fix ⟨U+202E⟩gnp.exe");
+    expect(title).not.toContain("‮");
+  });
+
+  it("control and zero-width characters in the title are escaped, not deleted or rendered", () => {
+    const { title } = headerCopyFor({ title: "a\u001b[31mb​c", cwd: "/repo" }, connected);
+    expect(title).toBe("a⟨U+001B⟩[31mb⟨U+200B⟩c");
+  });
+
+  it("an ordinary title, non-ASCII included, comes through verbatim -- the header is no place for a warning line", () => {
+    expect(headerCopyFor({ title: "修复图片加载 · Fix image loading", cwd: "/repo" }, connected).title).toBe("修复图片加载 · Fix image loading");
+  });
+
+  it("the header and the sidebar card show the same text for the same title", () => {
+    for (const title of ["Fix image loading", "fix ‮gnp.exe", "tab\there", "a​b"]) {
+      expect(headerCopyFor({ title, cwd: "/repo" }, connected).title).toBe(sanitizedTitle(title));
+    }
+  });
+
+  it("a title that is blank once sanitized is no title: `New session`, exactly as the card reads", () => {
+    expect(headerCopyFor({ title: "", cwd: "/repo" }, connected).title).toBe("New session");
+    expect(headerCopyFor({ title: "   \t ", cwd: "/repo" }, connected).title).toBe("New session");
+    expect(sanitizedTitle("   \t ")).toBeNull();
+  });
+
+  it("the subtitle is untouched by the title's sanitizing", () => {
+    expect(headerCopyFor({ title: "fix ‮gnp.exe", cwd: "/Users/max/code/commander" }, connected).subtitle).toBe("commander · Connected");
   });
 });
 

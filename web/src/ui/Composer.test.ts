@@ -101,18 +101,25 @@ describe("isFileDrop -- only a file drag is intercepted, a text drag falls throu
   });
 });
 
-describe("placeholderFor -- the idle sentence, and today's running placeholder UNCHANGED", () => {
+describe("placeholderFor -- the idle sentence, and the running one that says typing steers", () => {
   it("idle: 'Ask the agent to build, fix, or explain…'", () => {
     expect(IDLE_PLACEHOLDER).toBe("Ask the agent to build, fix, or explain…");
-    expect(placeholderFor(false, null)).toBe(IDLE_PLACEHOLDER);
-    // an idle composer never prints a stale 'running since' suffix, even if a start time is known
-    expect(placeholderFor(false, 1_700_000_000_000)).toBe(IDLE_PLACEHOLDER);
+    expect(placeholderFor(false)).toBe(IDLE_PLACEHOLDER);
   });
 
-  it("running: exactly `turnRunningPlaceholder`'s own output (`runtime/steering.ts` owns and tests that wording), with and without a start time", () => {
-    expect(placeholderFor(true, null)).toBe(turnRunningPlaceholder(null));
-    expect(placeholderFor(true, 1_700_000_000_000)).toBe(turnRunningPlaceholder(1_700_000_000_000));
-    expect(placeholderFor(true, null)).toBe("one turn at a time (v1)");
+  it("running: exactly `turnRunningPlaceholder`'s own output (`runtime/steering.ts` owns and tests that wording)", () => {
+    expect(placeholderFor(true)).toBe(turnRunningPlaceholder());
+  });
+
+  it("running: 'Steer the agent while it works…' -- typing mid-turn steers it, as the Steer button says", () => {
+    expect(placeholderFor(true)).toBe("Steer the agent while it works…");
+    expect(composerPrimaryLabel("running")).toBe("Steer");
+  });
+
+  it("running: not the stale rule sentence, and no 'running since' clock time", () => {
+    expect(placeholderFor(true)).not.toContain("one turn at a time");
+    expect(placeholderFor(true)).not.toContain("(v1)");
+    expect(placeholderFor(true)).not.toContain("running since");
   });
 });
 
@@ -433,7 +440,6 @@ function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
   return {
     running: false,
     canStop: false,
-    turnRunningSince: null,
     onSubmit: () => true,
     onInterrupt: () => {},
     onAttachImage: () => {},
@@ -584,8 +590,10 @@ describe("Composer -- Send, Steer and Stop, as rendered", () => {
     expect(withStop.match(/aria-label="stop"/g)).toHaveLength(1);
   });
 
-  it("while a turn runs the textarea's placeholder is today's `turnRunningPlaceholder`, unchanged; idle it is the new sentence", () => {
-    expect(renderComposer({ running: true, turnRunningSince: null })).toContain(`placeholder="${turnRunningPlaceholder(null)}"`);
+  it("while a turn runs the textarea's placeholder is `turnRunningPlaceholder` -- 'Steer the agent while it works…'; idle it is the idle sentence", () => {
+    expect(renderComposer({ running: true })).toContain(`placeholder="${turnRunningPlaceholder()}"`);
+    expect(renderComposer({ running: true })).toContain('placeholder="Steer the agent while it works…"');
+    expect(renderComposer({ running: true })).not.toContain("one turn at a time");
     expect(renderComposer()).toContain(`placeholder="${IDLE_PLACEHOLDER}"`);
   });
 });

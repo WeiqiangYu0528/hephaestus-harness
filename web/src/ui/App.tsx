@@ -23,7 +23,6 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DATA_ATTRIBUTES } from "../constants";
 import type { AppState, ChatItem, ParsedCommand, Store } from "../runtime/store";
 import {
-  activeTurnRunningSince,
   approvalsForActiveSession,
   attemptsOf,
   BUILTIN_SLASH_VERBS,
@@ -238,6 +237,11 @@ export interface ShellLayout {
   readonly benchIsSheet: boolean;
   readonly sidebarIsSheet: boolean;
   readonly anySheetOpen: boolean;
+  /** Whether the Bench draws its own 44px "Bench" title row (`BenchPanel`'s `titled`): yes in the
+   * grid column, where that row IS the Bench's header; no in the narrow-width sheet, whose
+   * {@link ShellSheet} already prints "Bench" above it -- the word would appear twice. Exactly
+   * `!benchIsSheet`; a closed bench draws nothing, so its answer is moot and stays `true`. */
+  readonly benchTitled: boolean;
 }
 
 /** Folds the two preferences and the two regimes into the layout. THE BENCH IS CLOSED BY DEFAULT
@@ -253,7 +257,16 @@ export function shellLayoutFor(prefs: ShellPreferences, regimes: ShellRegimes): 
   const sidebarIsColumn = sidebarOpen && regimes.sidebarRegimeIsColumn;
   const benchIsSheet = benchOpen && !regimes.benchRegimeIsColumn;
   const sidebarIsSheet = sidebarOpen && !regimes.sidebarRegimeIsColumn;
-  return { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen: benchIsSheet || sidebarIsSheet };
+  return {
+    benchOpen,
+    sidebarOpen,
+    benchIsColumn,
+    sidebarIsColumn,
+    benchIsSheet,
+    sidebarIsSheet,
+    anySheetOpen: benchIsSheet || sidebarIsSheet,
+    benchTitled: !benchIsSheet,
+  };
 }
 
 /** What to store when the human asks for a panel to be shown (`next` true) or hidden (`next`
@@ -493,7 +506,7 @@ export function App({ store }: AppProps): ReactElement {
   const [benchShown, setBenchShown] = useState<boolean | null>(null);
   const [sidebarShown, setSidebarShown] = useState<boolean | null>(null);
   const layout = shellLayoutFor({ benchShown, sidebarShown }, { benchRegimeIsColumn, sidebarRegimeIsColumn });
-  const { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen } = layout;
+  const { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen, benchTitled } = layout;
   /** The header's bench icon and the application menu's "Toggle Bench" (`[data-bench-toggle]`).
    * The regime default is the bench's own (closed), not its regime's, so a closed bench stays
    * unpinned and an opened one is a real `true` that survives a resize. */
@@ -656,7 +669,7 @@ export function App({ store }: AppProps): ReactElement {
   // not a model/provider/session exists -- superseding the prior behavior where `entryNotice`
   // being non-null (the three TERMINAL entry states, `no_workspace`/`no_provider`/`failed`)
   // rendered `EmptyState` INSTEAD of this component. Built once, shared by both branches of the
-  // `entryNotice` split below: `running`/`canStop`/`turnRunningSince` all read `false`/`null` in
+  // `entryNotice` split below: `running`/`canStop` both read `false` in
   // practice here (no session exists, so `submit_turn`'s own guard in `runtime/reducer.ts` never
   // lets `turn` leave `"idle"`), but this reuses the SAME selectors the ready branch always used
   // rather than hand-rolling a second "known idle" shape -- one composer construction, not two
@@ -792,7 +805,6 @@ export function App({ store }: AppProps): ReactElement {
       <Composer
         running={turnIsRunning(state)}
         canStop={canStopButton(state)}
-        turnRunningSince={activeTurnRunningSince(state)}
         onSubmit={handleSubmit}
         onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
         onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
@@ -839,7 +851,10 @@ export function App({ store }: AppProps): ReactElement {
       {...sidebar}
     />
   );
-  const bench_ = <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} />;
+  // `titled={benchTitled}`: the same one render of the Bench is seated as a column (which draws its
+  // own "Bench" title row) or floated in a `ShellSheet` (which already prints "Bench" and a close
+  // button above it) -- `ShellLayout.benchTitled` is what keeps the word from appearing twice.
+  const bench_ = <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} titled={benchTitled} />;
 
   return (
     // THE SHELL (docs/plans/ui-mac-native-plan.md's Layout, over ui-product-pass.md's): a

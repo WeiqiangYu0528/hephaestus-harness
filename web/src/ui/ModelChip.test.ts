@@ -217,18 +217,29 @@ describe("ModelChip -- the closed chip's markup", () => {
     expect(trigger).not.toMatch(/\bborder\b/);
   });
 
-  it("holds the provider monogram (a 14px ring, 9px semibold, decorative), the model name in bold strong ink, and a 12px chevron", () => {
+  it("holds the provider monogram (a 16px ring on the stronger hairline, 10px semibold, decorative), the model name in bold strong ink, and a 12px chevron", () => {
     const markup = renderChip();
     expect(markup).toMatch(
-      /<span aria-hidden="true" class="[^"]*h-\[14px\] w-\[14px\][^"]*rounded-full border border-rule text-\[9px\][^"]*font-semibold[^"]*">A<\/span>/,
+      /<span aria-hidden="true" class="[^"]*h-\[16px\] w-\[16px\][^"]*rounded-full border border-rule-strong text-\[10px\][^"]*font-semibold[^"]*">A<\/span>/,
     );
     expect(markup).toMatch(/<span class="[^"]*font-semibold text-strong">scripted-daemon<\/span>/);
     expect(markup).toMatch(/<svg[^>]*width="12"[^>]*aria-hidden="true"/);
   });
 
+  it("the monogram is the same 16px glyph the sidebar's session cards draw -- one size, one hairline, one type size -- so the two read as one", () => {
+    const glyph = renderChip().match(/<span aria-hidden="true" class="[^"]*">A<\/span>/)?.[0] ?? "";
+    for (const token of ["h-[16px]", "w-[16px]", "rounded-full", "border-rule-strong", "text-[10px]", "font-semibold"]) {
+      expect(glyph).toContain(token);
+    }
+    // the old, nearly invisible 14px / 9px / `--rule` glyph is gone
+    expect(glyph).not.toContain("14px");
+    expect(glyph).not.toContain("9px");
+    expect(glyph).not.toMatch(/border-rule(?!-)/);
+  });
+
   it("the monogram follows the current model's dialect, and the name follows currentModelName", () => {
     const markup = renderChip({ currentModelName: "local" });
-    expect(markup).toMatch(/text-\[9px\][^>]*>O<\/span>/);
+    expect(markup).toMatch(/text-\[10px\][^>]*>O<\/span>/);
     expect(markup).toContain(">local<");
   });
 

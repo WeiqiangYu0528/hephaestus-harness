@@ -128,13 +128,15 @@ export function decideEnterAction({
 // composer placeholder (docs/plans/ui-mac-native-plan.md T6), shown whenever no turn is running.
 export const IDLE_PLACEHOLDER = "Ask the agent to build, fix, or explain…";
 
-/** The textarea's placeholder: the idle sentence above, or -- while a turn is running -- today's
- * `turnRunningPlaceholder` UNCHANGED (`runtime/steering.ts`, specced and tested there: the rule
- * sentence plus when the running turn started). Total over the two states, so a test can pin that
- * the running branch is exactly `turnRunningPlaceholder`'s own output and nothing is re-composed
- * here. */
-export function placeholderFor(running: boolean, turnRunningSince: number | null): string {
-  return running ? turnRunningPlaceholder(turnRunningSince) : IDLE_PLACEHOLDER;
+/** The textarea's placeholder: the idle sentence above, or -- while a turn is running --
+ * `turnRunningPlaceholder` (`runtime/steering.ts`, which owns and tests the wording). Typing while
+ * a turn runs STEERS it, and the primary button already reads "Steer" (`composerPrimaryLabel`), so
+ * the placeholder says "Steer the agent while it works…" -- it used to state the retired v1 rule
+ * and when the turn started ("one turn at a time (v1) -- running since 8:33:53 PM"). Total over
+ * the two states, so a test can pin that the running branch is exactly `turnRunningPlaceholder`'s
+ * own output and nothing is re-composed here. */
+export function placeholderFor(running: boolean): string {
+  return running ? turnRunningPlaceholder() : IDLE_PLACEHOLDER;
 }
 
 // PROVENANCE: NONE -- copy, the plan's own tooltip for the Steer button (ui-mac-native-plan.md T6).
@@ -492,10 +494,6 @@ export interface ComposerProps {
    * actually sends anything (the reducer's own `interrupt_turn` case re-checks this
    * independently; this boolean only decides what the UI *offers*). */
   readonly canStop: boolean;
-  /** `state.turnRunningSince` (F9 fix): the epoch-ms `TurnStarted` timestamp, or `null` when
-   * nothing is known -- used only to compute the placeholder's elapsed-time suffix, at RENDER
-   * time (`Date.now()` belongs here, not in the pure reducer). */
-  readonly turnRunningSince: number | null;
   /** Enter (no modifiers): dispatches `submit_turn` -- steer, queue, or ordinary submit, all
    * decided by the reducer (spec §6.3's table). Returns whether the line actually went
    * somewhere -- `true` for a steer, the first queued line, or an ordinary submit (all three
@@ -592,7 +590,6 @@ export interface ComposerHeat extends HeatInput {
 export function Composer({
   running,
   canStop,
-  turnRunningSince,
   onSubmit,
   onInterrupt,
   onAttachImage,
@@ -947,7 +944,7 @@ export function Composer({
           }}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder={placeholderFor(running, turnRunningSince)}
+          placeholder={placeholderFor(running)}
           autoFocus
           aria-label="message"
           rows={2}

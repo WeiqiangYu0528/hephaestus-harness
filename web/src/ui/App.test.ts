@@ -284,6 +284,32 @@ describe("shellLayoutFor -- `sidebar | main | [bench]`, the bench closed until a
     expect(shellLayoutFor({ benchShown: null, sidebarShown: true }, NARROW)).toMatchObject({ sidebarIsColumn: false, sidebarIsSheet: true });
   });
 
+  // The polish pass (2026-10-01): the narrow-width sheet (`ShellSheet`) already prints "Bench" and a
+  // close button above its children, so the bench inside it must not draw its own title row too --
+  // the word showed twice. `App` hands `BenchPanel` `titled={benchTitled}`.
+  it("`benchTitled`: the bench draws its own title row in the grid column, and not in the sheet that already prints it", () => {
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: null }, WIDE)).toMatchObject({ benchIsColumn: true, benchIsSheet: false, benchTitled: true });
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: null }, NARROW)).toMatchObject({ benchIsColumn: false, benchIsSheet: true, benchTitled: false });
+  });
+
+  it("`benchTitled` is exactly `!benchIsSheet`, for every preference in both regimes (a closed bench draws nothing, so it stays true)", () => {
+    for (const regimes of [WIDE, NARROW, { benchRegimeIsColumn: false, sidebarRegimeIsColumn: true }, { benchRegimeIsColumn: true, sidebarRegimeIsColumn: false }]) {
+      for (const benchShown of [null, true, false]) {
+        const layout = shellLayoutFor({ benchShown, sidebarShown: null }, regimes);
+        expect(layout.benchTitled, JSON.stringify({ regimes, benchShown })).toBe(!layout.benchIsSheet);
+      }
+    }
+    expect(shellLayoutFor(UNASKED, NARROW).benchTitled).toBe(true);
+  });
+
+  it("the sidebar's sheet does not untitle the bench: only the bench's OWN sheet does", () => {
+    expect(shellLayoutFor({ benchShown: true, sidebarShown: true }, { benchRegimeIsColumn: true, sidebarRegimeIsColumn: false })).toMatchObject({
+      sidebarIsSheet: true,
+      benchIsSheet: false,
+      benchTitled: true,
+    });
+  });
+
   it("`anySheetOpen` is true exactly when either panel is floated", () => {
     expect(shellLayoutFor(UNASKED, WIDE).anySheetOpen).toBe(false);
     expect(shellLayoutFor(UNASKED, NARROW).anySheetOpen).toBe(false);
@@ -537,32 +563,36 @@ describe("Header -- the status chip, only for a status worth saying", () => {
     expect(renderHeader({ status: "ready" })).not.toContain('role="status"');
   });
 
-  it("working: `bg-tint-accent text-live`, labelled `working`, mirroring data-session-status", () => {
+  // The polish pass (2026-10-01): the labels are in sentence case, like the sidebar card's. The
+  // `data-session-status` attribute is the raw state and stays lower-case -- it is what the e2e
+  // suite and Electron read, never the chip's text.
+  it("working: `bg-tint-accent text-live`, labelled `Working`, mirroring data-session-status", () => {
     const markup = renderHeader({ status: "working" });
-    expect(markup).toMatch(/<span[^>]*role="status"[^>]*data-session-status="working"[^>]*>working<\/span>/);
+    expect(markup).toMatch(/<span[^>]*role="status"[^>]*data-session-status="working"[^>]*>Working<\/span>/);
     expect(markup).toContain("bg-tint-accent text-live");
   });
 
   it("needs approval and needs input: `bg-tint-accent text-accent`", () => {
     for (const [status, label] of [
-      ["approval", "needs approval"],
-      ["input", "needs input"],
+      ["approval", "Needs approval"],
+      ["input", "Needs input"],
     ] as const) {
       const markup = renderHeader({ status });
       expect(markup).toContain(`>${label}</span>`);
+      expect(markup).toContain(`data-session-status="${status}"`);
       expect(markup).toContain("bg-tint-accent text-accent");
     }
   });
 
   it("failed: `bg-tint-bad text-danger`", () => {
     const markup = renderHeader({ status: "failed" });
-    expect(markup).toContain(">failed</span>");
+    expect(markup).toContain(">Failed</span>");
     expect(markup).toContain("bg-tint-bad text-danger");
   });
 
   it("anything else (monitoring): `bg-surface-field text-muted`", () => {
     const markup = renderHeader({ status: "monitoring" });
-    expect(markup).toContain(">monitoring</span>");
+    expect(markup).toContain(">Monitoring</span>");
     expect(markup).toContain("bg-surface-field text-muted");
   });
 

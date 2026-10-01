@@ -443,6 +443,23 @@ describe("SidebarRow -- the session card (ui-mac-native-plan.md T4)", () => {
       expect(rowMarkup({ dialect: null })).not.toContain("data-session-provider");
     });
 
+    it("the monogram is a 16px circle on the stronger hairline, 10px semibold and muted, centred -- not the nearly invisible 14px/9px it first shipped as", () => {
+      const glyph = rowMarkup({ dialect: "openai" }).match(/<span aria-hidden="true" title="openai"[^>]*>/)?.[0] ?? "";
+      for (const token of ["h-[16px]", "w-[16px]", "rounded-full", "border border-rule-strong", "text-[10px]", "font-semibold", "text-muted", "items-center", "justify-center"]) {
+        expect(glyph, token).toContain(token);
+      }
+      expect(glyph).not.toContain("14px");
+      expect(glyph).not.toContain("9px");
+      expect(glyph).not.toMatch(/border-rule(?!-)/);
+    });
+
+    it("row 3 is as tall as the monogram, so the glyph never overflows it -- the same row, and the same card height, with or without one", () => {
+      const row3 = (markup: string): string => markup.match(/<span class="mt-\[3px\] flex [^"]*">/)?.[0] ?? "";
+      expect(row3(rowMarkup({ dialect: "openai" }))).toContain("h-[16px]");
+      expect(row3(rowMarkup({ dialect: null }))).toContain("h-[16px]");
+      expect(row3(rowMarkup({ dialect: "openai", confirmingDelete: true }))).toContain("h-[16px]");
+    });
+
     it("the monogram is decorative -- out of the card's accessible name", () => {
       const buttons = buttonsIn(SidebarRow(rowProps({ dialect: "openai", summary: summary({ title: "Some title" }) })));
       expect(accessibleText(buttons[0])).not.toMatch(/\bO\b/);
@@ -714,12 +731,19 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
       expect(tagWith(markupOf({ sessions: roster }), "input", 'type="search"')).toContain('value=""');
     });
 
-    it("is DISABLED while the active session waits on an approval, because the takeover's document-level a/A/d keys would otherwise fire from it", () => {
-      const waiting = tagWith(markupOf({ sessions: roster, activeId: sid("idle-a"), activeStatus: "approval" }), "input", 'type="search"');
-      expect(waiting).toMatch(DISABLED_ATTRIBUTE);
-      for (const status of ["ready", "working", "input", "failed", "monitoring"] satisfies SessionStatus[]) {
-        const input = tagWith(markupOf({ sessions: roster, activeId: sid("idle-a"), activeStatus: status }), "input", 'type="search"');
+    // The polish pass's safety fix (`ui/ApprovalTakeover.tsx`'s `isEditableTarget`): the takeover's
+    // document-level a / A / d / Escape keys no longer fire from a key typed into a text field, so
+    // the workaround this field carried since the restyle's T4 -- `disabled`, dimmed, with a
+    // "Decide the pending approval first" tooltip, while an approval was pending -- is gone.
+    it("stays usable while the active session waits on an approval: not disabled, not dimmed, no tooltip scolding the person for searching", () => {
+      for (const status of ["approval", "ready", "working", "input", "failed", "monitoring"] satisfies SessionStatus[]) {
+        const markup = markupOf({ sessions: roster, activeId: sid("idle-a"), activeStatus: status });
+        const input = tagWith(markup, "input", 'type="search"');
         expect(input, status).not.toMatch(DISABLED_ATTRIBUTE);
+        expect(input, status).not.toContain("title=");
+        expect(input, status).not.toContain("disabled:");
+        expect(tagWith(markup, "label", "h-[26px]"), status).not.toContain("opacity-60");
+        expect(markup, status).not.toContain("Decide the pending approval first");
       }
     });
   });

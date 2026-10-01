@@ -227,6 +227,98 @@ describe("workLabel -- one verb phrase per kind of work, in order of first appea
   it("is the screenshot's own wording for a mixed run", () => {
     expect(label("read", "read", "bash")).toBe("Read files, Ran a command");
   });
+
+  it("says the past tense when it is not told otherwise, and when told the group is not running", () => {
+    const items = [tool("read"), tool("bash")];
+    expect(workLabel(items)).toBe("Read a file, Ran a command");
+    expect(workLabel(items, { running: false })).toBe("Read a file, Ran a command");
+  });
+});
+
+// The polish pass (2026-10-01): a group that is still running must not read as finished. The tense
+// belongs to the whole group -- any member running puts every phrase in the present participle --
+// and a settled group keeps the past tense it always had.
+describe("workLabel -- present participle while the group runs", () => {
+  const present = (...names: string[]): string => workLabel(names.map((name) => tool(name, running)), { running: true });
+  const past = (...names: string[]): string => workLabel(names.map((name) => tool(name)), { running: false });
+
+  it("read: 'Reading a file' for one call, 'Reading files' for several", () => {
+    expect(present("read")).toBe("Reading a file");
+    expect(present("read", "read")).toBe("Reading files");
+  });
+
+  it("write and edit count together: 'Editing a file' / 'Editing files'", () => {
+    expect(present("write")).toBe("Editing a file");
+    expect(present("edit")).toBe("Editing a file");
+    expect(present("write", "edit")).toBe("Editing files");
+  });
+
+  it("bash: 'Running a command' / 'Running commands'", () => {
+    expect(present("bash")).toBe("Running a command");
+    expect(present("bash", "bash", "bash")).toBe("Running commands");
+  });
+
+  it("grep and glob are both 'Searching', alone or together", () => {
+    expect(present("grep")).toBe("Searching");
+    expect(present("glob")).toBe("Searching");
+    expect(present("grep", "glob", "grep")).toBe("Searching");
+  });
+
+  it("todo and memory have one phrase each, whatever the count: 'Updating the plan', 'Updating memory'", () => {
+    expect(present("todo")).toBe("Updating the plan");
+    expect(present("todo", "todo")).toBe("Updating the plan");
+    expect(present("memory")).toBe("Updating memory");
+    expect(present("memory", "memory")).toBe("Updating memory");
+  });
+
+  it("mcp_search and mcp_call count together: 'Using an MCP tool' / 'Using MCP tools'", () => {
+    expect(present("mcp_search")).toBe("Using an MCP tool");
+    expect(present("mcp_call")).toBe("Using an MCP tool");
+    expect(present("mcp_search", "mcp_call")).toBe("Using MCP tools");
+  });
+
+  it("any other tool is 'Using <name>' for one call and 'Using tools' once there are several", () => {
+    expect(present("frobnicate")).toBe("Using frobnicate");
+    expect(present("frobnicate", "frobnicate")).toBe("Using tools");
+    expect(present("frobnicate", "other")).toBe("Using tools");
+  });
+
+  it("a model-chosen name that is an Object property is still just an unknown tool", () => {
+    expect(present("constructor")).toBe("Using constructor");
+    expect(present("__proto__")).toBe("Using __proto__");
+    expect(present("toString", "hasOwnProperty")).toBe("Using tools");
+  });
+
+  it("keeps first-appearance order and joins with ', ', exactly as the past tense does", () => {
+    expect(present("read", "read", "bash", "bash")).toBe("Reading files, Running commands");
+    expect(present("bash", "read", "bash")).toBe("Running commands, Reading a file");
+    expect(present("read", "bash", "grep", "write")).toBe("Reading a file, Running a command, Searching, Editing a file");
+  });
+
+  it("every phrase differs from its past form -- no bucket is left in the old tense by accident", () => {
+    for (const name of ["read", "write", "edit", "bash", "grep", "glob", "todo", "memory", "mcp_search", "mcp_call", "frobnicate"]) {
+      expect(present(name), name).not.toBe(past(name));
+      expect(present(name, name), name).not.toBe(past(name, name));
+    }
+  });
+
+  it("the tense belongs to the GROUP: one running member puts every phrase, settled ones included, in the present participle", () => {
+    const items = [tool("read"), tool("read"), tool("bash", running)];
+    expect(workLabel(items, { running: workState(items).running })).toBe("Reading files, Running a command");
+  });
+
+  it("settles into the past tense the moment the last running call finishes", () => {
+    const read = tool("read");
+    const before = [read, tool("bash", running)];
+    const after = [read, tool("bash")];
+    expect(workLabel(before, { running: workState(before).running })).toBe("Reading a file, Running a command");
+    expect(workLabel(after, { running: workState(after).running })).toBe("Read a file, Ran a command");
+  });
+
+  it("a failed or skipped call alone does not keep the group in the present: only a RUNNING one does", () => {
+    const items = [tool("bash", failed), tool("bash", skipped)];
+    expect(workLabel(items, { running: workState(items).running })).toBe("Ran commands");
+  });
 });
 
 describe("workState and autoOpen -- when a group opens by itself", () => {

@@ -91,29 +91,72 @@ const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["mcp_call", "mcp"],
 ]);
 
-/** `[one, many]` per bucket, chosen by how many calls fell in it. A bucket whose two forms are
- * equal (`Searched`, `Updated the plan`, `Updated memory`) has no plural. `other` is not here: its
- * singular names the tool and its plural cannot, see {@link workLabel}. */
-const PHRASES: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } = {
-  read: ["Read a file", "Read files"],
-  edit: ["Edited a file", "Edited files"],
-  bash: ["Ran a command", "Ran commands"],
-  search: ["Searched", "Searched"],
-  todo: ["Updated the plan", "Updated the plan"],
-  memory: ["Updated memory", "Updated memory"],
-  mcp: ["Used an MCP tool", "Used MCP tools"],
+/** The two tenses a group's label is written in: `present` ("Reading files") while any call of the
+ * group is still running, `past` ("Read files") once it has settled. */
+type Tense = "present" | "past";
+
+/** `[one, many]` per bucket and tense, chosen by how many calls fell in the bucket. A bucket whose
+ * two forms are equal (`Searched`, `Updated the plan`, `Updated memory`) has no plural. `other` is
+ * not here: its singular names the tool and its plural cannot, see {@link workLabel} and
+ * {@link OTHER_VERB}.
+ *
+ * PROVENANCE: NONE -- display copy. The past tense is the restyle's own (the reference screenshot's
+ * "Read files, Ran commands", docs/plans/ui-mac-native-plan.md D6); the present participle is the
+ * 2026-10-01 polish pass's, from the coordinator's screenshot review: a group that is still running
+ * should not read as finished. */
+const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } } = {
+  past: {
+    read: ["Read a file", "Read files"],
+    edit: ["Edited a file", "Edited files"],
+    bash: ["Ran a command", "Ran commands"],
+    search: ["Searched", "Searched"],
+    todo: ["Updated the plan", "Updated the plan"],
+    memory: ["Updated memory", "Updated memory"],
+    mcp: ["Used an MCP tool", "Used MCP tools"],
+  },
+  present: {
+    read: ["Reading a file", "Reading files"],
+    edit: ["Editing a file", "Editing files"],
+    bash: ["Running a command", "Running commands"],
+    search: ["Searching", "Searching"],
+    todo: ["Updating the plan", "Updating the plan"],
+    memory: ["Updating memory", "Updating memory"],
+    mcp: ["Using an MCP tool", "Using MCP tools"],
+  },
 };
+
+/** The verb of the `other` bucket, per tense: `Using <name>` / `Using tools` while the group runs,
+ * `Used <name>` / `Used tools` once it has settled. Same provenance as {@link PHRASES}. */
+const OTHER_VERB: { readonly [T in Tense]: string } = { past: "Used", present: "Using" };
+
+/** What {@link workLabel} needs to know about the group beyond its calls. */
+export interface WorkLabelOptions {
+  /** Whether any call of the group is still running -- `workState(items).running`, which includes a
+   * call waiting on an approval (see {@link WorkState}). A running group's label is in the present
+   * participle; a settled one's is in the past tense. */
+  readonly running: boolean;
+}
+
+/** `workLabel`'s default: a settled group, which is the label every caller got before the label
+ * had a tense. */
+const SETTLED: WorkLabelOptions = { running: false };
 
 /** The group header's label: one verb phrase per kind of work, in order of first appearance,
  * joined with ", " (`Read files, Ran commands`). Singular vs plural is decided per phrase by how
  * many calls share it, so `write` and `edit` count together (`Edited files`), as do `grep` and
  * `glob` (`Searched`) and `mcp_search` and `mcp_call` (`Used MCP tools`).
  *
+ * THE TENSE belongs to the whole group, not to each phrase: while ANY call is running every phrase
+ * is in the present participle (`Reading files, Running a command`), and once none is it settles
+ * into the past tense (`Read files, Ran a command`). A header that says "Ran" over a spinner says
+ * the work is done while it is still going on.
+ *
  * Every tool name this catalog does not know falls in ONE `other` bucket: `Used <name>` while it
  * is a single call, `Used tools` once there are several -- a plural cannot carry a name, so the
  * bucket spans names. The returned text can hold a model-chosen tool name; the caller sanitizes
  * it before rendering, as it does every other string a model wrote. */
-export function workLabel(items: readonly ToolItem[]): string {
+export function workLabel(items: readonly ToolItem[], { running }: WorkLabelOptions = SETTLED): string {
+  const tense: Tense = running ? "present" : "past";
   const buckets = new Map<Bucket, { count: number; firstName: string }>();
   for (const { card } of items) {
     const bucket = BUCKET_OF.get(card.name) ?? "other";
@@ -127,9 +170,9 @@ export function workLabel(items: readonly ToolItem[]): string {
   const phrases: string[] = [];
   for (const [bucket, { count, firstName }] of buckets) {
     if (bucket === "other") {
-      phrases.push(count === 1 ? `Used ${firstName}` : "Used tools");
+      phrases.push(count === 1 ? `${OTHER_VERB[tense]} ${firstName}` : `${OTHER_VERB[tense]} tools`);
     } else {
-      const [one, many] = PHRASES[bucket];
+      const [one, many] = PHRASES[tense][bucket];
       phrases.push(count === 1 ? one : many);
     }
   }

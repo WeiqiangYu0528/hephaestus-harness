@@ -10,6 +10,7 @@
 // keyboard model for every item in it.
 import type { ConnectionStatus, SessionStatus } from "../runtime/store";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import { sanitizedTitle } from "./sessionCard";
 
 /** PROVENANCE: NONE -- a closed vocabulary (observability.md §4.1's own two-item table, moved
  * here unchanged from the retired `ui/StatusBar.tsx`), not a measured value; there is nothing to
@@ -141,22 +142,27 @@ export function connectionLabel(status: ConnectionStatus): string {
   return CONNECTION_LABEL[status.type];
 }
 
-/** The human label for each status (spec §6.2's own vocabulary, verbatim -- this is not a
- * re-wording, it is the SAME words the spec and the retired status bar both used; moved here
- * unchanged).
+/** The human label for each status (spec §6.2's own vocabulary -- the SAME words the spec and the
+ * retired status bar both used, now in SENTENCE case: "Needs approval", not "needs approval"). The
+ * header chip is the only reader, and the sidebar's session cards already say "Needs approval" and
+ * "Monitoring" (`sessionCard.ts`'s `cardStatusFor`), so one status reads the same in both places.
+ * The words did not change, only their capital; `data-session-status` still carries the raw state
+ * (`approval`, `working`, ...), which is what the e2e suite and Electron read -- never this text.
  *
  * PROVENANCE: NONE -- these are the vocabulary's own names, not tuned values; there is nothing
- * to measure. A total record (Global Constraint 16(a)'s style), so a seventh `SessionStatus`
- * variant is a compile error here, not a silently-blank label. */
+ * to measure. The sentence case is the 2026-10-01 polish pass's, from the coordinator's screenshot
+ * review: it makes the chip match the sidebar card. A total record (Global Constraint 16(a)'s
+ * style), so a seventh `SessionStatus` variant is a compile error here, not a silently-blank
+ * label. */
 export const SESSION_STATUS_LABEL: { readonly [K in SessionStatus]: string } = {
-  approval: "needs approval",
-  input: "needs input",
-  working: "working",
-  failed: "failed",
+  approval: "Needs approval",
+  input: "Needs input",
+  working: "Working",
+  failed: "Failed",
   // concurrent-turns-plan.md Task 10 (concurrent-turns.md §9.1 item 2): t3code's sixth state,
   // restored -- "a still-open detached child, no turn of this session's own running."
-  monitoring: "monitoring",
-  ready: "ready",
+  monitoring: "Monitoring",
+  ready: "Ready",
 };
 
 /** The chip's four registers, named for what they MEAN (ui-mac-native-plan.md's colour roles),
@@ -225,7 +231,13 @@ export interface HeaderCopy {
 
 /** The header's two text lines (ui-mac-native-plan.md D10). With a session: its title (or "New
  * session") over `<cwd basename> · <connection>`. With none: "Hephaestus" over the connection
- * word alone -- there is no cwd to name, and a dangling "· Connected" would read as a bug. */
+ * word alone -- there is no cwd to name, and a dangling "· Connected" would read as a bug.
+ *
+ * The title is text a model may have written -- the server derives it from the first human prompt,
+ * and for a child session that prompt is the one the parent model wrote -- so it goes through the
+ * same sanitizer the sidebar's card titles do (`sessionCard.ts`'s `sanitizedTitle`: `strict`, a
+ * bidi override or control character becomes a visible marker). A title that is blank once
+ * sanitized is no title, and reads "New session" here exactly as it does on the card. */
 export function headerCopyFor(session: Pick<SessionSummary, "title" | "cwd"> | null, connection: ConnectionStatus): HeaderCopy {
   const connectionWord = connectionLabel(connection);
   if (session === null) {
@@ -233,7 +245,7 @@ export function headerCopyFor(session: Pick<SessionSummary, "title" | "cwd"> | n
   }
   const folder = cwdBasename(session.cwd);
   return {
-    title: session.title ?? UNTITLED_SESSION_TITLE,
+    title: sanitizedTitle(session.title) ?? UNTITLED_SESSION_TITLE,
     subtitle: folder === "" ? connectionWord : `${folder} · ${connectionWord}`,
   };
 }

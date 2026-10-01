@@ -289,8 +289,9 @@ export function SidebarRow({
           {/* Row 3, always present so a card is the same height with or without children: the
               parent's short id for a child, "N agents" for a parent, and the provider monogram,
               right-aligned. While the delete is armed the row is EMPTY -- the confirm/cancel pair
-              below sits over it (a button cannot live inside this button). */}
-          <span className="mt-[3px] flex h-[14px] items-center gap-2 text-[11px] leading-[14px] text-faint">
+              below sits over it (a button cannot live inside this button). The row is as tall as
+              the monogram (16px): a shorter row would have the glyph overflow it. */}
+          <span className="mt-[3px] flex h-[16px] items-center gap-2 text-[11px] leading-[14px] text-faint">
             {confirmingDelete ? null : (
               <>
                 {fields.parentShortId !== null ? <span className="min-w-0 truncate">{`child of ${fields.parentShortId}`}</span> : null}
@@ -301,13 +302,16 @@ export function SidebarRow({
                   </span>
                 ) : null}
                 {/* A neutral letter, not a brand logo (D9); decorative, so out of the accessible
-                    name -- the dialect is in the `title` for a pointer. */}
+                    name -- the dialect is in the `title` for a pointer. A 16px circle on the
+                    stronger hairline, 10px semibold: at the 14px/9px/`--rule` it first shipped
+                    with, it was nearly invisible. The composer's model chip draws the same glyph
+                    (`ui/ModelChip.tsx`), so the two read as one. */}
                 {letter !== null ? (
                   <span
                     aria-hidden="true"
                     title={dialect ?? undefined}
                     data-session-provider={dialect ?? undefined}
-                    className="ml-auto flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full border border-rule text-[9px] leading-none font-semibold text-muted"
+                    className="ml-auto flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-rule-strong text-[10px] leading-none font-semibold text-muted"
                   >
                     {letter}
                   </span>
@@ -508,14 +512,6 @@ export function Sidebar({
   const settledOpen = settledToggled || settledForcedOpen;
   const searching = query.trim() !== "";
   const noMatches = searching && groups.live.length + groups.idle.length + groups.settled.length === 0;
-  // `ui/ApprovalTakeover.tsx` owns the keyboard while it is open: a DOCUMENT-level, capture-phase
-  // keydown listener reads a bare `a`, `A` or `d` as allow-once, allow-always or deny, and does not
-  // look at where the key was typed. The composer is unmounted for that reason; this search field
-  // is the one text input that is not, so while the active session is waiting on an approval it is
-  // DISABLED -- typing a capital A into it would otherwise grant a standing permission. The
-  // takeover is mounted exactly while `activeStatus` is `approval` (both read the approval queue
-  // scoped to the active session), so this cannot disagree with it.
-  const approvalOpen = activeStatus === "approval";
 
   /** One card. Not a component, so the closure over this render's `groups`/state stays plain. */
   const renderCard = (summary: SessionSummary): ReactElement => {
@@ -580,21 +576,20 @@ export function Sidebar({
           wrapper (`focus-within`), the input's own outline is off so it does not draw a second
           one inside the rounded field. No autofocus -- the composer owns that. Escape clears a
           non-empty query and stops there; with nothing to clear it passes on, so it still closes
-          the sidebar sheet (`ui/App.tsx`'s document listener). */}
-      <label
-        className={
-          "mx-[10px] mb-[8px] flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] bg-surface-field px-2 focus-within:ring-2 focus-within:ring-accent" +
-          (approvalOpen ? " opacity-60" : "")
-        }
-      >
+          the sidebar sheet (`ui/App.tsx`'s document listener).
+
+          It stays usable while an approval is pending. `ui/ApprovalTakeover.tsx` answers on bare
+          `a`, `A`, `d` and Escape from a document-level capture-phase listener, but it leaves a
+          key typed into a text field to that field (`isEditableTarget`), so searching during an
+          approval can no longer grant a permission by accident. This input used to be `disabled`
+          for exactly that reason. */}
+      <label className="mx-[10px] mb-[8px] flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] bg-surface-field px-2 focus-within:ring-2 focus-within:ring-accent">
         <IconSearch size={13} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-faint" />
         <input
           type="search"
           aria-label="search sessions"
           placeholder="Search"
           value={query}
-          disabled={approvalOpen}
-          title={approvalOpen ? "Decide the pending approval first" : undefined}
           autoComplete="off"
           spellCheck={false}
           onChange={(event) => setQuery(event.target.value)}
@@ -605,7 +600,7 @@ export function Sidebar({
               setQuery("");
             }
           }}
-          className="min-w-0 flex-1 bg-transparent text-[13px] text-body outline-none placeholder:text-faint disabled:cursor-not-allowed"
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-body outline-none placeholder:text-faint"
         />
       </label>
       {/* THE CARDS. One scrolling column holding up to three lists, never one `<ul>` with a divider

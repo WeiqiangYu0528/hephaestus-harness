@@ -12,6 +12,10 @@
 // round buttons -- Allow once is the one accent-filled primary. Only the presentation changed:
 // the keys (a / A / d / Esc), the capture-phase listener, the Sanitized brand, the untruncated
 // scrollable arguments and every `data-*` / accessible-name hook below are exactly what they were.
+// The one later change is a safety fix (the 2026-10-01 polish pass): a key typed into a text field
+// belongs to that field and never answers the approval -- `isEditableTarget` and
+// `takeoverDecisionFor` below. Before it, typing a capital A into the sidebar's search box, the
+// Trace search or any other field meant "allow always".
 //
 // THE SANITIZED BRAND, STRUCTURALLY (the packet's own ruling): `ApprovalPanelProps` below is
 // typed entirely in `Sanitized` for every field that carries server-authored text. There is no
@@ -139,6 +143,96 @@ export interface ApprovalTakeoverProps {
   readonly onDecide: (decision: ApprovalDecision) => void;
 }
 
+/** The `<input>` types that take no typed text -- a bare `a` reaching one of these is a keypress
+ * aimed at the page, not at a field. Every other type is a field: `text`, `search`, `url`, `email`,
+ * `password`, `number`, `tel`, and the date/time family too (`time` reads `a` and `p` as AM and PM).
+ * A denylist, so the safe answer is the default: a type this list does not name counts as a field
+ * and the shortcut stays out of its way. (An `<input>` with no `type`, or one the browser does not
+ * know, already reads back as `text`.)
+ *
+ * PROVENANCE: the HTML Living Standard's list of `<input>` types (the "Input Type" states, §4.10.5)
+ * minus the ones that take text. `image` is a graphical submit button and `hidden` cannot be
+ * focused, so neither can be the target of a keypress as a field. */
+const NON_TEXT_INPUT_TYPES: ReadonlySet<string> = new Set([
+  "button",
+  "checkbox",
+  "radio",
+  "range",
+  "submit",
+  "reset",
+  "file",
+  "color",
+  "image",
+  "hidden",
+]);
+
+/** The four things {@link isEditableTarget} reads off a node. A real `Element` carries all of them
+ * (`isContentEditable` and `type` only on the HTML elements that have them); a plain object shaped
+ * like one is what the node-env tests pass, so each but `tagName` is optional. */
+interface ElementShape {
+  readonly tagName: string;
+  readonly type?: unknown;
+  readonly isContentEditable?: unknown;
+  readonly getAttribute?: (name: string) => string | null;
+}
+
+/** Whether `target` looks like a DOM element at all: `document`, `window`, a text node and `null`
+ * have no string `tagName`. Duck typing, not `instanceof HTMLElement` -- vitest runs in node with
+ * no DOM (Global Constraint 13), where `HTMLElement` does not exist. */
+function hasElementShape(target: EventTarget | null): target is EventTarget & ElementShape {
+  return target !== null && typeof (target as { readonly tagName?: unknown }).tagName === "string";
+}
+
+/** Whether a keystroke aimed at `target` is typing into something: a `<textarea>`; a `<select>`
+ * (its type-ahead takes letters); an `<input>` of a text-entry type ({@link NON_TEXT_INPUT_TYPES}
+ * names the ones that are not); an element that is `contenteditable` (any value but `"false"`);
+ * or one with `role="textbox"`. `false` for `null`, for anything that is not an element, and for
+ * every other element -- a `<button>`, a link, `<body>`.
+ *
+ * WHY THE TAKEOVER ASKS: it answers on the bare keys `a`, `A`, `d` and Escape from a document-level
+ * CAPTURE-phase listener, so it sees a key before the field it was typed into. Without this check
+ * a capital A typed into the sidebar's search box, the Trace search or any other text field was
+ * read as "allow always" -- a standing permission granted by someone who was searching. A key aimed
+ * at a field is that field's, Escape included: it clears the sidebar's search, and denying a tool
+ * call is not what a person typing in a search box means by it.
+ *
+ * It errs toward "editable": a false positive only costs the person a click or a Tab to the
+ * buttons, while a false negative grants permission by accident. */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!hasElementShape(target)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  if (tag === "textarea" || tag === "select") {
+    return true;
+  }
+  if (tag === "input") {
+    const type = typeof target.type === "string" ? target.type.toLowerCase() : "text";
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  if (target.isContentEditable === true) {
+    return true;
+  }
+  const contentEditable = target.getAttribute?.("contenteditable") ?? null;
+  if (contentEditable !== null && contentEditable.toLowerCase() !== "false") {
+    return true;
+  }
+  const role = target.getAttribute?.("role") ?? null;
+  return role !== null && role.toLowerCase().split(/\s+/).includes("textbox");
+}
+
+/** What one document-level `keydown` means to the takeover: the decision its key stands for, or
+ * `null` for "not an answer" -- a key aimed at a text field ({@link isEditableTarget}), a modifier
+ * chord (`decisionForKeyEvent`: Ctrl, Cmd or Alt held is never an answer), or a key with no
+ * meaning here. The listener below is this plus `preventDefault`/`stopPropagation`/`onDecide` and
+ * nothing else, which is what keeps every rule about WHICH keys answer testable with no DOM. */
+export function takeoverDecisionFor(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "target">): ApprovalDecision | null {
+  if (isEditableTarget(event.target)) {
+    return null;
+  }
+  return decisionForKeyEvent(event.key, { ctrl: event.ctrlKey, meta: event.metaKey, alt: event.altKey });
+}
+
 export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTakeoverProps): ReactElement {
   // THE TAKEOVER OWNS THE KEYBOARD WHILE IT IS OPEN (Task 13's ruling, `session.rs:86-94`'s
   // ordering, verbatim): a DOCUMENT-level listener in the CAPTURE phase, so it is checked
@@ -146,14 +240,21 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
   // mounted while this component is (`ui/App.tsx`'s own branch), but a future overlay or model
   // picker (Task 15) must still lose to this one, and capture-phase is what guarantees that
   // regardless of mount order rather than relying on React's own event bubbling.
+  //
+  // THE ONE KEY IT DOES NOT OWN is a key typed into a text field (`isEditableTarget`): this listener
+  // runs in the CAPTURE phase, ahead of the field, so without that carve-out it would answer
+  // "allow always" to a capital A typed into the sidebar's search box. Such a key returns here
+  // untouched -- no `preventDefault`, no `stopPropagation` -- and reaches the field as it would
+  // anywhere else.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
-      // Ctrl+C (or Cmd+C) is left ALONE -- the browser's own copy, untouched
-      // (`session.rs:80-82`'s Ctrl+C carve-out, mirrored) -- `decisionForKeyEvent` is what
-      // encodes "any of Ctrl/Cmd/Alt held is a no-op regardless of which key," the exhaustive
-      // key×modifier sweep Global Constraint 2 asks for, restated for a browser's own modifier
-      // vocabulary and pinned with no DOM in `approvals.test.ts`.
-      const decision = decisionForKeyEvent(event.key, { ctrl: event.ctrlKey, meta: event.metaKey, alt: event.altKey });
+      // `takeoverDecisionFor` is every rule about WHICH keys answer, in one pure function. Ctrl+C
+      // (or Cmd+C) is left ALONE -- the browser's own copy, untouched (`session.rs:80-82`'s Ctrl+C
+      // carve-out, mirrored) -- because `decisionForKeyEvent` inside it encodes "any of Ctrl/Cmd/Alt
+      // held is a no-op regardless of which key," the exhaustive key×modifier sweep Global
+      // Constraint 2 asks for, restated for a browser's own modifier vocabulary and pinned with no
+      // DOM in `approvals.test.ts`.
+      const decision = takeoverDecisionFor(event);
       if (decision === null) {
         // Every other key is a quiet no-op -- Enter included: no button is focused by default,
         // and Enter is not bound to any decision (Task 13's own ruling).

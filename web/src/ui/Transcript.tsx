@@ -18,7 +18,8 @@
 // of rows.
 //   - Assistant text is plain prose; the user's own message is a right-aligned blue pill.
 //   - A run of consecutive tool calls collapses into ONE grey work row ("Read files, Ran
-//     commands", `workGroups.ts`) that opens to the tool cards. The cards stay mounted -- the
+//     commands" once settled, "Reading files, Running commands" while a call runs;
+//     `workGroups.ts`) that opens to the tool cards. The cards stay mounted -- the
 //     `hidden` attribute, never conditional rendering -- so every card's `data-chat-kind`,
 //     `data-tool-name` and `data-tool-state` are in the DOM whether the row is open or not.
 //   - A background agent's result arrives as a `follow_up` message; `agentMessage.ts` recognizes
@@ -436,11 +437,18 @@ function formatKb(bytes: number): string {
  * Task 16): `skill: <name> (<size>)` for one expanded body -- the name pulled off the wrapper --
  * or `skill catalog (<size>)` for the one `<available_skills>` message §4.3 renders (no wrapper).
  * `crates/tui/src/render.rs::skill_note_label`, ported verbatim; `text` is the message's FULL
- * content either way, so this is a summary line, never a truncation of anything discarded. */
+ * content either way, so this is a summary line, never a truncation of anything discarded.
+ *
+ * The NAME is text somebody else wrote -- a skill's own frontmatter, repository-controlled -- and
+ * the label is drawn as a button's text and its accessible name, so it crosses `sanitize(_,
+ * "strict")` like every other such string (a bidi override or a control character becomes a
+ * visible `⟨U+202E⟩` marker; the sidebar's card titles take the same route, `sessionCard.ts`'s
+ * `sanitizedTitle`). `strict`, not `prose`: this is a plain label with no `renderAnsi` pass behind
+ * it. The size is computed from the RAW message, which is what it measures. */
 export function skillNoteLabel(text: string): string {
   const size = formatKb(new TextEncoder().encode(text).length);
   const name = skillNameFromWrapper(text);
-  return name !== null ? `skill: ${name} (${size})` : `skill catalog (${size})`;
+  return name !== null ? `skill: ${sanitize(name, "strict").text} (${size})` : `skill catalog (${size})`;
 }
 
 /** The header both kinds of work-row-style line share (a group of tool calls, a thinking block):
@@ -1071,8 +1079,16 @@ export function TranscriptList({
       position += 1;
       continue;
     }
+    // The label's tense follows the group: present participle while any call runs, past once none
+    // does (`workLabel`'s own doc) -- the same `running` the header's spinner reads.
+    const state = workState(unit.items);
     rows.push(
-      <WorkGroup key={`work-${unit.id}`} id={unit.id} label={sanitize(workLabel(unit.items), "strict").text} state={workState(unit.items)}>
+      <WorkGroup
+        key={`work-${unit.id}`}
+        id={unit.id}
+        label={sanitize(workLabel(unit.items, { running: state.running }), "strict").text}
+        state={state}
+      >
         {unit.items.map((item) => renderRow(item, item.card.call))}
       </WorkGroup>,
     );

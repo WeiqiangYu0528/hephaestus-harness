@@ -130,6 +130,37 @@ describe("skillNoteLabel -- the collapsed `▸ skill: <name> (<KB>)` header (ski
     const kb = new TextEncoder().encode(body).length / 1024;
     expect(label).toBe(`skill: x (${kb.toFixed(1)} KB)`);
   });
+
+  // The polish pass (2026-10-01): the name is text somebody else wrote, and the label is drawn as a
+  // button's text and its accessible name -- so it crosses the same `strict` sanitizer the sidebar's
+  // card titles do (`sessionCard.ts`'s `sanitizedTitle`).
+  it("sanitizes the skill name: a bidi override becomes a visible marker and never reaches the label", () => {
+    const label = skillNoteLabel('<skill name="re‮view" path="/x">body</skill>');
+    expect(label.startsWith("skill: re⟨U+202E⟩view (")).toBe(true);
+    expect(label).not.toContain("‮");
+  });
+
+  it("escapes control and zero-width characters in the name too, never deleting them", () => {
+    const label = skillNoteLabel('<skill name="a\u001bb​c" path="/x"></skill>');
+    expect(label).toContain("skill: a⟨U+001B⟩b⟨U+200B⟩c (");
+    expect(label).not.toContain("\u001b");
+    expect(label).not.toContain("​");
+  });
+
+  it("leaves an ordinary name verbatim, a non-ASCII one included -- nothing is rewritten, only escaped", () => {
+    expect(skillNoteLabel('<skill name="code-review" path="/x"></skill>')).toMatch(/^skill: code-review \(/);
+    expect(skillNoteLabel('<skill name="审查" path="/x"></skill>')).toMatch(/^skill: 审查 \(/);
+  });
+
+  it("measures the size off the raw message, not off the escaped name", () => {
+    const raw = '<skill name="a‮b" path="/x"></skill>';
+    const kb = new TextEncoder().encode(raw).length / 1024;
+    expect(skillNoteLabel(raw)).toBe(`skill: a⟨U+202E⟩b (${kb.toFixed(1)} KB)`);
+  });
+
+  it("the catalog label has no name to sanitize and reads as it always did", () => {
+    expect(skillNoteLabel("<available_skills>\n- a: b\n</available_skills>")).toMatch(/^skill catalog \(\d+\.\d KB\)$/);
+  });
 });
 
 // mcp-plan.md Task 15 (mcp.md §5.3, §8.3): `mcpStatusText`/`mcpDefinitionChangedText`, tested the
@@ -758,6 +789,21 @@ describe("work groups in the transcript (D6)", () => {
     // every tool row is mounted inside the group, each as a ToolCard keyed by its own call id
     const cards = collectElements(group?.props.children as ReactNode, (element) => element.type === ToolCard);
     expect(cards.map((card) => (card.props.card as ToolItem["card"]).call)).toEqual(["c-a", "c-b", "c-c"]);
+  });
+
+  it("a group is labelled in the present participle while any call runs, and in the past tense once none does", () => {
+    const runningTree = listTree([toolRow("c-a", "read", ok, 2), toolRow("c-b", "bash", { kind: "running" }, 3)]);
+    expect(workGroups(runningTree)[0]?.props.label).toBe("Reading a file, Running a command");
+    const settledTree = listTree([toolRow("c-a", "read", ok, 2), toolRow("c-b", "bash", ok, 3)]);
+    expect(workGroups(settledTree)[0]?.props.label).toBe("Read a file, Ran a command");
+  });
+
+  it("the label's tense follows the group's `running` state, which is the one its spinner reads", () => {
+    for (const state of [ok, { kind: "running" } as const, { kind: "failed", message: "x" } as const]) {
+      const [group] = workGroups(listTree([toolRow("c-a", "bash", state, 2)]));
+      const label = String(group?.props.label);
+      expect(label.startsWith("Running"), state.kind).toBe((group?.props.state as WorkState).running);
+    }
   });
 
   it("a group's props carry its running, failed and skipped counts", () => {

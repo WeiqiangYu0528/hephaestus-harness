@@ -366,12 +366,14 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
           (menu.open ? "bg-surface-selected" : "")
         }
       >
-        {/* The provider glyph: a 14px ring around the dialect's first letter. `aria-hidden` --
-            the model's name beside it is the button's accessible name, and a stray "O" in front of
-            it would be read as part of it. */}
+        {/* The provider glyph: a 16px ring around the dialect's first letter -- the very glyph the
+            sidebar's session cards draw (`ui/Sidebar.tsx`: 16px, `--rule-strong`, 10px semibold),
+            so the two read as one; only the ink differs (`text-body` here, beside the name; muted
+            on a card). `aria-hidden` -- the model's name beside it is the button's accessible
+            name, and a stray "O" in front of it would be read as part of it. */}
         <span
           aria-hidden="true"
-          className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full border border-rule text-[9px] leading-none font-semibold text-body"
+          className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-rule-strong text-[10px] leading-none font-semibold text-body"
         >
           {facts.currentMonogram}
         </span>

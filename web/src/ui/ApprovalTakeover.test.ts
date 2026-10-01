@@ -25,7 +25,7 @@ import { sanitize } from "../runtime/store";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
-import { ApprovalPanel, ApprovalTakeover } from "./ApprovalTakeover";
+import { ApprovalPanel, ApprovalTakeover, isEditableTarget, takeoverDecisionFor } from "./ApprovalTakeover";
 import type { ApprovalPanelProps } from "./ApprovalTakeover";
 
 describe("the approval panel's props (Task 12 attack table item 8, against Task 13's real consumer)", () => {
@@ -79,6 +79,154 @@ describe("the approval panel's props (Task 12 attack table item 8, against Task 
 describe("the takeover's document-level keydown listener (F7: M18, capture:true survives)", () => {
   it("registers in the CAPTURE phase, checked before any other handler could see the key", () => {
     expect(TAKEOVER_KEYDOWN_LISTENER_OPTIONS.capture).toBe(true);
+  });
+});
+
+// THE SAFETY FIX (the 2026-10-01 polish pass). The listener above sits in the CAPTURE phase, so it
+// sees a key BEFORE the field it was typed into -- and it used to decide a / A / d / Escape
+// whatever the target, so a capital A typed into the sidebar's search box, the Trace search or the
+// Settings sheet meant "allow always". `isEditableTarget` is the pure test for "this keystroke is
+// typing into something", and `takeoverDecisionFor` is the whole of what the listener decides
+// with it. vitest runs in node with no DOM (Global Constraint 13), so a "node" below is a plain
+// object shaped like one -- `tagName`, `type`, `isContentEditable`, `getAttribute` -- which is all
+// `isEditableTarget` reads.
+
+/** A plain object shaped like the DOM node a keydown was aimed at. `attributes` is what its
+ * `getAttribute` knows; every other key is a property the real element carries. */
+function node(shape: {
+  readonly tagName: string;
+  readonly type?: string;
+  readonly isContentEditable?: boolean;
+  readonly attributes?: Readonly<Record<string, string>>;
+}): EventTarget {
+  const { attributes = {}, ...properties } = shape;
+  return { ...properties, getAttribute: (name: string): string | null => attributes[name] ?? null } as unknown as EventTarget;
+}
+
+describe("isEditableTarget -- is this keystroke typing into something?", () => {
+  it("is false for no target, and for anything that is not an element: document, window, a text node", () => {
+    expect(isEditableTarget(null)).toBe(false);
+    expect(isEditableTarget({} as unknown as EventTarget)).toBe(false);
+    expect(isEditableTarget({ nodeName: "#text" } as unknown as EventTarget)).toBe(false);
+    expect(isEditableTarget({ tagName: 3 } as unknown as EventTarget)).toBe(false);
+  });
+
+  it("a <textarea> and a <select> are editable, in either case of the tag name", () => {
+    for (const tagName of ["TEXTAREA", "textarea", "SELECT", "select"]) {
+      expect(isEditableTarget(node({ tagName })), tagName).toBe(true);
+    }
+  });
+
+  it("an <input> of every text-entry type is editable: search, text, url, email, password, number, tel, and the date and time family", () => {
+    for (const type of ["text", "search", "url", "email", "password", "number", "tel", "date", "time", "datetime-local", "month", "week"]) {
+      expect(isEditableTarget(node({ tagName: "INPUT", type })), type).toBe(true);
+    }
+  });
+
+  it("an <input> with no type reads as text, and is editable", () => {
+    expect(isEditableTarget(node({ tagName: "INPUT" }))).toBe(true);
+    expect(isEditableTarget(node({ tagName: "input", type: "SEARCH" }))).toBe(true);
+  });
+
+  it("an <input> of a type that takes no text is not editable: button, checkbox, radio, range, submit, reset, file, color, image, hidden", () => {
+    for (const type of ["button", "checkbox", "radio", "range", "submit", "reset", "file", "color", "image", "hidden", "CHECKBOX"]) {
+      expect(isEditableTarget(node({ tagName: "INPUT", type })), type).toBe(false);
+    }
+  });
+
+  it("an element with a `contenteditable` attribute is editable unless its value is `false`", () => {
+    for (const value of ["", "true", "plaintext-only"]) {
+      expect(isEditableTarget(node({ tagName: "DIV", attributes: { contenteditable: value } })), JSON.stringify(value)).toBe(true);
+    }
+    for (const value of ["false", "FALSE"]) {
+      expect(isEditableTarget(node({ tagName: "DIV", attributes: { contenteditable: value } })), value).toBe(false);
+    }
+    expect(isEditableTarget(node({ tagName: "DIV" }))).toBe(false);
+  });
+
+  it("`isContentEditable` counts too -- it is what a real element computes, an editable ancestor included", () => {
+    expect(isEditableTarget(node({ tagName: "SPAN", isContentEditable: true }))).toBe(true);
+    expect(isEditableTarget(node({ tagName: "SPAN", isContentEditable: false }))).toBe(false);
+  });
+
+  it('`role="textbox"` is editable, case aside and among other role tokens; any other role is not', () => {
+    expect(isEditableTarget(node({ tagName: "DIV", attributes: { role: "textbox" } }))).toBe(true);
+    expect(isEditableTarget(node({ tagName: "DIV", attributes: { role: "TEXTBOX" } }))).toBe(true);
+    expect(isEditableTarget(node({ tagName: "DIV", attributes: { role: "presentation textbox" } }))).toBe(true);
+    for (const role of ["button", "dialog", "listbox", "textbox-ish"]) {
+      expect(isEditableTarget(node({ tagName: "DIV", attributes: { role } })), role).toBe(false);
+    }
+  });
+
+  it("every other element is not: a button, a link, a div, the body", () => {
+    for (const tagName of ["BUTTON", "A", "DIV", "SPAN", "BODY", "HTML", "svg"]) {
+      expect(isEditableTarget(node({ tagName })), tagName).toBe(false);
+    }
+  });
+
+  it("a node with no getAttribute at all is judged on its tag alone, and never throws", () => {
+    expect(isEditableTarget({ tagName: "TEXTAREA" } as unknown as EventTarget)).toBe(true);
+    expect(isEditableTarget({ tagName: "DIV" } as unknown as EventTarget)).toBe(false);
+  });
+});
+
+describe("takeoverDecisionFor -- the whole of what the document listener decides", () => {
+  const press = (
+    key: string,
+    target: EventTarget | null,
+    modifiers: { readonly ctrlKey?: boolean; readonly metaKey?: boolean; readonly altKey?: boolean } = {},
+  ) => ({ key, ctrlKey: false, metaKey: false, altKey: false, target, ...modifiers });
+  const body = node({ tagName: "BODY" });
+
+  it("off any field -- the page body, a focused button, no target at all -- a / A / d / Escape answer: allow once, allow always, deny, deny", () => {
+    for (const target of [body, node({ tagName: "BUTTON" }), null]) {
+      expect(takeoverDecisionFor(press("a", target))).toBe("allow_once");
+      expect(takeoverDecisionFor(press("A", target))).toBe("allow_always");
+      expect(takeoverDecisionFor(press("d", target))).toBe("deny");
+      expect(takeoverDecisionFor(press("Escape", target))).toBe("deny");
+    }
+  });
+
+  it("typed into a text field, NONE of the four answers anything -- a capital A in the sidebar search is not `allow always`", () => {
+    const search = node({ tagName: "INPUT", type: "search" });
+    for (const key of ["a", "A", "d", "Escape"]) {
+      expect(takeoverDecisionFor(press(key, search)), key).toBeNull();
+    }
+  });
+
+  it("the same for every other kind of editable target: a textarea, a select, a contenteditable, a textbox role", () => {
+    const targets = [
+      node({ tagName: "TEXTAREA" }),
+      node({ tagName: "SELECT" }),
+      node({ tagName: "DIV", attributes: { contenteditable: "true" } }),
+      node({ tagName: "DIV", attributes: { role: "textbox" } }),
+      node({ tagName: "INPUT", type: "text" }),
+    ];
+    for (const target of targets) {
+      for (const key of ["a", "A", "d", "Escape"]) {
+        expect(takeoverDecisionFor(press(key, target)), key).toBeNull();
+      }
+    }
+  });
+
+  it("a checkbox or a radio in focus still answers: the carve-out is for typing, not for focus (typing a letter there types nothing)", () => {
+    for (const type of ["checkbox", "radio", "range"]) {
+      expect(takeoverDecisionFor(press("A", node({ tagName: "INPUT", type }))), type).toBe("allow_always");
+    }
+  });
+
+  it("Ctrl, Cmd or Alt held is still never an answer, on the page as much as off it", () => {
+    for (const modifier of ["ctrlKey", "metaKey", "altKey"] as const) {
+      for (const key of ["a", "A", "d", "Escape"]) {
+        expect(takeoverDecisionFor(press(key, body, { [modifier]: true })), `${modifier}+${key}`).toBeNull();
+      }
+    }
+  });
+
+  it("a key with no meaning here stays quiet -- Enter included, since no button is focused by default", () => {
+    for (const key of ["Enter", "b", "D", " ", "Tab"]) {
+      expect(takeoverDecisionFor(press(key, body)), key).toBeNull();
+    }
   });
 });
 
