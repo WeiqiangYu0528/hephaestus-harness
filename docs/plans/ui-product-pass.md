@@ -1,5 +1,9 @@
 # Hephaestus web client — the product pass ("The Ledger and the Forge")
 
+> **Superseded 2026-10-01** by [ui-mac-native-plan.md](ui-mac-native-plan.md): the "Ledger and
+> the Forge" token table and the heat/steel rule below are historical. The architecture they sat
+> on (one semantic token layer themed twice, no raw hex) still holds.
+
 Status: drafted 2026-09-03 by the coordinator under the maintainer's standing order ("The
 current UI is far away from what I need. We need something unique, cool"); supersedes the
 visual identity half of [ui-redesign-plan.md](ui-redesign-plan.md) (approved 2026-08-30); keeps

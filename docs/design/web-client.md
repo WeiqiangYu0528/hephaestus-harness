@@ -1175,7 +1175,9 @@ counterpart.
 [docs/plans/ui-product-pass.md](../plans/ui-product-pass.md), the identity of record; the
 architecture this section describes — one semantic token layer, themed twice, no raw hex,
 semantic utilities only, per the 08-30 ui-redesign-plan — remains binding and is what the
-product pass built on rather than replaced.**
+product pass built on rather than replaced.** In turn, on 2026-10-01 that identity was superseded
+by the macOS-native look in [docs/plans/ui-mac-native-plan.md](../plans/ui-mac-native-plan.md),
+with token values sampled from the user's reference screenshot.
 
 *(Amended 2026-09-03.)* The shipped identity is now **"The Ledger and the Forge"**: graphite
 surfaces themed twice as "iron at night" (dark, default) and "workbench daylight" (light), a
