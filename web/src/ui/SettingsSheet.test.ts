@@ -1,8 +1,14 @@
+// `SettingsSheet`'s markup is rendered with `react-dom/server`'s `renderToStaticMarkup` -- a real
+// renderer that needs no DOM (Global Constraint 13 bans jsdom; `ui/Composer.test.ts` and
+// `ui/App.test.ts` already use this pattern) -- and `createElement`, never JSX (this file is
+// `.ts`). The sheet holds no hooks, so a static render is the whole component.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { THEME_CAPTION, THEME_LABEL } from "./SettingsSheet";
+import { SettingsSheet, THEME_CAPTION, THEME_LABEL, THEME_SEGMENTS } from "./SettingsSheet";
 import { applyTheme, datasetThemeFor, loadTheme, parseStoredTheme, saveTheme, THEME_CHOICES } from "./theme";
-import type { ThemeStorage, ThemeTarget } from "./theme";
+import type { ThemeChoice, ThemeStorage, ThemeTarget } from "./theme";
 
 describe("THEME_CHOICES (the closed set)", () => {
   it("names exactly system/dark/light, no dup", () => {
@@ -27,16 +33,115 @@ describe("SettingsSheet's exported tables are total records over THEME_CHOICES",
     }
   });
 
-  // The original pin here read `dark: "warm dark"` / `light: "editorial light"` -- the
-  // maintainer's own words for the FIRST identity ("the warm document look," cream + serif +
-  // terracotta). That identity was superseded 2026-09-03 by docs/plans/ui-product-pass.md ("The
-  // Ledger and the Forge"), the plan of record: dark is now "iron at night," light its twin
-  // "workbench daylight" (ui-product-pass.md's palette table). This pin follows the new plan's
-  // own words rather than the old ones.
-  it("uses the product pass's own words for each caption", () => {
-    expect(THEME_CAPTION.system).toBe("follows your OS");
-    expect(THEME_CAPTION.dark).toBe("graphite and incandescent heat");
-    expect(THEME_CAPTION.light).toBe("the same instrument in daylight");
+  // CHANGED EXPECTATION. This pin read `system: "follows your OS"`, `dark: "graphite and
+  // incandescent heat"`, `light: "the same instrument in daylight"` -- the vocabulary of the
+  // "Ledger and the Forge" identity (docs/plans/ui-product-pass.md), which the macOS restyle
+  // replaced (docs/plans/ui-mac-native-plan.md D1; review A rewrote the captions "in plain
+  // words"). The new captions say what each choice looks like: light is the reference
+  // screenshot, dark its macOS-derived twin.
+  it("uses the macOS restyle's plain words for each caption", () => {
+    expect(THEME_CAPTION.system).toBe("Follows macOS");
+    expect(THEME_CAPTION.light).toBe("Light grey sidebar, white page");
+    expect(THEME_CAPTION.dark).toBe("Dark grey, macOS-style");
+  });
+
+  it("no caption still carries the retired identity's words", () => {
+    for (const choice of THEME_CHOICES) {
+      expect(THEME_CAPTION[choice]).not.toMatch(/heat|instrument|graphite|daylight|iron|workbench|forge/i);
+    }
+  });
+});
+
+describe("THEME_SEGMENTS -- the control reads System / Light / Dark", () => {
+  it("is System, Light, Dark, in that order", () => {
+    expect(THEME_SEGMENTS.map((choice) => THEME_LABEL[choice])).toEqual(["System", "Light", "Dark"]);
+  });
+
+  it("is a permutation of THEME_CHOICES: no choice dropped, none repeated", () => {
+    expect([...THEME_SEGMENTS].sort()).toEqual([...THEME_CHOICES].sort());
+    expect(new Set(THEME_SEGMENTS).size).toBe(THEME_SEGMENTS.length);
+  });
+});
+
+function renderSheet(theme: ThemeChoice = "system"): string {
+  return renderToStaticMarkup(createElement(SettingsSheet, { theme, onThemeChange: () => undefined, onClose: () => undefined }));
+}
+
+/** Every `<button …>` opening tag in `markup`, in document order. */
+function buttonTags(markup: string): string[] {
+  return markup.match(/<button\b[^>]*>/g) ?? [];
+}
+
+describe("SettingsSheet markup -- the popover shell and the three-segment control (ui-mac-native-plan.md T7)", () => {
+  it("keeps its hooks: the settings-sheet test id, the dialog name, the close button's name, the theme radiogroup", () => {
+    const markup = renderSheet();
+    expect(markup).toContain('data-testid="settings-sheet"');
+    expect(markup).toContain('role="dialog"');
+    expect(markup).toContain('aria-label="settings"');
+    expect(markup).toContain('aria-label="close settings"');
+    expect(markup).toContain('role="radiogroup"');
+    expect(markup).toContain('aria-label="theme"');
+  });
+
+  it("wears the popover shell: page surface, hairline border, 12px radius, the soft popover shadow", () => {
+    const markup = renderSheet();
+    for (const token of ["bg-surface-page", "border-rule", "rounded-[12px]", "shadow-popover"]) {
+      expect(markup).toContain(token);
+    }
+  });
+
+  it("titles itself in 13px semibold and closes with a 24px round button", () => {
+    const markup = renderSheet();
+    expect(markup).toMatch(/<h2 class="[^"]*text-\[13px\][^"]*font-semibold[^"]*">Settings<\/h2>/);
+    const close = buttonTags(markup).find((tag) => tag.includes('aria-label="close settings"'));
+    expect(close).toBeDefined();
+    expect(close).toContain("h-6");
+    expect(close).toContain("w-6");
+    expect(close).toContain("rounded-full");
+  });
+
+  it("renders three radios in the order System, Light, Dark, each keeping its theme-option test id", () => {
+    const ids = [...renderSheet().matchAll(/data-testid="theme-option-(\w+)"/g)].map((m) => m[1]);
+    expect(ids).toEqual(["system", "light", "dark"]);
+    const labels = [...renderSheet().matchAll(/role="radio"[^>]*>([^<]+)<\/button>/g)].map((m) => m[1]);
+    expect(labels).toEqual(["System", "Light", "Dark"]);
+  });
+
+  it("checks exactly the selected segment and lifts it (`bg-surface-page shadow-sm`) inside a `bg-surface-field` track", () => {
+    for (const choice of THEME_CHOICES) {
+      const markup = renderSheet(choice);
+      const radios = buttonTags(markup).filter((tag) => tag.includes('role="radio"'));
+      expect(radios).toHaveLength(3);
+      const checked = radios.filter((tag) => tag.includes('aria-checked="true"'));
+      expect(checked).toHaveLength(1);
+      expect(checked[0]).toContain(`data-testid="theme-option-${choice}"`);
+      expect(checked[0]).toContain("bg-surface-page");
+      expect(checked[0]).toContain("shadow-sm");
+      for (const unchecked of radios.filter((tag) => tag.includes('aria-checked="false"'))) {
+        expect(unchecked).not.toContain("shadow-sm");
+      }
+    }
+    const track = renderSheet().match(/<div[^>]*role="radiogroup"[^>]*>/)?.[0];
+    expect(track).toBeDefined();
+    expect(track).toContain("bg-surface-field");
+  });
+
+  it("shows the caption of the SELECTED choice, and only that one", () => {
+    for (const choice of THEME_CHOICES) {
+      const markup = renderSheet(choice);
+      expect(markup).toContain(`>${THEME_CAPTION[choice]}<`);
+      for (const other of THEME_CHOICES.filter((c) => c !== choice)) {
+        expect(markup).not.toContain(THEME_CAPTION[other]);
+      }
+    }
+  });
+
+  it("has no uppercase, no letter-spacing and no mono face anywhere -- titles are sentence case", () => {
+    const markup = renderSheet();
+    expect(markup).not.toMatch(/\buppercase\b/);
+    expect(markup).not.toContain("tracking-");
+    expect(markup).not.toContain("font-label");
+    expect(markup).not.toContain("font-mono");
   });
 });
 

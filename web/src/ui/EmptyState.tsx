@@ -3,6 +3,10 @@
 // failure, and -- a distinct fourth sentence, checked separately by `App.tsx` -- no composer
 // because `TurnExecution` is unserved. Nothing here fabricates a fact (Global Constraint 10):
 // every sentence comes from `runtime/store`'s own selectors, never composed in this component.
+//
+// Look (docs/plans/ui-mac-native-plan.md, T7): centred 13px muted text -- a quiet statement, not
+// a card -- with the one control ("Check again") as a secondary pill: a soft grey fill, no
+// border, the macOS secondary-button register.
 import type { ReactElement } from "react";
 
 import type { EntryNotice } from "../runtime/store";
@@ -32,27 +36,17 @@ export function EmptyState({ notice, compact = false, onCheckAgain }: EmptyState
     <section
       aria-label="empty-state"
       data-testid="empty-state"
-      className={compact ? "shrink-0 border-b border-rule bg-surface-page px-8 py-4" : "flex flex-1 items-center justify-center px-8"}
+      // Compact: a notice sitting above a live transcript, set off from it by one hairline.
+      // Otherwise it IS the pane, centred both ways.
+      className={compact ? "shrink-0 border-b border-rule bg-surface-page px-[26px] py-4" : "flex flex-1 items-center justify-center px-8"}
     >
-      {/* The callout grammar: a raised, ruled card whose left edge carries a full-strength
-          role colour -- these sentences are exactly the notices that grammar exists for.
-          ui-product-pass.md U2 makes that edge `--steel`, not heat: an honest-empty notice
-          ("no provider is configured") states WHERE this client stands, and the plan's rule
-          keeps heat for what is happening. The one control inside it -- "Check again", a real
-          action -- is what takes the heat, on hover. Left-aligned: an edge-ruled callout reads
-          from its rule. */}
-      <div
-        className={
-          "rounded-card border border-rule border-l-[3px] border-l-steel bg-surface-card px-4 py-3 text-left " +
-          (compact ? "mx-auto max-w-2xl" : "max-w-md")
-        }
-      >
-        <p className="font-body text-sm text-body">{notice.sentence}</p>
+      <div className={"flex flex-col items-center gap-3 text-center " + (compact ? "mx-auto max-w-2xl" : "max-w-md")}>
+        <p className="text-[13px] text-muted">{notice.sentence}</p>
         {onCheckAgain !== undefined ? (
           <button
             type="button"
             onClick={onCheckAgain}
-            className="mt-3 rounded-control border border-rule-strong px-2 py-1 font-label text-xs tracking-wide text-body uppercase transition-colors duration-(--dur-fast) ease-(--ease) hover:border-heat hover:text-strong"
+            className="rounded-full bg-surface-field px-3 py-1 text-[12px] font-medium text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected"
           >
             Check again
           </button>

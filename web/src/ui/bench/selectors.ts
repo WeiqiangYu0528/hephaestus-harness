@@ -1,5 +1,5 @@
 // The bench's own pure selectors (docs/plans/ui-product-pass.md U4): every figure the five
-// stacked instrument panels read -- Plan, Changes, Skills, MCP, Children -- derived from state
+// stacked sections read -- Plan, Changes, Skills, MCP, Children -- derived from state
 // the client ALREADY holds. No fetch, no request, no polling: the bench is a second reading of
 // the same event log the transcript renders, exactly as `ui/TodoPanel.tsx` is a second reading
 // of `AppState.todos` (todo.md §6.2's own "no method to call" ruling). If a fact is not already
@@ -55,7 +55,7 @@ import type { TodoItem } from "../../wire/generated/TodoItem";
 export type BenchChanges = Extract<ChatItem, { kind: "workspace_snapshotted" }>;
 
 /** The NEWEST turn snapshot in the log, or `null` when no turn has reported one yet. Newest,
- * not first: the bench is an instrument reading the current state of the workspace, while the
+ * not first: the bench reads the current state of the workspace, while the
  * transcript is the history -- a reverse scan is also how `projection/chat.ts` itself finds the
  * item it means whenever "the latest one" is the question. */
 export function latestChanges(items: readonly ChatItem[]): BenchChanges | null {
@@ -68,27 +68,30 @@ export function latestChanges(items: readonly ChatItem[]): BenchChanges | null {
   return null;
 }
 
-/** The Changes eyebrow's figure -- `+A -B`, the aggregate `projection/chat.ts` already computed
+/** The Changes section's figure -- `+A -B`, the aggregate `projection/chat.ts` already computed
  * (`aggregateOf`). `null` for every non-`Captured` status (there is no count to state, and the
  * panel prints that status's own honest sentence instead). `+0 -0` for an empty captured
  * manifest is the one place a zero is the truth rather than a lie, the same carve-out
- * `aggregateOf` itself makes. ASCII `-`, not U+2212: the plan's sketch draws a typographic
- * minus, but every figure in this client renders in the self-hosted IBM Plex Mono, whose
- * non-ASCII glyphs arrive in a SEPARATE `@fontsource` subset chunk -- the same lazy chunk that
- * failed a real offline window in `tests/e2e/reconnect.spec.ts` (`ui/Transcript.tsx`'s own note
- * on `⚠`/`✕`). `ui/DiffPanel.tsx`'s own `diffCollapsedLine` already prints ASCII for the
- * identical reason.
+ * `aggregateOf` itself makes. ASCII `-`, not U+2212, for consistency: this figure is pinned as
+ * `+A -B` here and in `ui/DiffPanel.tsx`'s own `diffCollapsedLine` (and in both tests), and it
+ * is what a copied figure pastes as. It used to be for a glyph reason -- the self-hosted web
+ * font this client then shipped fetched its non-ASCII glyphs from a separate lazy subset chunk,
+ * which failed a real offline window in `tests/e2e/reconnect.spec.ts` -- but that reason is
+ * gone: the client ships no web fonts any more (docs/plans/ui-mac-native-plan.md D3, system
+ * fonts), so the minus is ASCII by convention, not because a glyph might not arrive.
+ * `ui/DiffPanel.tsx`'s per-file rows, which are not pinned, do print the typographic minus
+ * (`deltaFigureOf`).
  *
  * DEFECT FIX (coordinator's in-product review, "Recorded, not fixed"): this used to print `+?`/
  * `-?` for a known-unknown count -- a bare `?` reads as an error rendered wrong, not as a
- * deliberate word, and worse, the bench eyebrow and `ui/DiffPanel.tsx`'s own collapsed line
+ * deliberate word, and worse, the Changes figure and `ui/DiffPanel.tsx`'s own collapsed line
  * (rendered directly beneath it inside the same panel, `ui/BenchPanel.tsx`'s "changes" section)
  * printed their two independent placeholders side by side as the illegible "+? −? · N files
  * changed, ? ?". `aggregateOf`'s own doc is exact about when this happens: `added`/`removed`
  * are `null` TOGETHER, and only when EVERY file in a non-empty manifest is binary (a numstat `-`
  * column, "reporting `0` would be a lie" -- `FileChange`'s own doc) -- so "binary" is the one
- * honest word for that state, the same word `ui/DiffPanel.tsx`'s own per-file `fileDelta` already
- * uses for the identical null/null shape one level down. */
+ * honest word for that state, the same word `ui/DiffPanel.tsx`'s own per-file `deltaFigureOf`
+ * already uses for the identical null/null shape one level down. */
 export function changesFigure(item: BenchChanges | null): string | null {
   if (item === null || item.status.status !== "captured") {
     return null;
@@ -173,8 +176,8 @@ export function benchSkills(skills: SkillsCatalog | null, items: readonly ChatIt
   return frozen !== null ? { kind: "frozen", listed: frozen.listed, omitted: frozen.omitted } : { kind: "none" };
 }
 
-/** The Skills eyebrow's figure. `null` for `none` -- an eyebrow with no figure beside it is the
- * honest rendering of "this instrument has no reading yet," never a `0` that would claim the
+/** The Skills section's figure. `null` for `none` -- a section title with no figure beside it is
+ * the honest rendering of "this section has no reading yet," never a `0` that would claim the
  * project has no skills when nothing has looked. */
 export function benchSkillsFigure(skills: BenchSkills): string | null {
   switch (skills.kind) {
@@ -225,14 +228,14 @@ export function benchMcpRows(items: readonly ChatItem[]): readonly BenchMcpRow[]
   });
 }
 
-/** The three things a server row can be, for colour only: `ready` is verdigris, `down` is ember,
- * and `idle` -- configured-but-off, unapproved, or nothing configured at all -- is neither a
- * success nor a failure and gets the neutral muted ink, the same middle ground `aborted` already
- * occupies on a child row (`ui/ToolCard.tsx`'s `CHILD_DOT`). A `Record`, not a `switch`: a new
- * `McpStatus` variant becomes a compile error here, which is mcp-plan.md Global Constraint 17's
- * whole point, and `ui/` may not import `wire/assertNever` (Constraint 14's `ui/` row). No heat
- * anywhere in this table -- an MCP server's health is where/what, not something happening
- * (the plan's heat/steel rule). */
+/** The three things a server row can be, for colour only: `ready` is `--good`, `down` is
+ * `--danger`, and `idle` -- configured-but-off, unapproved, or nothing configured at all -- is
+ * neither a success nor a failure and gets the neutral muted ink, the same middle ground
+ * `aborted` already occupies on a child row (`ui/ToolCard.tsx`'s `CHILD_DOT`). A `Record`, not a
+ * `switch`: a new `McpStatus` variant becomes a compile error here, which is mcp-plan.md Global
+ * Constraint 17's whole point, and `ui/` may not import `wire/assertNever` (Constraint 14's `ui/`
+ * row). No `--live` anywhere in this table -- an MCP server's health is where/what, not
+ * something happening (the colour roles, docs/plans/ui-mac-native-plan.md). */
 export type McpHealth = "ready" | "idle" | "down";
 
 const MCP_HEALTH: Record<McpStatus["status"], McpHealth> = {
@@ -251,7 +254,7 @@ export function mcpHealth(status: McpStatus): McpHealth {
   return MCP_HEALTH[status.status];
 }
 
-/** The MCP eyebrow's figure: how many of the observed servers are ready. `null` when none has
+/** The MCP section's figure: how many of the observed servers are ready. `null` when none has
  * been observed -- see {@link benchSkillsFigure} for why an absent figure, not a zero. */
 export function benchMcpFigure(rows: readonly BenchMcpRow[]): string | null {
   if (rows.length === 0) {
@@ -296,9 +299,9 @@ export function benchChildren(items: readonly ChatItem[]): readonly BenchChildRo
   });
 }
 
-/** The Children eyebrow's figure: how many are still running, when any is -- the one place on
- * the bench something is HAPPENING, and therefore the one place the panel's own colour goes to
- * heat (`ui/BenchPanel.tsx`; the plan's heat/steel rule). `null` for no children at all. */
+/** The Children section's figure: how many are still running, when any is -- the one place on
+ * the bench something is HAPPENING, and therefore the one place `ui/BenchPanel.tsx` colours a
+ * row with `--live` (a running child's dot; the colour roles). `null` for no children at all. */
 export function benchChildrenFigure(rows: readonly BenchChildRow[]): string | null {
   if (rows.length === 0) {
     return null;

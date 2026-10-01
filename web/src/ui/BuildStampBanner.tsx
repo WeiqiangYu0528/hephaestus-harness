@@ -7,10 +7,15 @@
 // both banners can render at once, or neither, or just this one while the connection itself is
 // fine.
 //
-// No dedicated render-level test for this component, the same reasoning `ConnectionBanner.tsx`'s
-// own doc gives (Global Constraint 13 bans jsdom): the actual decision -- differ vs. equal vs.
-// null, and that it never tears anything down -- is pinned with no DOM at all, in
-// `runtime/supervisor.test.ts`.
+// Look (docs/plans/ui-mac-native-plan.md, T7): the same slim 28px bar of 12px text as
+// `ui/ConnectionBanner.tsx`, in `bg-tint-accent text-body` -- an informational tint, not a
+// failure: nothing here is actually broken, so it is quieter than the connection banner's
+// failure register on purpose.
+//
+// Tests: the actual decision -- differ vs. equal vs. null, and that it never tears anything down
+// -- is pinned with no DOM at all, in `runtime/supervisor.test.ts`; the markup this component
+// draws (its hook and its slim-bar look) is pinned in `BuildStampBanner.test.ts` with
+// `react-dom/server`, a renderer that needs no DOM (Global Constraint 13 bans jsdom).
 import type { ReactElement } from "react";
 
 export interface BuildStampBannerProps {
@@ -22,18 +27,15 @@ export function BuildStampBanner({ stale }: BuildStampBannerProps): ReactElement
     return null;
   }
   return (
-    // Non-fatal by construction (this file's own header doc) -- the callout grammar (a 3px left
-    // edge on the card surface, the register reserved for notices), in muted ink at 14px, quieter
-    // than `ConnectionBanner` on purpose: nothing here is actually broken. ui-product-pass.md U2
-    // moves that edge from heat to `--steel`: a build being stale is a fact about WHERE this tab
-    // stands, not something happening, and the plan's rule reserves heat for the latter.
+    // Non-fatal by construction (this file's own header doc). `px-[26px]` lines the sentence up
+    // with the header's title and the transcript column, as the connection banner's does.
     <div
       role="status"
       aria-live="polite"
       data-testid="build-stamp-banner"
-      className="flex items-center gap-3 border-b border-l-[3px] border-rule border-l-steel bg-surface-card px-4 py-2 text-sm text-muted"
+      className="flex h-7 shrink-0 items-center gap-3 bg-tint-accent px-[26px] text-[12px] text-body"
     >
-      <span>a newer version of this app is available — reload to update</span>
+      <span className="min-w-0 truncate">a newer version of this app is available — reload to update</span>
     </div>
   );
 }

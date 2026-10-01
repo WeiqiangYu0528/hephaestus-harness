@@ -3,9 +3,17 @@
 // costs no request (item 2), and a "View diff" control that issues `turn/diff` through the
 // store's ordinary slot exactly once (item 3, `runtime/diffs.ts`'s own dedup -- this component
 // never re-dispatches for a turn already `loading`/`loaded`/`no_snapshot`; that guard lives in
-// `runtime/reducer.ts`'s `fetch_turn_diff` case, not here). `Transcript.tsx` is the one caller
-// (its `workspace_snapshotted` row), the same "leaf renderer, no wire types beyond the ones the
-// props already carry" shape `ToolCard.tsx`/`Markdown.tsx` already use.
+// `runtime/reducer.ts`'s `fetch_turn_diff` case, not here). Two callers mount it: `Transcript.tsx`
+// (its `workspace_snapshotted` row) and `ui/BenchPanel.tsx` (the Changes section) -- the same
+// "leaf renderer, no wire types beyond the ones the props already carry" shape
+// `ToolCard.tsx`/`Markdown.tsx` already use.
+//
+// Look (docs/plans/ui-mac-native-plan.md, T7): every file row is its path in `font-mono` 12px plus
+// `+N −M` -- `--good` and `--danger` -- on the right; the diff text is ONE `font-mono` 12px
+// `<pre>` on `--surface-well`, with added lines on `--tint-good` and removed lines on
+// `--tint-bad`. Code is monospace (`--font-label` is the sans stack now), and structure -- the
+// `diff --git` headers, the `@@` hunk lines, the chrome around the diff -- is greyscale: `--accent`
+// is the user's own voice and stays off a review surface.
 //
 // Global Constraint 20 (diffs-plan.md): diff text is repository-controlled, untrusted input
 // reaching a review surface. `DiffText` below sanitizes with `sanitize(_, "strict")` BEFORE
@@ -20,7 +28,8 @@
 // that function's own precedent is web-client.md's scar ("silently collapsed tabs, dropped
 // indentation and rewrote U+00A0 -- rewriting the very text a human approves"), and a diff is
 // exactly that kind of surface, one degree more so, since a reviewer is deciding whether to
-// trust a change based on literally this text.
+// trust a change based on literally this text. The honesty sentences below cross the same
+// sanitizer: one of them embeds git's own stderr verbatim (`VcsStatus::Failed`'s `detail`).
 //
 // Every §3.4 honesty state renders its own sentence (Task 11's `Transcript.tsx` stopgap already
 // established the wording for the four non-`Captured` `VcsStatus` variants; this file is now
@@ -39,6 +48,7 @@ import { NON_ASCII_WARNING, escapedNoticeFor, sanitize } from "../runtime/store"
 import type { ChangeStatus } from "../wire/generated/ChangeStatus";
 import type { NoSnapshotReason } from "../wire/generated/NoSnapshotReason";
 import type { VcsStatus } from "../wire/generated/VcsStatus";
+import { ICON_STROKE, IconChevronDown, IconChevronRight, IconSpinner } from "./icons";
 
 export type WorkspaceSnapshottedItem = Extract<ChatItem, { kind: "workspace_snapshotted" }>;
 
@@ -136,7 +146,7 @@ function honestyLineForVcsStatus(status: VcsStatus): string {
   }
 }
 
-/** The collapsed row's own text (diffs.md §6.1 item 1 / §3.4): "N files changed, +A −R" for a
+/** The collapsed row's own text (diffs.md §6.1 item 1 / §3.4): "N files changed, +A -R" for a
  * non-empty `Captured` manifest, "no file changes this turn" for an empty one (a positive
  * statement, not an absent panel -- Task 11's own "Tests first" item 2), and the shared honesty
  * sentence for every other status. Exported so a test can assert every §3.4 state's wording
@@ -149,7 +159,7 @@ function honestyLineForVcsStatus(status: VcsStatus): string {
  * What needed fixing was the trailing `+A -R`: this used to fall back to a bare `?`/`?` for an
  * all-binary manifest (`aggregateOf`'s own null/null pair, `projection/chat.ts`), which read as
  * two unrelated unknowns rather than the one fact it is. "binary" -- one word, matching this
- * same file's own per-file `fileDelta` convention for the identical null/null shape one level
+ * same file's own per-file {@link deltaFigureOf} for the identical null/null shape one level
  * down -- replaces it, and is never combined with a number the way `+? -?` was. */
 export function diffCollapsedLine(item: WorkspaceSnapshottedItem): string {
   if (item.status.status !== "captured") {
@@ -195,37 +205,71 @@ const STATUS_LETTER: Record<ChangeStatus, string> = {
   type_changed: "T",
 };
 
-/** One file's `+A -R` column, or `"binary"` when both counts are `null` -- `FileChange`'s own
- * doc: "`None` for a binary file ... reporting `0` would be a lie" (diffs.md §4.2's honesty-at-
- * field-granularity rule). The wire only ever sends both `null` together for a binary file (`git
- * --numstat`'s `-` column applies to the whole row), so there is no independently-null case to
- * misrepresent by defaulting the other side to `0` here. */
-function fileDelta(added: number | null, removed: number | null): string {
-  if (added === null && removed === null) {
-    return "binary";
-  }
-  return `+${added ?? 0} -${removed ?? 0}`;
+/** One file row's counts, as data: either the word "binary" (both counts unknown) or the figures
+ * that ARE known -- never a placeholder like `?`. */
+export interface DeltaFigure {
+  /** Both counts are unknown -- `FileChange`'s own doc: "`None` for a binary file ... reporting
+   * `0` would be a lie" (diffs.md §4.2's honesty-at-field-granularity rule). The row then says
+   * "binary" and carries no figure at all. */
+  readonly binary: boolean;
+  /** `+N`, or `null` when the added count is unknown -- OMITTED, never `+?` and never a
+   * defaulted `+0`. */
+  readonly added: string | null;
+  /** `−M` (U+2212, the typographic minus: the system fonts this client ships have it, which the
+   * webfont this client used to ship did not -- `bench/selectors.ts`'s `changesFigure` records
+   * why the older figures stayed ASCII), or `null` when the removed count is unknown. */
+  readonly removed: string | null;
 }
 
-/** Per-line render classes (diffs.md §6.1 item 3), the semantic good/bad/accent tokens only --
- * never a raw hex (`web/src/ui/README.md`). `add`/`remove` get a full-line tint, the same
- * state-is-tint grammar `ToolCard.tsx`'s card surfaces already use; `hunk` gets the accent tint
- * (an informational band, not a success/failure state); `header`/`no_newline` stay muted;
- * `context` stays plain body text. */
-const LINE_CLASS: Record<DiffLineKind, string> = {
+/** One file's counts column. The wire only ever sends both counts `null` together for a binary
+ * file (`git --numstat`'s `-` column applies to the whole row), so the one-sided case cannot
+ * occur on a real manifest -- but if it ever did, defaulting the missing side to `0` would be
+ * exactly the lie the doc above names, so the known side is shown and the unknown one omitted.
+ * A genuine `0` (a file with no removals) is the truth and is printed. */
+export function deltaFigureOf(added: number | null, removed: number | null): DeltaFigure {
+  if (added === null && removed === null) {
+    return { binary: true, added: null, removed: null };
+  }
+  return {
+    binary: false,
+    added: added === null ? null : `+${added}`,
+    removed: removed === null ? null : `−${removed}`,
+  };
+}
+
+/** Per-line render classes (diffs.md §6.1 item 3), semantic tokens only -- never a raw hex
+ * (`web/src/ui/README.md`). `add`/`remove` get a full-line tint and keep body ink: the tint is
+ * the signal (the leading `+`/`-` is still there), and body ink on it stays legible where a
+ * full-strength `--danger` on `--tint-bad` would not (about 2.8:1 in the light theme). `hunk`
+ * gets the field fill and muted ink, `header`/`no_newline` stay muted, `context` stays plain
+ * body text. No `--accent` anywhere: structure is greyscale (the colour roles,
+ * docs/plans/ui-mac-native-plan.md).
+ *
+ * PROVENANCE: NONE -- presentation, not a tuned value; the kinds are {@link DiffLineKind}'s
+ * closed set and the treatments are the T7 brief's (added lines `bg-tint-good`, removed lines
+ * `bg-tint-bad`). */
+export const DIFF_LINE_CLASS: Record<DiffLineKind, string> = {
   header: "text-muted",
-  hunk: "text-accent bg-tint-accent",
-  add: "text-good bg-tint-good",
-  remove: "text-bad bg-tint-bad",
+  hunk: "bg-surface-field text-muted",
+  add: "bg-tint-good text-body",
+  remove: "bg-tint-bad text-body",
   context: "text-body",
   no_newline: "text-muted italic",
 };
+
+/** The secondary pill -- a soft grey fill, no border, the macOS secondary-button register
+ * (`ui/EmptyState.tsx`'s "Check again" wears the same). */
+const SECONDARY_PILL =
+  "self-start rounded-full bg-surface-field px-3 py-1 text-[12px] font-medium text-body transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-selected";
 
 /** The resolved diff text, sanitized (Constraint 20) and classified line by line, plus its own
  * truncation notice (diffs.md §6.1 item 3: "`truncated` renders one honest line naming
  * `omitted_files` and `total_bytes`") and the sanitizer's own flag notices -- the same two
  * notices `ToolCard.tsx` renders for the identical reason. No JS wrapper (this file's header
- * doc): wrapping is the `<pre>`'s own `white-space: pre-wrap` + `overflow-wrap: anywhere`. */
+ * doc): wrapping is the `<pre>`'s own `white-space: pre-wrap` + `overflow-wrap: anywhere`. The
+ * `<pre>` carries no horizontal padding; each line does, so a tinted line runs edge to edge of
+ * the rounded well. There is exactly ONE `<pre>` per panel (`tests/e2e/diff.spec.ts` locates the
+ * diff text by it). */
 function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
   const { text: safe, flags } = sanitize(diff.text, "strict");
   const notice = escapedNoticeFor(flags);
@@ -233,28 +277,28 @@ function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
   return (
     <div className="flex flex-col gap-1.5">
       <pre
-        className="overflow-x-auto rounded-chip bg-surface-well px-3 py-2 font-label text-[12px] leading-[1.5]"
+        className="slim-scroll overflow-x-auto rounded-[8px] bg-surface-well py-2 font-mono text-[12px] leading-[1.5]"
         style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
       >
         {lines.map((line, i) => (
           // Lines have no other stable identity than their position.
-          <div key={i} className={LINE_CLASS[line.kind]}>
-            {line.text.length === 0 ? " " : line.text}
+          <div key={i} className={`px-3 ${DIFF_LINE_CLASS[line.kind]}`}>
+            {line.text.length === 0 ? " " : line.text}
           </div>
         ))}
       </pre>
       {diff.truncated ? (
-        <p className="font-label text-[11px] text-muted">
+        <p className="text-[11px] text-muted">
           diff truncated — {diff.omittedFiles} file(s) omitted to fit the size limit ({diff.totalBytes} bytes total)
         </p>
       ) : null}
       {flags.nonAscii ? (
-        <p role="note" data-sanitize-flag="non-ascii" className="font-label text-[11px] text-muted">
+        <p role="note" data-sanitize-flag="non-ascii" className="text-[11px] text-muted">
           {NON_ASCII_WARNING}
         </p>
       ) : null}
       {notice !== null ? (
-        <p role="note" data-sanitize-flag="escaped" className="font-label text-[11px] text-muted">
+        <p role="note" data-sanitize-flag="escaped" className="text-[11px] text-muted">
           {notice}
         </p>
       ) : null}
@@ -277,12 +321,7 @@ function DiffFetchArea({
 }): ReactElement {
   if (diffState === undefined) {
     return (
-      <button
-        type="button"
-        data-diff-action="view"
-        onClick={onViewDiff}
-        className="self-start rounded-control border border-rule px-3 py-1.5 font-label text-[12px] uppercase tracking-[0.05em] text-accent"
-      >
+      <button type="button" data-diff-action="view" onClick={onViewDiff} className={SECONDARY_PILL}>
         View diff
       </button>
     );
@@ -290,16 +329,19 @@ function DiffFetchArea({
   switch (diffState.kind) {
     case "loading":
       return (
-        <p role="status" className="font-label text-[12px] text-accent">
+        // The spinner is `--live`: a diff being fetched is something happening right now.
+        <p role="status" className="flex items-center gap-1.5 text-[12px] text-muted">
+          <IconSpinner size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="animate-spin text-live motion-reduce:animate-none" />
           loading diff…
         </p>
       );
     case "loaded":
       return <DiffText diff={diffState.diff} />;
     case "no_snapshot":
-      return <p className="text-[13px] text-muted">{honestyLineForNoSnapshot(diffState.reason)}</p>;
+      // Sanitized (Constraint 20): the `not_captured` sentence embeds git's own stderr.
+      return <p className="text-[12px] text-muted">{sanitize(honestyLineForNoSnapshot(diffState.reason), "strict").text}</p>;
     default:
-      return <p className="text-[13px] text-muted">unknown diff fetch state</p>;
+      return <p className="text-[12px] text-muted">unknown diff fetch state</p>;
   }
 }
 
@@ -316,15 +358,18 @@ export interface DiffPanelProps {
   readonly onViewDiff: () => void;
 }
 
-/** One `workspace_snapshotted` row (diffs.md §6.1 items 1-4): a collapsed one-line summary,
- * expandable (only when `Captured` with a non-empty manifest) into the file list plus the "View
- * diff" area above. Every other status renders its own honest sentence with no expand affordance
- * and no control at all (§3.4's table: "No control" for every non-`Captured` row). Local
- * `expanded` state is the one piece of UI-only state this component owns -- not a pure-function
- * state machine like `ModelChip.tsx`'s menu, because there is nothing here worth testing
- * independently of a render: a plain boolean toggle with no derived facts. */
-export function DiffPanel({ item, diffState, onViewDiff }: DiffPanelProps): ReactElement {
-  const [expanded, setExpanded] = useState(false);
+export interface DiffPanelViewProps extends DiffPanelProps {
+  /** Whether the file list and the "View diff" area are open. */
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}
+
+/** The panel's whole markup as a pure function of its props -- every `data-*` hook the e2e suite
+ * reads (`data-chat-kind`, `data-vcs-status`, `data-diff-toggle`, `data-diff-action`) lives here.
+ * Split out of {@link DiffPanel} so a test can render it in BOTH states with no DOM
+ * (`react-dom/server`, `DiffPanel.test.ts`): the one piece of state `DiffPanel` owns is the
+ * `expanded` boolean, and the stateful wrapper is the only part a static render cannot reach. */
+export function DiffPanelView({ item, diffState, onViewDiff, expanded, onToggle }: DiffPanelViewProps): ReactElement {
   const collapsedLine = sanitize(diffCollapsedLine(item), "strict").text;
   const collapsible = item.status.status === "captured" && item.files.length > 0;
 
@@ -334,34 +379,68 @@ export function DiffPanel({ item, diffState, onViewDiff }: DiffPanelProps): Reac
         <button
           type="button"
           data-diff-toggle={expanded ? "expanded" : "collapsed"}
-          onClick={() => setExpanded((was) => !was)}
-          className="flex items-center gap-1.5 self-start font-label text-[12px] text-muted [font-feature-settings:'tnum']"
+          aria-expanded={expanded}
+          onClick={onToggle}
+          className="tnum flex items-center gap-1 self-start text-[12px] text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:text-body"
         >
-          <span aria-hidden="true">{expanded ? "⌄" : "▶"}</span>
+          {expanded ? (
+            <IconChevronDown size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
+          ) : (
+            <IconChevronRight size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
+          )}
           {collapsedLine}
         </button>
       ) : (
-        <p className="font-label text-[12px] text-muted [font-feature-settings:'tnum']">{collapsedLine}</p>
+        <p className="tnum text-[12px] text-muted">{collapsedLine}</p>
       )}
       {item.truncated ? (
-        <p className="font-label text-[11px] text-muted">manifest truncated — {item.omitted_files} more file(s) not shown</p>
+        <p className="text-[11px] text-muted">manifest truncated — {item.omitted_files} more file(s) not shown</p>
       ) : null}
       {collapsible && expanded ? (
-        <div className="flex flex-col gap-2 rounded-card border border-rule bg-surface-card p-3">
-          <ul className="flex flex-col gap-1 font-label text-[12px] text-body">
-            {item.files.map((file, i) => (
-              // Files have no other stable identity than their position within one manifest.
-              <li key={i} className="flex items-center justify-between gap-3">
-                <span style={{ overflowWrap: "anywhere" }}>{sanitize(file.path, "strict").text}</span>
-                <span className="shrink-0 text-muted [font-feature-settings:'tnum']">
-                  {STATUS_LETTER[file.status]} {fileDelta(file.added, file.removed)}
-                </span>
-              </li>
-            ))}
+        <div className="flex flex-col gap-2">
+          <ul className="flex flex-col gap-1 font-mono text-[12px] text-body">
+            {item.files.map((file, i) => {
+              const delta = deltaFigureOf(file.added, file.removed);
+              return (
+                // Files have no other stable identity than their position within one manifest.
+                <li key={i} className="flex items-baseline justify-between gap-3">
+                  <span className="min-w-0" style={{ overflowWrap: "anywhere" }}>
+                    {sanitize(file.path, "strict").text}
+                  </span>
+                  <span className="tnum flex shrink-0 items-baseline gap-1.5">
+                    <span className="text-muted">{STATUS_LETTER[file.status]}</span>
+                    {delta.binary ? <span className="text-muted">binary</span> : null}
+                    {delta.added !== null ? <span className="text-good">{delta.added}</span> : null}
+                    {delta.removed !== null ? <span className="text-danger">{delta.removed}</span> : null}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
           <DiffFetchArea diffState={diffState} onViewDiff={onViewDiff} />
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** One `workspace_snapshotted` row (diffs.md §6.1 items 1-4): a collapsed one-line summary,
+ * expandable (only when `Captured` with a non-empty manifest) into the file list plus the "View
+ * diff" area above. Every other status renders its own honest sentence with no expand affordance
+ * and no control at all (§3.4's table: "No control" for every non-`Captured` row). Local
+ * `expanded` state is the one piece of UI-only state this component owns -- not a pure-function
+ * state machine like `ModelChip.tsx`'s menu, because there is nothing here worth testing
+ * independently of a render: a plain boolean toggle with no derived facts. Everything else is
+ * {@link DiffPanelView}. */
+export function DiffPanel({ item, diffState, onViewDiff }: DiffPanelProps): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <DiffPanelView
+      item={item}
+      diffState={diffState}
+      onViewDiff={onViewDiff}
+      expanded={expanded}
+      onToggle={() => setExpanded((was) => !was)}
+    />
   );
 }

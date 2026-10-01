@@ -1,15 +1,20 @@
 // `DiffPanel.tsx`'s own pure functions (diffs-plan.md Task 12): the line classifier, the §3.4/
-// §5.5 honesty sentences, and the sanitizer's own application to diff text. No DOM, no renderer
-// (Global Constraint 13, `vitest.config.ts`'s own `environment: "node"` ruling) -- `DiffPanel`/
-// `DiffText`/`DiffFetchArea` themselves hold `useState` and are exercised by Task 13's Playwright
-// suite instead, the same split `ui/ModelChip.test.ts` already established for a stateful `ui/`
-// component (its menu state machine is pure functions tested directly; the component itself,
-// which calls `useState`, is never invoked as a plain function in that file either).
+// §5.5 honesty sentences, and the sanitizer's own application to diff text. No DOM (Global
+// Constraint 13, `vitest.config.ts`'s own `environment: "node"` ruling). `DiffPanel` itself holds
+// one `useState` -- the expanded flag -- and is only ever rendered COLLAPSED here; its markup is
+// `DiffPanelView`, a hook-free function of its props, which `react-dom/server`'s
+// `renderToStaticMarkup` (a renderer that needs no DOM; `ui/Composer.test.ts` and `ui/App.test.ts`
+// use the same pattern, `createElement` and no JSX because this file is `.ts`) renders in BOTH
+// states below. The click-through (expand, "View diff", the real request) is Task 13's Playwright
+// suite.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { classifyDiffLines, diffCollapsedLine, honestyLineForNoSnapshot } from "./DiffPanel";
-import type { WorkspaceSnapshottedItem } from "./DiffPanel";
+import { DIFF_LINE_CLASS, DiffPanel, DiffPanelView, classifyDiffLines, deltaFigureOf, diffCollapsedLine, honestyLineForNoSnapshot } from "./DiffPanel";
+import type { DiffLineKind, WorkspaceSnapshottedItem } from "./DiffPanel";
 import { sanitize } from "../runtime/store";
+import type { DiffFetchState } from "../runtime/store";
 import type { FileChange } from "../wire/generated/FileChange";
 import type { NoSnapshotReason } from "../wire/generated/NoSnapshotReason";
 import type { VcsStatus } from "../wire/generated/VcsStatus";
@@ -184,5 +189,220 @@ describe("honestyLineForNoSnapshot -- §5.5's three NoSnapshotReason sentences",
   it("refs_missing", () => {
     const reason: NoSnapshotReason = { reason: "refs_missing" };
     expect(honestyLineForNoSnapshot(reason)).toBe("the git refs this diff depended on are gone, so the text can no longer be derived");
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// The macOS restyle (docs/plans/ui-mac-native-plan.md, T7): the per-file `+N −M` column, the diff
+// `<pre>`'s look, and the hooks the e2e suite (`tests/e2e/diff.spec.ts`) reads.
+// ---------------------------------------------------------------------------------------
+
+describe("deltaFigureOf -- the per-file `+N −M` column: a word or the known figures, never a '?'", () => {
+  it("a known pair prints as +N and −M (U+2212, the typographic minus)", () => {
+    expect(deltaFigureOf(3, 1)).toEqual({ binary: false, added: "+3", removed: "−1" });
+  });
+
+  it("a genuine zero is the truth and IS printed -- a file with no removals reads −0, not nothing", () => {
+    expect(deltaFigureOf(4, 0)).toEqual({ binary: false, added: "+4", removed: "−0" });
+    expect(deltaFigureOf(0, 0)).toEqual({ binary: false, added: "+0", removed: "−0" });
+  });
+
+  it("both counts unknown (git's numstat '-' column) is the word 'binary' and no figure at all -- the '+? −?' defect fix", () => {
+    expect(deltaFigureOf(null, null)).toEqual({ binary: true, added: null, removed: null });
+  });
+
+  it("one side unknown (cannot occur on the wire, but must not lie if it does) omits that side -- never '?', never a defaulted 0", () => {
+    expect(deltaFigureOf(5, null)).toEqual({ binary: false, added: "+5", removed: null });
+    expect(deltaFigureOf(null, 2)).toEqual({ binary: false, added: null, removed: "−2" });
+  });
+
+  it("no outcome ever contains a question mark", () => {
+    for (const [a, r] of [[1, 2], [0, 0], [null, null], [3, null], [null, 3]] as const) {
+      expect(JSON.stringify(deltaFigureOf(a, r))).not.toContain("?");
+    }
+  });
+});
+
+describe("DIFF_LINE_CLASS -- added lines on tint-good, removed on tint-bad, structure greyscale", () => {
+  it("is a total record over every line kind", () => {
+    const kinds: DiffLineKind[] = ["header", "hunk", "add", "remove", "context", "no_newline"];
+    expect(Object.keys(DIFF_LINE_CLASS).sort()).toEqual([...kinds].sort());
+  });
+
+  it("added lines carry bg-tint-good and removed lines bg-tint-bad (the T7 brief)", () => {
+    expect(DIFF_LINE_CLASS.add).toContain("bg-tint-good");
+    expect(DIFF_LINE_CLASS.remove).toContain("bg-tint-bad");
+  });
+
+  it("no line kind is coloured by the accent or by a retired heat/steel name -- the colour roles keep structure greyscale", () => {
+    for (const kind of Object.keys(DIFF_LINE_CLASS) as DiffLineKind[]) {
+      expect(DIFF_LINE_CLASS[kind]).not.toMatch(/accent|heat|steel|text-bad|bg-bad/);
+    }
+  });
+});
+
+const CAPTURED: VcsStatus = { status: "captured", root: "/proj", base: "a".repeat(40) as never, head: "b".repeat(40) as never };
+
+function capturedItem(files: FileChange[]): WorkspaceSnapshottedItem {
+  const added = files.every((f) => f.added !== null) ? files.reduce((n, f) => n + (f.added ?? 0), 0) : null;
+  const removed = files.every((f) => f.removed !== null) ? files.reduce((n, f) => n + (f.removed ?? 0), 0) : null;
+  return snapshotItem(CAPTURED, files, added, removed);
+}
+
+function renderView(item: WorkspaceSnapshottedItem, over: { expanded?: boolean; diffState?: DiffFetchState | undefined } = {}): string {
+  return renderToStaticMarkup(
+    createElement(DiffPanelView, {
+      item,
+      diffState: over.diffState,
+      onViewDiff: () => undefined,
+      expanded: over.expanded ?? false,
+      onToggle: () => undefined,
+    }),
+  );
+}
+
+const DIFF_TEXT = ["diff --git a/hello.txt b/hello.txt", "--- a/hello.txt", "+++ b/hello.txt", "@@ -1 +1 @@", "-old line", "+new line", " kept line"].join("\n");
+
+function loaded(text: string): DiffFetchState {
+  return { kind: "loaded", diff: { text, truncated: false, omittedFiles: 0, totalBytes: text.length } as never };
+}
+
+describe("DiffPanelView -- the hooks `tests/e2e/diff.spec.ts` reads survive the restyle", () => {
+  it("collapsed: data-chat-kind, data-vcs-status, data-diff-toggle=collapsed, the '1 file changed' sentence, and nothing expanded", () => {
+    const markup = renderView(capturedItem([fileChange("src/lib.rs", 3, 1)]));
+    expect(markup).toContain('data-chat-kind="workspace_snapshotted"');
+    expect(markup).toContain('data-vcs-status="captured"');
+    expect(markup).toContain('data-diff-toggle="collapsed"');
+    expect(markup).toContain("1 file changed, +3 -1");
+    expect(markup).not.toContain("<ul");
+    expect(markup).not.toContain("<pre");
+    expect(markup).not.toContain("data-diff-action");
+  });
+
+  it("the stateful DiffPanel starts collapsed", () => {
+    const markup = renderToStaticMarkup(
+      createElement(DiffPanel, { item: capturedItem([fileChange("a.txt", 1, 0)]), diffState: undefined, onViewDiff: () => undefined }),
+    );
+    expect(markup).toContain('data-diff-toggle="collapsed"');
+  });
+
+  it("expanded: data-diff-toggle=expanded, the file path, and the idle 'View diff' control (data-diff-action=view)", () => {
+    const markup = renderView(capturedItem([fileChange("hello.txt", 1, 0)]), { expanded: true });
+    expect(markup).toContain('data-diff-toggle="expanded"');
+    expect(markup).toContain("hello.txt");
+    expect(markup).toMatch(/<button[^>]*data-diff-action="view"[^>]*>View diff<\/button>/);
+    // No diff text has been asked for yet, so there is no <pre> -- the e2e spec locates the diff
+    // text by `row.locator("pre")`, which must resolve to exactly one element once it loads.
+    expect(markup).not.toContain("<pre");
+  });
+
+  it("a non-captured status renders its honest sentence and NO control at all (§3.4: 'No control')", () => {
+    const markup = renderView(snapshotItem({ status: "no_repository" }));
+    expect(markup).toContain('data-vcs-status="no_repository"');
+    expect(markup).toContain("diffs need a git repository");
+    expect(markup).not.toContain("data-diff-toggle");
+    expect(markup).not.toContain("data-diff-action");
+  });
+
+  it("an empty captured manifest is a positive statement with no expand control", () => {
+    const markup = renderView(snapshotItem(CAPTURED, [], 0, 0));
+    expect(markup).toContain("no file changes this turn");
+    expect(markup).not.toContain("data-diff-toggle");
+  });
+});
+
+describe("DiffPanelView -- the file rows: path in mono, +N green, −M red, 'binary' for unknown counts", () => {
+  const expanded = (files: FileChange[]) => renderView(capturedItem(files), { expanded: true });
+
+  it("each row is the path in font-mono 12px with +N in text-good and −M in text-danger", () => {
+    const markup = expanded([fileChange("src/lib.rs", 3, 1)]);
+    expect(markup).toMatch(/<ul class="[^"]*font-mono[^"]*text-\[12px\][^"]*">/);
+    expect(markup).toContain("src/lib.rs");
+    expect(markup).toContain('<span class="text-good">+3</span>');
+    expect(markup).toContain('<span class="text-danger">−1</span>');
+  });
+
+  it("a binary file says 'binary' and prints no figure and no question mark", () => {
+    const markup = expanded([fileChange("img.png", null, null)]);
+    expect(markup).toContain(">binary<");
+    expect(markup).not.toContain("text-good");
+    expect(markup).not.toContain("text-danger");
+    expect(markup).not.toContain("?");
+  });
+
+  it("file paths cross the sanitizer (Constraint 20): a bidi override in a path is escaped, not rendered", () => {
+    const markup = expanded([fileChange("evil‮txt.sh", 1, 0)]);
+    expect(markup).not.toContain("‮");
+    expect(markup).toContain("⟨U+202E⟩");
+  });
+});
+
+describe("DiffPanelView -- the resolved diff text: ONE font-mono <pre> on the well, tinted add/remove lines", () => {
+  const withDiff = (diffState: DiffFetchState) => renderView(capturedItem([fileChange("hello.txt", 1, 1)]), { expanded: true, diffState });
+
+  it("renders exactly one <pre>, rounded 8px on bg-surface-well in font-mono 12px", () => {
+    const markup = withDiff(loaded(DIFF_TEXT));
+    expect(markup.match(/<pre\b/g)).toHaveLength(1);
+    const pre = markup.match(/<pre[^>]*>/)![0];
+    for (const token of ["rounded-[8px]", "bg-surface-well", "font-mono", "text-[12px]"]) {
+      expect(pre).toContain(token);
+    }
+    expect(pre).not.toContain("font-label");
+  });
+
+  it("added lines are bg-tint-good, removed lines bg-tint-bad, and the @@ hunk line is not the accent", () => {
+    const markup = withDiff(loaded(DIFF_TEXT));
+    expect(markup).toMatch(/<div class="[^"]*bg-tint-good[^"]*">\+new line<\/div>/);
+    expect(markup).toMatch(/<div class="[^"]*bg-tint-bad[^"]*">-old line<\/div>/);
+    expect(markup).toMatch(/<div class="[^"]*">@@ -1 \+1 @@<\/div>/);
+    expect(markup).not.toContain("accent");
+  });
+
+  it("diff text is sanitized before it is classified: a bidi override renders as its ⟨U+202E⟩ marker, with the notice", () => {
+    const markup = withDiff(loaded(["diff --git a/x b/x", "@@ -1 +1 @@", "+rm ‮foo"].join("\n")));
+    expect(markup).not.toContain("‮");
+    expect(markup).toContain("⟨U+202E⟩");
+    expect(markup).toContain('data-sanitize-flag="escaped"');
+  });
+
+  it("loading: a polite status line with the spinner (--live), not an accent-coloured word", () => {
+    const markup = withDiff({ kind: "loading" });
+    expect(markup).toMatch(/<p role="status"[^>]*>/);
+    expect(markup).toContain("loading diff…");
+    expect(markup).toContain("text-live");
+    expect(markup).not.toContain("text-accent");
+  });
+
+  it("no_snapshot: its permanent honest sentence, and no control", () => {
+    const markup = withDiff({ kind: "no_snapshot", reason: { reason: "refs_missing" } });
+    expect(markup).toContain("the git refs this diff depended on are gone");
+    expect(markup).not.toContain("data-diff-action");
+  });
+
+  it("no_snapshot's sentence is sanitized too: it can embed git's own stderr (Constraint 20)", () => {
+    const markup = withDiff({
+      kind: "no_snapshot",
+      reason: { reason: "not_captured", status: { status: "failed", stage: "head", detail: "fatal: bad ‮path" } },
+    });
+    expect(markup).not.toContain("‮");
+    expect(markup).toContain("⟨U+202E⟩");
+  });
+});
+
+describe("DiffPanelView -- the look carries no retired class names and no uppercase eyebrows", () => {
+  it("across collapsed, expanded and loaded states: no heat/steel/bad aliases, no uppercase, no letter-spacing, no label face on code", () => {
+    const item = capturedItem([fileChange("a.txt", 2, 1), fileChange("b.png", null, null)]);
+    const states = [
+      renderView(item),
+      renderView(item, { expanded: true }),
+      renderView(item, { expanded: true, diffState: loaded(DIFF_TEXT) }),
+      renderView(item, { expanded: true, diffState: { kind: "loading" } }),
+    ];
+    for (const markup of states) {
+      expect(markup).not.toMatch(/(?:text|bg|border)-(?:heat|steel|bad)\b/);
+      expect(markup).not.toMatch(/\buppercase\b/);
+      expect(markup).not.toContain("tracking-");
+      expect(markup).not.toContain("font-label");
+    }
   });
 });

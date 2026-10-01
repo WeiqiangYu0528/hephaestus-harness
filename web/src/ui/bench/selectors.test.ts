@@ -4,7 +4,7 @@
 // establish for a `ui/` component whose real decisions are plain functions.
 //
 // What these tests are actually protecting: every one of the bench's five figures is a claim
-// about the session, and the honest answer for "nothing has read this instrument yet" is `null`,
+// about the session, and the honest answer for "nothing has read this section yet" is `null`,
 // never a `0` (Global Constraint 10). Several cases below exist only to pin that distinction.
 import { describe, expect, it } from "vitest";
 
@@ -183,7 +183,7 @@ describe("benchMcpRows -- one row per server, newest observation winning", () =>
   });
 });
 
-describe("mcpHealth -- ready / idle / down, no heat anywhere", () => {
+describe("mcpHealth -- ready / idle / down, nothing live in a server's health", () => {
   it("is ready only for an actually-ready server", () => {
     expect(mcpHealth({ status: "ready", tools: 1, server_name: "s", server_version: "1" })).toBe("ready");
   });

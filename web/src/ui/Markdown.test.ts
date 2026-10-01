@@ -97,9 +97,18 @@ describe("Markdown -- bold, italic, inline code, lists, and fenced code render t
     const codes = findAll(tree, "code");
     expect(codes).toHaveLength(1);
     const className = codes[0]!.props.className as string;
-    expect(className).toContain("bg-surface-well");
-    expect(className).toContain("rounded-chip");
-    expect(className).toContain("font-label");
+    // The macOS restyle's inline chip (ui-mac-native-plan.md T7): `rounded-[5px] bg-surface-field
+    // px-1 font-mono text-[12px]`. CHANGED EXPECTATIONS vs. the previous identity: `bg-surface-well`
+    // -> `bg-surface-field` and `rounded-chip` -> `rounded-[5px]` (the brief's inline-code spec, a
+    // step darker than the well fenced blocks sit on), and `font-label` -> `font-mono`
+    // (review A: `--font-label` is the SF Pro SANS stack now, so it is not a code face).
+    expect(className).toContain("bg-surface-field");
+    expect(className).toContain("rounded-[5px]");
+    expect(className).toContain("px-1");
+    expect(className).toContain("text-[12px]");
+    expect(className).toContain("font-mono");
+    // Code is monospace: the sans label face must not creep back onto a code surface.
+    expect(className).not.toContain("font-label");
     // react-markdown's `post()` always sets `passNode: true` -- this module's `splitProps`
     // helper strips it before the element ever gets built, so it must be gone here too.
     expect(codes[0]!.props.node).toBeUndefined();
@@ -130,8 +139,15 @@ describe("Markdown -- bold, italic, inline code, lists, and fenced code render t
     const preClassName = pres[0]!.props.className as string;
     expect(preClassName).toContain("bg-surface-well");
     expect(preClassName).toContain("overflow-x-auto");
-    // Code stays start-aligned even in "workbench daylight"'s (light theme's) justified
-    // `--prose-align` (the task's own binding) -- an explicit opt-out, not an inherited default.
+    // The restyle's code block (ui-mac-native-plan.md T7): `rounded-[8px] bg-surface-well p-3
+    // font-mono text-[12px]` -- monospace, never the sans label face.
+    expect(preClassName).toContain("rounded-[8px]");
+    expect(preClassName).toContain("p-3");
+    expect(preClassName).toContain("font-mono");
+    expect(preClassName).toContain("text-[12px]");
+    expect(preClassName).not.toContain("font-label");
+    // Code stays start-aligned even if a theme ever sets a justified `--prose-align` (the task's
+    // own binding) -- an explicit opt-out, not an inherited default.
     expect(preClassName).toContain("[text-align:start]");
     const codes = findAll(pres[0]!.children, "code");
     expect(codes).toHaveLength(1);
@@ -144,7 +160,13 @@ describe("Markdown -- bold, italic, inline code, lists, and fenced code render t
     expect(codes).toHaveLength(1);
     const className = codes[0]!.props.className as string;
     expect(className).toContain("language-rust");
-    expect(className).toContain("bg-surface-well");
+    // CHANGED EXPECTATION: this pinned `bg-surface-well`, the old `CODE` constant's fill. The
+    // `<code>` inside a fence still carries the inline-code classes (the `pre` resets them with
+    // `!` utilities), and those are `bg-surface-field` / `font-mono` now -- the point of the
+    // assertion, that the module's own classes are MERGED with `language-rust` rather than
+    // clobbered by it, is unchanged.
+    expect(className).toContain("bg-surface-field");
+    expect(className).toContain("font-mono");
     expect(text(codes[0]!.children)).toContain("let x = 1;");
   });
 
@@ -155,6 +177,12 @@ describe("Markdown -- bold, italic, inline code, lists, and fenced code render t
     const className = quotes[0]!.props.className as string;
     expect(className).toContain("border-l-[2px]");
     expect(className).toContain("border-rule");
+    // The restyle's quote edge is the STRONG rule colour (ui-mac-native-plan.md T7:
+    // `border-l-2 border-rule-strong pl-3 text-muted`) -- `border-rule` above is also a substring
+    // of it, so this is the assertion that actually pins the strong one.
+    expect(className).toContain("border-rule-strong");
+    expect(className).toContain("pl-3");
+    expect(className).toContain("text-muted");
     expect(className).not.toContain("3px");
     expect(className).not.toContain("border-accent");
   });
@@ -195,15 +223,87 @@ describe("Markdown -- the sanitizer's own escape markers survive rendering, verb
   });
 });
 
-describe("Markdown -- links get the accent class", () => {
-  it("[text](url) renders an <a> with text-accent + underline-offset, href preserved", () => {
+describe("Markdown -- links get the link role colour, plain until hovered", () => {
+  // CHANGED EXPECTATION: this pinned `text-accent`. The macOS restyle's colour roles
+  // (ui-mac-native-plan.md, "Colour roles (binding)") reserve `--accent` for the user's own voice
+  // and the primary action; `--link` is "navigation inside prose", so a prose link is
+  // `text-link hover:underline`. The `underline-offset` pin is unchanged (it is where the hover
+  // underline sits).
+  it("[text](url) renders an <a> with text-link + underline-offset + hover:underline, href preserved", () => {
     const tree = render("[docs](https://example.com/raw/)");
     const links = findAll(tree, "a");
     expect(links).toHaveLength(1);
     const className = links[0]!.props.className as string;
-    expect(className).toContain("text-accent");
+    expect(className).toContain("text-link");
     expect(className).toContain("underline-offset");
+    expect(className).toContain("hover:underline");
+    // The role split, pinned from both sides: not the accent blue ...
+    expect(className).not.toContain("text-accent");
+    // ... and no standing underline -- `hover:underline` is its own class token, a bare
+    // `underline` token would mean the link is underlined at rest.
+    expect(className.split(/\s+/)).not.toContain("underline");
     expect(links[0]!.props.href).toBe("https://example.com/raw/");
     expect(text(links[0]!.children)).toBe("docs");
+  });
+});
+
+// The macOS restyle's type scale (ui-mac-native-plan.md, Type block + T7 brief): headings
+// 16/14/13px at weight 600, paragraphs 10px apart, tight lists. Prose's own 13px/18px comes down
+// from the page and the transcript's wrapper, so it is deliberately NOT restated per element here
+// -- the assertion below that no element carries a `text-[...]` size on a plain paragraph is what
+// keeps a smaller wrapper (a thinking block's) from ever being overridden by this module.
+describe("Markdown -- the type scale", () => {
+  const HEADINGS = [
+    ["h1", "# one", "text-[16px]"],
+    ["h2", "## two", "text-[14px]"],
+    ["h3", "### three", "text-[13px]"],
+  ] as const;
+
+  it.each(HEADINGS)("%s (from `%s`) is sized %s, at weight 600, in strong ink", (tag, source, size) => {
+    const heads = findAll(render(source), tag);
+    expect(heads).toHaveLength(1);
+    const className = heads[0]!.props.className as string;
+    expect(className).toContain(size);
+    expect(className).toContain("font-semibold");
+    expect(className).toContain("text-strong");
+  });
+
+  it("h4-h6 hold at the 13px body size (a heading smaller than the text under it would read as a footnote)", () => {
+    for (const [tag, source] of [
+      ["h4", "#### four"],
+      ["h5", "##### five"],
+      ["h6", "###### six"],
+    ] as const) {
+      const className = findAll(render(source), tag)[0]!.props.className as string;
+      expect(className).toContain("text-[13px]");
+      expect(className).toContain("font-semibold");
+    }
+  });
+
+  it("paragraphs are 10px apart (every one but the last) and carry no size of their own", () => {
+    const paragraphs = findAll(render("first\n\nsecond"), "p");
+    expect(paragraphs).toHaveLength(2);
+    const className = paragraphs[0]!.props.className as string;
+    expect(className).toContain("[&:not(:last-child)]:mb-[10px]");
+    expect(className).not.toMatch(/text-\[/);
+  });
+
+  it("lists are tight: two pixels between items, the same 10px gap after the list", () => {
+    for (const source of ["- a\n- b", "1. a\n2. b"]) {
+      const lists = [...findAll(render(source), "ul"), ...findAll(render(source), "ol")];
+      expect(lists).toHaveLength(1);
+      const className = lists[0]!.props.className as string;
+      expect(className).toContain("space-y-0.5");
+      expect(className).toContain("[&:not(:last-child)]:mb-[10px]");
+    }
+  });
+
+  it("table headers are semibold sans -- a label, not a code surface", () => {
+    const heads = findAll(render("| a | b |\n|---|---|\n| 1 | 2 |"), "th");
+    expect(heads.length).toBeGreaterThan(0);
+    const className = heads[0]!.props.className as string;
+    expect(className).toContain("font-semibold");
+    expect(className).not.toContain("font-mono");
+    expect(className).not.toContain("font-label");
   });
 });

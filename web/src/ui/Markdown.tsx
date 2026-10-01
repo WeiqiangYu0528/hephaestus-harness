@@ -6,6 +6,14 @@
 // path, deliberately: "what you typed is what you see" is the point of a user's own turn, not
 // a limitation to lift.
 //
+// Look (docs/plans/ui-mac-native-plan.md, T7): prose is 13px/18px with paragraphs 10px apart --
+// the size and leading come down from the page (`index.css`'s `body`) and the transcript's own
+// wrapper rather than being restated per element here, so a smaller wrapper (a thinking block's)
+// is never overridden by this module. Headings are 16/14/13px at weight 600; code is `font-mono`
+// 12px (`--font-label` is the sans stack now, so it is NOT a code face); links are `--link`,
+// plain until hovered (the colour roles: `--accent` is the user's own voice, `--link` is
+// navigation inside prose).
+//
 // No HTML sink (Global Constraint 22 stays true): `remark-gfm` is the only plugin, and no
 // `rehype-raw`/`allowDangerousHtml` is wired in anywhere -- `react-markdown`'s default
 // behaviour (its own `lib/index.js`: every hast `raw` node is rewritten to a plain TEXT node
@@ -56,41 +64,50 @@ function mergeClassName(own: string, incoming: string | undefined): string {
   return incoming === undefined ? own : `${own} ${incoming}`;
 }
 
-/** design grammar (docs/plans/ui-redesign-plan.md "Design grammar"): inline code + fenced code
- * in `font-label` on `bg-surface-well`, `rounded-chip`. Applied to EVERY `<code>` uniformly --
- * inline and fenced alike share the one hast tag, and `react-markdown`'s `Components` map gives
- * this override no parent pointer to tell them apart (the "inline" boolean prop `react-markdown`
- * passed before v9 is gone; distinguishing by presence of a `language-*` className is unsound,
- * since a FENCED block with no language annotation also carries no className). The `pre`
- * override below resets these same four properties back off on the fenced case with `!`
- * (important) utilities, rather than the reverse (styling `pre` and leaving inline `code` bare)
- * -- CSS load order between two same-specificity utility classes is not something this file
- * wants to depend on, and an explicit `!` reset is what removes that dependency. */
-const CODE = "rounded-chip bg-surface-well px-1 py-0.5 font-label text-[0.9em]";
+/** Every block-level element but the last one in its container is followed by the 10px paragraph
+ * gap (ui-mac-native-plan.md's Type block: "paragraphs 10px apart"). One constant so the rhythm is
+ * the same after a paragraph, a list, a code block, a quote and a table -- before this, only a
+ * paragraph carried a margin and a code block butted straight against the paragraph after it. */
+const BLOCK_GAP = "[&:not(:last-child)]:mb-[10px]";
 
-/** Fenced blocks additionally get padding and horizontal scroll (design grammar), and MUST stay
- * start-aligned even under "workbench daylight"'s (light theme's) justified `--prose-align`
- * (design grammar's own carve-out -- code is data, not prose, and justifying a command would
- * insert stretched gaps into it). The
+/** Inline code and fenced code, both in `font-mono` -- code is monospace, and `--font-label` is
+ * the sans stack now. Applied to EVERY `<code>` uniformly -- inline and fenced alike share the
+ * one hast tag, and `react-markdown`'s `Components` map gives this override no parent pointer to
+ * tell them apart (the "inline" boolean prop `react-markdown` passed before v9 is gone;
+ * distinguishing by presence of a `language-*` className is unsound, since a FENCED block with
+ * no language annotation also carries no className). The `pre` override below resets these same
+ * properties back off on the fenced case with `!` (important) utilities, rather than the reverse
+ * (styling `pre` and leaving inline `code` bare) -- CSS load order between two same-specificity
+ * utility classes is not something this file wants to depend on, and an explicit `!` reset is
+ * what removes that dependency. A chip on `--surface-field`, a step darker than the well fenced
+ * blocks sit on, so an inline chip still reads against a white page. */
+const CODE = "rounded-[5px] bg-surface-field px-1 font-mono text-[12px]";
+
+/** Fenced blocks: a rounded well with padding and horizontal scroll, and MUST stay start-aligned
+ * even if a theme ever sets a justified `--prose-align` (design grammar's own carve-out -- code
+ * is data, not prose, and justifying a command would insert stretched gaps into it). The
  * `[&>code]:!...` resets undo `CODE`'s inline-chip box on the nested `<code>` this `<pre>` always
  * wraps (mdast-util-to-hast never emits a bare `<pre>` for anything but a fenced/indented code
  * block), so the box is drawn exactly once, on the `<pre>`, never twice. */
-const PRE =
-  "overflow-x-auto rounded-chip bg-surface-well px-3 py-2 font-label text-[0.85em] leading-[1.5] [text-align:start] [&>code]:!rounded-none [&>code]:!bg-transparent [&>code]:!p-0 [&>code]:!text-[1em]";
+const PRE = `overflow-x-auto rounded-[8px] bg-surface-well p-3 font-mono text-[12px] leading-[1.5] [text-align:start] ${BLOCK_GAP} [&>code]:!rounded-none [&>code]:!bg-transparent [&>code]:!p-0 [&>code]:!text-[1em]`;
 
-const HEADING = "font-display text-strong font-semibold";
+/** Headings keep the strong ink at weight 600 and add a gap above (unless first) and a small one
+ * below (unless last) -- a heading used to carry no margin at all and relied on the paragraph
+ * before it, so it sat flush against the text after it. */
+const HEADING = "font-display text-strong font-semibold [&:not(:first-child)]:mt-3 [&:not(:last-child)]:mb-1.5";
 
-/** h1 in a chat bubble should read like a section heading, ~17-20px (design grammar: "not a
- * poster") -- h1 sits at the top of that range and each smaller level steps down by 1px rather
- * than the browser's usual jump to a much larger `2em`, since six drastically different heading
- * sizes inside one ~700px column would look like six different fonts, not a hierarchy. */
+/** h1 16px/600, h2 14px/600, h3 13px/600 (ui-mac-native-plan.md's Type block) -- a chat message
+ * is not a poster, and the steps are small so a heading reads as a heading without turning into
+ * a second typeface. h4-h6 hold at 13px, the body size: a heading smaller than the text under it
+ * would read as a footnote, and the weight alone marks them. Line heights are explicit so a
+ * heading never pushes a taller line box than its size needs. */
 const HEADING_SIZE: Record<"h1" | "h2" | "h3" | "h4" | "h5" | "h6", string> = {
-  h1: "text-[19px]",
-  h2: "text-[18px]",
-  h3: "text-[17px]",
-  h4: "text-[16px]",
-  h5: "text-[15px]",
-  h6: "text-[15px]",
+  h1: "text-[16px] leading-[22px]",
+  h2: "text-[14px] leading-[20px]",
+  h3: "text-[13px] leading-[18px]",
+  h4: "text-[13px] leading-[18px]",
+  h5: "text-[13px] leading-[18px]",
+  h6: "text-[13px] leading-[18px]",
 };
 
 function heading(level: keyof typeof HEADING_SIZE): ComponentType<JSX.IntrinsicElements["h1"] & ExtraProps> {
@@ -102,13 +119,14 @@ function heading(level: keyof typeof HEADING_SIZE): ComponentType<JSX.IntrinsicE
   };
 }
 
-/** The design-grammar components map (docs/plans/ui-redesign-plan.md "Design grammar"; the
- * per-element rules that section names explicitly). Everything NOT listed here (`p`'s own tag,
- * `em`, `li` beyond the list-level spacing) renders through `react-markdown`'s own intrinsic-tag
- * default, which is a bare element with no className -- exactly the "normal markers and sane
- * spacing" the grammar asks lists to keep, and prose's own `text-body`/`--prose-align` already
- * rides down from the `PROSE` wrapper `Transcript.tsx` renders this whole tree inside, since none
- * of these intrinsic tags set their own `color`/`text-align`. */
+/** The components map (docs/plans/ui-redesign-plan.md "Design grammar", as restyled by
+ * docs/plans/ui-mac-native-plan.md T7; the per-element rules that section names explicitly).
+ * Everything NOT listed here (`em`, `li` beyond the list-level spacing) renders through
+ * `react-markdown`'s own intrinsic-tag default, which is a bare element with no className --
+ * exactly the "normal markers and sane spacing" the grammar asks lists to keep, and prose's own
+ * `text-body`/`--prose-align` already rides down from the `PROSE` wrapper `Transcript.tsx`
+ * renders this whole tree inside, since none of these intrinsic tags set their own
+ * `color`/`text-align`. */
 const components: Components = {
   code: (props) => {
     const { className, rest } = splitProps(props);
@@ -118,9 +136,12 @@ const components: Components = {
     const { className, rest } = splitProps(props);
     return <pre className={mergeClassName(PRE, className)} {...rest} />;
   },
+  // `--link` (never `--accent`): the colour roles keep the accent blue for the user's own voice
+  // and the primary action. Plain until hovered, the way a link reads in the macOS reference;
+  // `underline-offset-2` is what the hover underline sits at.
   a: (props) => {
     const { className, rest } = splitProps(props);
-    return <a className={mergeClassName("text-accent underline underline-offset-2", className)} target="_blank" rel="noreferrer noopener" {...rest} />;
+    return <a className={mergeClassName("text-link underline-offset-2 hover:underline", className)} target="_blank" rel="noreferrer noopener" {...rest} />;
   },
   h1: heading("h1"),
   h2: heading("h2"),
@@ -128,38 +149,39 @@ const components: Components = {
   h4: heading("h4"),
   h5: heading("h5"),
   h6: heading("h6"),
+  // Lists are tight: two pixels between items, a 20px indent, the browser's own markers.
   ul: (props) => {
     const { className, rest } = splitProps(props);
-    return <ul className={mergeClassName("list-disc space-y-0.5 pl-5", className)} {...rest} />;
+    return <ul className={mergeClassName(`list-disc space-y-0.5 pl-5 ${BLOCK_GAP}`, className)} {...rest} />;
   },
   ol: (props) => {
     const { className, rest } = splitProps(props);
-    return <ol className={mergeClassName("list-decimal space-y-0.5 pl-5", className)} {...rest} />;
+    return <ol className={mergeClassName(`list-decimal space-y-0.5 pl-5 ${BLOCK_GAP}`, className)} {...rest} />;
   },
   // NOT the callout's 3px accent edge (design grammar: "belongs to callouts/notices and
-  // nothing else") -- a plain 2px rule-colored edge, per the task's own binding.
+  // nothing else") -- a plain 2px edge in the strong rule colour, with the text muted.
   blockquote: (props) => {
     const { className, rest } = splitProps(props);
-    return <blockquote className={mergeClassName("border-l-[2px] border-rule pl-3 text-muted", className)} {...rest} />;
+    return <blockquote className={mergeClassName(`border-l-[2px] border-rule-strong pl-3 text-muted ${BLOCK_GAP}`, className)} {...rest} />;
   },
   hr: (props) => {
     const { className, rest } = splitProps(props);
-    return <hr className={mergeClassName("border-rule", className)} {...rest} />;
+    return <hr className={mergeClassName("my-3 border-rule", className)} {...rest} />;
   },
   // GFM tables (cheap to include per the task's own "if cheap" clause): hairline borders in
   // `border-rule`, wrapped so a wide table scrolls its own axis instead of blowing out the
-  // ~700px column (`Transcript.tsx`'s reading width).
+  // transcript's reading column (`Transcript.tsx`'s reading width).
   table: (props) => {
     const { className, rest } = splitProps(props);
     return (
-      <div className="overflow-x-auto">
+      <div className={`overflow-x-auto ${BLOCK_GAP}`}>
         <table className={mergeClassName("border-collapse", className)} {...rest} />
       </div>
     );
   },
   th: (props) => {
     const { className, rest } = splitProps(props);
-    return <th className={mergeClassName("border border-rule px-2 py-1 text-left font-label text-[0.85em]", className)} {...rest} />;
+    return <th className={mergeClassName("border border-rule px-2 py-1 text-left font-semibold", className)} {...rest} />;
   },
   td: (props) => {
     const { className, rest } = splitProps(props);
@@ -167,7 +189,7 @@ const components: Components = {
   },
   p: (props) => {
     const { className, rest } = splitProps(props);
-    return <p className={mergeClassName("[&:not(:last-child)]:mb-2", className)} {...rest} />;
+    return <p className={mergeClassName(BLOCK_GAP, className)} {...rest} />;
   },
 };
 

@@ -1,6 +1,13 @@
+// The sheet's data (`SHORTCUTS`, the sorted parity tables) is pinned directly, with no DOM at all
+// (Global Constraint 13). Its markup -- the hooks the e2e suite reads and the macOS restyle's look
+// (T7) -- is rendered with `react-dom/server`'s `renderToStaticMarkup`, a renderer that needs no
+// DOM (the pattern `ui/Composer.test.ts` and `ui/App.test.ts` use); `createElement`, never JSX,
+// because this file is `.ts`. The sheet holds no hooks, so a static render is the whole component.
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { SHORTCUTS, sortedTableEntries } from "./ShortcutSheet";
+import { SHORTCUTS, ShortcutSheet, sortedTableEntries } from "./ShortcutSheet";
 import { NOT_PORTED, PORTED } from "../notported/tables";
 
 describe("SHORTCUTS", () => {
@@ -48,5 +55,88 @@ describe("ShortcutSheet renders both parity tables (Task 17, spec §9's --keys p
     for (const [key, value] of entries) {
       expect(NOT_PORTED[key as keyof typeof NOT_PORTED]).toBe(value);
     }
+  });
+});
+
+function renderSheet(): string {
+  return renderToStaticMarkup(createElement(ShortcutSheet, { onClose: () => undefined }));
+}
+
+describe("ShortcutSheet markup -- the hooks `tests/e2e/sessions.spec.ts` reads survive the restyle", () => {
+  it("keeps the shortcut-sheet test id, the dialog name, the close button's name and both parity tables' test ids", () => {
+    const markup = renderSheet();
+    expect(markup).toContain('data-testid="shortcut-sheet"');
+    expect(markup).toContain('role="dialog"');
+    expect(markup).toContain('aria-label="keyboard shortcuts"');
+    expect(markup).toMatch(/<button[^>]*aria-label="close shortcuts"/);
+    expect(markup).toContain('data-testid="ported-table"');
+    expect(markup).toContain('data-testid="not-ported-table"');
+  });
+
+  it("still lists every shortcut's keys and description (the e2e spec reads 'Enter')", () => {
+    const markup = renderSheet();
+    for (const s of SHORTCUTS) {
+      expect(markup).toContain(s.keys);
+    }
+  });
+
+  it("renders every row of both parity tables", () => {
+    const markup = renderSheet();
+    for (const key of Object.keys(PORTED)) {
+      expect(markup).toContain(`>${key}<`);
+    }
+    for (const key of Object.keys(NOT_PORTED)) {
+      expect(markup).toContain(`>${key}<`);
+    }
+  });
+});
+
+describe("ShortcutSheet markup -- the popover shell, kbd chips and sentence-case headings (ui-mac-native-plan.md T7)", () => {
+  it("wears the popover shell: page surface, hairline border, 12px radius, the soft popover shadow", () => {
+    const markup = renderSheet();
+    for (const token of ["bg-surface-page", "border-rule", "rounded-[12px]", "shadow-popover"]) {
+      expect(markup).toContain(token);
+    }
+  });
+
+  it("titles itself in 13px semibold and closes with a 24px round button", () => {
+    const markup = renderSheet();
+    expect(markup).toMatch(/<h2 class="[^"]*text-\[13px\][^"]*font-semibold[^"]*">Keyboard shortcuts<\/h2>/);
+    const close = markup.match(/<button[^>]*aria-label="close shortcuts"[^>]*>/)?.[0];
+    expect(close).toBeDefined();
+    expect(close).toContain("h-6");
+    expect(close).toContain("w-6");
+    expect(close).toContain("rounded-full");
+  });
+
+  it("each key is a kbd chip: `rounded-[5px] border border-rule bg-surface-field px-1.5 font-mono text-[11px]`", () => {
+    const kbds = renderSheet().match(/<kbd[^>]*>/g) ?? [];
+    expect(kbds).toHaveLength(SHORTCUTS.length);
+    for (const kbd of kbds) {
+      for (const token of ["rounded-[5px]", "border", "border-rule", "bg-surface-field", "px-1.5", "font-mono", "text-[11px]"]) {
+        expect(kbd).toContain(token);
+      }
+    }
+  });
+
+  it("section headings are small muted sentence case -- no uppercase eyebrows, no letter-spacing", () => {
+    const markup = renderSheet();
+    expect(markup).toMatch(/<h3 class="[^"]*text-\[11px\][^"]*font-semibold[^"]*text-muted[^"]*">Ported from the TUI<\/h3>/);
+    expect(markup).toMatch(/<h3 class="[^"]*text-muted[^"]*">Not ported<\/h3>/);
+    expect(markup).not.toMatch(/\buppercase\b/);
+    expect(markup).not.toContain("tracking-");
+  });
+
+  it("the parity tables' affordance names are identifiers, so mono; the colour roles keep the parity values greyscale", () => {
+    const markup = renderSheet();
+    expect(markup).toMatch(/<dt class="font-mono[^"]*">/);
+    expect(markup).not.toContain("text-good");
+  });
+
+  it("carries no retired class names and no label-face font", () => {
+    const markup = renderSheet();
+    expect(markup).not.toMatch(/(?:text|bg|border)-(?:heat|steel|bad)\b/);
+    expect(markup).not.toContain("font-label");
+    expect(markup).not.toContain("font-display");
   });
 });

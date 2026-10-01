@@ -1,12 +1,19 @@
 // The shortcut sheet (web-client-plan.md Task 15; spec §6.4): what `/help` used to print, now a
-// panel `ui/StatusBar.tsx`'s "help" button opens. Every row here names a key this codebase
-// actually implements somewhere -- `ui/Composer.tsx`'s `handleKeyDown`, `runtime/steering.ts`'s
-// `escapeIntent`, `ui/ApprovalTakeover.tsx`'s own key vocabulary -- so this sheet cannot silently
-// drift into documenting a shortcut nobody wired (Constraint 10 extended to documentation, not
-// just data).
+// panel the header's ⋯ menu opens ("Keyboard shortcuts", `ui/Menu.tsx`). Every row here names a
+// key this codebase actually implements somewhere -- `ui/Composer.tsx`'s `handleKeyDown`,
+// `runtime/steering.ts`'s `escapeIntent`, `ui/ApprovalTakeover.tsx`'s own key vocabulary -- so
+// this sheet cannot silently drift into documenting a shortcut nobody wired (Constraint 10
+// extended to documentation, not just data).
+//
+// Look (docs/plans/ui-mac-native-plan.md, T7): the popover family -- `bg-surface-page`, a
+// `--rule` border, a 12px radius, the soft popover shadow, a 13px semibold title and a 24px round
+// close button. Keys are `kbd` chips; every heading is sentence case in muted ink -- no
+// uppercase eyebrows, no letter-spaced mono labels. Identifiers (the parity tables' affordance
+// names) are `font-mono`; prose is the system sans.
 import type { ReactElement } from "react";
 
 import { NOT_PORTED, PORTED } from "../notported/tables";
+import { ICON_STROKE, IconClose } from "./icons";
 import { SLASH_HELP } from "./slashHelp";
 
 export interface Shortcut {
@@ -62,39 +69,38 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
       role="dialog"
       aria-label="keyboard shortcuts"
       data-testid="shortcut-sheet"
-      // No shadow (elevation IS the rule): the sheet is a ruled panel on the page surface.
-      // `bg-surface-page`, not `bg-surface-card`, for the standing floating-panel convention
-      // `ui/README.md` records and `ui/StatusPopover.tsx` follows.
-      className="slim-scroll fixed inset-y-6 right-4 z-20 w-96 overflow-y-auto rounded-card border border-rule bg-surface-page p-5"
+      // A ruled panel on the page surface -- `bg-surface-page`, not `bg-surface-card`, for the
+      // standing floating-panel convention `ui/README.md` records and `ui/StatusPopover.tsx`
+      // follows -- lifted by the soft popover shadow. `top-14` clears the 44px header, so the
+      // header's own buttons stay reachable while this is open; `bottom-4` lets the long parity
+      // tables scroll inside the sheet instead of running off the window.
+      className="slim-scroll fixed top-14 right-4 bottom-4 z-20 w-96 overflow-y-auto rounded-[12px] border border-rule bg-surface-page p-4 shadow-popover"
     >
       <div className="mb-3 flex items-center justify-between">
-        <span className="font-display text-base text-strong">keyboard shortcuts</span>
+        <h2 className="text-[13px] font-semibold text-strong">Keyboard shortcuts</h2>
         <button
           type="button"
           onClick={onClose}
           aria-label="close shortcuts"
-          // `font-label`: same glyph-marker fix as `ui/StatusPopover.tsx`'s close button (T5
-          // finding, `tests/e2e/reconnect.spec.ts`).
-          className="rounded-control px-1.5 font-label text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-well hover:text-strong"
+          className="flex h-6 w-6 items-center justify-center rounded-full text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-field hover:text-strong"
         >
-          ✕
+          <IconClose size={14} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
       </div>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-sm">
+      <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-1.5 text-[12px]">
         {SHORTCUTS.map((s) => (
           <div key={s.keys} className="contents">
             <dt>
-              <kbd className="rounded-chip bg-surface-well px-1.5 py-0.5 font-label text-xs text-body">{s.keys}</kbd>
+              <kbd className="rounded-[5px] border border-rule bg-surface-field px-1.5 font-mono text-[11px] text-body">{s.keys}</kbd>
             </dt>
-            <dd className="min-w-0 font-body break-words text-muted">{s.does}</dd>
+            <dd className="min-w-0 break-words text-body">{s.does}</dd>
           </div>
         ))}
       </dl>
-      {/* The two parity-table section headings stay mono uppercase eyebrows (the grammar's own
-          "UPPERCASE only in mono micro-labels" -- a serif uppercase heading would break it);
-          the sheet's one display-face heading is the title above. */}
-      <section aria-label="ported from the TUI" className="mt-5 border-t border-rule pt-3">
-        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">ported from the TUI</h2>
+      {/* The two parity-table headings are small muted sentence-case titles, like every other
+          section title in this client; the sheet's one display heading is the title above. */}
+      <section aria-label="ported from the TUI" className="mt-4 border-t border-rule pt-3">
+        <h3 className="mb-2 text-[11px] font-semibold text-muted">Ported from the TUI</h3>
         {/* U-fixup item 5: STACKED rows (label, then value on its own line), not the two-column
             grid this used before -- that grid's `auto` label column sizes to the WIDEST label
             across every row it shares (CSS Grid tracks one column's width across the whole
@@ -105,33 +111,32 @@ export function ShortcutSheet({ onClose }: ShortcutSheetProps): ReactElement {
             regardless of its own label's length -- the actual fix for "the sheet's content must
             wrap inside its width," not merely `break-words` layered onto a column too narrow to
             use it. */}
-        <dl data-testid="ported-table" className="flex flex-col gap-y-2 text-sm">
+        <dl data-testid="ported-table" className="flex flex-col gap-y-2 text-[12px]">
           {sortedTableEntries(PORTED).map(([affordance, webForm]) => {
             // `PORTED`'s own value is the parity proof's prose -- spec citations, backticked
             // wire method names, why a row moved between tables -- fine for `tables.ts`'s own
             // reader, but not for a human here looking for what a command DOES. `SLASH_HELP`
             // (`./slashHelp.ts`) carries that one plain sentence for every slash verb; every
             // OTHER row (`key:*`/`behavior:*`, which has no plain-English verb of its own to
-            // summarize) keeps rendering `PORTED`'s own value, unchanged, in the parity
-            // register (`text-good`) it always has.
+            // summarize) keeps rendering `PORTED`'s own value, unchanged, in muted ink.
             const help = Object.prototype.hasOwnProperty.call(SLASH_HELP, affordance)
               ? SLASH_HELP[affordance as keyof typeof SLASH_HELP]
               : null;
             return (
               <div key={affordance}>
-                <dt className="font-label text-xs text-body">{affordance}</dt>
-                <dd className={"break-words " + (help !== null ? "text-body" : "text-good")}>{help ?? webForm}</dd>
+                <dt className="font-mono text-[11px] text-body">{affordance}</dt>
+                <dd className={"break-words " + (help !== null ? "text-body" : "text-muted")}>{help ?? webForm}</dd>
               </div>
             );
           })}
         </dl>
       </section>
       <section aria-label="not ported from the TUI" className="mt-4 border-t border-rule pt-3">
-        <h2 className="mb-2 font-label text-xs tracking-[0.07em] text-body uppercase">not ported</h2>
-        <dl data-testid="not-ported-table" className="flex flex-col gap-y-2 text-sm">
+        <h3 className="mb-2 text-[11px] font-semibold text-muted">Not ported</h3>
+        <dl data-testid="not-ported-table" className="flex flex-col gap-y-2 text-[12px]">
           {sortedTableEntries(NOT_PORTED).map(([affordance, reason]) => (
             <div key={affordance}>
-              <dt className="font-label text-xs text-body">{affordance}</dt>
+              <dt className="font-mono text-[11px] text-body">{affordance}</dt>
               <dd className="break-words text-muted">{reason}</dd>
             </div>
           ))}
