@@ -74,10 +74,12 @@ export function groupWork(items: readonly ChatItem[]): RenderUnit[] {
   return units;
 }
 
-type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "other";
+type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "web" | "other";
 
 /** Tool name -> the bucket whose phrase names it. A `Map`, not an object: a tool name is
- * model-chosen text, and `"constructor"` must not resolve to `Object`'s own property. */
+ * model-chosen text, and `"constructor"` must not resolve to `Object`'s own property. `web` holds
+ * the one tool, `webfetch` (webfetch.md §9.2): the client keys on the tool's NAME string and
+ * nothing else, so this needs no wire type and no other file. */
 const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["read", "read"],
   ["write", "edit"],
@@ -89,6 +91,7 @@ const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["memory", "memory"],
   ["mcp_search", "mcp"],
   ["mcp_call", "mcp"],
+  ["webfetch", "web"],
 ]);
 
 /** The two tenses a group's label is written in: `present` ("Reading files") while any call of the
@@ -103,7 +106,9 @@ type Tense = "present" | "past";
  * PROVENANCE: NONE -- display copy. The past tense is the restyle's own (the reference screenshot's
  * "Read files, Ran commands", docs/plans/ui-mac-native-plan.md D6); the present participle is the
  * 2026-10-01 polish pass's, from the coordinator's screenshot review: a group that is still running
- * should not read as finished. */
+ * should not read as finished. The `web` row (`Fetched a page` / `Fetched pages`, `Fetching a page` /
+ * `Fetching pages`) is the same copy in the same two tenses for the same reason, as written in
+ * docs/design/webfetch.md §9.2 (2026-10-02, webfetch-plan.md Task 15). */
 const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } } = {
   past: {
     read: ["Read a file", "Read files"],
@@ -113,6 +118,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     todo: ["Updated the plan", "Updated the plan"],
     memory: ["Updated memory", "Updated memory"],
     mcp: ["Used an MCP tool", "Used MCP tools"],
+    web: ["Fetched a page", "Fetched pages"],
   },
   present: {
     read: ["Reading a file", "Reading files"],
@@ -122,6 +128,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     todo: ["Updating the plan", "Updating the plan"],
     memory: ["Updating memory", "Updating memory"],
     mcp: ["Using an MCP tool", "Using MCP tools"],
+    web: ["Fetching a page", "Fetching pages"],
   },
 };
 

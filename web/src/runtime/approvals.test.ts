@@ -336,6 +336,56 @@ describe("argumentLines (the WHAT, per tool, spec §7.2 item 2)", () => {
   });
 });
 
+// webfetch-plan.md Task 15, webfetch.md §9.2: a `webfetch` approval shows its URL as the card's one
+// argument line, VERBATIM, the way `bash` shows its command -- and THE CLIENT DOES NOT PARSE IT. The
+// browser's URL parser and the server crate's (`hephaestus_fetch::parse`) could disagree about the
+// host, and a card that names a different host than the one being approved is the worst possible
+// bug in an approval surface; the host (and, since coordinator ruling R4, the port) that "Allow
+// always" pins is the SERVER's summary to state. So the proof is not "an ordinary URL comes back":
+// it is that strings a URL parser WOULD rewrite come back exactly as written.
+describe("singleArgumentText -- a webfetch call shows its url, verbatim (webfetch.md §9.2)", () => {
+  // Each of these is changed by `new URL(..).href` (scheme and host lower-cased, a default port
+  // dropped, dot segments resolved, a bare host given a "/", a space percent-encoded, an IDN host
+  // turned into punycode, surrounding whitespace stripped) -- the first assertion below checks
+  // that, so an unchanged return is this function declining to parse (or trim), not the string
+  // happening to be canonical already.
+  const PARSER_REWRITES = [
+    "HTTPS://Example.COM:443/a/../b?q=1#frag",
+    "http://example.com:80",
+    "https://example.com:8443/admin?x=%7e&y=a b#top",
+    "https://example.com@EVIL.test:443/",
+    "https://exämple.com/ü",
+    "  https://example.com/path\n",
+  ];
+
+  it("returns the url exactly as the model wrote it, including every string a URL parser would rewrite", () => {
+    for (const url of PARSER_REWRITES) {
+      expect(new URL(url).href, `${url} is only a useful fixture if a parser would change it`).not.toBe(url);
+      expect(singleArgumentText("webfetch", { url }), url).toBe(url);
+    }
+  });
+
+  it("a very long url is returned whole: nothing here truncates (CSS wraps it, the block scrolls it)", () => {
+    const url = `https://example.com/${"a".repeat(300)}`;
+    expect(singleArgumentText("webfetch", { url })).toBe(url);
+  });
+
+  it("a webfetch call whose url is missing or not a string degrades to pretty JSON, never to an empty box", () => {
+    expect(singleArgumentText("webfetch", {})).toBe("{}");
+    expect(singleArgumentText("webfetch", { notUrl: "https://example.com" })).toBe('{\n  "notUrl": "https://example.com"\n}');
+    expect(singleArgumentText("webfetch", { url: 42 })).toBe('{\n  "url": 42\n}');
+    expect(singleArgumentText("webfetch", { url: null })).toBe('{\n  "url": null\n}');
+    expect(singleArgumentText("webfetch", { url: ["https://example.com"] })).toBe('{\n  "url": [\n    "https://example.com"\n  ]\n}');
+    expect(singleArgumentText("webfetch", null)).toBe("null");
+    expect(singleArgumentText("webfetch", "https://example.com")).toBe('"https://example.com"');
+  });
+
+  it("only webfetch takes the url arm: another tool's url argument is just pretty JSON", () => {
+    expect(singleArgumentText("bash", { url: "https://example.com" })).toBe('{\n  "url": "https://example.com"\n}');
+    expect(singleArgumentText("some_future_tool", { url: "https://example.com" })).toBe('{\n  "url": "https://example.com"\n}');
+  });
+});
+
 describe("ARGUMENT_BLOCK_STYLE (the CSS ruling, asserted against the style object itself)", () => {
   it("wraps and never ellipsises or clamps -- the two unconditionally-forbidden properties", () => {
     expect(ARGUMENT_BLOCK_STYLE.whiteSpace).toBe("pre-wrap");
@@ -402,5 +452,12 @@ describe("the render path's exact preservation (F4: singleArgumentText -> saniti
     const url = "https://example.com/" + "a".repeat(300);
     const command = `curl ${url}`;
     expect(renderedArgumentText("bash", { command })).toBe(command);
+  });
+
+  it("a bidi override inside a webfetch url is escaped to a visible marker, not rewritten away: the sanitizer sees the url as the model wrote it", () => {
+    // A parser would turn U+202E into `%E2%80%AE`, which reads as harmless noise; the card must
+    // show the marker instead (webfetch.md §9.2: the client never parses the url).
+    const url = "https://example.com/\u202Egpj.exe";
+    expect(renderedArgumentText("webfetch", { url })).toBe("https://example.com/⟨U+202E⟩gpj.exe");
   });
 });

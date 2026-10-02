@@ -9,6 +9,7 @@ members = [
     "crates/vcs",
     "crates/mcp",
     "crates/hooks",
+    "crates/fetch",
     "crates/protocol",
     "crates/server",
     "crates/tui",

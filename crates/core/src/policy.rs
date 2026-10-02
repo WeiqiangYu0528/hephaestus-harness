@@ -20,6 +20,7 @@ use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine, probe_bac
 use crate::bash::{Command, commands_invoked};
 use crate::containment::{self, WriteTarget};
 use crate::mcp_approvals::{McpApproval, McpApprovals};
+use crate::web_approvals::{WebApproval, WebApprovals};
 
 /// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
 /// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
@@ -78,6 +79,12 @@ pub const MCP_SEARCH_TOOL_NAME: &str = "mcp_search";
 /// `mcp_call`'s tool name (mcp.md §2.5, §6.2).
 pub const MCP_CALL_TOOL_NAME: &str = "mcp_call";
 
+/// `webfetch`'s tool name (webfetch.md §6.2, webfetch-plan.md Task 7). A `pub const` beside
+/// `MCP_CALL_TOOL_NAME` so `server`'s `PinningPolicy` matches the very same constant rather than
+/// its own copy of the string. `AllowlistPolicy` allows every tool it does not name, so this
+/// constant is what makes `webfetch` ask about an unapproved host at all.
+pub const WEBFETCH_TOOL_NAME: &str = "webfetch";
+
 /// `write`'s tool name (auto-mode-plan.md Task 0b, auto-mode.md §10.5). Also the literal used
 /// in `MUTATING_TOOLS` below — kept as its own constant here because `decide` (this module)
 /// compares it structurally, the same way `BASH_TOOL_NAME` is compared, rather than as a
@@ -89,7 +96,9 @@ const EDIT_TOOL_NAME: &str = "edit";
 
 /// The v1 allowlist policy: parses `bash` command lines against a small, structurally-checked
 /// allowlist; every other tool is allowed unconditionally — except `mcp_search`/`mcp_call`
-/// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`.
+/// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`, and
+/// `webfetch` (webfetch.md §6.2), which asks about every host the human has not approved with
+/// "Allow always", via `web_approvals`.
 ///
 /// **`remember` (`impl Policy` below) is left at [`Policy::remember`]'s no-op default and stays
 /// that way.** This type owns the read half of MCP approvals (`decide`, over `McpApprovals`'s
@@ -97,7 +106,9 @@ const EDIT_TOOL_NAME: &str = "edit";
 /// needs real file IO, which `core` never performs (Global Constraint 4). That half is
 /// `crates/server::mcp_pins::PinningPolicy`, which wraps an `AllowlistPolicy`, delegates
 /// `decide` straight through, and overrides `remember` to do the write. See
-/// [`Policy::remember`]'s own doc for the fuller rationale.
+/// [`Policy::remember`]'s own doc for the fuller rationale. The same split holds for
+/// `WebApprovals` (webfetch.md §6.4): `status` is the read side, here; the host pin is written
+/// one crate up.
 pub struct AllowlistPolicy {
     /// Programs allowlisted regardless of arguments — every one below has no flag capable of
     /// mutating the filesystem or persistent state, so a bare name is sound to allowlist on its
@@ -115,6 +126,12 @@ pub struct AllowlistPolicy {
     /// answers `Ask` for both `MCP_SEARCH_TOOL_NAME` and `MCP_CALL_TOOL_NAME` without ever
     /// calling `status`.
     mcp_approvals: Option<Arc<dyn McpApprovals>>,
+    /// The web pin store (webfetch.md §6.2), PRIVATE for the reason `mcp_approvals` is —
+    /// `AllowlistPolicy` is the only thing that ever consults it, reached only through
+    /// `with_web_approvals`, never a public field. `None` (`v1()` sets it) is the correct default
+    /// for a build with no approvals wired: `decide` answers `Ask` for every `webfetch` call that
+    /// carries a string `url`, without ever calling `status`.
+    web_approvals: Option<Arc<dyn WebApprovals>>,
 }
 
 impl AllowlistPolicy {
@@ -182,6 +199,7 @@ impl AllowlistPolicy {
             allowed,
             subcommands,
             mcp_approvals: None,
+            web_approvals: None,
         }
     }
 
@@ -191,6 +209,16 @@ impl AllowlistPolicy {
     /// is the correct default for a build with no approvals wired.
     pub fn with_mcp_approvals(mut self, approvals: Arc<dyn McpApprovals>) -> Self {
         self.mcp_approvals = Some(approvals);
+        self
+    }
+
+    /// Wires the web pin store (webfetch.md §6.2, Task 10's on-disk implementor). The
+    /// [`Self::with_mcp_approvals`] shape: a builder, not a `v1()` parameter — every existing
+    /// `AllowlistPolicy::v1()` call site compiles unchanged and keeps answering `Ask` for every
+    /// `webfetch` call that carries a string `url`, which is the correct default for a build with
+    /// no approvals wired (fail-closed).
+    pub fn with_web_approvals(mut self, approvals: Arc<dyn WebApprovals>) -> Self {
+        self.web_approvals = Some(approvals);
         self
     }
 
@@ -244,6 +272,37 @@ impl AllowlistPolicy {
                 summary: "mcp_call has no string \"server\"/\"tool\" argument to check".to_string(),
             },
         }
+    }
+
+    /// Maps one `WebApproval` to a `PolicyDecision` (webfetch.md §6.2's last three rows).
+    /// Exhaustive, no `_` arm (Global Constraint 9 of webfetch-plan.md): a fourth `WebApproval`
+    /// variant must be a compile error here. `Malformed` maps to `Allow`, not `Ask` and not
+    /// `Deny`: the tool runs the same parser, refuses the URL again before any network, and the
+    /// model gets the tool's own argument error rather than a "denied" result.
+    fn web_decision(approval: WebApproval) -> PolicyDecision {
+        match approval {
+            WebApproval::Pinned => PolicyDecision::Allow,
+            WebApproval::Unpinned { summary, .. } => PolicyDecision::Ask { summary },
+            WebApproval::Malformed { .. } => PolicyDecision::Allow,
+        }
+    }
+
+    /// `webfetch`'s decision (webfetch.md §6.2's table, in its order): `Allow` for a call with no
+    /// string `url` — the tool refuses it (`invalid_args`) and sends nothing, so there is nothing
+    /// to ask about, `decide_write_or_edit`'s own precedent for a `write` with no `path`; then
+    /// `Ask`, fail-closed, with no approvals wired; otherwise the store's answer for the URL,
+    /// mapped by `web_decision`. The `url` goes to `status` byte-for-byte — `core` holds no URL
+    /// parser (Global Constraint 15), so nothing here trims, normalizes or rejects it.
+    fn decide_webfetch(&self, call: &ToolCallRef) -> PolicyDecision {
+        let Some(url) = call.args.get("url").and_then(|v| v.as_str()) else {
+            return PolicyDecision::Allow;
+        };
+        let Some(approvals) = &self.web_approvals else {
+            return PolicyDecision::Ask {
+                summary: "no web approvals store is wired for this session".to_string(),
+            };
+        };
+        Self::web_decision(approvals.status(url))
     }
 
     /// `true` when `cmd` clears every structural gate: not opaque, no assignment prefix, no
@@ -349,6 +408,13 @@ impl Policy for AllowlistPolicy {
         }
         if call.name == MCP_CALL_TOOL_NAME {
             return self.decide_mcp_call(call);
+        }
+        if call.name == WEBFETCH_TOOL_NAME {
+            // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below
+            // (webfetch.md §6.2): without this arm `webfetch` would fall into that return and be
+            // `Allow`ed for every host, the switch-on hazard webfetch-plan.md Global Constraint 10
+            // orders the plan around.
+            return self.decide_webfetch(call);
         }
         if call.name == WRITE_TOOL_NAME || call.name == EDIT_TOOL_NAME {
             // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below
@@ -548,6 +614,26 @@ pub fn plan_denial(tool_name: &str) -> String {
     )
 }
 
+/// The reason a `Plan`-mode `webfetch` the inner policy would `Ask` about (an unpinned host) was
+/// denied (webfetch.md §6.5). `plan_denial`'s "may not change the world" is false for a fetch —
+/// a `GET` to an unapproved host does not change the world, plan mode simply cannot ask — and its
+/// `webfetch` text would tell the model the tool does not work in Plan at all, when a pinned host
+/// does. This text says what is true instead: plan mode never asks, a pinned host can still be
+/// fetched "on the ports they were approved for" (coordinator ruling R4, 2026-10-02), and the
+/// human approves a host or leaves the mode. `summary` is the `WebApprovals` store's own
+/// approval-card text (§6.5's two forms), spliced in verbatim so the model reads the host — and
+/// the port, when it is not the default — it would have to have approved. One function, like
+/// `plan_denial`, so the text `ModePolicy::decide` produces and the text a test pins are provably
+/// the same string.
+pub fn plan_fetch_denial(summary: &str) -> String {
+    format!(
+        "\"{WEBFETCH_TOOL_NAME}\" is refused in plan mode, which never asks for approval: \
+         {summary}. Hosts already approved with \"Allow always\" can be fetched in plan mode, \
+         on the ports they were approved for. The human approves a host or leaves plan mode, \
+         not the model."
+    )
+}
+
 /// The label Auto's sandbox would carry on this host (auto-mode.md §4.2, Ruling A1): the same
 /// pure `confine` [`crate::sandboxed::SandboxedExec`] calls, on an empty argv, with
 /// `Network::Denied`. No IO.
@@ -695,9 +781,29 @@ impl Policy for ModePolicy {
                         }
                     }
                     PolicyDecision::Allow => PolicyDecision::Allow,
-                    _ => PolicyDecision::Deny {
-                        reason: plan_denial(&call.name),
-                    },
+                    // webfetch.md §6.5, Ruling 2's one new cell: a `webfetch` the inner policy
+                    // would `Ask` about (an unpinned host) is `Deny` in Plan, as every other `Ask`
+                    // is — but with `plan_fetch_denial`'s text, not `plan_denial`'s. The arm below
+                    // says the session "may not change the world", which is false for a `GET` (an
+                    // unapproved host does not change the world; plan mode simply cannot ask), and
+                    // it would discard `summary`, which names the host and port the human would
+                    // have to approve. Still a narrowing (`Ask` → `Deny`), still pure, and still
+                    // never `Allow` from a non-`Allow` (Ruling P3's lattice property is unchanged).
+                    // `MUTATING_TOOLS` is not edited: a pinned host (inner `Allow`) is fetched in
+                    // Plan, which is exactly what keeping `webfetch` out of it means.
+                    PolicyDecision::Ask { summary } if call.name == WEBFETCH_TOOL_NAME => {
+                        PolicyDecision::Deny {
+                            reason: plan_fetch_denial(&summary),
+                        }
+                    }
+                    // Every other `Ask`, and every `Deny`. Spelled out rather than `_`
+                    // (webfetch-plan.md Global Constraint 9): a fourth `PolicyDecision` variant
+                    // must be a compile error here, not a silent Plan denial.
+                    PolicyDecision::Ask { .. } | PolicyDecision::Deny { .. } => {
+                        PolicyDecision::Deny {
+                            reason: plan_denial(&call.name),
+                        }
+                    }
                 }
             }
             // Ruling A0 (auto-mode.md §8.3), the ONE widened cell in this whole type: a `bash`
@@ -1397,15 +1503,17 @@ mod tests {
     /// Test 1: the lattice, **scoped to `Ask` and `Plan` only** (auto-mode-plan.md Task 6 —
     /// `Auto`'s own lattice, which DOES manufacture `Allow` from a non-`Allow` inner decision
     /// for exactly one cell, is `lattice_auto_widens_exactly_one_cell` below, not this test).
-    /// `PermissionMode` x `PolicyDecision` (3) x three representative tool classes — a
-    /// `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), and an ordinary read-only
-    /// tool untouched by either special rule (`read`). Asserts, for every cell: `Ask` is the
+    /// `PermissionMode` x `PolicyDecision` (3) x four representative tool classes — a
+    /// `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), an ordinary read-only
+    /// tool untouched by either special rule (`read`), and `webfetch`, the one tool whose Plan
+    /// `Ask` cell has a denial text of its own (webfetch.md §6.5, webfetch-plan.md Task 7).
+    /// Asserts, for every cell: `Ask` is the
     /// identity function (compared directly against the inner policy's own answer); `Plan`
     /// never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell anywhere
     /// produces `Allow` from a non-`Allow` inner decision (Global Constraint 6).
     #[test]
     fn lattice_ask_is_identity_and_plan_never_asks_and_never_manufactures_allow() {
-        let tool_classes = ["write", "bash", "read"];
+        let tool_classes = ["write", "bash", "read", WEBFETCH_TOOL_NAME];
         let inner_decisions = [
             PolicyDecision::Allow,
             PolicyDecision::Ask {
@@ -1853,9 +1961,11 @@ mod tests {
     // ---- ModePolicy::Auto (auto-mode-plan.md Task 6, auto-mode.md §4, §8.3, Ruling A0) ----
 
     /// Test 1 (Task 6): the widened lattice, over `[write, edit, memory, bash, read, grep,
-    /// glob, mcp_search, mcp_call, task, todo]` x inner `[Allow, Ask, Deny]` x enforcement
-    /// `[real auto_mode_enforcement() on this host, Unenforced::UnsupportedPlatform { os:
-    /// "test" }]` — 66 cells. Counts every cell where Auto's answer differs from the inner
+    /// glob, mcp_search, mcp_call, webfetch, task, todo]` x inner `[Allow, Ask, Deny]` x
+    /// enforcement `[real auto_mode_enforcement() on this host, Unenforced::UnsupportedPlatform
+    /// { os: "test" }]` — 72 cells (66 before `webfetch` joined it, webfetch-plan.md Task 7:
+    /// webfetch.md §6.5 says Auto widens only `bash`, so `webfetch` must not add a cell).
+    /// Counts every cell where Auto's answer differs from the inner
     /// policy's own answer and asserts the count is **exactly 1** (auto-mode-plan.md GC "A2.
     /// Exactly one widened cell"), and that the one cell is `(bash, Ask, enforced)` — Ruling
     /// A0's own words, made a test rather than left to review.
@@ -1873,6 +1983,7 @@ mod tests {
             "glob",
             MCP_SEARCH_TOOL_NAME,
             MCP_CALL_TOOL_NAME,
+            WEBFETCH_TOOL_NAME,
             TASK_TOOL_NAME,
             "todo",
         ];
@@ -2479,5 +2590,530 @@ mod tests {
             }
             other => panic!("expected Deny, got {other:?}"),
         }
+    }
+
+    // ---- WebApprovals and the `webfetch` arm (webfetch-plan.md Task 7, webfetch.md §6.2 and
+    // §6.5). Every test calls `decide` (or a decorator over it) only: no network, and no URL
+    // parser — `core` holds none (Global Constraint 15). ----
+
+    /// §6.5's two summary forms, verbatim (coordinator ruling R4, 2026-10-02): the first is for a
+    /// URL on its scheme's default port, the second for any other. `server`'s `WebApprovals`
+    /// implementation writes them (Task 10); `core` only carries them, so here they are fixtures.
+    const SUMMARY_DEFAULT_PORT: &str = "example.com is not an approved webfetch host; \
+         \"Allow always\" approves every later fetch from example.com on the default ports \
+         (80 for http, 443 for https)";
+    const SUMMARY_NON_DEFAULT_PORT: &str = "example.com:8443 is not an approved webfetch host and \
+         port; \"Allow always\" approves every later fetch from example.com on port 8443";
+
+    /// §6.2's second row, verbatim: what `decide` asks when no store is wired.
+    const NO_WEB_APPROVALS_SUMMARY: &str = "no web approvals store is wired for this session";
+
+    /// `webfetch`'s call shape: one string `url` argument (webfetch.md §3.1).
+    fn webfetch_call(url: &str) -> ToolCallRef {
+        call(WEBFETCH_TOOL_NAME, serde_json::json!({ "url": url }))
+    }
+
+    fn unpinned_default_port() -> WebApproval {
+        WebApproval::Unpinned {
+            scope: "example.com".to_string(),
+            summary: SUMMARY_DEFAULT_PORT.to_string(),
+        }
+    }
+
+    fn unpinned_non_default_port() -> WebApproval {
+        WebApproval::Unpinned {
+            scope: "example.com:8443".to_string(),
+            summary: SUMMARY_NON_DEFAULT_PORT.to_string(),
+        }
+    }
+
+    /// A `WebApprovals` double that answers the same `WebApproval` for every URL and records, in
+    /// order, every URL `status` was asked about — `FixedMcpApprovals`' shape plus a log, so a
+    /// test can prove `decide` never asked, or asked exactly once, with the URL byte-for-byte as
+    /// the model wrote it.
+    struct StubWebApprovals {
+        answer: WebApproval,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl StubWebApprovals {
+        fn new(answer: WebApproval) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                asked: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl WebApprovals for StubWebApprovals {
+        fn status(&self, url: &str) -> WebApproval {
+            self.asked.lock().unwrap().push(url.to_string());
+            self.answer.clone()
+        }
+    }
+
+    /// `WEBFETCH_TOOL_NAME` is the wire name `server`'s `PinningPolicy` and the tool (Task 9)
+    /// both key on; a typo here would silently turn `webfetch` into an always-`Allow` unknown
+    /// tool (`AllowlistPolicy` allows every tool it does not name).
+    #[test]
+    fn webfetch_tool_name_constant_is_the_wire_name() {
+        assert_eq!(WEBFETCH_TOOL_NAME, "webfetch");
+    }
+
+    /// §6.2 row 1: a call with no string `url` is `Allow` — the tool refuses it
+    /// (`invalid_args`) and sends nothing — and `status` is never asked, even by a store that
+    /// would have answered `Ask`. A `url` that is not a string counts as no string `url`, and so
+    /// does `args` that is not an object at all.
+    #[test]
+    fn webfetch_with_no_string_url_allows_and_never_consults_the_approvals() {
+        let stub = StubWebApprovals::new(unpinned_default_port());
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "url": 8080 }),
+            serde_json::json!({ "url": null }),
+            serde_json::json!({ "url": ["https://example.com/"] }),
+            serde_json::json!({ "uri": "https://example.com/" }),
+            serde_json::json!(null),
+            serde_json::json!("https://example.com/"),
+        ] {
+            let c = call(WEBFETCH_TOOL_NAME, args);
+            assert_eq!(
+                policy.decide(&c, &cwd()),
+                PolicyDecision::Allow,
+                "{c:?}: a webfetch with no string url must be Allow (the tool refuses it, \
+                 nothing is sent)"
+            );
+        }
+        assert!(
+            stub.asked().is_empty(),
+            "status must never be asked about a call with no string url, asked: {:?}",
+            stub.asked()
+        );
+    }
+
+    /// §6.2 rows 1 and 2, in that order: row 1 wins. With no approvals wired, a call with no
+    /// string `url` is still `Allow` — there is nothing to fail closed about, because the tool
+    /// sends nothing for it. (With no store wired there is no collaborator `decide` could
+    /// consult, so "`status` is never called with approvals unwired" holds by construction; what
+    /// this pins is the answer.)
+    #[test]
+    fn webfetch_with_no_url_allows_even_with_no_approvals_wired() {
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&call(WEBFETCH_TOOL_NAME, serde_json::json!({})), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// §6.2 row 2, the fail-closed row, named: with no `WebApprovals` wired at all
+    /// (`AllowlistPolicy::v1()`, every existing construction site), a `webfetch` call with a
+    /// string `url` is `Ask` with §6.2's exact text, never `Allow`. A future change that gives
+    /// `v1()` a default store that answers `Pinned` fails this test by name.
+    #[test]
+    fn webfetch_with_no_approvals_wired_asks_fail_closed() {
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Ask {
+                summary: NO_WEB_APPROVALS_SUMMARY.to_string()
+            }
+        );
+    }
+
+    /// §6.2 row 3: `Malformed` is `Allow`, not `Deny` and not `Ask`. The tool runs the same
+    /// parser, refuses the URL again before any network, and the model gets the tool's own
+    /// argument error; a `Deny` here would hand it a "denied" result for an argument error, and
+    /// in Plan would carry the wrong text.
+    #[test]
+    fn webfetch_malformed_allows_so_the_tool_refuses_it_before_any_network() {
+        let stub = StubWebApprovals::new(WebApproval::Malformed {
+            reason: "the URL has no host".to_string(),
+        });
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+        assert_eq!(
+            policy.decide(&webfetch_call("https:///nohost"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(stub.asked(), vec!["https:///nohost".to_string()]);
+    }
+
+    /// §6.2 row 4: `Pinned` is `Allow`, and the store was asked exactly once.
+    #[test]
+    fn webfetch_pinned_allows() {
+        let stub = StubWebApprovals::new(WebApproval::Pinned);
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+        assert_eq!(
+            policy.decide(&webfetch_call("https://example.com/docs"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(stub.asked(), vec!["https://example.com/docs".to_string()]);
+    }
+
+    /// §6.2 row 5: `Unpinned { summary, .. }` is `Ask { summary }`, with the summary carried
+    /// verbatim — in both of §6.5's forms, the `:8443` one included.
+    #[test]
+    fn webfetch_unpinned_asks_with_the_summary_verbatim() {
+        for (summary, answer) in [
+            (SUMMARY_DEFAULT_PORT, unpinned_default_port()),
+            (SUMMARY_NON_DEFAULT_PORT, unpinned_non_default_port()),
+        ] {
+            let policy = AllowlistPolicy::v1().with_web_approvals(StubWebApprovals::new(answer));
+            assert_eq!(
+                policy.decide(&webfetch_call("https://example.com:8443/"), &cwd()),
+                PolicyDecision::Ask {
+                    summary: summary.to_string()
+                }
+            );
+        }
+    }
+
+    /// `core` holds no URL parser (webfetch.md §7.5, Global Constraint 15): `decide` hands
+    /// `status` the model's `url` byte-for-byte — no trimming, no lowercasing, no normalizing,
+    /// nothing rejected — because the implementor parses with the one parser there is.
+    #[test]
+    fn webfetch_status_receives_the_url_exactly_as_the_model_wrote_it() {
+        let stub = StubWebApprovals::new(WebApproval::Pinned);
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+        let urls = [
+            "https://example.com/",
+            " HTTPS://Example.COM:443/a b?q=%7E#frag ",
+            "not a url at all",
+            "",
+        ];
+        for url in urls {
+            assert_eq!(
+                policy.decide(&webfetch_call(url), &cwd()),
+                PolicyDecision::Allow
+            );
+        }
+        let expected: Vec<String> = urls.into_iter().map(str::to_string).collect();
+        assert_eq!(stub.asked(), expected);
+    }
+
+    /// `bash`, `mcp_*`, `write`/`edit` and the read-only tools decide byte-identically whether
+    /// or not web approvals are wired, and wiring them never makes `decide` consult the store
+    /// for any of those names — the web branch is reached only for `WEBFETCH_TOOL_NAME`.
+    #[test]
+    fn bash_mcp_and_file_tool_decisions_are_unaffected_by_web_approvals() {
+        let dir = TempDir::new("web-approvals-unaffected");
+        let stub = StubWebApprovals::new(WebApproval::Pinned);
+        let without = AllowlistPolicy::v1()
+            .with_mcp_approvals(Arc::new(FixedMcpApprovals(McpApproval::Pinned)));
+        let with = AllowlistPolicy::v1()
+            .with_mcp_approvals(Arc::new(FixedMcpApprovals(McpApproval::Pinned)))
+            .with_web_approvals(stub.clone());
+
+        let calls = [
+            bash_call("git status"),
+            bash_call("cat f"),
+            bash_call("rm -rf /"),
+            bash_call("cargo test"),
+            bash_call("curl https://example.com/"),
+            mcp_call_ref("docs", "search"),
+            call(
+                MCP_SEARCH_TOOL_NAME,
+                serde_json::json!({ "query": "", "server": "docs" }),
+            ),
+            call(MCP_SEARCH_TOOL_NAME, serde_json::json!({ "query": "" })),
+            write_call("notes.txt"),
+            write_call("/etc/hosts"),
+            edit_call("notes.txt"),
+            edit_call("/etc/hosts"),
+            call("read", serde_json::json!({ "path": "notes.txt" })),
+            call("grep", serde_json::json!({ "pattern": "x" })),
+        ];
+        for c in &calls {
+            assert_eq!(
+                without.decide(c, dir.path()),
+                with.decide(c, dir.path()),
+                "the decision for {c:?} diverged once web approvals were wired"
+            );
+        }
+        assert!(
+            stub.asked().is_empty(),
+            "status must be asked about webfetch only, asked: {:?}",
+            stub.asked()
+        );
+    }
+
+    /// `plan_fetch_denial` is webfetch.md §6.5's text, character for character, with `summary`
+    /// spliced in verbatim — once per summary form. The expected strings are written out in
+    /// full, not built from the template, so a copy edit to either side fails here.
+    #[test]
+    fn plan_fetch_denial_is_the_spec_text_with_the_summary_spliced_in() {
+        assert_eq!(
+            plan_fetch_denial(SUMMARY_DEFAULT_PORT),
+            "\"webfetch\" is refused in plan mode, which never asks for approval: example.com is \
+             not an approved webfetch host; \"Allow always\" approves every later fetch from \
+             example.com on the default ports (80 for http, 443 for https). Hosts already \
+             approved with \"Allow always\" can be fetched in plan mode, on the ports they were \
+             approved for. The human approves a host or leaves plan mode, not the model."
+        );
+        assert_eq!(
+            plan_fetch_denial(SUMMARY_NON_DEFAULT_PORT),
+            "\"webfetch\" is refused in plan mode, which never asks for approval: \
+             example.com:8443 is not an approved webfetch host and port; \"Allow always\" \
+             approves every later fetch from example.com on port 8443. Hosts already approved \
+             with \"Allow always\" can be fetched in plan mode, on the ports they were approved \
+             for. The human approves a host or leaves plan mode, not the model."
+        );
+    }
+
+    /// §6.5, Plan column, unpinned row — the one new `ModePolicy` cell. Over a stub inner `Ask`
+    /// for `webfetch`, Plan is `Deny` whose reason is `plan_fetch_denial`'s text: it names plan
+    /// mode, carries the summary verbatim (both forms, the `:8443` one included), says pinned
+    /// hosts still work "on the ports they were approved for", and says "not the model". It is
+    /// NOT `plan_denial`'s text, whose "may not change the world" is false for a `GET`.
+    #[test]
+    fn plan_over_inner_ask_for_webfetch_denies_with_the_fetch_text() {
+        for summary in [SUMMARY_DEFAULT_PORT, SUMMARY_NON_DEFAULT_PORT] {
+            let plan = ModePolicy::new(
+                PermissionMode::Plan,
+                Box::new(StubPolicy(PolicyDecision::Ask {
+                    summary: summary.to_string(),
+                })),
+            );
+            match plan.decide(&webfetch_call("https://example.com:8443/"), &cwd()) {
+                PolicyDecision::Deny { reason } => {
+                    assert_eq!(reason, plan_fetch_denial(summary));
+                    assert!(reason.contains("plan mode"), "{reason}");
+                    assert!(reason.contains(summary), "{reason}");
+                    assert!(
+                        reason.contains("on the ports they were approved for"),
+                        "{reason}"
+                    );
+                    assert!(reason.contains("not the model"), "{reason}");
+                    assert_ne!(reason, plan_denial(WEBFETCH_TOOL_NAME));
+                    assert!(!reason.contains("may not change the world"), "{reason}");
+                }
+                other => panic!("expected Deny, got {other:?}"),
+            }
+        }
+    }
+
+    /// The new cell is keyed on the TOOL NAME, not on the shape of the summary: an inner `Ask`
+    /// for `bash` — even one carrying a webfetch-looking summary — still gives exactly
+    /// `plan_denial("bash")`, which is accurate for a command that may change the world
+    /// (webfetch.md §6.5: "`bash`'s Plan text is not touched"); so does any other tool.
+    #[test]
+    fn plan_over_inner_ask_for_bash_still_gives_exactly_plan_denial() {
+        let plan = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: SUMMARY_DEFAULT_PORT.to_string(),
+            })),
+        );
+        assert_eq!(
+            plan.decide(&bash_call("curl https://example.com/"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_denial("bash")
+            }
+        );
+        assert_eq!(
+            plan.decide(&call("read", serde_json::json!({})), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_denial("read")
+            }
+        );
+    }
+
+    /// §6.5, Plan column, pinned row: over an inner `Allow` for `webfetch` (a pinned host) Plan
+    /// is `Allow` — `webfetch` is outside `MUTATING_TOOLS`, so rule (a) never fires for it.
+    #[test]
+    fn plan_over_inner_allow_for_webfetch_allows() {
+        let plan = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Allow)),
+        );
+        assert_eq!(
+            plan.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// The whole §6.5 Plan column over the real `AllowlistPolicy` with a stub store behind it: a
+    /// pinned host is `Allow`; an unpinned one is `Deny` with `plan_fetch_denial`'s text; a URL
+    /// the parser refuses is `Allow` (the tool refuses it again, and `Deny` would carry the wrong
+    /// text); and with no store wired every fetch is `Deny` — "Plan and children can fetch
+    /// nothing" (§6.4) — while a call with no `url` stays `Allow`.
+    #[test]
+    fn plan_over_the_allowlist_policy_allows_pinned_and_denies_the_rest_for_webfetch() {
+        let plan_over = |answer: WebApproval| {
+            ModePolicy::new(
+                PermissionMode::Plan,
+                Box::new(AllowlistPolicy::v1().with_web_approvals(StubWebApprovals::new(answer))),
+            )
+        };
+        let url = "https://example.com:8443/";
+
+        assert_eq!(
+            plan_over(WebApproval::Pinned).decide(&webfetch_call(url), &cwd()),
+            PolicyDecision::Allow
+        );
+        for (summary, answer) in [
+            (SUMMARY_DEFAULT_PORT, unpinned_default_port()),
+            (SUMMARY_NON_DEFAULT_PORT, unpinned_non_default_port()),
+        ] {
+            assert_eq!(
+                plan_over(answer).decide(&webfetch_call(url), &cwd()),
+                PolicyDecision::Deny {
+                    reason: plan_fetch_denial(summary)
+                }
+            );
+        }
+        let malformed = WebApproval::Malformed {
+            reason: "the URL has no host".to_string(),
+        };
+        assert_eq!(
+            plan_over(malformed).decide(&webfetch_call("https:///"), &cwd()),
+            PolicyDecision::Allow
+        );
+
+        let unwired = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert_eq!(
+            unwired.decide(&webfetch_call(url), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_fetch_denial(NO_WEB_APPROVALS_SUMMARY)
+            }
+        );
+        assert_eq!(
+            unwired.decide(&call(WEBFETCH_TOOL_NAME, serde_json::json!({})), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// §6.5, Ask column: `Ask` is the identity function for `webfetch`, over every inner
+    /// decision — the new Plan cell touches no other mode.
+    #[test]
+    fn ask_mode_is_the_identity_for_webfetch() {
+        for inner in [
+            PolicyDecision::Allow,
+            PolicyDecision::Ask {
+                summary: SUMMARY_DEFAULT_PORT.to_string(),
+            },
+            PolicyDecision::Deny {
+                reason: "denied by the inner policy".to_string(),
+            },
+        ] {
+            let ask = ModePolicy::new(PermissionMode::Ask, Box::new(StubPolicy(inner.clone())));
+            assert_eq!(
+                ask.decide(&webfetch_call("https://example.com/"), &cwd()),
+                inner
+            );
+        }
+    }
+
+    /// §6.5, Auto column, unpinned row: `ModePolicy` widens only `bash` (Ruling A0), so over an
+    /// inner `Ask` for `webfetch` Auto stays `Ask` even with the sandbox enforced — a fetch runs
+    /// in the daemon's own process, and the sandbox contains nothing about it.
+    #[test]
+    fn auto_leaves_an_unpinned_webfetch_asking_even_with_the_sandbox_enforced() {
+        let enforced = auto_mode_enforcement();
+        let policy = ModePolicy::with_enforcement(
+            PermissionMode::Auto,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: SUMMARY_DEFAULT_PORT.to_string(),
+            })),
+            enforced,
+        );
+        assert_eq!(
+            policy.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SUMMARY_DEFAULT_PORT.to_string()
+            }
+        );
+    }
+
+    /// §6.5, Auto column, over the real `AllowlistPolicy`: a pinned host is fetched unasked — the
+    /// user's ruling of 2026-10-02 (§14 Q2), "approved means approved" — and a new host still
+    /// asks. Pinned from the decision side so the first unasked network egress Auto has is a
+    /// named test, not an accident of the `other => other` arm.
+    #[test]
+    fn auto_over_the_allowlist_policy_fetches_a_pinned_host_unasked_and_asks_about_a_new_one() {
+        let auto_over = |answer: WebApproval| {
+            ModePolicy::with_enforcement(
+                PermissionMode::Auto,
+                Box::new(AllowlistPolicy::v1().with_web_approvals(StubWebApprovals::new(answer))),
+                auto_mode_enforcement(),
+            )
+        };
+        assert_eq!(
+            auto_over(WebApproval::Pinned).decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            auto_over(unpinned_default_port())
+                .decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SUMMARY_DEFAULT_PORT.to_string()
+            }
+        );
+    }
+
+    /// §6.5, Child row, unpinned: `NoAsk(ModePolicy(Ask, AllowlistPolicy + host approvals))` is
+    /// `Deny` whose reason carries the summary verbatim, in both summary forms. A child cannot
+    /// reach a human, so it can fetch only from a host a human already approved.
+    #[test]
+    fn no_ask_over_an_unpinned_webfetch_denies_carrying_the_summary() {
+        for (summary, answer) in [
+            (SUMMARY_DEFAULT_PORT, unpinned_default_port()),
+            (SUMMARY_NON_DEFAULT_PORT, unpinned_non_default_port()),
+        ] {
+            let stack = NoAsk::new(Box::new(ModePolicy::new(
+                PermissionMode::Ask,
+                Box::new(AllowlistPolicy::v1().with_web_approvals(StubWebApprovals::new(answer))),
+            )));
+            match stack.decide(&webfetch_call("https://example.com:8443/"), &cwd()) {
+                PolicyDecision::Deny { reason } => {
+                    assert!(
+                        reason.contains(summary),
+                        "{reason:?} does not carry the summary {summary:?}"
+                    );
+                }
+                other => panic!("expected Deny, got {other:?}"),
+            }
+        }
+    }
+
+    /// §6.5, Child row, pinned: a pinned host passes through `NoAsk` as `Allow`.
+    #[test]
+    fn no_ask_over_a_pinned_webfetch_allows() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Ask,
+            Box::new(
+                AllowlistPolicy::v1()
+                    .with_web_approvals(StubWebApprovals::new(WebApproval::Pinned)),
+            ),
+        )));
+        assert_eq!(
+            stack.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// §6.5, last paragraph: a Plan parent's child gets the Plan text. `ModePolicy` sits inside
+    /// `NoAsk` (the ruled stack order), denies first, and `NoAsk` passes a `Deny` through
+    /// untouched — so the child sees `plan_fetch_denial`, not `NoAsk`'s generic prose.
+    #[test]
+    fn no_ask_over_plan_over_an_unpinned_webfetch_keeps_the_plan_text() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(
+                AllowlistPolicy::v1()
+                    .with_web_approvals(StubWebApprovals::new(unpinned_default_port())),
+            ),
+        )));
+        assert_eq!(
+            stack.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_fetch_denial(SUMMARY_DEFAULT_PORT)
+            }
+        );
     }
 }

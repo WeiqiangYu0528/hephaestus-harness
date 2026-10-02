@@ -799,3 +799,79 @@ describe("ApprovalPanel -- the honesty warnings", () => {
     expect(markup).not.toContain("\u202e");
   });
 });
+
+// webfetch-plan.md Task 15, coordinator ruling R4 (2026-10-02). "Allow always" on a `webfetch` card
+// pins a SCOPE -- the host, and the port when it is not the scheme's default (webfetch.md §6.3) --
+// and a person can read that scope in exactly one place: the card's summary line. `server`'s
+// `WebApprovals` writes it with the one URL parser, and this client never parses a URL
+// (webfetch.md §9.2), so it cannot work a port out for itself. `ApprovalPanel` already renders
+// `summary` whole -- no clamp, no ellipsis, nothing between the server's sentence and the screen but
+// `sanitize` -- so the component did not change. This pins that, because a later restyle that clamped
+// the policy line to one row would hide "on port 8443" and leave the button beside it promising more
+// than the card says.
+//
+// The two summaries are webfetch.md §6.5's two forms, character for character: a URL on a
+// non-default port, and a URL on its scheme's default port.
+const WEBFETCH_SCOPE_CASES = [
+  {
+    form: "non-default port",
+    url: "https://example.com:8443/admin",
+    summary: 'example.com:8443 is not an approved webfetch host and port; "Allow always" approves every later fetch from example.com on port 8443',
+    scopeTail: "on port 8443",
+  },
+  {
+    form: "default ports",
+    url: "https://example.com/admin",
+    summary: 'example.com is not an approved webfetch host; "Allow always" approves every later fetch from example.com on the default ports (80 for http, 443 for https)',
+    scopeTail: "(80 for http, 443 for https)",
+  },
+] as const;
+
+/** What React's static renderer writes for `text` between tags, so an expectation can be written as
+ * the sentence it is rather than as its markup. */
+function escapedText(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#x27;");
+}
+
+/** The markup inside the first element carrying `data-approval-role="<role>"`. */
+function roleMarkup(markup: string, role: string): string {
+  return markup.match(new RegExp(`<(\\w+)[^>]*data-approval-role="${role}"[^>]*>([\\s\\S]*?)</\\1>`))?.[2] ?? "";
+}
+
+describe("ApprovalTakeover -- a webfetch card names the scope Allow always pins (webfetch.md §6.5, ruling R4)", () => {
+  it("shows the URL as its argument line and the server's scope sentence whole, beside the unchanged Allow always button -- for both summary forms", () => {
+    const ordinaryButtons = decisionButtons(renderTakeover());
+    for (const { form, url, summary, scopeTail } of WEBFETCH_SCOPE_CASES) {
+      const markup = renderTakeover({ name: "webfetch", args: { url }, summary });
+
+      // The WHAT: the tool's name, and the URL as the one argument line -- nothing around it,
+      // nothing parsed out of it.
+      expect(markup, form).toMatch(/data-approval-role="tool-name"[^>]*>webfetch<\/p>/);
+      expect(roleMarkup(markup, "arguments"), form).toBe(escapedText(url));
+
+      // The scope: the server's sentence, whole -- the tail that says WHICH ports included -- with
+      // no ellipsis, no inline style and no clamp on the line that carries it. The class fragments
+      // below are deliberately incomplete (a regex, not class-name literals): Tailwind scans test
+      // files too, and a complete utility name here would emit a dead rule into the bundle.
+      const policyLine = roleMarkup(markup, "policy");
+      expect(policyLine, form).toContain(escapedText(summary));
+      expect(policyLine, form).toContain(scopeTail);
+      expect(policyLine, form).not.toContain("…");
+      const policyTag = markup.match(/<p[^>]*data-approval-role="policy"[^>]*>/)?.[0] ?? "";
+      expect(policyTag, form).not.toContain("style=");
+      expect(policyTag, form).not.toMatch(/trunc|clamp|ellipsis|nowrap|overflow-hid/);
+
+      // The button that sentence is read against: the very same Allow always button every other
+      // card carries -- the client adds no host-specific button, which would need a parsed URL.
+      const buttons = decisionButtons(markup);
+      expect(buttons, form).toEqual(ordinaryButtons);
+      const allowAlways = buttons[1] ?? "";
+      expect(allowAlways, form).toContain('aria-label="A — allow always"');
+      expect(allowAlways, form).toContain('data-approval-decision="allow_always"');
+      expect(allowAlways, form).toContain(">Allow always<kbd");
+
+      // A plain-ASCII URL and sentence trip no honesty warning.
+      expect(markup, form).not.toContain("data-sanitize-flag");
+    }
+  });
+});

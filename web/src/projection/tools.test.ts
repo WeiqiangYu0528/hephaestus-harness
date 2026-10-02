@@ -35,6 +35,29 @@ describe("argsSummary", () => {
     expect(argsSummary("edit", { path: "/c" })).toBe("/c");
   });
 
+  it("picks webfetch's url, verbatim", () => {
+    expect(argsSummary("webfetch", { url: "https://example.com/docs?page=2#top" })).toBe("https://example.com/docs?page=2#top");
+  });
+
+  it("falls back to compact JSON for a webfetch call whose url is missing or not a string", () => {
+    expect(argsSummary("webfetch", { notUrl: "x" })).toBe('{"notUrl":"x"}');
+    expect(argsSummary("webfetch", { url: 42 })).toBe('{"url":42}');
+    expect(argsSummary("webfetch", { url: null })).toBe('{"url":null}');
+    expect(argsSummary("webfetch", { url: ["https://example.com"] })).toBe('{"url":["https://example.com"]}');
+    expect(argsSummary("webfetch", {})).toBe("");
+    expect(argsSummary("webfetch", null)).toBe("");
+  });
+
+  it("only webfetch takes the url arm: any other tool's url argument is just JSON", () => {
+    expect(argsSummary("grep", { url: "https://example.com" })).toBe('{"url":"https://example.com"}');
+    expect(argsSummary("bash", { url: "https://example.com" })).toBe('{"url":"https://example.com"}');
+  });
+
+  it("truncates a long webfetch url like any other summary, so a card's summary stays one short line", () => {
+    const url = `https://example.com/${"a".repeat(SUMMARY_MAX_CHARS)}`;
+    expect(argsSummary("webfetch", { url })).toBe(`${url.slice(0, SUMMARY_MAX_CHARS)}…`);
+  });
+
   it("falls back to compact JSON for an unknown tool name", () => {
     expect(argsSummary("grep", { pattern: "x" })).toBe('{"pattern":"x"}');
   });

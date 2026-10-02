@@ -826,14 +826,15 @@ fn truncate_summary(text: &str) -> String {
 }
 
 /// The per-tool args digest a card shows (spec §5 (v2)): `bash` → its `command`,
-/// `read`/`write`/`edit` → their `path`, anything else → compact JSON truncated to
-/// [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME because the args are opaque JSON —
-/// the one place in the crate where a string, not a type, selects behavior; an unknown name
-/// falls to the JSON arm, never to a panic.
+/// `read`/`write`/`edit` → their `path`, `webfetch` → its `url` (webfetch.md §9.3), anything
+/// else → compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME
+/// because the args are opaque JSON — the one place in the crate where a string, not a type,
+/// selects behavior; an unknown name falls to the JSON arm, never to a panic.
 pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
     let picked = match name {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
+        "webfetch" => args.get("url").and_then(|v| v.as_str()),
         _ => None,
     };
     match picked {
@@ -1765,6 +1766,48 @@ mod tests {
         assert_eq!(args_summary("glob", &json!({})), "");
         // A bash call missing its command falls to the JSON arm, never panics.
         assert_eq!(args_summary("bash", &json!({"cmd": "x"})), r#"{"cmd":"x"}"#);
+    }
+
+    // `webfetch` → its `url` (webfetch.md §9.3, Task 16): the URL is the thing a human scans a
+    // card for, so the card shows it, not `{"url":"…"}`. `bash`'s shape, and the same ~60-char
+    // budget — the approval modal, not the card, is where the whole URL is shown
+    // (`screens/approval.rs`).
+    #[test]
+    fn args_summary_shows_the_url_of_a_webfetch_call() {
+        assert_eq!(
+            args_summary("webfetch", &json!({"url": "https://example.com/docs"})),
+            "https://example.com/docs"
+        );
+        // `max_bytes`, the schema's only other argument, can only LOWER the cap: it does not
+        // change what the card says.
+        assert_eq!(
+            args_summary(
+                "webfetch",
+                &json!({"url": "https://example.com/docs", "max_bytes": 500}),
+            ),
+            "https://example.com/docs"
+        );
+        // Truncation at the ~60-char budget, ellipsis appended, like every other summary.
+        let long = format!("https://example.com/{}", "a".repeat(80));
+        let summary = args_summary("webfetch", &json!({ "url": long }));
+        assert_eq!(summary.chars().count(), SUMMARY_MAX_CHARS + 1);
+        assert!(summary.starts_with("https://example.com/aaa"), "{summary}");
+        assert!(summary.ends_with('…'));
+    }
+
+    // A `webfetch` call whose `url` is missing, or not a string, falls to the JSON arm — never
+    // a panic, never an invented URL (the `bash` precedent in `args_summary_table`). The card's
+    // JSON is the COMPACT form `args_summary` has always used; the approval modal's fallback is
+    // the pretty one (`argument_lines_webfetch_without_a_string_url_falls_back_to_pretty_json`).
+    #[test]
+    fn args_summary_webfetch_without_a_string_url_falls_back_to_json() {
+        assert_eq!(
+            args_summary("webfetch", &json!({"max_bytes": 500})),
+            r#"{"max_bytes":500}"#
+        );
+        assert_eq!(args_summary("webfetch", &json!({"url": 7})), r#"{"url":7}"#);
+        // Empty args carry no summary, as for every other tool.
+        assert_eq!(args_summary("webfetch", &json!({})), "");
     }
 
     // --- Streaming (spec §5.6 (v2) + server spec §6.4.2) --------------------------------

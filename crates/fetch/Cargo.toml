@@ -1,0 +1,13 @@
+[package]
+name = "hephaestus-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No [dependencies] table yet. `ALLOWED["fetch"] = set()` and `EXTERNAL["fetch"] = {"ureq"}`
+# (scripts/check_boundaries.py, webfetch.md §7.1, §7.3): this crate names no `hephaestus-` crate
+# and takes exactly one external one. `ureq = "3.4"` arrives in webfetch-plan.md Task 5, with
+# DEFAULT FEATURES ONLY (Global Constraint 14) -- never `charset`, `cookies`, `socks-proxy`,
+# `json`, `brotli` or `platform-verifier`: Cargo unifies features across the workspace, so any of
+# them enabled here would change what `providers` and `mcp` link as well.

@@ -357,6 +357,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hephaestus-fetch"
+version = "0.1.0"
+
+[[package]]
 name = "hephaestus-gateway"
 version = "0.1.0"
 dependencies = [

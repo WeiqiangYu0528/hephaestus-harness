@@ -202,13 +202,17 @@ const ARGUMENT_INDENT: usize = 4;
 ///
 /// Per-tool, because the argument that matters differs by tool and burying it in pretty JSON
 /// is its own kind of hiding: `bash` is its whole `command`, the file tools are their `path`,
-/// and anything else — including a call whose expected argument is missing or not a string —
-/// falls back to pretty-printed JSON, which is honest for a tool this client has never heard
-/// of. Nothing here truncates; overlong text WRAPS (server-crate.md §6.4.5a).
+/// `webfetch` is its `url` (webfetch.md §9.3), and anything else — including a call whose
+/// expected argument is missing or not a string — falls back to pretty-printed JSON, which is
+/// honest for a tool this client has never heard of. Nothing here truncates; overlong text
+/// WRAPS (server-crate.md §6.4.5a). The URL is shown verbatim and never parsed: which host and
+/// port "Allow always" would approve is the approval summary's job (webfetch.md §6.5), which
+/// `draw` wraps beneath it.
 fn argument_lines(name: &str, args: &serde_json::Value, width: usize) -> Vec<String> {
     let single = match name {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
+        "webfetch" => args.get("url").and_then(|v| v.as_str()),
         _ => None,
     };
     let text = match single {
@@ -726,6 +730,129 @@ mod tests {
         ));
         let screen = snapshot(&mut app, 62, 20).join("\n");
         assert!(screen.contains("surprise"), "{screen}");
+    }
+
+    // --- `webfetch` (Task 16; webfetch.md §9.3 and §6.5) ------------------------------------
+
+    // webfetch.md §6.5's two approval summaries, byte for byte: what `server`'s `WebApprovals`
+    // writes (coordinator ruling R4, 2026-10-02) and this client can only show, because it
+    // never parses the URL.
+
+    /// The summary for a URL on a non-default port — the form R4 added: until then there was one
+    /// form, and it promised every port.
+    const SUMMARY_OTHER_PORT: &str = r#"example.com:8443 is not an approved webfetch host and port; "Allow always" approves every later fetch from example.com on port 8443"#;
+    /// The summary for a URL on its scheme's default port (§6.5's first form).
+    const SUMMARY_DEFAULT_PORTS: &str = r#"example.com is not an approved webfetch host; "Allow always" approves every later fetch from example.com on the default ports (80 for http, 443 for https)"#;
+
+    /// `webfetch`'s one argument line is its `url`, the way `bash`'s is its `command` — not
+    /// pretty JSON, and not `max_bytes`, which can only LOWER the cap. A URL has no spaces, so
+    /// a long one is a single token: `wrap` hard-splits it and every character comes back —
+    /// the query string, where data can leave, is the tail a clipped line would hide.
+    #[test]
+    fn argument_lines_returns_the_url_of_a_webfetch_call() {
+        let url = "https://example.com:8443/docs/intro?lang=en";
+        assert_eq!(
+            argument_lines("webfetch", &json!({ "url": url }), 80),
+            vec![url.to_string()]
+        );
+        assert_eq!(
+            argument_lines("webfetch", &json!({ "url": url, "max_bytes": 500 }), 80),
+            vec![url.to_string()]
+        );
+        // The URL cap is 2,048 bytes (webfetch.md §3.5): far wider than any terminal.
+        let long = format!("https://example.com/?q={}", "k".repeat(2000));
+        let rows = argument_lines("webfetch", &json!({ "url": long.clone() }), 40);
+        assert!(rows.len() > 40, "hard-split over many rows: {}", rows.len());
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+        assert_eq!(rows.concat(), long);
+    }
+
+    /// A `webfetch` call whose `url` is missing, or not a string, must not render an empty
+    /// WHAT: it degrades to pretty-printed JSON, which still names everything present (the
+    /// `bash` precedent, `a_malformed_bash_call_degrades_to_json_rather_than_to_nothing`).
+    #[test]
+    fn argument_lines_webfetch_without_a_string_url_falls_back_to_pretty_json() {
+        assert_eq!(
+            argument_lines("webfetch", &json!({ "max_bytes": 500 }), 80),
+            vec!["{", r#""max_bytes": 500"#, "}"]
+        );
+        assert_eq!(
+            argument_lines("webfetch", &json!({ "url": 7 }), 80),
+            vec!["{", r#""url": 7"#, "}"]
+        );
+    }
+
+    /// The modal's WHAT for a `webfetch` call is the URL itself, verbatim, on one row of its
+    /// own under the tool's name — never `{ "url": ... }` JSON, which is what an arm-less
+    /// `argument_lines` shows (and what the web card's `singleArgumentText` is a port of).
+    #[test]
+    fn a_webfetch_call_shows_its_url_in_the_modal_not_json() {
+        let url = "https://example.com:8443/docs/intro?lang=en";
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_wf",
+            "webfetch",
+            json!({ "url": url, "max_bytes": 500 }),
+            SUMMARY_OTHER_PORT,
+        ));
+        let lines = snapshot(&mut app, 62, 24);
+        let rows: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
+        assert!(
+            rows.contains(&"webfetch"),
+            "the tool is named on its own row: {rows:?}"
+        );
+        assert!(rows.contains(&url), "the URL is one verbatim row: {rows:?}");
+        let screen = lines.join("\n");
+        assert!(
+            !screen.contains("\"url\""),
+            "the URL arm, not the pretty-JSON fallback: {screen}"
+        );
+        assert!(
+            !screen.contains("max_bytes"),
+            "an argument that only lowers the cap is not what a human approves: {screen}"
+        );
+    }
+
+    /// webfetch.md §6.5, coordinator ruling R4 (2026-10-02): the approval summary names exactly
+    /// the scope "Allow always" will pin — the port included when it is not the scheme's
+    /// default. The web card shows it whole (it wraps and never clamps); so must this modal:
+    /// wrapped by `wrap`, never cut, at every width from a cramped terminal (the summary takes
+    /// four or five rows) to a wide one (it takes one). Both forms, because the scope sentence
+    /// is what "Allow always" is read against.
+    #[test]
+    fn the_modal_shows_the_webfetch_scope_summary_whole_wrapped_never_cut() {
+        for (url, summary) in [
+            ("https://example.com:8443/docs/intro", SUMMARY_OTHER_PORT),
+            ("https://example.com/docs/intro", SUMMARY_DEFAULT_PORTS),
+        ] {
+            for width in [40u16, 62, 100, 160] {
+                let mut app = app_mid_turn();
+                app.update(approval_request_for(
+                    0,
+                    "call_wf",
+                    "webfetch",
+                    json!({ "url": url }),
+                    summary,
+                ));
+                let lines = snapshot(&mut app, width, 30);
+                // The wrapped rows reassemble into the summary verbatim: nothing was dropped
+                // between its first word (the host and port) and its last (the scope).
+                let reassembled = lines
+                    .iter()
+                    .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    reassembled.contains(summary),
+                    "width {width}: the rows must reassemble into the summary verbatim: \
+                     {reassembled}"
+                );
+            }
+        }
     }
 
     /// `wrap` is TOTAL: every character survives, at every width, including widths narrower

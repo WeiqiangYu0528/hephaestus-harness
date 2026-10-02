@@ -50,9 +50,16 @@ export function truncateSummary(text: string): string {
 }
 
 /** The per-tool args digest a card shows (`chat.rs:630-647`'s `args_summary`): `bash` -> its
- * `command`, `read`/`write`/`edit` -> their `path`, anything else -> compact JSON truncated to
- * [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME, exactly as the Rust source does, because
- * the args are opaque JSON -- an unknown name falls to the JSON arm, never throws. */
+ * `command`, `read`/`write`/`edit` -> their `path`, `webfetch` -> its `url`, anything else ->
+ * compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME, exactly as the
+ * Rust source does, because the args are opaque JSON -- an unknown name falls to the JSON arm,
+ * never throws.
+ *
+ * The `webfetch` arm is the port of the `"webfetch"` arm webfetch-plan.md Task 16 adds to
+ * `args_summary` in `crates/tui/src/chat.rs` (`args.get("url")`): a port that gains an arm its
+ * source lacks has drifted (webfetch.md §9.3), so the two land together. The URL is shown as the
+ * model wrote it and never parsed (webfetch.md §9.2) -- a summary line is not where a host gets
+ * decided; the approval card is, and it shows the server's own summary of the scope. */
 export function argsSummary(name: string, args: unknown): string {
   let picked: string | undefined;
   if (name === "bash" && isRecord(args) && typeof args.command === "string") {
@@ -63,6 +70,8 @@ export function argsSummary(name: string, args: unknown): string {
     typeof args.path === "string"
   ) {
     picked = args.path;
+  } else if (name === "webfetch" && isRecord(args) && typeof args.url === "string") {
+    picked = args.url;
   }
   if (picked !== undefined) {
     return truncateSummary(picked);

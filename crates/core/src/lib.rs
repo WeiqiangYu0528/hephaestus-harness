@@ -42,6 +42,7 @@ pub mod steering;
 pub mod step;
 pub mod task_tool;
 pub mod turn;
+pub mod web_approvals;
 
 pub use approver::{
     ApprovalDecision, ApprovalPrompt, Approver, DenyingApprover, RecordingApprover,
@@ -98,7 +99,8 @@ pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_p
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{
     AllowlistPolicy, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy, PolicyDecision,
-    auto_mode_enforcement, auto_mode_unavailable_reason, plan_denial, plan_safe_bash,
+    WEBFETCH_TOOL_NAME, auto_mode_enforcement, auto_mode_unavailable_reason, plan_denial,
+    plan_fetch_denial, plan_safe_bash,
 };
 pub use prompt::{
     HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,
@@ -124,3 +126,4 @@ pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
 pub use task_tool::{INJECTION_FRAMING, TaskTool};
 pub use turn::{Agent, PreludeInjection, TurnError};
+pub use web_approvals::{WebApproval, WebApprovals};

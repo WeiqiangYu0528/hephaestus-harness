@@ -3505,6 +3505,20 @@ mod tests {
         );
     }
 
+    // ---- speculation_safe("webfetch") is false ----
+
+    #[test]
+    fn speculation_safe_is_false_for_webfetch() {
+        assert!(
+            !speculation_safe(crate::policy::WEBFETCH_TOOL_NAME, &NoToolHooks),
+            "a `webfetch` call must never start before its AssistantMessage lands (webfetch.md \
+             §6.6, webfetch-plan.md Global Constraint 20): a speculatively started call skips \
+             the gate, so the fetch would run with no approval at all, and a GET leaks its URL \
+             the moment it is sent — speculation_safe's closed list does not change, and this \
+             pins that it already excludes \"webfetch\""
+        );
+    }
+
     // ---- hooks-plan.md Task 5, hooks.md §4.4: configuring any PreToolUse handler makes
     // speculation_safe answer false for EVERY tool, not just the mutating ones ----
 

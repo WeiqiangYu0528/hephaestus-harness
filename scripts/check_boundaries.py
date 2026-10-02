@@ -62,6 +62,16 @@ ALLOWED: dict[str, set[str]] = {
     # that row's own comment, below), not here — `server` is this crate's only internal
     # consumer (hooks-plan.md Global Constraint 5).
     "hooks": {"events"},
+    # webfetch.md §7.1: a new crate depending on NO `hephaestus-` crate — `set()` like `vcs`'s row
+    # above, and for `vcs`'s reason (diffs.md §1.1): it returns plain owned data (the parsed
+    # `FetchUrl`, `Fetched`, the proxy seam's three types), consumed by exactly ONE mapper in
+    # `server` (`WebAdapter`, `crates/server/src/web_ops.rs`), so a `fetch` -> `events` edge would
+    # protect no boundary. It may NOT name `tools`, for `mcp`'s reason (that row above): the
+    # `WebOperations` seam's implementation lives in `server`, which depends on both, exactly as
+    # `SandboxedExec` lives in `core` (tools-crate.md §5.3). `ALLOWED["server"]` gains "fetch" in
+    # webfetch-plan.md Task 10 (Global Constraint 13), not here — `server` is this crate's only
+    # internal consumer.
+    "fetch": set(),
     "core": {"events", "providers", "tools", "sandbox"},
     # server gained vcs in diffs-plan.md Task 7 (diffs.md §1.1's ruling): server is the CALLER —
     # it brackets a turn with two `vcs::capture` calls and maps the result into the
@@ -197,6 +207,23 @@ EXTERNAL: dict[str, set[str]] = {
     # no-async-runtime reason (Global Constraint 1). No `shlex`, no `tempfile` either -- the
     # argv split's quote-stripping is hand-written too (hooks-plan.md Global Constraint 3).
     "hooks": {"serde", "serde_json"},
+    # webfetch.md §7.3: `ureq` and NOTHING else, ever. This crate is a THIRD CONSUMER of the
+    # workspace's `ureq` 3.4 (`providers`' and `mcp`'s rows above), not a new tree: the same
+    # lockfile entry, the same rustls and gzip, so `Cargo.lock` gains exactly one package, the
+    # member itself. DEFAULT FEATURES ONLY (webfetch-plan.md Global Constraint 14): Cargo unifies
+    # features across the workspace, so `charset`, `cookies`, `socks-proxy`, `json`, `brotli` or
+    # `platform-verifier` enabled here would change what `providers` and `mcp` link too
+    # (`encoding_rs`, `cookie_store` or a SOCKS stack in every crate). This script reads manifests
+    # and cannot see features, so the rule is recorded HERE, in the map, rather than being
+    # invisible. Refused BY NAME, each argued in webfetch.md §7.3 so a later task cannot
+    # reintroduce one quietly: `url` and `idna` (the parser is hand-written, §7.5, and IDN is
+    # refused rather than converted, §3.6); `html5ever`, `htmd`, `html2md`, `html2text`, `scraper`
+    # and `lol_html` (the converter is a hand-written single-pass tokenizer, §7.4); `regex`
+    # (hooks' precedent: the converter is a state machine, not patterns); `encoding_rs` (two
+    # charsets by table, the rest refused, §3.4); `tokio` and `reqwest` (CLAUDE.md's
+    # no-async-runtime invariant — `ureq` is the blocking client the workspace already chose).
+    # No `serde`/`serde_json` either: nothing in this crate is JSON.
+    "fetch": {"ureq"},
     # toml is DEV-ONLY in core (ingredients tests parse the on-disk TOML shape directly,
     # provider-wiring spec §3 (amended 2026-08-21)); this map covers dev-deps too, so it is
     # named here — the config LOADER still lives in cli alone.

@@ -273,8 +273,11 @@ comments cite them by number, as `core`'s and `mcp`'s do.
 `crates/fetch/src/constants.rs` (new), stub files `crates/fetch/src/{url,guard,html,resolve,proxy,http,fetch}.rs`
 (new — each holds only its module doc, so Tasks 2–6b never edit `lib.rs` beyond their `pub use`
 lines; only Tasks 2, 6 and 6b add any, each in a wave of its own, and Tasks 3, 4 and 5 never touch
-`lib.rs` — clarified 2026-10-02, design review), root `Cargo.toml` (`members` gains
-`"crates/fetch"`), `scripts/check_boundaries.py`.
+`lib.rs` — clarified 2026-10-02, design review), the stub `crates/fetch/src/testserver.rs` (new, a
+module doc only, declared `#[cfg(test)] mod testserver;` in `lib.rs` so that Task 5 fills it
+without touching `lib.rs` — added 2026-10-02, Task 1 close-out), root `Cargo.toml` (`members`
+gains `"crates/fetch"`), `scripts/check_boundaries.py`, `scripts/test_check_boundaries.py`
+(`RealTreeTests`' crate count, 13 → 14 — added 2026-10-02, Task 1 close-out).
 
 `Cargo.toml`: package `hephaestus-fetch`, workspace version/edition/license/repository, **no
 dependencies yet** (`ureq` arrives in Task 5). `lib.rs`: `#![forbid(unsafe_code)]`,
@@ -520,8 +523,9 @@ printed.
 ## Task 5: one pinned hop — `resolve.rs`, `http.rs`, and the test server
 
 **Files:** `crates/fetch/src/resolve.rs`, `crates/fetch/src/http.rs`,
-`crates/fetch/src/testserver.rs` (new, `#[cfg(test)]`), `crates/fetch/Cargo.toml` (`ureq = "3.4"`).
-**Depends on:** Tasks 2, 3.
+`crates/fetch/src/testserver.rs` (stubbed by Task 1 and declared `#[cfg(test)]` in `lib.rs`; this
+task fills it and does not touch `lib.rs` — amended 2026-10-02, Task 1 close-out),
+`crates/fetch/Cargo.toml` (`ureq = "3.4"`). **Depends on:** Tasks 2, 3.
 
 `resolve.rs`:
 

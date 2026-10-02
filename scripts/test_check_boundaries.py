@@ -256,17 +256,18 @@ class WebLayersTests(unittest.TestCase):
 
 class RealTreeTests(unittest.TestCase):
     """Item 6 of Task 1's "Tests first" list: the whole script still passes on the real tree,
-    with the workspace's crate count (13, below)."""
+    with the workspace's crate count (14, below)."""
 
     def test_real_tree_passes_with_expected_crate_count(self) -> None:
         root = Path(__file__).resolve().parent.parent
         crate_failures, crate_count = cb.check_crates(root)
         self.assertEqual(crate_failures, [])
-        # 13 = the crate table in CLAUDE.md: events, protocol, providers, tools, sandbox, vcs, mcp,
-        # hooks, core, server, tui, gateway, cli. This read 10 when Task 1 wrote it (before `vcs`,
-        # `mcp` and `hooks` landed) and nothing bumped it; add a crate -> add its `ALLOWED` row
-        # AND bump this, deliberately, in the same commit.
-        self.assertEqual(crate_count, 13)
+        # 14 = the crate table in CLAUDE.md: events, protocol, providers, tools, sandbox, vcs, mcp,
+        # hooks, fetch, core, server, tui, gateway, cli (`fetch`'s row is owed there by
+        # webfetch-plan.md Task 18). This read 10 when web-client-plan.md Task 1 wrote it (before
+        # `vcs`, `mcp` and `hooks` landed) and nothing bumped it; add a crate -> add its `ALLOWED`
+        # row AND bump this, deliberately, in the same commit.
+        self.assertEqual(crate_count, 14)
 
         web_failures, _summary = cb.check_web(root / "web")
         self.assertEqual(web_failures, [])
