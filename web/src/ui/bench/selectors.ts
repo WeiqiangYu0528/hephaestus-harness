@@ -39,14 +39,17 @@ import type { TodoItem } from "../../wire/generated/TodoItem";
 // tree" mislabel this fix was asked to consider does not apply, and adding it would itself be
 // dishonest. What DOES explain a plain-text turn (no tool call) still showing files changed:
 // `hephaestus_vcs::capture` stages the WHOLE worktree (`git add -A`) on both sides, and the
-// daemon's own SQLite session file (`--db`, default `./hephaestus.db`, plus its `-wal`/`-shm`
-// sidecars under WAL mode) ordinarily lives inside that same worktree and is written to on every
-// turn -- so an untracked database file the agent never touched can legitimately differ between
-// the turn's baseline and head captures. That is a real scoping gap (the daemon's own state
-// should not be inside the snapshot it takes of the user's repository), but it is a Rust-side,
-// `crates/vcs`/`crates/server` fix, out of this web-only pass's reach (no `cargo`) -- recording
-// it here rather than papering over it with client-side wording is the honest thing this comment
-// can do about it.
+// daemon's own SQLite session file (plus its `-wal`/`-shm` sidecars under WAL mode) used to live
+// inside that same worktree by default (`./hephaestus.db`), and every turn writes to it -- so
+// an untracked database file the agent never touched could legitimately differ between the
+// turn's baseline and head captures. That was a real scoping gap (the daemon's own state should
+// not be inside the snapshot it takes of the user's repository), and state-dir.md closes it for
+// the DEFAULT database: it now lives under `$HEPH_STATE_DIR/projects/<key>/`, outside every
+// project worktree. Measured hands-on 2026-10-02: both real turns in a scratch project reported
+// "no file changes this turn" while three untracked planted database files (`hephaestus.db`
+// and its `-wal`/`-shm`) sat in the worktree. An explicit `--db` that points INSIDE the worktree
+// still reproduces the gap, and closing that one remains a Rust-side `crates/vcs`/`crates/server`
+// fix, out of this web-only file's reach.
 // ---------------------------------------------------------------------------------------
 
 /** The one `ChatItem` variant the Changes panel reads. Named here (rather than importing

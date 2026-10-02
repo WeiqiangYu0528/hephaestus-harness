@@ -1,6 +1,6 @@
 //! Resolves and loads the effective `AgentConfig` for one run of `hephaestus repl`/`serve`
 //! (provider-wiring spec §3.5, plan Task 4): `--config PATH` (or the default `./hephaestus.toml`
-//! — the TOML sibling of `main.rs`'s `DEFAULT_DB`, `./hephaestus.db`) is parsed as TOML, then the
+//! — project-local, unlike `state::default_db_path`'s db, state-dir §5) is parsed as TOML, then the
 //! three `HEPH_OPENAI_*` env vars overlay it field-by-field (env wins over the file, per §3.5's
 //! precedence rule: env > file > built-in default). `cli` deserializes straight into
 //! `hephaestus_server::AgentConfig` (re-exported from `core`) — this confines the new `toml`

@@ -25,6 +25,25 @@ with provenance from deep-research reports on 10 existing harnesses, lives in
 
 The dependency graph is enforced: `python3 scripts/check_boundaries.py`.
 
+## Where state lives
+
+Hephaestus keeps its own state out of your project folder, under `$HEPH_STATE_DIR`
+(default `~/.hephaestus`):
+
+- `projects/<key>/hephaestus.db` — the event log for one project folder (`<key>` is the folder's
+  path with `/` → `-`, plus a hash), with SQLite's `-wal`/`-shm` and `evicted/` (full bodies of
+  oversized tool outputs) beside it.
+- `daemons/<key>.json` — the running daemon's registry record (mode 0600), with its `<key>.log`
+  beside it.
+- `mcp.json`, `hooks.json`, `mcp-approvals.json` — user-scope config and MCP approvals.
+
+Files you write or curate stay in the project: `hephaestus.toml`, `.mcp.json`, and `.hephaestus/`
+(memory and skills).
+
+`--db PATH` overrides the database. An older `./hephaestus.db` is left untouched; run with
+`--db ./hephaestus.db` to keep using it. In a git repository, turn snapshots live in that
+repository's `.git` under `refs/hephaestus/`.
+
 ## Development
 
 ```bash

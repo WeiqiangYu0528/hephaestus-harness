@@ -181,8 +181,10 @@ pub struct GatewayConfig {
     pub cwd: PathBuf,
 
     /// Absolute path of the database this daemon opens. Part of the published record (spec
-    /// §6.2); a second daemon for the same `cwd` with a different `db` reads back as
-    /// `Foreign`, not the same daemon (spec §6.4, §6.5).
+    /// §6.2); a second daemon for the same `cwd` with a different `db` is not the same daemon
+    /// (spec §6.4, §6.5): the first one's record reads back as `Foreign` only while that daemon
+    /// is alive, and as `Stale` once it is dead (amended 2026-10-02, state-dir.md §3.3), so a
+    /// dead daemon's record never blocks a start on another database.
     pub db: PathBuf,
 
     /// `$HEPH_STATE_DIR` (default `~/.hephaestus`) — the root the registry (plan Task 9) and

@@ -1003,6 +1003,18 @@ rules in short form.)
   `windowControlsOverlay` in `web/src/`. **Version cost:** `PROTOCOL_VERSION` 22 → 23,
   `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, no new crate, npm +1 (`lucide-react`) −3 (`@fontsource`).
 
+  **The state directory has landed** (2026-10-02) — spec [state-dir.md](docs/design/state-dir.md),
+  plan [state-dir-plan.md](docs/plans/state-dir-plan.md), result in the spec's §0.1. The default
+  database and the eviction side-cars moved out of the project folder to
+  `$HEPH_STATE_DIR/projects/<key>/`; user-authored files, `.hephaestus/` and `.git/refs/hephaestus/`
+  did not, and an old `./hephaestus.db` is never opened unless `--db` names it. The registry
+  re-keyed with it (`<key>` = flattened path + 16-hex FNV-1a hash), closing gateway Q11. A
+  transitional guard (`live_legacy_record`, §3.4) refuses a second daemon on a database an older
+  build's daemon still serves; remove it at 1.0, or once the maintainer rules no pre-change daemon
+  can still run. **Version cost:** `SCHEMA_VERSION`/`PROTOCOL_VERSION`/`DB_SCHEMA_VERSION` +0,
+  `DaemonRecord` +0 fields (its file name changed), zero lines of code in `core` and `web/`.
+  **Gaps (§13):** a cross-session eviction collision, no Electron notice, no retention sweep.
+
 ## Where the docs are
 
 - [docs/design.md](docs/design.md) — the decision table for the whole system, with provenance

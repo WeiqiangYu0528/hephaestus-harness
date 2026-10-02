@@ -1,6 +1,7 @@
 # The state directory — Hephaestus's own files leave the project folder
 
-Status: **SPEC, 2026-10-02.** Plan: [docs/plans/state-dir-plan.md](../plans/state-dir-plan.md).
+Status: **LANDED 2026-10-02** (was: SPEC; the measured result is §0.1). Plan:
+[docs/plans/state-dir-plan.md](../plans/state-dir-plan.md).
 Branch `gui-design`, written against `db4bc5a`. Touches `cli`, `gateway`, `server` and
 `electron/`; amends cli-crate.md, gateway-crate.md, gui.md, provider-wiring.md,
 electron-shell.md, CLAUDE.md and README.md (exact text in §12).
@@ -34,6 +35,114 @@ The eviction side-car directory moves too, from `./.hephaestus-evicted/` to
 the process prints one line on stderr naming the new location and the `--db` that keeps the old
 file in use (§6). Version cost: `SCHEMA_VERSION` **+0**, `PROTOCOL_VERSION` **+0**,
 `DB_SCHEMA_VERSION` **+0**. `DaemonRecord` gains no field; only its file name changes (§10).
+
+### 0.1 Result — measured at closure (plan T6, 2026-10-02)
+
+**The ruling shipped as written, and every delta §10 predicted held.** Measured with
+`git diff --numstat db4bc5a..HEAD` at `3530747`. **Every line count here leaves out
+`docs/design/webfetch.md` and `docs/plans/webfetch-plan.md`**: another pipeline's docs commits,
+`362368d` and `5cfac3f`, carry them and touch nothing else. T6's own edits are in no range figure.
+The execution record (commits, gates, deviations) is the plan's "Result — closure"; this section
+keeps what bears on the design.
+
+| §10 row | Measured |
+|---|---|
+| `SCHEMA_VERSION`, `PROTOCOL_VERSION`, `DB_SCHEMA_VERSION` **+0** | 10 → 10, 23 → 23, 2 → 2 |
+| `DaemonRecord` **+0** fields; the file name changes | 9 fields before and after; one doc comment reworded; JSON unchanged |
+| `Cargo.lock`, `scripts/check_boundaries.py`, dependencies **+0** | the first two byte-identical (`git diff --quiet`, exit 0); no `Cargo.toml`, `package.json` or lockfile among the 20 changed files |
+| `events` and `protocol` surfaces **+0** | `crates/events` and `crates/protocol`: 0 files changed |
+| **Zero lines:** `core`, `providers`, `tools`, `sandbox`, `vcs`, `mcp`, `hooks`, `tui`, `web/`, `gateway/examples`, `gateway/tests` | **0** each. `crates/core` was the prediction marked most at risk. It held because the override lives in `server` and is applied after `build_agent_parts` returns (§7.2) |
+| **Non-zero:** `gateway/src/{registry,config}.rs` | exactly those two: +1190/-109 and +13/-0 |
+| `server/src/dispatch.rs` only | exactly that file: +178/-1 |
+| `cli/src/{main,lib,state}.rs`, `cli/tests/end_to_end.rs` | exactly those four: +369/-116, +6/-0, +384/-0 (new), +1160/-114 |
+| `electron/src/gui.js` (the message only); four `electron/tests` files | +8/-6 (the message, `dbPath` deleted, the guard's doc re-reasoned; no logic); +67/-14, +59/-17, +15/-3, +13/-3 |
+| New public API | exactly the row. The one new enum, `DbChoice`, is in the `state` module. No existing public enum in the six changed source files gained or lost a variant |
+
+**Declared exceptions, made by the closure itself.** Three comment-only edits that the lists above do
+not name. **`web/` +11/-8 comment lines, 0 code** (`ui/bench/selectors.ts`): an exception to the
+plan's Global Constraint 4, because that comment recorded the in-worktree database as a scoping gap
+that this change closes for the default database. `crates/gateway/src/lib.rs` +4/-2 and
+`crates/cli/src/config.rs` +1/-1 are doc comments that named the old default and the old `Foreign`
+rule.
+
+**No §10 prediction came out wrong. Three claims elsewhere in this document did,** each found by use
+or by review, not by counting, and each corrected in place:
+
+1. **§3.3, as first written: a record for this folder on another database reads `Foreign`.**
+   Mechanism: `Foreign` means "never overwrite" (gateway-crate.md §6.5), and `discover` compared `db`
+   before it probed. So a *dead* daemon's record blocked every start on the other database, and the
+   refusal told the user to stop a pid that no longer existed. Found hands-on (item 10 below).
+   Fixed in `3530747`; §3.3's amendment states the rule now.
+2. **§3.4, as first written: `live_legacy_record` is read-only and costs one `stat`.** Mechanism:
+   true only while `daemons/` is missing. Once it exists, `verify_private_dir` → `current_uid`
+   creates and unlinks `.uid-probe.<pid>` under the state root. Corrected in §3.4's bullets and in
+   gateway-crate.md.
+3. **§3.4's table covered every case.** It listed an old daemon running when a new build starts, and
+   not the reverse. Mechanism: the guard runs in the new build, so it cannot see an **older** build
+   start later. That build reads only the legacy key, where a new-build daemon never registers, so it
+   finds nothing and starts a second daemon on the same file. Bounded, not corrupting: SQLite
+   serializes the writes, and `PRIMARY KEY (session, seq)` refuses a second writer's append to a
+   shared session. Added as the table's fourth row; no mirror record, by the coordinator's ruling.
+
+**Hands-on, in the product** (plan T6 step 2). Run by the coordinator on 2026-10-02: the debug binary
+from the `76d58a7` tree, a scratch git project holding a copy of a real `./hephaestus.db` (1 session),
+a temp `HEPH_STATE_DIR`, and a real provider (Ollama `qwen3.8:27b-mlx`, Ask mode).
+
+| # | Run | Measured |
+|---|---|---|
+| 1 | `gui --no-open`, no `--db` | Exit 0. Stdout is exactly 1 line, the URL. Stderr is exactly §6's notice. The key for `/private/tmp/…/smoke-statedir/proj` is 113 bytes (a 96-byte slug, the maximum); the cut lands mid-word, between "Download" and "s", as §2.1 specifies. An independent Python FNV-1a gives the same key |
+| 2 | the browser pane | The client connected to the new, empty database. The planted session was absent; only the client's auto-created "New session" was listed |
+| 3 | a real turn | `bash seq 1 100000`, approved once: 588,895 bytes, evicted to `<state>/projects/<key>/evicted/0-0-0.txt`. A follow-up `read` of that file ran with **no approval prompt** and returned "1, 2, 3" (§7.1 holds in the product) |
+| 4 | the project folder afterwards | `git status --porcelain --ignored` shows only the 3 planted files. No `.hephaestus-evicted/`. The planted db, `-wal` and `-shm` are identical in shasum, size and mtime |
+| 5 | the state tree | `projects/`, `projects/<key>/` and `daemons/` are all `0700`; `<key>/` holds `hephaestus.db`, `-wal`, `-shm` and `evicted/`. **`evicted/` itself is `0755` with `0644` files** (core's eviction write, default umask); its `0700` parent protects it (F12) |
+| 6 | the Electron dev shell, driven through Playwright `_electron`, same state dir | It attached to the default daemon; the sidebar listed exactly the new session; the screenshot was read |
+| 7 | idle shutdown | After 300 s the registry record was removed cleanly; only the `.log` remained |
+| 8 | `gui --no-open --db ./hephaestus.db` | Exit 0, one URL line, **empty stderr** (no notice for an explicit `--db`). The browser listed the planted session ("Hi", project "temp") |
+| 9 | `gui --no-open`, no `--db`, while that daemon was up | Exit 1: a refusal carrying §3.3's note, which names `--db <proj>/hephaestus.db` and the pid. The legacy notice printed first |
+| 10 | a default daemon stopped with SIGTERM, then `gui --no-open --db ./hephaestus.db` | Exit 1, "…or stop pid 26321 first…", about a pid that was already dead. A signal does not clean up the record, and `discover` read the mismatched db as `Foreign` before probing: claim 1 above |
+
+**Review and gates.**
+- **Opus review of Batches A+B (2026-10-02): no blocker.** It found the golden vectors, the single
+  key function, the `--db <abs>` forwarding, the fail-before-IO checks, the guard's lack of false
+  positives and Global Constraints 4, 7, 8 and 9 clean (the plan's Result lists each). Its findings:
+  the one-direction guard (claim 3 above, MEDIUM); a recreated `projects/` at `0755` (F10, LOW);
+  client/daemon identity that depends on how the state dir is spelled (F11, LOW, plausible); and
+  some stale doc spots, fixed by the fix batch and by this closure, except one in
+  `docs/design/webfetch.md`, which is the webfetch pipeline's to fix.
+- **Gate B** (the `76d58a7` tree): `cargo nextest run --workspace` ran 3184 tests, 3183 passed, 1
+  failed, 4 skipped; fmt, clippy `-D warnings`, `check_boundaries.py` and `cargo build -p
+  hephaestus-cli` green; Electron e2e 1 of 1; web e2e 80 passed, 1 skipped. The one failure is a
+  pre-existing macOS-appearance test (F9).
+- **Fix-batch gate**, scoped to `gateway` and `cli`: 694 of 694, the example's 6, clippy,
+  boundaries and 101 Electron unit tests, all green.
+- Tests: +59 added and -6 removed by name (net +53). §11.1 item 8 and §11.4 list the fix batch's.
+
+**Follow-ups, each with its trigger.** F1-F5 are plan T6 step 4's five, with §13's text; F6-F12 came
+out of the batches, the review and the hands-on. The plan's "Result — closure" carries the same list
+with the detail.
+
+| # | Follow-up | Trigger |
+|---|---|---|
+| F1 | **Cross-session eviction collision** (§7.3, §13.1). Pre-existing. Batch A found why it is not a one-liner: `AgentIngredients::build` has no session id. Repair: a defaulted `build_for_session(&SessionId, cwd, model)`, overridden only by `LiveIngredients`, plus four call sites (`dispatch_submit_turn_inline`, `spawn_turn_thread`, two `delegate.rs` run impls) | the first report of a body replaced across sessions, or the next change to the `AgentIngredients` trait |
+| F2 | **An Electron channel for the notice** (§13.3, §16 Q4): app users see an empty list without explanation | the maintainer answers §16 Q4 (a protocol field would cost a `PROTOCOL_VERSION` bump) |
+| F3 | **A `hephaestus projects` listing and cleanup verb** (§13.4): no retention sweep, and automatic deletion would be a new policy | the first time disk use under `projects/` matters, or the first hand-run `rm -rf projects/<key>` |
+| F4 | **Remove the transitional guard** (§3.4, §13.7), its tests and the reverse row | 1.0, or earlier when the maintainer rules no pre-change daemon can still be running |
+| F5 | **README's stale crate table** (§13.8) | the next README edit or the next new crate |
+| F6 | `run_serve_ws` builds the legacy record path from a `"daemons"` literal, because `registry` has no helper for it | it goes with the guard (F4) |
+| F7 | No end-to-end test for §4's "a daemon that cannot prepare its folder never publishes a record" | the next change to `run_serve_ws`'s start order |
+| F8 | `target/debug/deps` holds about 1.6M entries (environment, not code) | `cargo` or Spotlight slows down, or disk pressure |
+| F9 | `hephaestus-sandbox::enforcement defaults_read_still_works_in_auto_on_macos` reads `AppleInterfaceStyle`, which exists only in Dark mode. Pre-existing, unrelated, already filed separately; not fixed here | its own filing; it fails on any Light-mode host |
+| F10 | Repair or create `projects/` through the private-dir helper, so a recreated directory is never `0755` (review finding 2) | the first `TooPermissive` refusal after a state-dir deletion, or the next change to `core`'s eviction write |
+| F11 | Canonicalize the state root (review finding 3) | the first `Foreign` between a hand-started daemon and a client that spell the state dir differently, or the next change to `resolve_state_dir_from` |
+| F12 | `evicted/` is `0755` with `0644` files under a `0700` parent (hands-on 5) | with F10, or the day `projects/<key>/` stops being the boundary (§4 lets the user symlink it to another volume) |
+
+§13.2, §13.5 and §13.6 stay recorded gaps with no follow-up. `docs/design/webfetch.md:377` still names
+`.hephaestus-evicted/`; that one is the webfetch pipeline's to fix.
+
+**§12.8 as applied.** README's "Where state lives" adds two things to §12.8's text, both from §1:
+the `<key>.log` beside the registry record, and one sentence naming what stays in the project
+(`hephaestus.toml`, `.mcp.json`, `.hephaestus/`). Without the second, "keeps its own state out of your
+project folder" would mislead anyone who finds `.hephaestus/MEMORY.md` in their repo.
 
 ---
 
@@ -741,7 +850,35 @@ literally.
    fixtures (`:1106`, `:1121`):
    - `Some` for a live record at the legacy name with the same cwd and db;
    - `None` when absent, for another cwd, another db, a stale probe, or undecodable bytes;
-   - `None` with no `daemons/` at all, and `daemons/` still absent afterwards (read-only).
+   - `None` with no `daemons/` at all, and `daemons/` still absent afterwards (a missing
+     `daemons/` is never created; once it exists the call is not read-only, §3.4).
+8. **Added by the review-fix batch (`3530747`; §3.3's amendment and §3.4's corrections).** Fail
+   before the fix:
+   - `discover_of_a_dead_record_for_this_cwd_on_another_db_reads_as_stale_and_is_removable`: both
+     directions (the default database's record asked for with the legacy `--db`, and the reverse).
+     The record reads `Stale` carrying the exact bytes `publish` wrote, `remove_if_unchanged` clears
+     it, the slot reads `Absent`, and a daemon on the database the user named can then publish.
+   - `too_permissive_directory_display_names_the_path_and_the_exact_fix`: the message leads with the
+     path and the mode and ends with `chmod 700 <path>`. No other `DirectoryReason` mentions `chmod`,
+     because none of them is fixed by it.
+   - `the_chmod_hint_quotes_a_path_a_shell_would_split`: a space, an apostrophe or a `$` gets the
+     path single-quoted (an embedded `'` as `'\''`); an ordinary path stays bare.
+   - `a_loose_daemons_or_projects_dir_is_refused_with_the_chmod_fix_naming_its_path`: the real
+     `open_projects_dir` and `open_daemons_dir` refusals, each naming its own directory; neither is
+     repaired.
+
+   Pins, which pass before and after:
+   - `discover_of_a_record_naming_another_cwd_is_never_probed`: proved with a backlog-watched
+     endpoint, not by the return value, because `Foreign` is the answer whether or not a probe
+     happened.
+   - `live_legacy_record_with_a_daemons_dir_leaves_nothing_behind`: with `daemons/` present, only
+     `daemons/` is left under the root afterwards (the uid probe file is unlinked before the call
+     returns) and nothing was created inside it. This is the claim that holds where "read-only"
+     did not.
+
+   Changed: `discover_with_mismatched_db_reads_as_foreign` is renamed
+   `discover_with_mismatched_db_and_a_live_daemon_reads_as_foreign`. Its dead-port fixture now reads
+   `Stale`, so it plants a fake live daemon that answers one probe.
 
 ### 11.2 `crates/gateway/src/config.rs`
 
@@ -802,6 +939,16 @@ literally.
     record and the first daemon still the only one;
   - the same with `--db D2`, which must start. The guard fires only on the actual hazard.
 - `invalid_listen_value_opens_no_store_and_no_socket` gains: `projects/` was not created.
+- **Added by the review-fix batch (`3530747`).**
+  `a_dead_default_daemons_record_does_not_block_an_explicit_legacy_db` and
+  `a_dead_legacy_db_daemons_record_does_not_block_the_default`: one helper, two directions. Start a
+  daemon, `SIGKILL` it (no cleanup, so its record stays), then run `gui --no-open` on the other
+  database. Each asserts exit `0`, exactly one URL line, "stale registry entry" in the retry log
+  and no "refusing to overwrite it", a record now naming the database asked for (new pid, new
+  secret, still one record), and `discover` reading it `Live`. Both fail before the fix.
+- **Changed by the same batch:** `bare_hephaestus_refuses_a_foreign_record_different_db` now starts a
+  real `serve --listen --db <other>`. Its old fixture, a record naming a closed port, is exactly the
+  record §3.3's amendment replaces.
 
 **`tests/end_to_end.rs`, updated fixtures.** Each `cwd.join("hephaestus.db")` that stood for
 *the default* becomes `state::default_db_path(&state_dir, &cwd_str)`:

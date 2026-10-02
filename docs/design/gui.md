@@ -375,7 +375,7 @@ moving would also defer the web client behind two amendments it does not need.
 force `server`'s and `tui`'s own suites to dev-depend on `gateway`.
 
 **Q2 — Registry file format and location. → RESOLVED.** `gateway-crate.md` §6 (§6.1 naming, §6.3 publish, §6.4 probe, §6.6 idle shutdown — *this pointer read `§E` until 2026-08-25; that spec has numbered sections, not lettered ones*):
-`~/.hephaestus/daemons/<flattened-path>.json`, mode `0600` at create time (jcode chmods *after*
+`~/.hephaestus/daemons/<key>.json` (state-dir.md §2), mode `0600` at create time (jcode chmods *after*
 writing, a TOCTOU window), published by `hard_link` `EEXIST` — an atomic exclusive create needing
 no lock file and no sleep. Liveness is an auth-gated connect-and-probe, never a PID check. Idle
 shutdown at 300 s: jcode's number, not jcode's `process::exit`-over-live-work mechanism.
