@@ -31,11 +31,6 @@
 //! The caller owns the byte budget: output stops as soon as it passes `budget`, and the text it
 //! returns never exceeds it (see [`to_markdown`]).
 
-// `to_markdown` has no caller until webfetch-plan.md Task 6 wires it into `fetch.rs`, and an unused
-// item in a private module is a `dead_code` warning that `clippy -- -D warnings` rejects. Tests
-// exercise all of it, so the allowance is for the non-test build only. Task 6 deletes it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::constants::{MAX_LINK_URL_BYTES, MAX_OPEN_ELEMENTS};
 use std::collections::BTreeMap;
 

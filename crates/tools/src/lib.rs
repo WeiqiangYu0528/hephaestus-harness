@@ -84,3 +84,12 @@ pub use special_tokens::{
     SPECIAL_TOKEN_LITERALS, SPECIAL_TOKEN_REPLACEMENT, TAG_CHARACTERS, TEMPLATE_FRAMING_TAGS,
     neutralize_special_tokens, strip_tag_characters,
 };
+// The `webfetch` tool's six limits (webfetch.md §3.5, webfetch-plan.md Task 9). `mod tools;` above
+// is private, so these are the only symbols from `tools::webfetch` that cross this crate's
+// boundary until Task 13 appends the tool to `catalog()`. `core::config` pins
+// `WEBFETCH_MAX_OUTPUT_BYTES` under its eviction threshold against them (webfetch.md §3.5), the
+// same route `MAX_MEMORY_BYTES` takes above.
+pub use tools::webfetch::{
+    WEBFETCH_FIELD_BYTES, WEBFETCH_MAX_OUTPUT_BYTES, WEBFETCH_MAX_TEXT_BYTES,
+    WEBFETCH_MIN_TEXT_BYTES, WEBFETCH_STATUS_EXCERPT_BYTES, WEBFETCH_URL_BYTES,
+};

@@ -16,6 +16,13 @@
 //! untouched by this task, permanently, not just until a later task runs. They reach a
 //! `Preamble` only through [`crate::catalog::catalog_with`], which appends them after the last
 //! built-in when `CatalogFeatures.mcp` is set (mcp.md §2.5's revised note).
+//!
+//! `webfetch` (docs/design/webfetch.md §3, webfetch-plan.md Task 9) lands like `todo` and
+//! `memory` did: struct and `Tool` impl complete, but deliberately **not yet** in
+//! [`crate::catalog::catalog`] — webfetch-plan.md Task 13 is the one that appends it there
+//! (Global Constraint 10: `AllowlistPolicy` allows every tool it does not name, so the tool may
+//! not be advertised before the policy, the guard, the neutralization and the production wiring
+//! all exist), so the catalog snapshot test does not move until that task runs.
 
 pub mod bash;
 pub mod edit;
@@ -26,6 +33,7 @@ pub mod mcp_search;
 pub mod memory;
 pub mod read;
 pub mod todo;
+pub mod webfetch;
 pub mod write;
 
 pub use bash::Bash;
@@ -43,4 +51,8 @@ pub use read::Read;
 // that adds it to `catalog()`, the call site this re-export exists for.
 #[allow(unused_imports)]
 pub use todo::Todo;
+// `#[allow(unused_imports)]`: nothing constructs `Webfetch` yet — webfetch-plan.md Task 13 is the
+// one that adds it to `catalog()`, the call site this re-export exists for.
+#[allow(unused_imports)]
+pub use webfetch::Webfetch;
 pub use write::Write;

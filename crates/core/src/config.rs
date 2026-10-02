@@ -403,4 +403,29 @@ mod tests {
              Task 3)"
         );
     }
+
+    /// webfetch.md §3.5 (webfetch-plan.md Task 9): the largest result `webfetch` can return stays
+    /// under the eviction threshold, so a fetched page is never evicted by size.
+    ///
+    /// The reason is §3.5's. An evicted result is read back with `read`, and a `read` of the
+    /// middle of the evicted file is page text with no frame around it: the untrusted-content
+    /// notice and both markers sit at the top and the bottom of the file, not on the lines a paged
+    /// `read` returns. Keeping every `webfetch` result under `EVICTION_THRESHOLD_BYTES` means
+    /// fetched text only ever reaches the model inside its frame. (Compaction's pruning tier can
+    /// still evict an OLD fetch result by age; webfetch.md §14 Q10 names that residual.) Beside
+    /// memory's pair above, and reached the same way: through the crate-root re-export
+    /// `crates/tools/src/lib.rs` carries, `core -> tools` being the one direction the boundary map
+    /// allows. The two values are bound to locals so the comparison is a check of two numbers at
+    /// run time, not a constant expression `clippy::assertions_on_constants` rejects.
+    #[test]
+    fn webfetch_output_stays_under_the_eviction_threshold() {
+        let largest_result = hephaestus_tools::WEBFETCH_MAX_OUTPUT_BYTES;
+        let threshold = super::EVICTION_THRESHOLD_BYTES;
+        assert!(
+            largest_result < threshold,
+            "WEBFETCH_MAX_OUTPUT_BYTES ({largest_result}) must stay under \
+             EVICTION_THRESHOLD_BYTES ({threshold}): an evicted fetch is read back without its \
+             frame (webfetch.md §3.5)"
+        );
+    }
 }
