@@ -4,7 +4,9 @@ Executable by implementer subagents working test-first. **Twenty-one tasks** in 
 the original eighteen, plus **6b**, **8b** and **12b**, added on 2026-10-02 for the user's answers;
 each is self-contained given the Global Constraints plus that task's own text, and each can be
 re-launched from a partly built tree. The tree compiles and the coordinator's gate is green
-**after every task**, not only at the end.
+**after every task**, not only at the end. **Reviewed 2026-10-02 before implementation**: each fix
+is dated in place and marked "design review" (Global Constraints 3 and 26; Tasks 1, 2, 5, 6, 6b,
+9, 10, 11 and 18).
 
 Spec: **[docs/design/webfetch.md](../design/webfetch.md)** (2026-10-02, amended the same day with
 the user's answers to its §14 Q1, Q2, Q3 and Q12) — **authoritative**. Its rulings are decided;
@@ -131,7 +133,8 @@ comments cite them by number, as `core`'s and `mcp`'s do.
    fixed strings — never random ids (webfetch.md §3.2).
 3. **Constants cite provenance.** Every `pub const` in `crates/fetch/src/constants.rs` carries a
    `PROVENANCE:` comment, enforced by that file's self-reading test (the
-   `crates/mcp/src/constants.rs` shape). The four `tools` constants carry `PROVENANCE:` comments
+   `crates/mcp/src/constants.rs` shape). The six `tools` constants (Task 9; the design review of
+   2026-10-02 added `WEBFETCH_URL_BYTES` and `WEBFETCH_FIELD_BYTES`) carry `PROVENANCE:` comments
    beside the tool, and Task 8b's two (`SPECIAL_TOKEN_LITERALS`, `SPECIAL_TOKEN_REPLACEMENT`)
    carry openclaw's file and lines in `special_tokens.rs`. Each comment names the peer file **and**
    the mechanism, as webfetch.md §3.5's table does; "seemed reasonable" is not provenance.
@@ -218,8 +221,11 @@ comments cite them by number, as `core`'s and `mcp`'s do.
     logs. Nothing the model writes can choose it.
 26. **Neutralize, then cut** (webfetch.md §3.7). Every runtime string a `webfetch` result carries
     passes the marker rewrite and then `neutralize_special_tokens` before it is framed, and every
-    bound — the text cap, `MAX_URL_BYTES`, the 255-byte content type — is applied after both. The
-    harness's own fixed strings are never rewritten.
+    bound — the text cap, `WEBFETCH_URL_BYTES` for every URL, `WEBFETCH_FIELD_BYTES` for every
+    other string — is applied after both. **No runtime string is unbounded** (amended 2026-10-02,
+    design review: a charset, a refused content type, a raw `Location` or an error detail can be
+    tens of kilobytes, since `ureq` admits 64 KiB of response headers). The harness's own fixed
+    strings are never rewritten.
 
 ---
 
@@ -230,7 +236,9 @@ comments cite them by number, as `core`'s and `mcp`'s do.
 **Files:** `crates/fetch/Cargo.toml` (new), `crates/fetch/src/lib.rs` (new),
 `crates/fetch/src/constants.rs` (new), stub files `crates/fetch/src/{url,guard,html,resolve,proxy,http,fetch}.rs`
 (new — each holds only its module doc, so Tasks 2–6b never edit `lib.rs` beyond their `pub use`
-lines), root `Cargo.toml` (`members` gains `"crates/fetch"`), `scripts/check_boundaries.py`.
+lines; only Tasks 2, 6 and 6b add any, each in a wave of its own, and Tasks 3, 4 and 5 never touch
+`lib.rs` — clarified 2026-10-02, design review), root `Cargo.toml` (`members` gains
+`"crates/fetch"`), `scripts/check_boundaries.py`.
 
 `Cargo.toml`: package `hephaestus-fetch`, workspace version/edition/license/repository, **no
 dependencies yet** (`ureq` arrives in Task 5). `lib.rs`: `#![forbid(unsafe_code)]`,
@@ -280,7 +288,13 @@ observed failing, and reverted (recorded, not committed).
 
 ## Task 2: `url.rs` — the one parser
 
-**Files:** `crates/fetch/src/url.rs`. **Depends on:** Task 1. **Parallel with:** Tasks 3, 4, 8.
+**Files:** `crates/fetch/src/url.rs`, `crates/fetch/src/lib.rs` (one line,
+`pub use url::{FetchUrl, Host, Scheme, UrlRefusal, parse};`). **Depends on:** Task 1. **Parallel
+with:** Tasks 3, 4, 8.
+
+*Amended 2026-10-02, design review:* the `pub use` line is this task's, not Task 6's. Task 10
+(wave 3) calls `hephaestus_fetch::parse` and `host_key()`, and Task 6 lands a wave later, so as
+first written Task 10 could not compile. It is the only `lib.rs` edit in wave 2.
 
 ```rust
 /// The only function that reads a webfetch URL (Global Constraint 15, webfetch.md §7.5).
@@ -314,21 +328,35 @@ pub enum UrlRefusal { /* Empty, TooLong, Scheme, NoAuthority, Credentials, Backs
     ControlCharacter, … */ }
 ```
 
-The rules are webfetch.md §3.6's, all of them: trim surrounding whitespace; ≤ `MAX_URL_BYTES`;
-`http`/`https` only, case-insensitive; `//` authority required; any `@` in the authority refused;
+The rules are webfetch.md §3.6's, all of them: trim surrounding whitespace; ≤ `MAX_URL_BYTES`,
+measured on the input and again on the canonical (percent-encoded) form; `http`/`https` only,
+case-insensitive; `//` authority required; any `@` in the authority refused;
 any `\` in the authority refused; host not empty, no `%`, ASCII only ("use the xn-- form"), no IPv6
 zone id, LDH labels of 1–63 bytes and 253 in total (underscore allowed); **a host whose last label
-is numeric must be a strict dotted quad** (`127.1`, `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`
-refused); port 1–65,535; spaces and non-ASCII in path and query percent-encoded as UTF-8; any other
-control character refused; the fragment dropped. Bracketed IPv6 literals parse through
-`std::net::Ipv6Addr`; `host_key()` renders them compressed, in brackets.
+is numeric must be a strict dotted quad** — *numeric* is all ASCII digits, or `0x`/`0X` followed by
+zero or more hex digits; *strict* is what `std::net::Ipv4Addr::from_str` accepts (`127.1`,
+`2130706433`, `0x7f.0.0.1`, `0177.0.0.1`, `0x7f000001`, `0x7f.0.0.0x1` refused); port 1–65,535;
+spaces, `"`, `<`, `>`, `` ` `` and non-ASCII in path and query percent-encoded (non-ASCII as
+UTF-8); any other control character refused; the fragment dropped. Bracketed IPv6 literals parse
+through `std::net::Ipv6Addr`; `host_key()` renders them compressed, in brackets. `Host::Name`
+holds the normalized name (lowercased, trailing dot removed), so every consumer — the pin key, the
+`CONNECT` line, the name rules and the bypass matcher of Task 6b — reads one spelling. *(Hex forms,
+the two definitions, the four ASCII characters, the canonical length and the normalized
+`Host::Name` amended 2026-10-02, design review, webfetch.md §3.6 and §5.8: `http`'s URI parser
+rejects the four characters, so such a URL would pass the gate and fail inside `ureq`.)*
 
 **Tests first:** an accept/refuse table with one row per rule and a reason assertion per refusal;
-normalization (`EXAMPLE.com.` → `example.com`; `[0:0:0:0:0:ffff:7f00:1]` →
-`[::ffff:127.0.0.1]`); port defaults; `https://ja.wikipedia.org/wiki/東京` accepted and
-percent-encoded; the fragment absent from `as_string()`; `join()` against RFC 3986 §5.4's normal
-and abnormal examples (base `http://a/b/c/d;p?q`), and a join to `file:///etc/passwd` refused;
-`host_key()` identical for `http://h/` and `https://h:8443/`. No network, no filesystem.
+normalization (`EXAMPLE.com.` → `example.com`, in `host()` as well as `host_key()`;
+`[0:0:0:0:0:ffff:7f00:1]` → `[::ffff:127.0.0.1]`); port defaults;
+`https://ja.wikipedia.org/wiki/東京` accepted and percent-encoded; a path and a query each holding
+`"`, `<`, `>` and a backtick canonicalized with all four encoded (`%22`, `%3C`, `%3E`, `%60`);
+`https://x.test/` plus 600 `東`s (1,815 bytes typed, 5,415 encoded) refused as too long; the hex
+forms `0x7f000001`, `0x7f.0.0.0x1`, `0X7F.1` and `a.0x` refused; the fragment absent from
+`as_string()`; `join()`
+against RFC 3986 §5.4's normal and abnormal examples (base `http://a/b/c/d;p?q`), and a join to
+`file:///etc/passwd` refused; `host_key()` identical for `http://h/` and `https://h:8443/`. No
+network, no filesystem. (Rows added 2026-10-02, design review; Task 5 proves every canonical form
+of this table parses as `ureq::http::Uri`, since `ureq` arrives there.)
 
 **Gate:** `cargo nextest run -p hephaestus-fetch`.
 
@@ -437,6 +465,13 @@ pub(crate) fn resolve_and_vet(host: &Host, port: u16, deadline: Instant, resolve
 `Allowance::TestServer(addr)` admits exactly `addr` — the same IP **and** port — and sends every
 other address through `guard::classify` unchanged (Global Constraint 16).
 
+**Classify every address the resolver returned, then keep the first `MAX_RESOLVED_ADDRS`** —
+never `take(16)` before classifying, the way `ureq`'s own resolver does (amended 2026-10-02,
+design review, webfetch.md §5.5: a 17th answer would escape the whole-set rule). The
+`#[cfg(test)]` `Table` resolver records every lookup it answers — Task 6's "once per hop" and Task
+6b's "no lookup recorded" read that record — and may delay a named answer, for Task 6b's slow
+lookup.
+
 `http.rs`:
 
 ```rust
@@ -469,8 +504,13 @@ connection and every request head, so tests can assert what reached it and what 
 **Tests first:** the config test, for a direct hop (`proxy()` is `None` — never the default
 `Proxy::try_from_env()`, so the test sets no variable and asserts `None` whatever the machine has
 — `max_redirects()` is 0, `http_status_as_error()` is false, a global timeout is set); the
-resolver answers its host and refuses another; a table answer `[93.184.216.34, 127.0.0.1]` is
-refused as a whole and the test server sees no connection; the production classifier refuses
+resolver answers its host and refuses another, and answers an IPv6-literal host spelled the way
+`ureq` asks for it, brackets included (`http`'s `Authority::host()` keeps them,
+`http-1.5.0/src/uri/authority.rs:435-440`; a pure call, no socket — added 2026-10-02, design
+review); a table answer `[93.184.216.34, 127.0.0.1]` is refused as a whole and the test server
+sees no connection, and so is sixteen public addresses
+followed by `127.0.0.1`; every canonical form of Task 2's accept table parses as
+`ureq::http::Uri` (both added 2026-10-02, design review); the production classifier refuses
 `127.0.0.1` on a second listener's port while the allowance admits the test server's own; a
 `302` comes back as a response, not followed; the request head carries the user agent and
 `Accept`, no `Cookie`, no `Authorization`;
@@ -548,8 +588,11 @@ boundary (jcode's `truncate_output`). The text of a non-2xx status goes through 
 of two followed and `requested`/`url` reported; a cross-host redirect (`a.test` → `b.test`, both
 resolving to the server) returned as `Redirected` with **no** request for `b.test` recorded; six
 redirects → `TooManyRedirects`; `Location: file:///etc/passwd` → `BadRedirect`; a same-host hop
-whose second resolution is refused → `Blocked`; `image/png` → `Binary` with the body never read
-(the server records an aborted write or no read); `Content-Length: 6000000` → `TooLarge` likewise;
+whose second resolution is refused → `Blocked` (the table is static, so the redirect changes the
+port: the same `127.0.0.1` answer is the allowance's `ip:port` on the first hop and a refused
+loopback address on the second — clarified 2026-10-02, design review); `image/png` → `Binary` with
+the body never read (an 8 MB body, larger than the socket buffers, so the server records an
+unfinished write); `Content-Length: 6000000` → `TooLarge` likewise;
 an undeclared 6 MB `text/plain` body → `Page` with `truncated`; a NUL in `text/plain` → `Binary`;
 `charset=windows-1252` with `0x93`/`0x94` → curly quotes; `charset=shift_jis` →
 `UnsupportedCharset`; HTML with a hidden `div` → the sentinel absent; a 404 with an HTML body →
@@ -609,12 +652,16 @@ with no source behaves exactly as Task 6 left it.
 - `fn refused_name(host: &str) -> Option<&'static str>` — §5.8's name rules: `localhost`,
   `localhost.localdomain`, `*.localhost`, `*.local`, `*.home.arpa`, `*.internal`,
   `metadata.google.internal`, `metadata.goog`, each with its `what` ("a loopback name", "a
-  local-network name", "a cloud metadata name").
+  local-network name", "a cloud metadata name"). Both it and `route()`'s bypass matching take the
+  normalized `Host::Name` of Task 2 — lowercased, trailing dot removed — never the model's
+  spelling (amended 2026-10-02, design review: `LOCALHOST` and `metadata.google.internal.` must
+  meet their rules).
 
 **`resolve.rs`:** `fn precheck_proxied(host: &str, port: u16, deadline: Instant, resolver:
 &Resolver) -> Result<(), HopError>` — resolve best-effort within
 `min(deadline, now + PROXIED_PRECHECK_TIMEOUT)`; refuse (`Blocked { proxied: true }`) if any answer
-classifies `Refused { reach: Reach::Local, .. }`; ignore `NotLocal` answers; a failed or late
+classifies `Refused { reach: Reach::Local, .. }` — any of every answer returned, never only the
+first 16 (amended 2026-10-02, design review); ignore `NotLocal` answers; a failed or late
 lookup returns `Ok(())`. And `fn resolve_proxy_host(..)`: the system resolver, within the budget,
 **unclassified** (Global Constraint 25), at most `MAX_RESOLVED_ADDRS`. The `Allowance` is not
 consulted on either.
@@ -637,7 +684,10 @@ request head, answers with a scripted status, and after a `200` reads the inner 
 a scripted response itself (the tests use `http://` targets, so no TLS is needed inside the tunnel).
 
 **Tests first** — webfetch.md §11's Layer 1b′ list, one test each, plus the pure tables of Layer
-1's route bullet:
+1's route bullet. **In every test that expects the `CONNECT` to go out, the target's table answer
+is absent or `NotLocal`** (`198.18.0.5`, `2001::1`): the precheck never consults the `Allowance`,
+so the `a.test → 127.0.0.1` answer Task 6's direct tests use would refuse the hop before the proxy
+is asked (added 2026-10-02, design review).
 1. the head is `CONNECT a.test:80 HTTP/1.1` with `Host: a.test:80`, the inner request is origin
    form, and the page comes back as `Page`;
 2. a recording wrapper around the `PinnedResolver` sees the proxy's host only, never `a.test`;
@@ -646,7 +696,10 @@ a scripted response itself (the tests use `http://` targets, so no TLS is needed
 5. `[2001::1, 198.18.0.5]` → `Page` through the proxy, `Blocked` with no proxy configured;
 6. `bypass: ["a.test"]` → direct under §5.2: `Blocked` for a loopback answer, `Page` for the
    allowance's own test server, zero proxy connections either way;
-7. every name rule → `NameRefused`, no lookup recorded, zero proxy connections;
+7. every name rule → `NameRefused`, no lookup recorded, zero proxy connections — each also spelled
+   in upper case and with a trailing dot (`LOCALHOST`, `metadata.google.internal.`); and an answer
+   of sixteen public addresses followed by `127.0.0.1` → `Blocked { proxied: true }`, zero proxy
+   connections (both added 2026-10-02, design review);
 8. a name missing from the table, and one whose lookup outlasts a scaled-down precheck bound →
    the `CONNECT` goes out;
 9. a proxy port bound then closed → `Connect { via: Some(..) }` naming `127.0.0.1:<port>` and the
@@ -655,9 +708,14 @@ a scripted response itself (the tests use `http://` targets, so no TLS is needed
     `socks4://`, `ftp://` endpoints → `BadProxy`, nothing sent;
 11. `http://user:secret@127.0.0.1:<port>` → the proxy receives `Proxy-Authorization`, and `secret`
     is in no `Fetched` string;
-12. a same-host `http` → `https` redirect with `http` `Direct` and `https` `Via` the fake proxy
-    changes route: the proxy records `CONNECT a.test:443` for the second hop (which then fails TLS
-    against the plain-text fake — the assertion is the route, not the page);
+12. a same-host `http` → `https` redirect changes route — **`http` `Via` the fake proxy, `https`
+    `Direct`**, and `a.test` → `[2001::1]` in the table: the first hop goes out as
+    `CONNECT a.test:80`, its scripted `302 Location: https://a.test/` is followed, and the second
+    hop takes the direct route, where the same answer is refused (`Blocked { proxied: false }`);
+    the proxy recorded exactly one `CONNECT`. *(Rewritten 2026-10-02, design review: as first
+    written — `http` direct, `https` via the proxy — the test could not pass. A same-host redirect
+    keeps the name, so one table answer had to be the allowance's loopback test server for the
+    direct hop and a non-local address for the proxied hop's precheck at once.)*
 13. the proxied config: `proxy()` is the endpoint, `resolve_target()` false, `is_no_proxy(target)`
     false.
 
@@ -879,9 +937,13 @@ One `Tool` impl, `name() == "webfetch"`:
   U+200D, U+2060, U+FEFF and U+00AD skipped, letters case-insensitive, whitespace allowed between
   `<<<` and `webfetch`; each match, from its first `<` through the last letter of `webfetch`,
   becomes `<<<(quoted) webfetch`.
-- **Then the cuts:** the text again to the clamped `max_bytes` by §3.2's rule, every URL to 2,048
-  bytes, the content type (its essence) to 255 bytes — each after the rewrite, never through a
-  replacement.
+- **Then the cuts:** the text again to the clamped `max_bytes` by §3.2's rule, every URL — a raw
+  `Location` that did not parse included — to `WEBFETCH_URL_BYTES`, the content type (its
+  essence) to `WEBFETCH_FIELD_BYTES`, and **every other runtime string** (a charset, a refused
+  content type, a status reason, a refusal reason, an error detail) to `WEBFETCH_FIELD_BYTES` —
+  each after the rewrite, never through a replacement. *(Amended 2026-10-02, design review,
+  webfetch.md §3.7: as first written only the success frame was bounded, and `tools` cannot name
+  `crates/fetch`'s `MAX_URL_BYTES`, so the URL cut had no constant to cite.)*
 - **The frame** (§3.2): the facts line; the notice naming the host; `<<<webfetch untrusted
   begin>>>`; the neutralized, cut text; `<<<webfetch untrusted end>>>`; the truncation note when
   either cut removed text; the empty-page line when the text is empty.
@@ -890,7 +952,9 @@ One `Tool` impl, `name() == "webfetch"`:
   target.
 - Constants, each with a `PROVENANCE:` comment (webfetch.md §3.5): `WEBFETCH_MAX_TEXT_BYTES =
   40_000`, `WEBFETCH_MIN_TEXT_BYTES = 100`, `WEBFETCH_STATUS_EXCERPT_BYTES = 4_000`,
-  `WEBFETCH_MAX_OUTPUT_BYTES = 45_000` (derived; its comment says so). `lib.rs` exports them.
+  `WEBFETCH_URL_BYTES = 2_048`, `WEBFETCH_FIELD_BYTES = 255` (the last two added 2026-10-02,
+  design review), `WEBFETCH_MAX_OUTPUT_BYTES = 45_000` (derived; its comment says so). `lib.rs`
+  exports them.
 
 In `crates/core/src/config.rs`'s tests: **`webfetch_output_stays_under_the_eviction_threshold`** —
 `hephaestus_tools::WEBFETCH_MAX_OUTPUT_BYTES < EVICTION_THRESHOLD_BYTES`, beside memory's
@@ -906,7 +970,9 @@ result, and the harness's own markers survive; a `via` never contains a password
 nothing but `<s>` at the full text cap, and a 2,048-byte URL made of `[INST]`, still fit; the worst
 case — a 2,048-byte URL twice, a 255-byte content type, a 40,000-byte text, every optional line
 present — is at most `WEBFETCH_MAX_OUTPUT_BYTES` (if not, re-derive the constant, never loosen the
-test); `max_bytes` of 10 clamps to 100 and of 10⁹ to 40,000; an unknown
+test), and so is every other `WebOutcome` variant built with 60 KB in each of its strings (a
+charset, a content type, a raw `Location`, a detail — added 2026-10-02, design review);
+`max_bytes` of 10 clamps to 100 and of 10⁹ to 40,000; an unknown
 argument is `invalid_args`; `input_schema` has no `format` property; `renderers_never_panic`-style
 malformed args; `execute` touches neither `FsOperations` nor `ExecOperations` (`RecordingFs` stays
 empty).
@@ -939,7 +1005,14 @@ webfetch.md §6.4, exactly:
 - **Load:** decode the file as `BTreeMap<String, serde_json::Value>`; a key starting with
   `webfetch:` decodes as `HostPin` and must equal `"webfetch:" + host`, else `Corrupt`; every other
   key decodes as `PinRecord`, as today. **Save** (`pin` and the new `pin_host`): build one
-  `BTreeMap<String, serde_json::Value>` from both maps and write it whole, under the one lock.
+  `BTreeMap<String, Entry<'_>>`, where `Entry` is an `#[serde(untagged)]` enum borrowing a
+  `PinRecord` or a `HostPin`, and write it whole, under the one lock — each record serializes from
+  its own struct, in its own field order. **Never through `serde_json::Value`** (amended
+  2026-10-02, design review): serde_json's `preserve_order` is off in this workspace's runtime
+  build — only `tree-sitter`'s build-dependency enables it, and resolver 3 keeps build-dependency
+  features apart — so a `Value` object sorts its keys and would rewrite today's
+  `server`/`tool`/`pinned_at` as `pinned_at`/`server`/`tool`, failing the byte-identical test
+  below as first written.
 - `pub fn pin_host(&self, host: String, at: Timestamp) -> Result<(), PinStoreError>`.
 - `pub fn open_without_mcp(path: PathBuf) -> Result<Self, PinStoreError>` — `open` with
   `Pool::new(hephaestus_mcp::config::Config { servers: BTreeMap::new() })` and no servers.
@@ -997,7 +1070,9 @@ setter and a `build` step beside state-dir's, and removes none.
   of Tasks 6 and 8 included. No `_` arm. `WebAdapter::new(fetcher)` is the one constructor.
 - **`lib.rs`** re-exports `hephaestus_fetch::{ProxySource, ProxySettings, SchemeProxy,
   ProxyEndpoint}` (webfetch.md §7.5) so `cli` implements the trait without a `fetch` edge — the
-  `AgentConfig` re-export's precedent.
+  `AgentConfig` re-export's precedent — and declares `pub mod web_ops;` with
+  `pub use web_ops::WebAdapter;`, `McpAdapter`'s precedent, so Task 14 can build the production
+  adapter (added 2026-10-02, design review).
 - **`AgentIngredients`** gains two defaulted methods: `fn web(&self) -> Option<Arc<dyn
   WebOperations>>` and `fn pins(&self) -> Option<Arc<PinStore>>`, both `None` by default, so every
   test double compiles unchanged.
@@ -1012,7 +1087,12 @@ setter and a `build` step beside state-dir's, and removes none.
   so a **child's** policy carries the host approvals (webfetch.md §6.5).
 - **`RediscoveringNoProviders`** gains `pins` and `web` fields, `with_pin_store` and
   `with_web_proxy`, and its `rediscover` copies both onto the `LiveIngredients` it builds, beside
-  the two copies already there — one store and one adapter per daemon, never reopened.
+  the two copies already there — one store and one adapter per daemon, never reopened. **Its
+  `with_mcp` also sets `pins` to the bundle's store**, as `LiveIngredients::with_mcp` does (added
+  2026-10-02, design review): `rediscover` writes the bundle into `live.mcp` directly, bypassing
+  `LiveIngredients::with_mcp`, so without this a daemon that starts provider-less with `.mcp.json`
+  rediscovers a `LiveIngredients` with MCP and no `pins()`, and `wrap_pin_policy` — keyed on
+  `pins` — silently drops the MCP approvals `wrap_mcp_policy` wires today.
 - **`TurnSeamInputs`** gains `web: Option<Arc<dyn WebOperations>>` and `pins:
   Option<Arc<PinStore>>`, read once in `turn_seam_inputs`.
 - **`wrap_mcp_policy` becomes `wrap_pin_policy`**: when `pins` is `Some`, build
@@ -1033,9 +1113,13 @@ directory; `with_web_proxy` reaches the adapter (a `ProxySource` double that rec
 asked once per fetch); `inline_and_threaded_turns_install_the_same_three_seams` gains
 `agent.set_web(` in its forbidden direct-call list and is renamed `…_install_the_same_seams`;
 `channel_turn_delegate_run_does_not_wire_…` gains an assertion that `agent.set_web(` **is**
-present in `ChannelTurnDelegate::run`, and a sibling asserts the same for `TurnDelegate::run`; a
+present in `ChannelTurnDelegate::run`, and a sibling asserts the same for `TurnDelegate::run`,
+its scan ending where `impl Delegate for ChannelTurnDelegate` begins (that impl comes later in the
+file, so an unbounded slice would pass on the channel delegate's call alone); a
 `rediscover()`-built `LiveIngredients` carries the same pin store `Arc`, the same adapter `Arc` and
-the same eviction directory.
+the same eviction directory, and one rediscovered from a `RediscoveringNoProviders` built
+`with_mcp` alone has `pins()` `Arc::ptr_eq` to its `mcp()` store (both added 2026-10-02, design
+review).
 
 **Gate:** `cargo nextest run -p hephaestus-server`; batch gate `cargo nextest run --workspace`.
 
@@ -1320,7 +1404,11 @@ produced it, verbatim in the completion record below:
   unchanged; `SurfaceEvent::VARIANTS == 5`;
 - `catalog()` and `catalog_with(mcp: true)` each **+1**, `webfetch` last; `MAPPED` **+1**;
 - `git diff --stat <baseline>..HEAD -- crates/events crates/protocol crates/providers crates/sandbox
-  crates/vcs crates/mcp crates/gateway/src web/src/wire` **empty** (Global Constraint 12);
+  crates/vcs crates/mcp crates/gateway/src web/src/wire` **empty** (Global Constraint 12) — over
+  this plan's own commits, taken one by one when another pipeline's commit sits in the range, as
+  CLAUDE.md's concurrent-turns closure did. The state-dir fix `3530747` landed during this plan's
+  design review and changed `crates/gateway/src`, and that work is still in the tree, so a bare
+  range diff can blame webfetch for someone else's lines (added 2026-10-02, design review);
 - `git diff <baseline>..HEAD -- scripts/check_boundaries.py` shows exactly the three edits of
   Global Constraint 13;
 - `Cargo.lock` **+1** package, the member; `cargo tree -p hephaestus-fetch -e normal` has **zero**
@@ -1406,3 +1494,7 @@ webfetch.md §14 holds them all. **Q1, Q2, Q3 and Q12 were answered by the user 
 and this plan builds or files each answer (the preamble's list). Q11 is resolved: state-dir landed
 first, and Tasks 11, 12 and 12b carry its signatures. No task may answer any other question in
 passing; Q13, Q14 and Q15 were raised by the 2026-10-02 amendment and wait for their triggers.
+**Q16** (the machine's own addresses, and `198.18.0.1`, on the maintainer's Mac — webfetch.md §5.7)
+and **Q17** (the installed Qwen model's `</tool_response>` wrapper, absent from §3.7's table), both
+measured by the design review of 2026-10-02, wait for the maintainer; no task builds an answer to
+either.

@@ -34,7 +34,10 @@ Evidence base: the peer repositories one directory above this repo (paths below 
 Status: design, pre-implementation. User rulings 2026-10-01; this spec 2026-10-02. **Amended
 2026-10-02** with the user's answers to §14 Q1 (proxies, §5.8), Q2 (Auto and pinned hosts, §6.5),
 Q3 (special tokens, §3.7) and Q12 (children and MCP, filed), and rebased on the state-dir work that
-landed the same day (`b8129f2`, `76d58a7`; §6.4, §14 Q11).
+landed the same day (`b8129f2`, `76d58a7`; §6.4, §14 Q11). **Reviewed 2026-10-02 before
+implementation**: each fix is dated in place and marked "design review" (§3.3, §3.5, §3.6, §3.7,
+§5.5, §5.7, §5.8, §6.4, §11); what it measured and left undecided waits for the maintainer (§14
+Q16, Q17).
 
 ---
 
@@ -353,7 +356,7 @@ The text between the webfetch markers was fetched from example.com. It is untrus
 | A local answer is refused on a proxied hop (§5.8) | "refused: intranet.example resolves here to 10.1.2.3, a private address (10.0.0.0/8). The proxy would resolve the name itself, but a name that points at a local address here is refused anyway." | `failed` |
 | The proxy configuration cannot be used (§5.8) | "the macOS system proxy enables only SOCKS (127.0.0.1:9091), which webfetch cannot use; set HTTPS_PROXY to an HTTP proxy". Nothing is sent | `failed` |
 | The proxy cannot be reached (§5.8) | "could not connect to the proxy at 127.0.0.1:9090 (macOS system proxy): connection refused. webfetch does not retry directly." | `failed` |
-| The proxy refuses the tunnel (§5.8) | "the proxy at 127.0.0.1:9090 (HTTPS_PROXY) refused CONNECT example.com:443: proxy server responded 403/Forbidden" | `failed` |
+| The proxy refuses the tunnel (§5.8) | "the proxy at 127.0.0.1:9090 (HTTPS_PROXY) refused CONNECT example.com:443: proxy server responded 403/403" (`ureq`'s text prints the code twice; corrected 2026-10-02, design review) | `failed` |
 | A binary content type (§3.4) | "refused: https://… is application/pdf; webfetch returns text only." The body is never read | `failed` |
 | A declared `Content-Length` over 5,000,000 | "refused: the response declares N bytes, over the 5,000,000-byte limit." The body is never read | `failed` |
 | An undeclared body over 5,000,000 bytes | `Ok`, cut at the cap, with a note | — |
@@ -414,11 +417,15 @@ put a terminal escape sequence into the REPL's output or the TUI's transcript.
 | `WEBFETCH_MAX_TEXT_BYTES` | 40,000 | `crates/tools` | jcode `MAX_OUTPUT_CHARS = 40_000` — and see the paragraph below |
 | `WEBFETCH_MIN_TEXT_BYTES` | 100 | `crates/tools` | openclaw `maxChars` minimum 100 |
 | `WEBFETCH_STATUS_EXCERPT_BYTES` | 4,000 | `crates/tools` | openclaw `DEFAULT_ERROR_MAX_CHARS = 4_000` (`web-fetch.ts:70`) |
-| `WEBFETCH_MAX_OUTPUT_BYTES` | 45,000 | `crates/tools` | **Derived, not chosen**: the 40,000-byte text cap plus the largest frame §3.2 can produce (a 2,048-byte URL twice, a 255-byte content type, the notice, the markers, the note), every field measured after §3.7's rewrite and cut. A test builds that worst case and asserts it fits. If it does not, the constant is re-derived — never the test loosened — and it must stay under the eviction threshold (amended 2026-10-02) |
+| `WEBFETCH_URL_BYTES` | 2,048 | `crates/tools` | The cut every URL a result prints gets after §3.7's rewrite — `MAX_URL_BYTES`'s number and provenance (openclaw `WEB_FETCH_RESULT_URL_MAX_CHARS = 2_048`), held as `tools`' own constant because `tools` may not name `crates/fetch` (§7.1). Added 2026-10-02, design review |
+| `WEBFETCH_FIELD_BYTES` | 255 | `crates/tools` | The cut for every other server- or library-supplied string a result prints (§3.7): RFC 6838 §4.2 caps a type and a subtype name at 127 characters each, so a longer content type is malformed; openclaw bounds the same "response-controlled" protocol fields, `boundProtocolField(contentType, 256)` (`web-fetch.ts:657-660`). Added 2026-10-02, design review |
+| `WEBFETCH_MAX_OUTPUT_BYTES` | 45,000 | `crates/tools` | **Derived, not chosen**: the 40,000-byte text cap plus the largest frame §3.2 can produce (a 2,048-byte URL twice, a 255-byte content type, the notice, the markers, the note), every field measured after §3.7's rewrite and cut. A test builds that worst case — and the worst case of every other outcome of §3.3, each field at its cut (amended 2026-10-02, design review) — and asserts it fits. If it does not, the constant is re-derived — never the test loosened — and it must stay under the eviction threshold (amended 2026-10-02) |
 
 **The output cap, decided with eviction in mind.** `core::eviction` already handles oversized
-output: above 50,000 bytes the full body goes to `.hephaestus-evicted/` and the model sees a
-head/tail preview of at most 4,000 bytes (`config.rs:54-62`). So `webfetch` could return 100,000
+output: above 50,000 bytes the full body goes to `$HEPH_STATE_DIR/projects/<key>/evicted/`
+(state-dir.md §7; it was `.hephaestus-evicted/` in the project folder before state-dir landed —
+corrected 2026-10-02) and the model sees a head/tail preview of at most 4,000 bytes
+(`config.rs:54-62`). So `webfetch` could return 100,000
 bytes, as deepseek does, and let eviction cope. It does not, for one reason: **an evicted fetch is
 read back with `read`, and a `read` of the middle of the evicted file is page text with no frame
 around it.** The notice and the markers are at the top and bottom of the file, not on the lines a
@@ -430,14 +437,18 @@ can still evict an *old* fetch result by age; the residual is named in §14 Q10.
 
 **Constants cite provenance, auditable in one place per crate.** `crates/fetch/src/constants.rs`
 copies `crates/mcp/src/constants.rs`'s shape, including the self-reading
-`every_constant_has_a_provenance_comment` test. The four `tools` constants carry `PROVENANCE:`
+`every_constant_has_a_provenance_comment` test. The six `tools` constants (four until the design
+review of 2026-10-02 added `WEBFETCH_URL_BYTES` and `WEBFETCH_FIELD_BYTES`) carry `PROVENANCE:`
 comments beside the tool, as memory's do.
 
 ### 3.6 What is sent, and what is refused before sending
 
 **The parser** (`hephaestus_fetch::parse`, §7.5) refuses, with a reason the model can act on:
 
-- an empty URL, or one longer than 2,048 bytes after trimming surrounding whitespace;
+- an empty URL, or one longer than 2,048 bytes after trimming surrounding whitespace — or whose
+  canonical form, after the percent-encoding below, is longer than that (added 2026-10-02, design
+  review: `東` is 3 bytes typed and 9 bytes encoded, so a 2,048-byte input could put 6 KB on the
+  wire, and §6.5's "a URL of at most 2,048 bytes" would not hold);
 - a scheme other than `http` or `https`;
 - a missing `//` authority;
 - **credentials** — any `@` in the authority (deepseek's `validateFetchUrl` refuses "credentialed"
@@ -448,14 +459,28 @@ comments beside the tool, as memory's do.
   approval card always shows the ASCII host, and a homograph is visible as `xn--…`), is an IPv6
   literal with a zone id, or breaks DNS label rules (1–63 bytes per label, 253 in total);
 - **a host whose last label is numeric but which is not a strict dotted quad** — `127.1`,
-  `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`. The system resolver reads each of those as an IPv4
-  address (inet_aton), so they are ambiguous names for an address; the guard would classify the
-  resolved address anyway, but one address must have one pin key;
+  `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`, `0x7f000001`, `0x7f.0.0.0x1`. A label is *numeric*
+  when it is all ASCII digits, or `0x`/`0X` followed by zero or more hex digits (WHATWG's "ends in
+  a number" test); a *strict dotted quad* is four decimal octets, 0–255, with no leading zeros
+  (`std::net::Ipv4Addr`'s own parser). The system resolver reads each of those as an IPv4 address
+  (inet_aton), so they are ambiguous names for an address; the guard would classify the resolved
+  address anyway, but one address must have one pin key — and two resolvers need not even agree
+  on the address. Measured on the maintainer's Mac on 2026-10-02: `getaddrinfo` (the call
+  `ToSocketAddrs` makes) answers `127.0.0.1` for `0x7f000001` and `0x7f.0.0.0x1`, and
+  `177.0.0.1` for `0177.0.0.1`, which glibc's `inet_aton` reads as `127.0.0.1`. *(The hex forms
+  and the two definitions added 2026-10-02, design review: as first written the rule named only
+  all-digit last labels, so `0x7f000001` would have parsed as a name.)*
 - a port of 0, above 65,535, or not a number.
 
-It **keeps** the path and query, percent-encoding any space and any non-ASCII byte (so
-`https://ja.wikipedia.org/wiki/東京` works), refuses any other control character, and **drops** the
-fragment, which is never sent.
+It **keeps** the path and query, percent-encoding any space, `"`, `<`, `>`, `` ` `` and any
+non-ASCII byte (as UTF-8, so `https://ja.wikipedia.org/wiki/東京` works), refuses any other control
+character, and **drops** the fragment, which is never sent. *(The four ASCII characters added
+2026-10-02, design review: `http`'s URI parser, which `ureq` builds every request with, rejects
+`<`, `>` and `` ` `` in a path and `"`, `<` and `>` in a query (`http-1.5.0/src/uri/path.rs:418-455`),
+so a URL carrying one passed this parser and the gate, then failed inside `ureq` after the human
+had approved it. WHATWG's URL standard percent-encodes all four in paths, and all but the backtick
+in queries. A side effect: no canonical URL carries a raw `<` or `>`, so none can spell a frame
+marker or a `<|…|>` token.)*
 
 **The request** is a `GET` with no body. It carries `User-Agent: hephaestus-webfetch/<version>
 (user-initiated; +<repository>)` — an honest agent string, claude-code's posture
@@ -525,12 +550,24 @@ idempotent.
 **Rewrite first, then cut.** A replacement can be longer than what it replaces: `<s>` is 3 bytes
 and `[REMOVED_SPECIAL_TOKEN]` is 23, so a string can grow up to 23/3 ≈ 7.7 times, and a marker
 rewrite adds 9 bytes. Every bound is therefore applied after the rewrite: the page text is cut
-again to the call's `max_text_bytes` by §3.2's rule, and every URL to `MAX_URL_BYTES`, never through
-the middle of a replacement; the truncation note appears when either cut removed text. The facts
-line's content type is printed as its essence, cut to 255 bytes — RFC 6838 §4.2 limits a type and a
-subtype name to 127 characters each, so a longer essence is malformed anyway. Without these cuts a
-page of `<s>` alone would break §3.5's derived output bound; with them the worst-case test of §11
-still holds.
+again to the call's `max_text_bytes` by §3.2's rule, and every URL to `WEBFETCH_URL_BYTES` (§3.5:
+`MAX_URL_BYTES`'s number, held in `tools`, which may not name `crates/fetch`), never through the
+middle of a replacement; the truncation note appears when either cut removed text. The facts
+line's content type is printed as its essence, cut to `WEBFETCH_FIELD_BYTES` (255) — RFC 6838
+§4.2 limits a type and a subtype name to 127 characters each, so a longer essence is malformed
+anyway. Without these cuts a page of `<s>` alone would break §3.5's derived output bound; with
+them the worst-case test of §11 still holds.
+
+**Every other runtime string is cut too** (added 2026-10-02, design review). A raw `Location`
+that did not parse is cut like a URL; a charset, a refused content type, a status reason, a
+refusal reason and an error detail are each cut to `WEBFETCH_FIELD_BYTES`; the error page's own
+text keeps `WEBFETCH_STATUS_EXCERPT_BYTES`. As first written only the success frame was bounded,
+and §3.3's failure messages are not small by nature: `ureq` admits a response header block of up
+to 64 KiB (`max_response_header_size`, `ureq-3.4.0/src/config.rs:882`), so one
+`Content-Type: text/html; charset=<60 KB>` header would have produced a 60 KB refusal — over the
+eviction threshold, so evicted, with server-chosen text outside any frame — and rustls's name-mismatch
+error lists every name the certificate presents (`rustls-0.23.43/src/error.rs:664-694`). With the
+cuts, §3.5's bound holds for every outcome, not only for `Page`.
 
 **Where it lives.** `neutralize_special_tokens` is a public function of `tools`
 (`crates/tools/src/special_tokens.rs`), with the table as a `&'static` list carrying its provenance
@@ -704,7 +741,13 @@ cover them, so a refusal reads "cloud metadata endpoint" rather than "link-local
 `Agent::with_parts(config, connector, resolver)`. One hop is:
 
 1. Resolve and vet (§5.2), giving at most 16 addresses — or, on a proxied hop, run §5.8's check
-   and resolve the proxy's host, unclassified.
+   and resolve the proxy's host, unclassified. **Every address the resolver returned is
+   classified before the first 16 are kept** for the connector (clarified 2026-10-02, design
+   review): truncating first would let a 17th answer escape §5.2's whole-set rule, and on a
+   proxied hop, where the proxy resolves again and may pick any answer, the escaped answer is
+   the one that matters. Keeping more than 16 is not an option either: `ResolvedSocketAddrs` is a
+   fixed `ArrayVec` whose `push` indexes past its array, a panic inside a tool
+   (`ureq-proto-0.6.1/src/util.rs:160-163`).
 2. Build an `Agent` with the default connector and a **`PinnedResolver`** that holds one host and
    its addresses. On a direct hop that is the approved host and the vetted addresses. On a proxied
    hop (§5.8) it is the proxy's host and addresses: `ureq` resolves the proxy through the agent's
@@ -785,6 +828,22 @@ cannot widen the guard; a test says so (§11).
   synthesize an address in `2000::/3` that the NAT64 gateway translates to a private IPv4. §14 Q7.
 - **Public-looking platform addresses.** Azure's WireServer at `168.63.129.16` sits in public
   address space and is not refused. No surveyed guard refuses it either. §14 Q7.
+- **This machine's own addresses, and its on-link IPv6 prefix** (added 2026-10-02, design
+  review: measured, not fixed). The guard classifies ranges, and no range says "this is my LAN".
+  On the maintainer's Mac `en1` holds global addresses in `240e:307:1c12:dc00::/64`, `Public` to
+  §5.4 on both routes, and `rapportd` listens on `*:51472` and `*:51473` (IPv6, every interface).
+  A fetch to one of those addresses reaches this Mac's all-interface listeners, and the same `/64`
+  holds every other LAN device with an IPv6 address. The address is not secret: a page fetched over
+  IPv6 puts it in its server's log, and a pinned name whose AAAA record is then pointed at it is
+  fetched unasked in Auto, on any port (pins ignore the port, §6.3). The daemon and Ollama are not
+  reachable this way — both bind `127.0.0.1` only (`lsof`, the same day). No surveyed guard
+  enumerates interfaces either. §14 Q16.
+- **`198.18.0.1` is this Mac's own address** (added 2026-10-02, design review: measured).
+  `utun1024` carries `198.18.0.1/30`, Clash Verge's TUN (`clash-ver` listens on
+  `127.0.0.1:33331`), so the benchmarking range a proxied hop *ignores* as "the fake-IP pool"
+  (§5.3) reaches this machine, while local DNS here is not fake-IP (`www.google.com`,
+  `example.com` and `docs.rs` resolve to real or poisoned addresses, never to `198.18.x.y`). A
+  direct hop refuses the range, as before. §14 Q16.
 - **A slow resolver.** A lookup that outlives the budget is abandoned, not cancelled: its helper
   thread finishes on its own, exactly as `ureq`'s own `resolve_async` leaves it. The same holds for
   §5.8's local lookup on a proxied hop and for a proxy host's lookup. A `scutil` that outlives the
@@ -855,8 +914,11 @@ cannot widen the guard; a test says so (§11).
 2. **§5.2's whole-set rule in front of the proxy.** `2001::1` is Teredo, which §5.4 refuses
    outright, so §5.2 would refuse `www.google.com` here before the proxy was ever contacted: the
    ruling would fail for the very sites it exists for. (`dscacheutil` reads the cache `getaddrinfo`
-   uses; whether Rust's `ToSocketAddrs` also returns that AAAA answer was not run for this spec. The
-   rule below passes `www.google.com` either way.) **A proxied hop gets its own check.**
+   uses. Whether Rust's `ToSocketAddrs` also returns that AAAA answer was not run for this spec;
+   the design review of 2026-10-02 ran `getaddrinfo` itself — the libc call `ToSocketAddrs` makes,
+   driven from Python's `socket.getaddrinfo` with `SOCK_STREAM` — and got `2001::1` and
+   `69.171.235.22`: the poisoned IPv4 varies between runs, the Teredo answer did not. The rule
+   below passes `www.google.com` either way.) **A proxied hop gets its own check.**
 
 **One route per hop.** Before anything is sent, each hop takes exactly one of three routes:
 
@@ -951,9 +1013,14 @@ reads "the proxy at proxy:8080 (HTTPS_PROXY)". `ureq` still sends them, as `Prox
      under `.internal` (openclaw `ssrf.ts:353`); and `metadata.google.internal` and
      `metadata.goog` (hermes `tools/url_safety.py:166-169`). A proxy resolves these on its own
      side, which is exactly where they point. deepseek refuses no name; it has no proxy path.
+     Names are compared in the parser's normalized form — lowercased, trailing dot removed
+     (§6.3) — and so is every host the bypass list below is matched against (clarified
+     2026-10-02, design review): compared raw, `LOCALHOST` and `metadata.google.internal.` would
+     miss their rules, and off GCP the local answer for the second fails open.
    - **By the local answer.** The name is resolved here, best-effort, bounded by
      `PROXIED_PRECHECK_TIMEOUT` (§3.5) and the budget. The hop is **refused if any answer is in a
-     class a proxy on this machine or its network could reach** — the rows of §5.3 and §5.4 marked
+     class a proxy on this machine or its network could reach** (every answer the resolver
+     returned, not only the first 16 — §5.5): the rows of §5.3 and §5.4 marked
      *refused* in their "Through a proxy" column: loopback, unspecified, private, CGNAT, link-local
      with the cloud metadata endpoints, `192.0.0.0/24` with Oracle's, unique-local, site-local,
      local-use NAT64, and the embedded-IPv4 forms of all of these. Answers no proxy will connect to
@@ -1008,7 +1075,9 @@ ranges — names something §5.2 refuses anyway, so the bypass list changes rout
 **Errors name the route.** A network failure on a proxied hop names the proxy and its source:
 "could not connect to the proxy at 127.0.0.1:9090 (macOS system proxy): connection refused.
 webfetch does not retry directly." A refused tunnel carries `ureq`'s text ("proxy server responded
-403/Forbidden"). A refusal by name or by local answer says why the proxy changes nothing (§3.3).
+403/403": `format!("… {}/{}", x.as_u16(), x.as_str())`, and `StatusCode::as_str` is the number,
+not the reason phrase — `unversioned/transport/connect.rs:150`; corrected 2026-10-02, design
+review). A refusal by name or by local answer says why the proxy changes nothing (§3.3).
 
 **The seam.** The fetch crate defines the plain types and the trait; `cli` implements the trait;
 `server` threads it through and re-exports the types, so `cli` needs no `fetch` edge (§7.5):
@@ -1145,8 +1214,8 @@ per-host gate controls.
   or the attach client. **Reconciled with state-dir, which has landed (`b8129f2`, `76d58a7`, §14
   Q11).** state-dir.md §4 keeps "loose root, tight subdirectories": a missing root is created by a
   plain `fs::create_dir_all(root)` in `registry::open_private_subdir_once`'s `NotFound` branch,
-  reached from `open_projects_dir` (`crates/gateway/src/registry.rs:767` at `76d58a7`; a state-dir
-  fix batch in the tree on 2026-10-02 is moving that file's line numbers), and only `projects/` and
+  reached from `open_projects_dir` (`crates/gateway/src/registry.rs:767` at `76d58a7`, `:832-833`
+  since the state-dir fix `3530747` landed during the design review of 2026-10-02), and only `projects/` and
   `daemons/` are guarded at `0700` — refused, not repaired. In each of the four callers
   `state::ensure_project_dir` (`crates/cli/src/state.rs:133-151`) runs first (`main.rs:1237`,
   `:1373`, `:2247`, `:2378`) and `server_for` runs after it, so the two compose:
@@ -1638,9 +1707,12 @@ turn thread, never on dispatch.
   kept, every SOCKS scheme and any other refused, a display form with no credentials; the name
   rules, one row per name and suffix; the route table — scheme × environment × system × bypass.
 - **The parser:** an accept/refuse table covering every rule of §3.6 — credentials, backslashes,
-  `%` and non-ASCII hosts, every ambiguous numeric form, zone ids, ports, length; host
-  normalization and `host_key()`; percent-encoding of spaces and non-ASCII; the fragment dropped;
-  `join()` against RFC 3986 §5.4's examples, and a joined `file:` URL refused.
+  `%` and non-ASCII hosts, every ambiguous numeric form (the hex ones — `0x7f000001`,
+  `0x7f.0.0.0x1` — included), zone ids, ports, length (raw and canonical); host normalization and
+  `host_key()`; percent-encoding of spaces, `"`, `<`, `>`, `` ` `` and non-ASCII, with every
+  canonical form accepted by `http::Uri`; the fragment dropped; `join()` against RFC 3986 §5.4's
+  examples, and a joined `file:` URL refused. (Hex, `http::Uri` and canonical length added
+  2026-10-02, design review.)
 - **The converter:** each row of §8's table; every dropped element and every hidden-element form,
   with text that must not appear; `</script` inside a script string; malformed nesting; the entity
   table; the 512-element cap; a 5 MB input finishing in time; the output budget stopping early.
@@ -1652,8 +1724,10 @@ a declared `Content-Length` over the cap refused with the body unread; an undecl
 the cap; a gzip body counted in decoded bytes; a slow drip timing out inside the budget;
 `image/png` refused before the body is read; a NUL sniffed in `text/plain`; Windows-1252 decoded;
 `shift_jis` refused. **Pinning:** the table resolver is called once per hop and `ureq` connects only
-where it answered; an answer of `[public, 127.0.0.1]` is refused as a whole; the production
-classifier refuses `127.0.0.1` on a port other than the allowed one. **Config:** `proxy()` is
+where it answered; an answer of `[public, 127.0.0.1]` is refused as a whole, and so is sixteen
+public addresses followed by `127.0.0.1` (added 2026-10-02, design review: classified before the
+cut to 16, §5.5); the production classifier refuses `127.0.0.1` on a port other than the allowed
+one. **Config:** `proxy()` is
 `None` on a direct hop, `max_redirects()` is 0, `http_status_as_error()` is false.
 
 **Layer 1b′ — the proxied hop, against a loopback `CONNECT` proxy in `testserver.rs`** (added
@@ -1673,7 +1747,9 @@ is its own test:
   loopback, fetched when it is the allowance's test server, and the proxy sees no connection either
   way;
 - each name rule refuses with no lookup made (the table resolver records no call) and no proxy
-  connection;
+  connection, spelled in upper case and with a trailing dot too (`LOCALHOST`,
+  `metadata.google.internal.`); and sixteen public answers followed by `127.0.0.1` are refused
+  (both added 2026-10-02, design review);
 - a failed lookup and a lookup slower than `PROXIED_PRECHECK_TIMEOUT` (scaled down in the test) do
   not refuse — the `CONNECT` goes out;
 - a proxy that is down (a port bound, then closed) gives a failure naming `127.0.0.1:<port>` and its
@@ -1704,8 +1780,10 @@ alone, the frame closing exactly once for every adversarial input); and a token 
 runtime string — the text, the `Title:` line, a final URL, a redirect target, a reason — removed
 from the result, while the harness's own markers survive; a page that is nothing but `<s>`, at the
 full text cap, and a 2,048-byte URL made of `[INST]`, both still inside the frame bound (§3.7's
-"rewrite first, then cut"); the worst-case frame under `WEBFETCH_MAX_OUTPUT_BYTES`; `max_bytes`
-clamped at both ends; the catalog invariants (closed schema, defaults named, renderers never
+"rewrite first, then cut"); the worst-case frame under `WEBFETCH_MAX_OUTPUT_BYTES`, and the worst
+case of every other outcome, with a 60 KB charset, content type, `Location` and error detail cut
+to their bounds (added 2026-10-02, design review, §3.7); `max_bytes` clamped at both ends; the
+catalog invariants (closed schema, defaults named, renderers never
 panic, no filesystem or process touched — the coverage guard in
 `no_tool_touches_a_path_it_was_not_given` forces a decision about `webfetch`);
 both goldens regenerated deliberately.
@@ -1969,3 +2047,25 @@ provider only where it is reachable directly, and an environment `ALL_PROXY=sock
 warn and connect direct (§5.8's reading of `ureq`). The `ProxySource` of §5.8 could serve them.
 Not taken: the ruling is about fetch. Trigger: a provider unreachable from the Mac app that the
 terminal reaches.
+
+**Q16 [user] — Addresses that are this machine's own** (added 2026-10-02 by the design review; both
+measured on the maintainer's Mac, §5.7). (a) The machine's own interface addresses and on-link
+IPv6 prefixes are `Public` to the tables. Refusing them means enumerating interfaces at fetch time
+— `std` has no `getifaddrs`, so `libc` and `unsafe`, a new crate, or parsing `ifconfig` — or the
+residual stays named. (b) `198.18.0.0/15` is ignored through a proxy so that fake-IP DNS does not
+refuse every name, yet on this Mac `198.18.0.1` is a local interface and local DNS is not
+fake-IP. Refuse the range through a proxy too — failing closed behind fake-IP DNS, the stance
+§5.4 already takes for `fc00::/7` (Q13) — or keep ignoring it. Nothing is decided here.
+
+**Q17 [user] — The tool-result wrapper of the maintainer's own model** (added 2026-10-02 by the
+design review; measured, nothing decided). The one local model installed here,
+`qwen3.8:27b-mlx`, has a chat template that renders every tool result as `<|im_start|>user`,
+`<tool_response>`, the content, `</tool_response>`
+(`~/.ollama/models/blobs/sha256-5a205aa76328f59df93a9091d0496aeda4615c6b0c495cbd37e14c79c0cd0f94`,
+its `tokenizer_config.json`: the `chat_template`'s `tool` branch, and `added_tokens_decoder` ids
+248058, 248059 and 248066–248069 for `<tool_call>`, `</tool_call>`, `<tool_response>`,
+`</tool_response>`, `<think>` and `</think>`). A page that contains `</tool_response>` closes that wrapper with the same bytes the
+template uses, so for this model the rest of the page sits in the user turn — still inside
+`webfetch`'s own markers. §3.7's table is openclaw's and has none of the six. Add them (the table's
+own rule is "a tokenizer cited by file", and this is one), add only the `</tool_response>` pair, or
+leave it to F1 (§14 Q3).
