@@ -89,10 +89,15 @@
 //! - **A garbage `secret`**: [`probe`] validates it through `auth::Secret::from_registry_hex`
 //!   before sending anything — a malformed stored secret is refused the same way a malformed
 //!   `endpoint` is, and is never placed on the wire.
-//! - **Can a `Foreign` record be mistaken for `Stale` and deleted?** No: [`discover`] checks
-//!   `cwd`/`db` equality *before* probing at all, so a foreign record's liveness is never even
-//!   asked about, and `Discovery::Foreign` is a distinct variant `remove_if_unchanged`'s
-//!   callers have no path from (they hold a `Stale`'s `raw`, never a `Foreign`'s).
+//! - **Can a `Foreign` record be mistaken for `Stale` and deleted?** Not one that is not ours.
+//!   [`discover`] compares `cwd` *before* probing at all, so a record naming another folder is
+//!   `Foreign` whatever its endpoint answers and its liveness is never even asked about, and
+//!   `Discovery::Foreign` is a distinct variant `remove_if_unchanged`'s callers have no path
+//!   from (they hold a `Stale`'s `raw`, never a `Foreign`'s). A record naming OUR folder on
+//!   ANOTHER database is different, and is probed (amended 2026-10-02, state-dir.md §3.3): dead,
+//!   it is this folder's own leftover and reads `Stale`; alive, it is this folder's own running
+//!   daemon and reads `Foreign`. Comparing `db` before probing used to make the dead one
+//!   `Foreign` too, which wedged every later start on a record nobody would remove.
 //! - **A zero-byte file, a directory, a dangling symlink where a record should be**: see the
 //!   `Discovery`/`RegistryError` ruling above — all three are refused before any byte of the
 //!   path is trusted as JSON, and a symlink is never followed (checked via
@@ -133,9 +138,10 @@ pub struct DaemonRecord {
     /// [`discover`]'s foreign-entry check (spec §6.4): the file NAME is a convenience (§6.1),
     /// this field is the identity a mismatch refuses on.
     pub cwd: String,
-    /// Absolute path of the database this daemon opened. Read by the same foreign-entry check
-    /// as `cwd` — a second `--db` for the same `cwd` is a different daemon (spec §6.5) and
-    /// reads as `Foreign`, never silently attached to.
+    /// Absolute path of the database this daemon opened. Read by [`discover`] after `cwd`: a
+    /// second `--db` for the same `cwd` is a different daemon (spec §6.5), never silently
+    /// attached to — `Foreign` while it is alive, `Stale` once it is dead (amended 2026-10-02,
+    /// state-dir.md §3.3), because a dead daemon's record must not block a start.
     pub db: String,
     /// `ws://127.0.0.1:PORT`, the bound port resolved after `:0`. Read by [`probe`] to open
     /// the liveness connection, and by `client::connect`.
@@ -233,24 +239,34 @@ pub enum Discovery {
     Live(DaemonRecord),
     /// No entry exists for this project directory.
     Absent,
-    /// A record whose `cwd` and `db` both matched, but whose probe failed — connection
-    /// refused, timed out, a non-200, or a body that does not name this project. Carries the
-    /// exact bytes read so [`remove_if_unchanged`] can compare-and-delete without re-reading
-    /// the file a second time (a second read would itself be a race).
+    /// A record for the caller's own `cwd` whose probe failed — connection refused, timed out,
+    /// a non-200, or a body that does not name this project — **whatever its `db`** (amended
+    /// 2026-10-02, state-dir.md §3.3: a dead daemon's record for this folder is a leftover, on
+    /// the caller's database or on another). Carries the exact bytes read so
+    /// [`remove_if_unchanged`] can compare-and-delete without re-reading the file a second time
+    /// (a second read would itself be a race).
     Stale {
-        /// The decoded record — the same value a caller would have attached to had the probe
-        /// succeeded.
+        /// The decoded record — what a caller would have attached to (the same `db`) or been
+        /// refused beside (another `db`) had the probe succeeded.
         record: DaemonRecord,
         /// The exact bytes read from disk, for [`remove_if_unchanged`].
         raw: Vec<u8>,
     },
-    /// An entry whose `cwd` or `db` does not match the caller's own — a file planted by hand
-    /// or a 64-bit key-hash collision (since state-dir.md §3 the key is hashed, so the
-    /// flattened-path collision spec §6.1 once warned about no longer happens by itself), or a
-    /// second `--db` for the same directory (spec §6.5; state-dir.md §3.3: the same folder's
-    /// own daemon, reached while naming another database). **Never** treated as stale and
-    /// never removed: a daemon must not delete a project it does not belong to just because it
-    /// happens to share a key.
+    /// An entry that is not the caller's to attach to or remove. Two shapes, and **never**
+    /// treated as stale and never removed:
+    ///
+    /// - a record whose `cwd` is not the caller's — a file planted by hand or a 64-bit key-hash
+    ///   collision (since state-dir.md §3 the key is hashed, so the flattened-path collision
+    ///   spec §6.1 once warned about no longer happens by itself). It is **never probed**: a
+    ///   daemon must not delete a project it does not belong to just because it happens to
+    ///   share a key, nor send that record's secret anywhere;
+    /// - a record for the caller's own `cwd` on **another** `db` whose daemon is **alive**
+    ///   (spec §6.5; state-dir.md §3.3: the same folder's own daemon, reached while naming
+    ///   another database). A second daemon beside it would be a second writer.
+    ///
+    /// Amended 2026-10-02 (state-dir.md §3.3): the second shape used to include a DEAD daemon's
+    /// record, which blocked every start until something else removed it. That is
+    /// [`Discovery::Stale`] now, whatever its `db`.
     Foreign(DaemonRecord),
 }
 
@@ -319,8 +335,11 @@ impl fmt::Display for DirectoryReason {
         match self {
             DirectoryReason::Symlink => write!(f, "is a symlink"),
             DirectoryReason::NotADirectory => write!(f, "exists and is not a directory"),
+            // "accessible", not "writable": the check is `mode & 0o077 != 0`, so a `0755`
+            // directory is refused too, and "group- or other-writable" misdescribed it. The fix
+            // is `RegistryError::Directory`'s to name, since only it holds the path.
             DirectoryReason::TooPermissive { mode } => {
-                write!(f, "mode {mode:03o} is group- or other-writable")
+                write!(f, "mode {mode:03o} is group- or other-accessible")
             }
             DirectoryReason::WrongOwner {
                 owner_uid,
@@ -348,7 +367,9 @@ impl fmt::Display for DirectoryReason {
 /// included.
 pub enum RegistryError {
     /// `daemons/` or `projects/` could not be created, or exists but fails verification (spec
-    /// §6.7; state-dir.md §4 for `projects/`).
+    /// §6.7; state-dir.md §4 for `projects/`). For a [`DirectoryReason::TooPermissive`] one the
+    /// `Display` names the manual fix, `chmod 700 <path>`: the directory is refused, not
+    /// repaired.
     Directory {
         /// Always `root.join("daemons")` or `root.join("projects")`.
         path: PathBuf,
@@ -400,11 +421,50 @@ pub enum RegistryError {
     },
 }
 
+/// `path` as ONE shell word, for a command an error message asks the user to paste: bare when it
+/// is made only of characters no shell splits or expands, single-quoted otherwise (an embedded
+/// `'` closes the quote, adds an escaped one and reopens it). Only the `chmod` hint of
+/// [`RegistryError::Directory`] uses it: a state directory under, say, `~/Library/Application
+/// Support` is a realistic `$HEPH_STATE_DIR`, and `chmod 700 /a b/projects` would fail on the
+/// space. (The older `rm` hints below print the bare path.)
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let bare = !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'.' | b'-' | b'_' | b'+' | b'@' | b':' | b',' | b'='
+                )
+        });
+    if bare {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RegistryError::Directory { path, reason } => {
-                write!(f, "{}: {reason}", path.display())
+                write!(f, "{}: {reason}", path.display())?;
+                // A too-permissive private directory is refused, never repaired (spec §6.7), so
+                // this message is where the user learns the one command that fixes it — the
+                // same treatment `LoosePermissions` and `NotARegularFile` give `rm`. Only this
+                // reason: for a symlink, a non-directory, another owner or a directory that
+                // keeps disappearing, `chmod` would be wrong advice. (The reviewer's scenario:
+                // `rm -rf ~/.hephaestus` under a running daemon, then an eviction recreates
+                // `projects/` through `core`'s plain `create_dir_all` at the umask default, and
+                // every later start refuses it. The repair itself is a follow-up.)
+                if let DirectoryReason::TooPermissive { .. } = reason {
+                    write!(
+                        f,
+                        "; refused, not repaired — fix it with: chmod 700 {}",
+                        shell_word(path)
+                    )?;
+                }
+                Ok(())
             }
             RegistryError::LoosePermissions { path, mode } => {
                 write!(
@@ -563,8 +623,11 @@ pub fn key_for_cwd(cwd: &str) -> String {
 ///
 /// **Removal trigger:** delete this function, [`live_legacy_record`], the call in `run_serve_ws`
 /// and their tests at 1.0, or earlier when the maintainer rules that no pre-change daemon can
-/// still be running (any reboot guarantees that). The cost until then is one `stat` per daemon
-/// start.
+/// still be running (any reboot guarantees that). The cost until then is
+/// [`live_legacy_record`]'s check on every daemon start, which is not "one `stat`" (corrected
+/// 2026-10-02): one `stat` while `daemons/` does not exist yet, and otherwise a transient uid
+/// probe file under the state root, a `stat` and at most one read of the old name, plus one
+/// `/healthz` probe only when that record names this very `cwd` and `db`.
 pub fn legacy_key_for_cwd(cwd: &str) -> String {
     cwd.replace('/', "-")
 }
@@ -695,8 +758,9 @@ fn open_private_subdir(root: &Path, name: &str) -> Result<PathBuf, RegistryError
 
 /// The spec §6.7 checks on an EXISTING private directory, in the order they have always run:
 /// not a symlink, a real directory, no group or other bit, and owned by this process's uid
-/// ([`current_uid`], learned through a probe file directly under `root`). Factored out of
-/// [`open_private_subdir_once`] so that it and the read-only [`peek_private_subdir`] cannot
+/// ([`current_uid`], learned through a probe file directly under `root`: the one WRITE this
+/// verification makes, and only once the earlier checks have passed). Factored out of
+/// [`open_private_subdir_once`] so that it and the non-creating [`peek_private_subdir`] cannot
 /// drift apart. `meta` is the `symlink_metadata` of `dir`, taken by the caller.
 fn verify_private_dir(root: &Path, dir: &Path, meta: &fs::Metadata) -> Result<(), RegistryError> {
     if meta.file_type().is_symlink() {
@@ -734,10 +798,12 @@ fn verify_private_dir(root: &Path, dir: &Path, meta: &fs::Metadata) -> Result<()
     Ok(())
 }
 
-/// [`open_private_subdir`]'s READ-ONLY twin, for [`live_legacy_record`]: `Ok(None)` when
-/// `root/<name>` does not exist — and it stays nonexistent, nothing here ever creates — and
+/// [`open_private_subdir`]'s NON-CREATING twin, for [`live_legacy_record`]: `Ok(None)` when
+/// `root/<name>` does not exist — and it stays nonexistent, nothing here ever creates it — and
 /// otherwise exactly the verification (and the errors) [`open_private_subdir`] applies to an
-/// existing directory.
+/// existing directory, which includes [`verify_private_dir`]'s one transient write: the uid
+/// probe file under `root`, unlinked again before this returns (corrected 2026-10-02: this was
+/// documented as "read-only", which an existing directory made untrue).
 fn peek_private_subdir(root: &Path, name: &str) -> Result<Option<PathBuf>, RegistryError> {
     let dir = root.join(name);
     match fs::symlink_metadata(&dir) {
@@ -947,6 +1013,27 @@ pub fn remove_if_unchanged(root: &Path, cwd: &str, expected: &[u8]) -> Result<()
 /// function ever asks "is this mine," because a file someone else could have written is a
 /// file someone else may have written (§6.7), regardless of what it claims to be. See the
 /// module doc for the `NotARegularFile`/`Corrupt` ruling on unreadable garbage.
+///
+/// **The classification, once the record decodes** (amended 2026-10-02, state-dir.md §3.3):
+///
+/// 1. `record.cwd != cwd` — not our folder at all (a file planted by hand, or a key-hash
+///    collision): [`Discovery::Foreign`], and **never probed**. `probe` sends the record's own
+///    secret to its endpoint, and nothing says that endpoint is a daemon of ours.
+/// 2. Otherwise the record names OUR folder, so its endpoint is probed — the same auth-gated
+///    probe whatever its `db`. A failed probe is [`Discovery::Stale`], a dead daemon's leftover
+///    the caller may remove, **on the caller's database or on another**. A successful one is
+///    [`Discovery::Live`] when `record.db == db`, and [`Discovery::Foreign`] when it is not:
+///    this folder's own daemon, alive, on a second database, which nothing may be started
+///    beside (spec §6.5).
+///
+/// **Why the probe comes before the `db` comparison.** It used to come after: any `db`
+/// mismatch was `Foreign` without a probe, and `Foreign` is never overwritten, so a DEAD
+/// daemon's record for this folder on another database blocked every start until something
+/// else removed it. Found by hand on 2026-10-02: a default `gui` daemon was stopped with a
+/// signal, which leaves its record behind, and the next `gui --db ./hephaestus.db` — the very
+/// command state-dir.md §6's notice recommends — was refused with "stop pid N first" about a
+/// pid that was already dead. It failed both ways round (a dead default daemon blocked
+/// `--db ./hephaestus.db`, and a dead `--db` daemon blocked the default).
 pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryError> {
     let dir = open_daemons_dir(root)?;
     let path = record_path(&dir, cwd);
@@ -987,14 +1074,21 @@ pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryE
         Err(_) => return Err(RegistryError::Corrupt { path, raw }),
     };
 
-    if record.cwd != cwd || record.db != db {
+    // Not our folder: never probed (see this function's doc). `cwd` first, the probe last, as
+    // `live_legacy_record` does: a record that is not ours never receives its own secret.
+    if record.cwd != cwd {
         return Ok(Discovery::Foreign(record));
     }
 
-    if probe(&record) {
-        Ok(Discovery::Live(record))
-    } else {
-        Ok(Discovery::Stale { record, raw })
+    // Our folder, so the probe runs whatever the record's `db` says — once, so a fake server
+    // that answers exactly one connection (the tests') sees exactly one.
+    match (probe(&record), record.db == db) {
+        (true, true) => Ok(Discovery::Live(record)),
+        // Alive, on another database: this folder's own daemon, which a second one must not be
+        // started beside. The only `db` mismatch that is `Foreign`.
+        (true, false) => Ok(Discovery::Foreign(record)),
+        // Dead, on any database: a leftover for the caller to compare-and-delete.
+        (false, _) => Ok(Discovery::Stale { record, raw }),
     }
 }
 
@@ -1022,10 +1116,21 @@ pub fn discover(root: &Path, cwd: &str, db: &str) -> Result<Discovery, RegistryE
 /// cannot prove a live daemon, and inert litter must not wedge a start it has nothing to do
 /// with — which is why these answer `None` where [`discover`] answers `Err`.
 ///
-/// **Read-only.** A missing `daemons/` is `Ok(None)` and stays missing; nothing is created,
-/// moved or removed. The one `Err` is an existing `daemons/` that fails the same §6.7
-/// verification [`discover`] applies: `run_serve_ws` prints it and exits, and `Listener::bind`
-/// would have refused that directory a moment later anyway.
+/// **Leaves nothing behind, but is not read-only** (corrected 2026-10-02: this paragraph said
+/// "read-only" and "nothing is created", and the removal trigger said the cost was "one
+/// `stat`"; neither held once `daemons/` existed). A missing `daemons/` is `Ok(None)` and stays
+/// missing: one `stat`, nothing written. When `daemons/` exists, verifying it — the same §6.7
+/// check [`discover`] applies — ends by learning this process's uid, which creates and unlinks
+/// a `.uid-probe.<pid>` file directly under the state root (`current_uid`): a write, gone
+/// again before this returns. Nothing else is created, moved or removed: no record, no
+/// directory. So the cost per daemon start is one `stat` while `daemons/` does not exist yet,
+/// and otherwise that probe file's create-and-unlink, a `stat` of the one legacy name and, if
+/// it exists, a read and a decode of it, plus one `/healthz` probe only for a record that is
+/// ours (same `cwd` and `db`).
+///
+/// The one `Err` is an existing `daemons/` that fails the same §6.7 verification [`discover`]
+/// applies (or an I/O error writing that probe file): `run_serve_ws` prints it and exits, and
+/// `Listener::bind` would have refused that directory a moment later anyway.
 ///
 /// **Transitional**, with [`legacy_key_for_cwd`]'s removal trigger (state-dir.md §3.4).
 pub fn live_legacy_record(
@@ -2124,18 +2229,119 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------------------
-    // Foreign
+    // Foreign — and the one shape of "another database" that is not (state-dir.md §3.3,
+    // amended 2026-10-02)
     // -----------------------------------------------------------------------------------
 
+    /// The same folder, on ANOTHER database, with the daemon that wrote the record still
+    /// ALIVE: the one shape of `Foreign` that is this folder's own daemon (state-dir.md §3.3).
+    /// It is refused and never removed, so a second writer is never started beside it.
+    ///
+    /// The daemon must really be alive. Until 2026-10-02 this test planted a record naming a
+    /// closed port and still read `Foreign`, because `discover` compared `db` before it ever
+    /// probed: that is the defect
+    /// `discover_of_a_dead_record_for_this_cwd_on_another_db_reads_as_stale_and_is_removable`
+    /// pins. The fake server answers exactly one probe. It is deliberately not joined: were
+    /// `discover` to stop probing, the thread would sit in `accept` forever, and a `join` would
+    /// hang this test where the assertion below should fail it.
     #[test]
-    fn discover_with_mismatched_db_reads_as_foreign() {
+    fn discover_with_mismatched_db_and_a_live_daemon_reads_as_foreign() {
         let root = TempRoot::new();
-        let record = sample_record("/proj/a", "/proj/a/heph.db", &closed_port_endpoint());
+        // A cwd of its own, like every test that runs a fake server: should another test's
+        // freed "closed" port ever be reused by this listener, that test's probe reads a body
+        // naming THIS cwd, not its own, and still finds its endpoint dead.
+        let cwd = "/proj/live-other-db";
+        let body = serde_json::json!({"product": "hephaestus", "cwd": cwd}).to_string();
+        let (endpoint, _server) = spawn_fake_healthz_server(body);
+        let record = sample_record(cwd, "/proj/live-other-db/heph.db", &endpoint);
         publish(&root.path, &record).unwrap();
 
         match discover(&root.path, &record.cwd, "/a/totally/different.db").unwrap() {
             Discovery::Foreign(got) => assert_eq!(got, record),
-            other => panic!("expected Foreign, got {other:?}"),
+            other => panic!("expected Foreign for a live daemon on another db, got {other:?}"),
+        }
+    }
+
+    /// The defect found by hand on 2026-10-02 (state-dir.md §3.3's amendment, which has the
+    /// whole sequence): a DEAD daemon's record for this very folder, on another database, read
+    /// `Foreign` — `discover` compared `db` before it ever probed — so it blocked every start
+    /// until something else removed it, and the refusal told the user to stop a pid that no
+    /// longer existed. It is `Stale` now, carrying its `raw` so the client loop's
+    /// `remove_if_unchanged` clears it, and the slot is then free for a daemon on the database
+    /// the user named. Both directions the defect showed (the default database's record against
+    /// `--db ./hephaestus.db`, and the reverse) are one classification, two strings.
+    #[test]
+    fn discover_of_a_dead_record_for_this_cwd_on_another_db_reads_as_stale_and_is_removable() {
+        let cwd = "/proj/dead-other-db";
+        let default_db = "/state/projects/-proj-dead-other-db-0123456789abcdef/hephaestus.db";
+        let legacy_db = "/proj/dead-other-db/hephaestus.db";
+
+        for (recorded, ours) in [(default_db, legacy_db), (legacy_db, default_db)] {
+            let root = TempRoot::new();
+            let record = sample_record(cwd, recorded, &closed_port_endpoint());
+            let published = publish(&root.path, &record).expect("publishing the dead record");
+
+            let raw = match discover(&root.path, cwd, ours).expect("discover must not error") {
+                Discovery::Stale { record: got, raw } => {
+                    assert_eq!(got, record, "the Stale arm must carry the decoded record");
+                    assert_eq!(raw, published, "and the exact bytes publish wrote");
+                    raw
+                }
+                other => panic!(
+                    "recorded db {recorded}, asking for {ours}: a dead daemon's record for \
+                     this folder must read Stale, got {other:?}"
+                ),
+            };
+
+            remove_if_unchanged(&root.path, cwd, &raw)
+                .expect("the client loop's compare-and-delete must remove it");
+            assert_eq!(
+                discover(&root.path, cwd, ours).unwrap(),
+                Discovery::Absent,
+                "recorded db {recorded}: the slot must be empty once the dead record is removed"
+            );
+
+            let mut fresh = sample_record(cwd, ours, &closed_port_endpoint());
+            fresh.pid = record.pid + 1;
+            publish(&root.path, &fresh)
+                .expect("a daemon on the database the user named must be able to publish");
+        }
+    }
+
+    /// A record naming ANOTHER cwd is never probed, whatever its `db` (state-dir.md §3.3,
+    /// unchanged by the 2026-10-02 amendment that probes a record for THIS cwd on another
+    /// database). `probe` sends the record's own secret to its endpoint, and a file planted by
+    /// hand, or a 64-bit key-hash collision, has no claim to that: it stays the defence it was.
+    ///
+    /// Proven with a [`WatchedEndpoint`], not by what `discover` returns: `Foreign` is the answer
+    /// whether or not a probe happened, so only the endpoint can tell. A loopback connect
+    /// completes in the kernel without an `accept`, so a probe that happened is still in the
+    /// listener's backlog afterwards. (A fake server that would answer `Live` cannot prove the
+    /// negative without a race against its own thread; this can.)
+    #[test]
+    fn discover_of_a_record_naming_another_cwd_is_never_probed() {
+        let ours = "/proj/a-b";
+        let theirs = "/proj/a/b";
+        let our_db = "/proj/shared.db";
+
+        for (what, recorded_db) in [("our db", our_db), ("another db", "/elsewhere/other.db")] {
+            let root = TempRoot::new();
+            let watch = WatchedEndpoint::new();
+            let record = sample_record(theirs, recorded_db, &watch.endpoint());
+            let dir = open_daemons_dir(&root.path).unwrap();
+            write_private_file(
+                &dir.join(format!("{}.json", key_for_cwd(ours))),
+                &serde_json::to_vec(&record).unwrap(),
+            );
+
+            match discover(&root.path, ours, our_db).unwrap() {
+                Discovery::Foreign(got) => assert_eq!(got, record, "{what}"),
+                other => panic!("{what}: expected Foreign, got {other:?}"),
+            }
+            assert!(
+                !watch.was_probed(),
+                "{what}: a record naming another cwd must never be probed"
+            );
         }
     }
 
@@ -2360,6 +2566,131 @@ mod tests {
             message.contains("rm /root/.hephaestus/daemons/-proj-a.json"),
             "{message}"
         );
+    }
+
+    /// The same rule for a directory that is TOO PERMISSIVE (spec §6.7; state-dir-plan.md fix
+    /// batch, 2026-10-02): it is refused, never repaired, so the message is the only place the
+    /// user can learn the one command that fixes it. The reviewer's scenario: `rm -rf
+    /// ~/.hephaestus` while a daemon runs, then an eviction recreates `projects/` through
+    /// `core`'s plain `create_dir_all` at the umask default (`0755`), and every later start
+    /// refuses it. The message alone changed; the repair itself is a follow-up.
+    #[test]
+    fn too_permissive_directory_display_names_the_path_and_the_exact_fix() {
+        let path = PathBuf::from("/root/.hephaestus/projects");
+        let message = RegistryError::Directory {
+            path: path.clone(),
+            reason: DirectoryReason::TooPermissive { mode: 0o755 },
+        }
+        .to_string();
+        assert!(
+            message.starts_with("/root/.hephaestus/projects: mode 755 "),
+            "must lead with the path and the offending mode: {message}"
+        );
+        assert!(
+            message.ends_with("chmod 700 /root/.hephaestus/projects"),
+            "must end with the exact fix, naming the path: {message}"
+        );
+
+        // Only the reason `chmod` can fix carries the command: for a symlink, a non-directory,
+        // another owner or a directory that keeps disappearing it would be wrong advice.
+        for reason in [
+            DirectoryReason::Symlink,
+            DirectoryReason::NotADirectory,
+            DirectoryReason::WrongOwner {
+                owner_uid: 0,
+                current_uid: 501,
+            },
+            DirectoryReason::KeptDisappearing,
+        ] {
+            let label = format!("{reason:?}");
+            let message = RegistryError::Directory {
+                path: path.clone(),
+                reason,
+            }
+            .to_string();
+            assert!(
+                !message.contains("chmod"),
+                "{label} is not fixed by chmod, so its message must not say so: {message}"
+            );
+        }
+    }
+
+    /// The fix must be pasteable. A state directory under `~/Library/Application Support` is a
+    /// realistic `$HEPH_STATE_DIR`, and an unquoted `chmod 700 /a b/projects` fails on the space,
+    /// so a path a shell would split or expand is single-quoted (an embedded `'` as `'\''`),
+    /// while an ordinary one stays bare, exactly as the tests above read it.
+    #[test]
+    fn the_chmod_hint_quotes_a_path_a_shell_would_split() {
+        let message = |path: &str| {
+            RegistryError::Directory {
+                path: PathBuf::from(path),
+                reason: DirectoryReason::TooPermissive { mode: 0o755 },
+            }
+            .to_string()
+        };
+
+        let spaced = message("/Users/Jo Smith/Library/Application Support/hephaestus/projects");
+        assert!(
+            spaced.ends_with(
+                "chmod 700 '/Users/Jo Smith/Library/Application Support/hephaestus/projects'"
+            ),
+            "{spaced}"
+        );
+        let quoted = message("/x/it's here/projects");
+        assert!(
+            quoted.ends_with(r"chmod 700 '/x/it'\''s here/projects'"),
+            "{quoted}"
+        );
+        let expanded = message("/x/$HOME/projects");
+        assert!(
+            expanded.ends_with("chmod 700 '/x/$HOME/projects'"),
+            "{expanded}"
+        );
+        let plain = message("/home/u/.hephaestus/projects");
+        assert!(
+            plain.ends_with("chmod 700 /home/u/.hephaestus/projects"),
+            "{plain}"
+        );
+    }
+
+    /// The real refusal, from the real directories: a `0755` `projects/` and a `0755` `daemons/`
+    /// each come back as `Err(Directory(TooPermissive))` whose text names that directory's own
+    /// path in the fix, and neither is repaired — only the message changed.
+    #[test]
+    fn a_loose_daemons_or_projects_dir_is_refused_with_the_chmod_fix_naming_its_path() {
+        type Opener = fn(&Path) -> Result<PathBuf, RegistryError>;
+        let openers: [(&str, Opener); 2] = [
+            ("projects", open_projects_dir),
+            ("daemons", open_daemons_dir),
+        ];
+
+        let root = TempRoot::new();
+        for (name, open) in openers {
+            let dir = root.path.join(name);
+            open(&root.path).expect("bootstrap at 0700");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let message = match open(&root.path) {
+                Err(
+                    err @ RegistryError::Directory {
+                        reason: DirectoryReason::TooPermissive { mode: 0o755 },
+                        ..
+                    },
+                ) => err.to_string(),
+                other => panic!("{name}: expected Err(Directory(TooPermissive)), got {other:?}"),
+            };
+            // `shell_word`, not a bare `dir.display()`: a `$TMPDIR` with a space in it is quoted,
+            // and `the_chmod_hint_quotes_a_path_a_shell_would_split` pins that rule literally.
+            assert!(
+                message.contains(&format!("chmod 700 {}", shell_word(&dir))),
+                "{name}: the refusal must name the exact fix for its own path: {message}"
+            );
+            assert_eq!(
+                fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o755,
+                "{name}: refused, not repaired"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------------------
@@ -2626,6 +2957,36 @@ mod tests {
             fs::read_dir(&root.path).unwrap().count(),
             0,
             "read-only: nothing at all may have been created under the root"
+        );
+    }
+
+    /// The other half of the guard's corrected doc (state-dir.md §3.4, amended 2026-10-02): with
+    /// a `daemons/` that EXISTS, verifying it learns this process's uid by creating a
+    /// `.uid-probe.<pid>` file under the root (`current_uid`) — a write, so the guard is not
+    /// "read-only" — and the claim that holds is that nothing is left behind: the probe file is
+    /// gone before the call returns, and no record or directory appears.
+    #[test]
+    fn live_legacy_record_with_a_daemons_dir_leaves_nothing_behind() {
+        let root = TempRoot::new();
+        let dir = open_daemons_dir(&root.path).unwrap();
+
+        let result = live_legacy_record(&root.path, "/proj/existing", "/proj/existing/db");
+        assert_eq!(result.unwrap(), None);
+
+        let mut under_root: Vec<String> = fs::read_dir(&root.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        under_root.sort();
+        assert_eq!(
+            under_root,
+            ["daemons"],
+            "the uid probe file must be unlinked before the call returns: {under_root:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the guard must not create or move anything inside daemons/ either"
         );
     }
 

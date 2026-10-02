@@ -1812,48 +1812,53 @@ fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
 }
 
 /// Test 5 (this task's own test list), first variant: a `Foreign` record for a DIFFERENT `--db`
-/// at the SAME `cwd` refuses, names both `db` values, and leaves the file byte-identical — no
-/// real daemon needed at all, since `registry::discover`'s `Foreign` classification is a pure
-/// string comparison against `cwd`/`db`, decided before any liveness probe ever runs.
+/// at the SAME `cwd` refuses, names both `db` values, and leaves the file byte-identical.
 ///
 /// *Amended by state-dir.md §3.3 and §11.4 (state-dir-plan.md T4):* OUR db is now the default in
 /// the state folder (`state::default_db_path`), and because the record's `cwd` is this very
 /// folder, the `{note}` slot the retired A38 diagnostic used to fill carries §3.3's same-folder
 /// note instead — the user who alternates between `--db ./hephaestus.db` and the default lands
 /// exactly here, so the refusal must say whose daemon it is and how to attach to it.
+///
+/// *Amended 2026-10-02 (state-dir.md §3.3, the fix batch): the other database's daemon must be
+/// ALIVE.* This test used to need no real daemon at all: it planted a record naming a closed
+/// port and expected the refusal, "since `Foreign` is decided before any liveness probe". That
+/// was the defect. A DEAD record for this folder on another database is `Stale` and is replaced
+/// (`a_dead_default_daemons_record_does_not_block_an_explicit_legacy_db`, below), and only a
+/// LIVE one is refused. So the registered daemon is now a real `serve --listen --db <theirs>`,
+/// and the refusal must also leave it running, still the only one.
 #[test]
 fn bare_hephaestus_refuses_a_foreign_record_different_db() {
-    let project_dir = unique_temp_path("attach-foreign-db-project", "dir");
-    std::fs::create_dir_all(&project_dir).expect("create project dir");
-    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    let (project_dir, cwd) = make_project_dir("attach-foreign-db-project");
     let state_dir = unique_temp_path("attach-foreign-db-state", "dir");
-    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let their_db = unique_temp_path("attach-foreign-db-theirs", "db");
 
-    let their_db = cwd.join("someone-elses.db");
-    let secret = Secret::mint()
-        .expect("reading /dev/urandom must succeed on a Unix test host")
-        .to_registry_hex();
-    let foreign_record = gateway_registry::DaemonRecord {
-        cwd: cwd.to_string_lossy().into_owned(),
-        db: their_db.to_string_lossy().into_owned(),
-        endpoint: "ws://127.0.0.1:1".to_string(),
-        secret,
-        pid: 1,
-        started_at: 1,
-        protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
-        schema_version: hephaestus_events::SCHEMA_VERSION,
-        server_version: "0.0.0-foreign-db-fixture".to_string(),
-    };
-    gateway_registry::publish(&state_dir, &foreign_record)
-        .expect("planting the foreign-db fixture record must succeed");
+    // A real daemon for this folder on someone else's database. `start_daemon_by_hand` puts it
+    // in a `DaemonGuard` before anything can panic, and that guard removes `their_db` and the
+    // state directory when it drops.
+    let (mut theirs, _their_port, _their_stdout) = start_daemon_by_hand(
+        &project_dir,
+        &state_dir,
+        Some(their_db.as_path()),
+        &their_db,
+        Stdio::piped(),
+    );
+    let foreign_record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(
+        foreign_record.db,
+        their_db.to_string_lossy().into_owned(),
+        "test setup: the registered daemon must be the one on the other database"
+    );
+    assert_eq!(
+        foreign_record.pid,
+        theirs.child.id(),
+        "test setup: the record must name the daemon this test started"
+    );
     let before = std::fs::read(registry_record_path(&state_dir, &cwd))
-        .expect("the planted record must exist");
+        .expect("the live daemon must have published its record");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
-        .current_dir(&project_dir)
-        .env("HEPH_STATE_DIR", &state_dir)
-        .output()
-        .expect("spawn bare hephaestus");
+    // Bare `hephaestus`, no `--db`: our database is the default in the state folder, not theirs.
+    let output = run_bounded(&mut hephaestus_in(&project_dir, &state_dir));
 
     assert_eq!(
         output.status.code(),
@@ -1891,9 +1896,21 @@ fn bare_hephaestus_refuses_a_foreign_record_different_db() {
         before, after,
         "a Foreign refusal must never touch the registered entry"
     );
+    assert!(
+        theirs
+            .child
+            .try_wait()
+            .expect("try_wait on the registered daemon")
+            .is_none(),
+        "a Foreign refusal must leave the registered daemon running, and the only one"
+    );
+    assert_eq!(
+        registry_record_names(&state_dir).len(),
+        1,
+        "a refusal must start no second daemon"
+    );
 
     let _ = std::fs::remove_dir_all(&project_dir);
-    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 // =============================================================================================
@@ -2786,4 +2803,169 @@ fn a_live_legacy_registered_daemon_on_the_same_db_blocks_a_second_writer() {
     );
 
     let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+// =============================================================================================
+// A dead daemon's record for THIS folder must not block a start (docs/design/state-dir.md §3.3,
+// amended 2026-10-02; the state-dir fix batch).
+//
+// Found by hand: a default `gui` daemon was stopped with a signal, which leaves its
+// `daemons/<key>.json` behind, and the next `gui --db ./hephaestus.db` (the very command §6's
+// notice recommends) was refused as `Foreign`, "stop pid N first", although pid N was long dead.
+// `registry::discover` classified the record by its `db` before it asked whether the daemon was
+// alive, and `Foreign` is never overwritten. It failed both ways round, and the two tests below
+// are the two directions.
+//
+// In each, the daemon whose record is left behind is a real `serve --listen` started by hand,
+// then SIGKILLed and reaped (`Child::kill` is SIGKILL on Unix): nothing ran its cleanup, so the
+// record is exactly what a crash leaves.
+// =============================================================================================
+
+/// The shared body of the two tests below. Stages a real daemon on one of this folder's two
+/// databases, SIGKILLs it, then runs `gui --no-open` naming the OTHER one, and checks the start
+/// went through: exit 0, exactly one URL line, the dead record replaced by one naming the
+/// database that was asked for, and that daemon `Live` to a client naming it.
+///
+/// `dead_is_default` is the direction. `true`: the dead daemon was on the default database and
+/// the next start is `gui --db ./hephaestus.db`. `false`: the mirror, a dead daemon on
+/// `./hephaestus.db` and a plain `gui`.
+///
+/// **Guard order matters.** `start_daemon_by_hand` puts the doomed daemon in a `DaemonGuard`,
+/// which removes the whole state directory when it drops. The guard for the daemon `gui` starts
+/// afterwards, a [`DaemonPidGuard`], reads whatever record exists AT DROP TIME to learn which
+/// pid to kill, so it is declared second and drops first. Declared the other way round, the
+/// state directory would already be gone and `gui`'s daemon would outlive the test (the S8
+/// leak, and why [`StateDirDaemonsGuard`] exists).
+fn assert_gui_replaces_a_dead_daemons_record_on_the_other_database(dead_is_default: bool) {
+    let direction = if dead_is_default {
+        "a dead default daemon's record, then `gui --db ./hephaestus.db`"
+    } else {
+        "a dead `--db ./hephaestus.db` daemon's record, then a default `gui`"
+    };
+    let (project_dir, cwd) = make_project_dir("dead-record-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let state_dir = unique_temp_path("dead-record-state", "dir");
+    let default_db = state::default_db_path(&state_dir, &cwd_str);
+    // `./hephaestus.db` exactly as `gui --db ./hephaestus.db` resolves it: the canonical cwd
+    // plus the file name (`absolute_path`'s S1 normalization, pinned in `main.rs`).
+    let legacy_db = cwd.join(LEGACY_DB_FILE_NAME);
+    let (dead_db, new_db) = if dead_is_default {
+        (&default_db, &legacy_db)
+    } else {
+        (&legacy_db, &default_db)
+    };
+
+    // The doomed daemon: a real one, on `dead_db`. `--db` is passed only for `./hephaestus.db`;
+    // the default needs none.
+    let (mut dead, _dead_port, _dead_stdout) = start_daemon_by_hand(
+        &project_dir,
+        &state_dir,
+        if dead_is_default {
+            None
+        } else {
+            Some(dead_db.as_path())
+        },
+        dead_db,
+        Stdio::piped(),
+    );
+    // Declared AFTER `dead`, so it drops BEFORE it (see the doc above).
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: default_db.clone(),
+    };
+    let dead_record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(
+        dead_record.db,
+        dead_db.to_string_lossy().into_owned(),
+        "{direction}: test setup: the doomed daemon must be registered on its own database"
+    );
+    assert_eq!(
+        dead_record.pid,
+        dead.child.id(),
+        "{direction}: test setup: the record must name the daemon this test started"
+    );
+
+    dead.child.kill().expect("SIGKILL the doomed daemon");
+    dead.child.wait().expect("reap the doomed daemon");
+    let record_path = registry_record_path(&state_dir, &cwd);
+    let left_behind = std::fs::read(&record_path).unwrap_or_else(|e| {
+        panic!("{direction}: SIGKILL runs no cleanup, so the record must still be there: {e}")
+    });
+
+    let mut gui = hephaestus_in(&project_dir, &state_dir);
+    gui.args(["gui", "--no-open"]);
+    if dead_is_default {
+        gui.args(["--db", "./hephaestus.db"]);
+    }
+    let output = run_bounded(&mut gui);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Exit 0 and exactly one URL line on stdout. Before the fix this was exit 1 and "…registered
+    // for this project directory, but for a different project … stop pid N first … refusing to
+    // overwrite it; nothing was changed", about a pid that was already dead.
+    let (port, secret) = expect_gui_url(
+        &output,
+        &format!("{direction}: gui must start beside a dead record for this folder"),
+    );
+    assert!(
+        !stderr.contains("refusing to overwrite it"),
+        "{direction}: a dead record is not a stranger's, so nothing may refuse over it: {stderr}"
+    );
+    assert!(
+        stderr.contains("stale registry entry"),
+        "{direction}: gui's own retry log must name the stale entry it recovered from, or \
+         `discover` never classified the record Stale at all: {stderr}"
+    );
+
+    // The record is REPLACED: a new daemon, on the database that was asked for.
+    let record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(
+        record.db,
+        new_db.to_string_lossy().into_owned(),
+        "{direction}: the record must now name the database gui was asked to use"
+    );
+    assert_eq!(record.endpoint, format!("ws://127.0.0.1:{port}"));
+    assert_eq!(record.secret, secret);
+    assert_ne!(record.pid, dead_record.pid, "{direction}: a fresh daemon");
+    assert_ne!(
+        record.secret, dead_record.secret,
+        "{direction}: a fresh daemon mints a fresh secret"
+    );
+    assert_ne!(
+        std::fs::read(&record_path).expect("the replacement record"),
+        left_behind,
+        "{direction}: the dead record must not still be the one on disk"
+    );
+    assert_eq!(
+        registry_record_names(&state_dir).len(),
+        1,
+        "{direction}: one folder, one record"
+    );
+
+    // And that daemon is genuinely live to a client naming the same database.
+    match gateway_registry::discover(&state_dir, &cwd_str, &new_db.to_string_lossy()) {
+        Ok(gateway_registry::Discovery::Live(live)) => assert_eq!(live, record),
+        other => panic!("{direction}: the replacement daemon must read Live, got {other:?}"),
+    }
+}
+
+/// Direction one of the dead-record defect: the dead record names the DEFAULT database, and the
+/// next start is `gui --no-open --db ./hephaestus.db`, the command state-dir.md §6's notice
+/// recommends. Expect exit 0, exactly one URL line, and the record now naming the legacy
+/// database (see [`assert_gui_replaces_a_dead_daemons_record_on_the_other_database`]).
+#[test]
+fn a_dead_default_daemons_record_does_not_block_an_explicit_legacy_db() {
+    assert_gui_replaces_a_dead_daemons_record_on_the_other_database(true);
+}
+
+/// Direction two, the mirror: the dead record names `./hephaestus.db` (a `--db` daemon), and the
+/// next start is a plain `gui --no-open`, which resolves the default database. Expect exit 0,
+/// exactly one URL line, and the record now naming the default database. (With the dead daemon's
+/// `./hephaestus.db` left in the folder, that `gui` also prints state-dir.md §6's legacy notice
+/// on stderr; stdout stays the one URL line.)
+#[test]
+fn a_dead_legacy_db_daemons_record_does_not_block_the_default() {
+    assert_gui_replaces_a_dead_daemons_record_on_the_other_database(false);
 }

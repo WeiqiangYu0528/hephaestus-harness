@@ -1085,6 +1085,20 @@ pub enum Discovery {
 }
 ```
 
+> **Amended 2026-10-02 (state-dir.md §3.3, the state-dir fix batch).** `Foreign` now means a
+> record whose `cwd` is **not ours** — never probed, the defence against a hand-planted or
+> hash-colliding file, unchanged — or a **live** record for our `cwd` on another `db`: this
+> folder's own daemon, on a second database, which nothing may be started beside. A **dead**
+> record for our `cwd` is `Stale` **whatever its `db`**. `discover` runs the same auth-gated probe
+> (below) on any record that names our folder, so the doc comment on `Foreign` above ("… or whose
+> `db` differs") describes a live daemon only.
+>
+> As first written, `discover` compared `db` before it probed, so a dead default daemon's record
+> blocked `gui --db ./hephaestus.db` — the command state-dir.md §6's notice recommends — until
+> something else removed it, and the refusal told the user to stop a pid that no longer existed.
+> Found hands-on on 2026-10-02 (the sequence is in state-dir.md §3.3). §6.5's client loop is
+> unchanged: `Stale { raw }` → `remove_if_unchanged` → retry already handles it.
+
 The probe is `GET /healthz` with the record's secret in an `Authorization: Bearer` header —
 plain HTTP, no upgrade, bounded by `PROBE_TIMEOUT`. It is live iff the response is `200`, the
 body decodes, `product == "hephaestus"`, and `cwd` matches the record's. Anything else —
@@ -1128,6 +1142,11 @@ for attempt in 0..DISCOVERY_ATTEMPTS:
         Err(other)              -> error with `other`; return           # every other RegistryError is fatal
 error: "could not reach or start a daemon for <cwd> after N attempts"
 ```
+
+> **Amended 2026-10-02 (state-dir.md §3.3).** `Foreign` is narrower than this sketch reads, and
+> `Stale` wider: a record for our `cwd` on another `db` reaches the `Foreign` arm only when its
+> daemon is alive, and a dead one is a `Stale`, removed and retried like any other. The loop itself
+> is unchanged. See §6.4's amendment.
 
 **Amendment A21:** the `Err` arm above did not exist before this pass. `discover` returns
 `Result<Discovery, RegistryError>` (§6.4), and this loop's own pseudocode omitted `Result`
@@ -1482,7 +1501,7 @@ inside `crates/tui`, the transport abstraction was wrong somewhere.
 | Daemon already running, probe good | attach |
 | Registry entry present, probe fails | compare-and-delete, start a fresh one (§6.5) |
 | Two invocations racing | the `hard_link` loser exits `EXIT_DAEMON_EXISTS`; its parent re-reads and attaches (§6.5) |
-| `Foreign` entry (path collision, or a different `--db`) | refuse, naming both; change nothing |
+| `Foreign` entry (a record naming another `cwd`; or, amended 2026-10-02, a **live** daemon for this `cwd` on a different `--db` — a dead one is `Stale`, §6.4) | refuse, naming both; change nothing |
 | Daemon dies mid-session | the read half EOFs; the TUI's reader thread sends `AppEvent::ServerClosed` and `run` returns, restoring the terminal (tui-crate.md §3.3) — **no automatic reconnect in v1**. gui.md Q3 leaves the browser's reconnect policy unowned; the TUI's is ruled here, and it is "report and exit", the same as a closed pipe today. |
 | Protocol/schema version in the record does not match this build | refuse **before** connecting, citing both numbers — the reason the record carries them (§6.2) |
 

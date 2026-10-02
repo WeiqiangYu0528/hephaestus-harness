@@ -244,6 +244,63 @@ When `record.cwd == cwd`, the `{note}` slot A38 vacates carries this instead (ex
 The surrounding sentence is unchanged. `electron/tests/gui.test.js`'s Test 5 and
 `end_to_end.rs`'s foreign-db test match substrings of it, and both still pass.
 
+> **Amended 2026-10-02 (the state-dir fix batch): a record for this same folder on another
+> database is probed first. A dead one is stale and replaced; only a live one is refused with the
+> note above.** As first written, `discover` classified any record whose `db` differed as
+> `Foreign` *before* any liveness probe, and `Foreign` means *never overwrite* (gateway-crate.md
+> §6.5). So a **dead** record for this folder on another database blocked every start until
+> something else cleared it, and it failed both ways round: a dead default daemon blocked
+> `--db ./hephaestus.db` (the very command §6's notice recommends), and a dead `--db` daemon
+> blocked the default. After any crash, kill or reboot, the user was told to "stop" a pid that no
+> longer existed.
+>
+> **Provenance: found hands-on by the coordinator, 2026-10-02**, in a scratch project with a
+> planted `./hephaestus.db`:
+>
+> 1. `gui --no-open` started the default daemon (pid 26321) on
+>    `<state>/projects/<key>/hephaestus.db`.
+> 2. It was stopped with SIGTERM. A signal does not clean up the record, so `daemons/<key>.json`
+>    stayed, naming the dead pid. (Idle shutdown does remove the record; that was measured
+>    separately.)
+> 3. `gui --no-open --db ./hephaestus.db` then exited 1 with the refusal above, ending *"…run with
+>    --db <state>/projects/<key>/hephaestus.db to attach to it, or stop pid 26321 first) —
+>    refusing to overwrite it; nothing was changed"*. Pid 26321 was already dead.
+> 4. A default `gui` did recover (`attempt 0: stale registry entry; removing it and retrying`),
+>    but only because that stale record's db was the default's own.
+>
+> **The rule now.** Once a record decodes, `discover` decides in this order:
+>
+> - **Its `cwd` is not ours** (a hand-planted file, or a 64-bit hash collision): `Foreign`, and
+>   **never probed**. Unchanged. This is the defence against a planted or colliding file, and it
+>   is why the probe's secret is never sent to a record that is not ours.
+> - **Its `cwd` is ours:** the same auth-gated probe the same-database path uses, whatever the
+>   record's `db`.
+>   - Dead: `Stale { raw }`. The client loop's `remove_if_unchanged` + retry handles it with no
+>     change: the dead record is removed, the next attempt reads `Absent`, and a daemon starts
+>     on the database the user named.
+>   - Live, same `db`: `Live`. Unchanged.
+>   - Live, another `db`: `Foreign`, with the note above verbatim.
+>
+> So the note can now be printed only for a live daemon, which is when its advice ("run with
+> --db … to attach to it, or stop pid {pid} first") is true.
+>
+> **A residual, named rather than hidden.** A live daemon too wedged to answer within
+> `PROBE_TIMEOUT` (2 s) now reads as dead on this path, exactly as it already did on the
+> same-database path (gateway-crate.md §6.4: liveness is connect-and-probe, never a pid check).
+> Its record is then replaced. The outcome is milder here: a second daemon on a *different* file,
+> where the same-database path would start a second writer on one.
+>
+> Pinned by `registry.rs`'s
+> `discover_of_a_dead_record_for_this_cwd_on_another_db_reads_as_stale_and_is_removable`,
+> `discover_with_mismatched_db_and_a_live_daemon_reads_as_foreign` and
+> `discover_of_a_record_naming_another_cwd_is_never_probed`, and on the real binary by
+> `a_dead_default_daemons_record_does_not_block_an_explicit_legacy_db` and
+> `a_dead_legacy_db_daemons_record_does_not_block_the_default`. The end-to-end foreign-db test
+> (`bare_hephaestus_refuses_a_foreign_record_different_db`) now plants a **live** daemon: its
+> old fixture, a record naming a closed port, is exactly the record this amendment replaces.
+> Electron's Test 5 starts a real daemon on `a.db` before it asks for `b.db`, so it already
+> exercised the live case and is unchanged.
+
 ### 3.4 The upgrade window, and the one guard it needs
 
 Daemons started by a build from before this change registered under the **old** name. This build
@@ -254,6 +311,7 @@ never looks there. Cases, with an old daemon still running for folder `P`:
 | no `--db` (bare, `gui`, Electron) | new key is `Absent`, so it starts a daemon on the **new** default database | **yes.** Two daemons for one folder, on two different files, until the old one idles out (300 s after its last client) |
 | `--db ./hephaestus.db`, the old daemon's own file, which is exactly what §6's notice suggests | without a guard: new key `Absent`, so it starts a **second writer on the same file** | **no** — the ruling's failure |
 | `--no-daemon`, `repl`, `serve` (stdio) with that `--db` | opens the file directly, no registry consulted | **no.** Pre-existing and unchanged: these never consulted the registry, before or after (Q10's family) |
+| **the reverse, added 2026-10-02:** an **older** build (bare, `gui`, `serve --listen`) started in `P` *after* a new-build daemon is already serving `./hephaestus.db` | the old build reads only its legacy key, where a new-build daemon never registers, so it finds `Absent` and starts a **second daemon on the same file**. The guard below cannot see it: it runs in the new build | **no, but bounded.** SQLite serializes the write transactions. `PRIMARY KEY (session, seq)` (`crates/server/src/schema.rs:82-94`) refuses a second writer's append to a shared session rather than corrupting it, and different sessions coexist |
 
 > **Ruling: a transitional guard, daemon-side.** `run_serve_ws` calls
 > `registry::live_legacy_record(&state_dir, &cwd, &db)` **before** `Listener::bind`. It returns
@@ -277,18 +335,43 @@ never looks there. Cases, with an old daemon still running for folder `P`:
 > `SpawnError::Died`'s log tail (`main.rs:1405-1413`), as for every other failed start (gateway-crate.md §8.5).
 > Daemon-side placement covers both client spawns and a hand-run `serve --listen` with one call.
 
-- **`live_legacy_record` is read-only.** A missing `daemons/` or a missing file is `Ok(None)`;
-  it never creates anything. An existing `daemons/` must pass the same gateway-crate.md §6.7 verification
-  `discover` applies. On failure it returns `Err`, which `run_serve_ws` prints before exiting
-  `FAILURE`; `Listener::bind` would have refused the same directory a moment later anyway.
+- **`live_legacy_record` leaves nothing behind, but it is not read-only.** *(Corrected
+  2026-10-02. This bullet said "read-only" and "it never creates anything", and the removal
+  bullet below said the cost was "one `stat` per daemon start". Neither was true once `daemons/`
+  existed.)* A missing `daemons/` is `Ok(None)` and stays missing: one `stat`, nothing written. An
+  existing `daemons/` must pass the same gateway-crate.md §6.7 verification `discover` applies,
+  and that verification ends by learning this process's uid (`current_uid`), which creates and
+  unlinks a `.uid-probe.<pid>` file directly under the state root. That is a write, and it is gone
+  again before the call returns. Nothing else is created, moved or removed: no record, no
+  directory. A missing legacy file is `Ok(None)`. On failure (a directory that fails the
+  verification, or an I/O error writing the probe file) it returns `Err`, which `run_serve_ws`
+  prints before exiting `FAILURE`; `Listener::bind` would have refused the same directory a moment
+  later anyway.
 - `legacy_key_for_cwd(cwd)` is the old body, `cwd.replace('/', "-")`, kept public **only** for
   the guard and its tests.
 - **Removal trigger:** delete `live_legacy_record`, `legacy_key_for_cwd`, the call in
   `run_serve_ws` and their tests at 1.0, or earlier when the maintainer rules no pre-change daemon
-  can still be running. Any reboot guarantees that. The cost until then is one `stat` per daemon
-  start.
+  can still be running. Any reboot guarantees that. The cost until then, per daemon start: one
+  `stat` while `daemons/` does not exist yet; otherwise that probe file's create-and-unlink, a
+  `stat` of the one legacy name and, if it exists, a read and a decode of it, plus one `/healthz`
+  probe only when that record names this very `cwd` and `db`. The reverse row above goes with the
+  guard, on the same trigger.
 - Old `daemons/<old-key>.{json,log}` files of dead daemons stay as litter. Nothing globs the
   directory, so they are inert.
+
+**The reverse row is not guarded, by ruling (added 2026-10-02).** The guard runs in the new
+build, so nothing a new build does can see an older build start beside its daemon. The cost is
+bounded, as the row says: SQLite serializes the write transactions, `PRIMARY KEY (session, seq)`
+(`crates/server/src/schema.rs:82-94`) refuses a second writer's append to a shared session rather
+than corrupting it, and different sessions coexist.
+
+- **Mitigation:** reinstall the CLI and rebuild the .app together. The .app's bundled binary
+  wins over `$PATH` (`electron/src/gui.js`, `resolveBinary`: `$HEPHAESTUS_BIN`, then the bundled
+  binary, then `$PATH`), so reinstalling the CLI alone does not replace the binary the app runs.
+- **Coordinator ruling: no mirror record at the legacy key.** That is, a new-build daemon also
+  registering under the old name so that an older build would find it `Live`. The window closes
+  once the machine's binaries are rebuilt together, and a mirror would be a second transitional
+  mechanism, with its own removal trigger, for a window that closes by itself.
 
 ---
 
