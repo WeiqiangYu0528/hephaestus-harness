@@ -10,7 +10,9 @@ is dated in place and marked "design review" (Global Constraints 3 and 26; Tasks
 review's open items (webfetch.md §1.3): each change is dated in place as "coordinator ruling Rn,
 2026-10-02" (Global Constraints 3, 15, 16, 18 and 26; Tasks 2, 3, 5, 6, 6b, 7, 8, 8b, 9, 10, 14,
 15, 16, 17 and 18). No task is added, none moves between waves, and file ownership within each
-wave stays disjoint.
+wave stays disjoint. **Checked at the R1 review** (2026-10-02, after Batches A–E): Global
+Constraint 17 and Tasks 5 and 6 now say what was built, each note dated "R1 review, 2026-10-02",
+and the spec carries the deviations and spec-silent choices of Tasks 2, 4, 5, 6, 6b and 9.
 
 Spec: **[docs/design/webfetch.md](../design/webfetch.md)** (2026-10-02, amended the same day with
 the user's answers to its §14 Q1, Q2, Q3 and Q12, and with the coordinator's rulings R1–R8, which
@@ -225,7 +227,18 @@ comments cite them by number, as `core`'s and `mcp`'s do.
     `http_status_as_error(false)`, `timeout_global(remaining budget)`, the user agent of §3.6; a
     fresh `Agent` per hop; a `PinnedResolver` that answers only one host — the approved host with
     the vetted addresses on a direct hop, the proxy's host with its addresses on a proxied one — and
-    refuses every other, the target included.
+    refuses every other, the target included. **And the connector** (amended R1 review,
+    2026-10-02; built by Task 5): `ureq`'s `DefaultConnector` rebuilt from its public stages,
+    `ConnectProxyConnector` → `TcpConnector` → `DeadlineConnector` → `RustlsConnector`, the added
+    stage enforcing the call's one absolute deadline on every read and write below TLS, because
+    `timeout_global` is relative (webfetch.md §5.5, "The connector chain"). Two consequences are
+    binding: the SOCKS guard the chain dropped is replaced by `send_through`'s refusal of any proxy
+    that is not `http` or `https`, and `DeadlineTransport::is_tls` must delegate, so `ureq`'s own
+    `TlsRequired` check still fires. **The TLS configuration is load-bearing too, though no line
+    sets it**: it must stay `ureq`'s default — `RootCerts::WebPki`, verification on, SNI on, the
+    `rustls` provider — and, like every line above, it is pinned by a unit test on the config, on
+    both routes (an R1 review finding: as first built, nothing in the suite would fail if it were
+    weakened).
 18. **One pin store per daemon per file.** `LiveIngredients::with_mcp` and `with_pin_store` are
     mutually exclusive; with MCP configured, `pins()` and the MCP bundle's store are the same
     `Arc` (`Arc::ptr_eq`, tested). Host pins use `webfetch:<scope>` keys — `webfetch:<host>`, or
@@ -579,6 +592,14 @@ The headers are webfetch.md §3.6's: `User-Agent` built from `env!("CARGO_PKG_VE
 `Host` and `Accept-Encoding`. `HopError` distinguishes DNS, blocked address (carrying the address
 and the verdict), connect, TLS, timeout and protocol failures.
 
+*(As built, recorded R1 review, 2026-10-02.)* `send` builds its `Agent` with this file's own
+connector chain, not `DefaultConnector` — `ConnectProxyConnector`, `TcpConnector`,
+`DeadlineConnector`, `RustlsConnector` — through `send_through(url, config, resolver, deadline)`,
+which Task 6b's `send_via_proxy` and the resolver-wrapping tests share and which refuses a proxy
+that is not `http` or `https` before any `Agent` exists (webfetch.md §5.5, "The connector chain";
+Global Constraint 17). `HopError` lives in `resolve.rs`, and a TLS failure, which arrives as an
+`Io` error of kind `InvalidData` before the response head, is classified `Tls`.
+
 `testserver.rs`: a `TcpListener` on `127.0.0.1:0` and a thread serving a script — per request
 path: a status, headers, body chunks, optional delays between chunks — recording every accepted
 connection and every request head, so tests can assert what reached it and what did not.
@@ -672,6 +693,17 @@ through `html::to_markdown` with a link closure built on `join` and `MAX_LINK_UR
 cut to `max_text_bytes` at a line boundary in the second half of the budget, else at a character
 boundary (jcode's `truncate_output`). The text of a non-2xx status goes through the same path into
 `Status`. `received_bytes` is the decoded body length read.
+
+*(As built, recorded R1 review, 2026-10-02 — webfetch.md §3.3, §3.4 and §4 carry each point.)*
+The charset is refused **from the headers, with the type and the length, before `read_capped`** —
+not after the NUL sniff as the sentence above orders it — so a UTF-16 page reports its charset,
+not "binary". The gate runs on every final response, a non-2xx one included. The redirect rules
+are one pure `redirect()` tested directly; `TooManyRedirects.last` is the last URL requested, and
+a missing, empty or unparsable `Location` is `BadRedirect`. `Page.content_type` is the essence, an
+untyped body is sniffed as `text/html` or `text/plain`, and an untyped binary body is
+`application/octet-stream`. `Status.reason` is the code's canonical phrase. A `ProxyRefused` on a
+direct hop maps to `Protocol`. The public surface is `pub use fetch::{Fetched, Fetcher}` beside
+Task 2's and Task 6b's lines.
 
 **Tests first**, all against the test server: an `http` → `https`-shaped same-host redirect chain
 of two followed and `requested`/`url` reported; a cross-host redirect (`a.test` → `b.test`, both
