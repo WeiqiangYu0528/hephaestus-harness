@@ -92,7 +92,18 @@ ALLOWED: dict[str, set[str]] = {
     # dispatch.rs dispatches UserPromptSubmit/SessionStart/SessionEnd directly through the same
     # module. cli reaches the config surface only through server's re-export (Task 11), never
     # by naming hephaestus_hooks itself.
-    "server": {"core", "protocol", "events", "vcs", "mcp", "hooks"},
+    # server gained fetch in webfetch-plan.md Task 10 (webfetch.md §7.1's ruling, Global
+    # Constraint 13): server is the CALLER and the ADAPTER — the pin store
+    # (`crates/server/src/mcp_pins.rs`) asks `fetch::parse` which scope a URL pins and which pins
+    # cover it (Global Constraint 15: the one parser), and `WebAdapter`
+    # (`crates/server/src/web_ops.rs`, Task 11) wraps `fetch::Fetcher` as `WebOperations` — fetch
+    # is the OWNER of the network edge (the URL parser, the SSRF guard, the HTTP client, the
+    # converter), the identical caller/owner split the vcs, mcp and hooks lines above already
+    # made: server drives `fetch::parse`/`Fetcher::fetch`, it does not absorb the network edge
+    # into itself. No other row changes (Global Constraint 13): core and tools stay ignorant of
+    # the crate — the seam is `tools::WebOperations`, implemented here — and cli reaches the
+    # proxy seam only through server's re-export (Task 11), never by naming hephaestus_fetch.
+    "server": {"core", "protocol", "events", "vcs", "mcp", "hooks", "fetch"},
     # tui speaks the wire only: protocol + events, never server — tui-crate.md §2.1.
     "tui": {"protocol", "events"},
     # gateway is the NETWORK EDGE (gui.md §3.4): listener, auth fence, daemon registry,

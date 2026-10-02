@@ -2,17 +2,49 @@
 //! of `core::McpApprovals` that `core::policy::AllowlistPolicy::remember` cannot itself be
 //! (core spec: "pinning a `remember`ed MCP call needs a store that can be WRITTEN to, and
 //! `McpApprovals` only exposes the read side — a write path is Task 11's, over the on-disk
-//! store").
+//! store"). Since webfetch-plan.md Task 10 it is also the implementor of `core::WebApprovals` and
+//! the home of the web hosts a human approved with "Allow always" (docs/design/webfetch.md
+//! §6.4) — see "Host pins" below.
 //!
 //! # The file
 //!
 //! `$HEPH_STATE_DIR/mcp-approvals.json` (the path is the caller's to resolve — `cli`'s Task 12
 //! — this module only ever sees the resolved [`Path`]): mode `0600`, created with
-//! `create_new(true)` exactly once, holding a JSON `BTreeMap<McpFingerprint, PinRecord>`
-//! (mcp.md §6.4). A pre-existing file with looser permissions is **refused, not repaired**
+//! `create_new(true)` exactly once, holding ONE JSON object: `McpFingerprint → PinRecord`
+//! entries (mcp.md §6.4) and, beside them, `webfetch:<scope> → HostPin` entries ("Host pins"
+//! below). A pre-existing file with looser permissions is **refused, not repaired**
 //! (mirroring `crates/gateway/src/registry.rs`'s `LoosePermissions` ruling for daemon records:
 //! "refused, not repaired... if the operator knows the entry is stale, `rm` the path this
 //! error names").
+//!
+//! # Host pins (webfetch-plan.md Task 10, docs/design/webfetch.md §6.3-§6.5)
+//!
+//! The same file and the same [`Mutex`] hold the approved web hosts — **one pin store per daemon
+//! per file** (webfetch-plan.md Global Constraint 18), so two stores over one file can never lose
+//! each other's updates. A host pin's key is `webfetch:` + its **scope**: the URL's host,
+//! normalized by the parser, alone when the port is its scheme's default
+//! (`webfetch:example.com`) and `host:port` otherwise (`webfetch:example.com:8443`,
+//! `webfetch:[2606:4700::1111]:8443`). Its value is `{"host": .., "port": .., "pinned_at": ..}`,
+//! `port` present only when the scope names one. An MCP key is 64 lowercase hex digits and a host
+//! key starts with `webfetch:`, so the two key spaces cannot collide.
+//!
+//! * **The parser decides the scope; this module never does** (Global Constraint 15, coordinator
+//!   ruling R4). [`PinStore::pin_web`] takes the parsed [`hephaestus_fetch::FetchUrl`] and writes
+//!   its `pin_scope()`; the [`WebApprovals`](hephaestus_core::WebApprovals) answer asks whether
+//!   the store holds any of its `covering_scopes()`. Nothing in this file knows that `http`
+//!   means port 80.
+//! * **Load** reads the file as `BTreeMap<String, serde_json::Value>`; a `webfetch:` key decodes
+//!   as a `HostPin` and must equal `webfetch:` + `host` (+ `:` + `port`), else
+//!   [`PinStoreError::Corrupt`]; every other key decodes as a [`PinRecord`], as before. A file
+//!   with no `webfetch:` key is today's format and loads unchanged; an older binary refuses a
+//!   file that holds a host pin (pre-1.0: no downgrade promise).
+//! * **Save never goes through `serde_json::Value`** (webfetch.md §6.4, amended by the design
+//!   review of 2026-10-02): `encode_records` writes one `BTreeMap<String, Entry<'_>>` whose
+//!   values are borrowed `PinRecord`s and `HostPin`s, each serialized from its own struct in its
+//!   own field order, so the bytes of every existing file survive a save.
+//! * **The directory's refusal carries its fix**: a pin directory refused for its mode ends with
+//!   `chmod 700 <path>` (coordinator ruling R8; see `shell_word` and [`PinStoreError`]'s
+//!   `Display`).
 //!
 //! # Duplicated directory/file checks — a recorded debt, not an oversight
 //!
@@ -66,8 +98,14 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+// `WebApproval` (the answer) is imported; `WebApprovals` (the trait) deliberately is NOT.
+// `PinStore` now implements two traits that each have a method named `status`
+// (`McpApprovals::status(server, tool)` and `WebApprovals::status(url)`), and a call
+// `store.status(..)` on the concrete type with BOTH traits in scope is E0034 (ambiguous method),
+// whatever its arguments. So this module names the web trait only by its full path, in its one
+// `impl`, and the MCP trait stays the one `store.status(..)` means here.
 use hephaestus_core::{
-    AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision, ServerEntry,
+    AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision, ServerEntry, WebApproval,
 };
 use hephaestus_events::{McpFingerprint, McpStatus, McpToolDigest, Timestamp, ToolCallRef};
 use hephaestus_mcp::config::ServerSpec;
@@ -86,6 +124,44 @@ pub struct PinRecord {
     pub tool: Option<String>,
     /// When the operator's `AllowAlways` produced this pin.
     pub pinned_at: Timestamp,
+}
+
+/// The pin file's key namespace for host pins: `webfetch:` + the scope (webfetch.md §6.4). An MCP
+/// key is 64 lowercase hex digits (`hex_sha256`), so none can start with it.
+///
+/// PROVENANCE: webfetch.md §6.4's ruling, "A host pin's key is `webfetch:<scope>`"; the letters and
+/// the colon are what keep this key space disjoint from a hex digest and let a loader tell the two
+/// kinds of entry apart by key alone.
+const HOST_KEY_PREFIX: &str = "webfetch:";
+
+/// One approved web scope: the value stored under `webfetch:` + its scope (webfetch.md §6.4,
+/// coordinator ruling R4). Timestamps are caller-supplied, like [`PinRecord`]'s.
+///
+/// Field order IS serialization order — `host`, `port`, `pinned_at` — because this struct, never a
+/// `serde_json::Value`, writes it (`encode_records`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+struct HostPin {
+    /// The URL's normalized host (`FetchUrl::host_key`): a lowercase ASCII name, a dotted quad, or
+    /// a bracketed IPv6 address.
+    host: String,
+    /// `Some` exactly when the scope names a port, i.e. when the URL's port was not its scheme's
+    /// default. Skipped when `None`, so a default-port pin is `{"host": .., "pinned_at": ..}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    /// When the operator's `AllowAlways` produced this pin.
+    pinned_at: Timestamp,
+}
+
+impl HostPin {
+    /// The scope this record answers to — the in-memory map key, and the file key without
+    /// [`HOST_KEY_PREFIX`]: `host`, then `:port` when there is a port. Rebuilt here only to check
+    /// a loaded record against its key; which port is a scheme's default is the parser's alone.
+    fn scope(&self) -> String {
+        match self.port {
+            None => self.host.clone(),
+            Some(port) => format!("{}:{port}", self.host),
+        }
+    }
 }
 
 /// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
@@ -178,11 +254,54 @@ pub enum DirectoryReason {
     },
 }
 
+/// `path` as ONE shell word, for a command an error message asks the user to paste: bare when it
+/// is made only of characters no shell splits or expands, single-quoted otherwise (an embedded
+/// `'` closes the quote, adds an escaped one and reopens it). Only the `chmod` hint of
+/// [`PinStoreError::Directory`] uses it: a state directory under, say, `~/Library/Application
+/// Support` is a realistic `$HEPH_STATE_DIR`, and `chmod 700 /a b` would fail on the space.
+///
+/// Copied from `gateway::registry::shell_word` (the state-dir fix `3530747`), cited rather than
+/// re-derived — the same precedent as [`current_uid`] above, and for the same reason: `server`
+/// cannot depend on `gateway` (the dependency runs the other way), and the pin directory's refusal
+/// must read exactly as `gateway`'s does for `projects/` and `daemons/` (webfetch-plan.md Task 10,
+/// coordinator ruling R8). Keep the two in step.
+fn shell_word(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let bare = !text.is_empty()
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'.' | b'-' | b'_' | b'+' | b'@' | b':' | b',' | b'='
+                )
+        });
+    if bare {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 impl fmt::Display for PinStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PinStoreError::Directory { path, reason } => {
-                write!(f, "{}: {reason}", path.display())
+                write!(f, "{}: {reason}", path.display())?;
+                // A too-permissive directory is refused, never repaired (this module's top doc
+                // comment), so this message is where the user learns the one command that fixes
+                // it — `gateway`'s wording for `projects/` and `daemons/`, verbatim (coordinator
+                // ruling R8). Only this reason: for a symlink, a non-directory or another owner,
+                // `chmod` would be wrong advice. (Here, as in `gateway`, the mode is checked
+                // before the owner, so a directory another user owns can show this hint too; the
+                // ownership is then the real fault. Kept to match `gateway`.)
+                if let DirectoryReason::TooPermissive { .. } = reason {
+                    write!(
+                        f,
+                        "; refused, not repaired — fix it with: chmod 700 {}",
+                        shell_word(path)
+                    )?;
+                }
+                Ok(())
             }
             PinStoreError::NotARegularFile { path } => {
                 write!(f, "{}: exists and is not a regular file", path.display())
@@ -304,12 +423,77 @@ fn verify_or_create_dir(dir: &Path) -> Result<(), PinStoreError> {
     }
 }
 
+/// Everything the pin file holds, in memory: ONE `Mutex<Records>` in [`PinStore`], so MCP pins and
+/// host pins share one lock and one writer (webfetch.md §6.4, Global Constraint 18).
+#[derive(Default)]
+struct Records {
+    /// MCP pins by fingerprint — the type this file held alone before webfetch, unchanged.
+    mcp: BTreeMap<McpFingerprint, PinRecord>,
+    /// Host pins by SCOPE (`example.com`, `example.com:8443`): the file's key without
+    /// [`HOST_KEY_PREFIX`].
+    hosts: BTreeMap<String, HostPin>,
+}
+
+/// One value of the saved object: a borrowed MCP pin or a borrowed host pin. `untagged`, so each
+/// serializes exactly as its own struct does, in its own field order. Serialize-only: loading
+/// tells the two kinds apart by KEY (`decode_records`), never by shape.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Entry<'a> {
+    /// An MCP pin, under its fingerprint.
+    Mcp(&'a PinRecord),
+    /// A host pin, under `webfetch:` + its scope.
+    Host(&'a HostPin),
+}
+
+/// The whole store as the bytes [`PinStore::persist`] writes: one object, sorted by key (a hex
+/// fingerprint sorts ahead of every `webfetch:` key), so the file's bytes are a function of its
+/// content (mcp.md §6.4's property, kept).
+///
+/// **Never through `serde_json::Value`** (webfetch.md §6.4, amended by the design review of
+/// 2026-10-02): this workspace's runtime build of `serde_json` does not enable `preserve_order`
+/// (only `tree-sitter`'s build-dependency does, and resolver 3 keeps build-dependency features
+/// apart), so a `Value` object sorts its keys and would rewrite today's `server`/`tool`/
+/// `pinned_at` as `pinned_at`/`server`/`tool` — changing the bytes of every existing file on its
+/// first save. Each record serializes from its own struct instead.
+fn encode_records(records: &Records) -> Vec<u8> {
+    let mut entries: BTreeMap<String, Entry<'_>> = BTreeMap::new();
+    for (fingerprint, record) in &records.mcp {
+        entries.insert(fingerprint.as_str().to_owned(), Entry::Mcp(record));
+    }
+    for (scope, host) in &records.hosts {
+        entries.insert(format!("{HOST_KEY_PREFIX}{scope}"), Entry::Host(host));
+    }
+    serde_json::to_vec(&entries).expect("a BTreeMap of PinRecord and HostPin always serializes")
+}
+
+/// The inverse of [`encode_records`], for [`open_or_create_records`]; `None` is
+/// [`PinStoreError::Corrupt`]. The file is read as `BTreeMap<String, serde_json::Value>` (loading
+/// may use a `Value`: nothing reads its key order), then each entry decodes by its KEY: a
+/// `webfetch:` key is a [`HostPin`] whose own `host` and `port` must spell exactly that key, any
+/// other key is a [`PinRecord`], as before. A file with no `webfetch:` key is today's format.
+fn decode_records(raw: &[u8]) -> Option<Records> {
+    let entries: BTreeMap<String, serde_json::Value> = serde_json::from_slice(raw).ok()?;
+    let mut records = Records::default();
+    for (key, value) in entries {
+        if let Some(scope) = key.strip_prefix(HOST_KEY_PREFIX) {
+            let pin: HostPin = serde_json::from_value(value).ok()?;
+            if pin.scope() != scope {
+                return None;
+            }
+            records.hosts.insert(scope.to_owned(), pin);
+        } else {
+            let record: PinRecord = serde_json::from_value(value).ok()?;
+            records.mcp.insert(McpFingerprint::new(key), record);
+        }
+    }
+    Some(records)
+}
+
 /// Verifies an existing record file's own permissions (never follows a symlink — checked via
 /// [`fs::symlink_metadata`]) and reads it, or creates a fresh, empty one at mode `0600` via
 /// `create_new(true)` (this module's top doc comment).
-fn open_or_create_records(
-    path: &Path,
-) -> Result<BTreeMap<McpFingerprint, PinRecord>, PinStoreError> {
+fn open_or_create_records(path: &Path) -> Result<Records, PinStoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -328,13 +512,13 @@ fn open_or_create_records(
                 path: path.to_path_buf(),
                 source,
             })?;
-            serde_json::from_slice(&raw).map_err(|_| PinStoreError::Corrupt {
+            decode_records(&raw).ok_or_else(|| PinStoreError::Corrupt {
                 path: path.to_path_buf(),
             })
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let empty: BTreeMap<McpFingerprint, PinRecord> = BTreeMap::new();
-            let bytes = serde_json::to_vec(&empty).expect("an empty BTreeMap always serializes");
+            let empty = Records::default();
+            let bytes = encode_records(&empty);
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -371,7 +555,8 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 /// The on-disk pin store (mcp.md §6.4-§6.5): `core::McpApprovals`'s only real implementor, and
 /// the write half `core::policy::AllowlistPolicy::remember` cannot itself be (this module's top
-/// doc comment).
+/// doc comment). Since webfetch-plan.md Task 10 it is also `core::WebApprovals`'s only real
+/// implementor, over the same file and the same lock (webfetch.md §6.4).
 /// **concurrent-turns-plan.md Task 1's audit #2 — is this second file's writer safe under
 /// concurrent access? Answer: confirmed safe, and cheaply so.** [`PinStore::pin`]
 /// (`crates/server/src/mcp_pins.rs`, below) is the one and only place this struct writes
@@ -390,11 +575,20 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// turn at a time and continues to hold once concurrent-turns-plan.md Task 3 makes two turn
 /// threads able to call [`PinStore::pin`] at once — the `Mutex` already serializes them
 /// correctly; nothing here changes with this task's `Arc`-ing of `Server.ingredients`/`clock`.
+///
+/// **Amended by webfetch-plan.md Task 10; the argument is unchanged and now covers two entry
+/// points.** [`PinStore::pin`] and [`PinStore::pin_web`] each lock `self.records`, insert, and
+/// call the one private `persist`, which serializes the WHOLE store (MCP pins and host pins
+/// together) and writes `self.path` — still before the guard drops, so there is still exactly one
+/// write site in the module and a second writer's file is still a strict superset of the first's.
+/// What keeps the FILE single-writer is webfetch-plan.md Global Constraint 18: one `PinStore` per
+/// daemon per file (`open_without_mcp` is for a daemon with no MCP bundle; with MCP configured
+/// the bundle's store IS the store).
 pub struct PinStore {
     path: PathBuf,
     servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
     pool: Arc<Pool>,
-    records: Mutex<BTreeMap<McpFingerprint, PinRecord>>,
+    records: Mutex<Records>,
 }
 
 /// Hand-written, not derived — `records`' `PinRecord`s are fine to print, but `pool` has no
@@ -432,6 +626,24 @@ impl PinStore {
             pool,
             records: Mutex::new(records),
         })
+    }
+
+    /// [`Self::open`] with no MCP servers and an empty [`Pool`]: for a daemon that has no
+    /// `.mcp.json` but still remembers the web hosts a human approved (webfetch.md §6.4, webfetch-
+    /// plan.md Task 10). `Pool::new` over an empty `Config` contacts nothing, and with no
+    /// `servers` every MCP `status` answers `Unknown` — so this store is exactly a host-pin store
+    /// that already speaks the file's MCP half. `crates/mcp` is not touched
+    /// (webfetch-plan.md Global Constraint 12): the empty `Config` is built from its public field.
+    ///
+    /// **One pin store per daemon per file** (Global Constraint 18). With MCP configured the MCP
+    /// bundle's `PinStore` IS the store and this constructor is never also called; two
+    /// `PinStore`s over one file would be two `Mutex`es and lost updates, which the single-writer
+    /// argument on [`PinStore`] rests against.
+    pub fn open_without_mcp(path: PathBuf) -> Result<Self, PinStoreError> {
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: BTreeMap::new(),
+        }));
+        Self::open(path, pool, BTreeMap::new())
     }
 
     /// Computes the CURRENT fingerprint for `(server, tool)` — the live definition, never a
@@ -555,6 +767,7 @@ impl PinStore {
     fn matches_a_stored_pin(&self, server: &str, tool: &str) -> bool {
         let records = self.records.lock().expect("pin store mutex poisoned");
         records
+            .mcp
             .values()
             .any(|record| record.server == server && record.tool.as_deref() == Some(tool))
     }
@@ -577,7 +790,7 @@ impl PinStore {
             Err(approval) => return approval,
         };
         let records = self.records.lock().expect("pin store mutex poisoned");
-        if records.contains_key(&fingerprint) {
+        if records.mcp.contains_key(&fingerprint) {
             McpApproval::Pinned
         } else {
             McpApproval::Unpinned {
@@ -660,6 +873,7 @@ impl PinStore {
 
         let records = self.records.lock().expect("pin store mutex poisoned");
         let pinned = records
+            .mcp
             .iter()
             .filter(|(_, record)| record.server == server && record.tool.is_none())
             .max_by_key(|(_, record)| record.pinned_at.0)
@@ -679,13 +893,118 @@ impl PinStore {
     /// comment) — called by [`PinningPolicy::remember`], never directly by `core`.
     pub fn pin(&self, fingerprint: McpFingerprint, record: PinRecord) -> Result<(), PinStoreError> {
         let mut records = self.records.lock().expect("pin store mutex poisoned");
-        records.insert(fingerprint, record);
-        let bytes =
-            serde_json::to_vec(&*records).expect("BTreeMap<_, PinRecord> always serializes");
-        fs::write(&self.path, bytes).map_err(|source| PinStoreError::Io {
+        records.mcp.insert(fingerprint, record);
+        self.persist(&records)
+    }
+
+    /// Pins the web scope `url` names and persists the whole store, exactly as [`Self::pin`]
+    /// does (webfetch.md §6.4; called by [`PinningPolicy::remember`] strictly after an operator's
+    /// own `AllowAlways`). Writes `webfetch:` + `url.pin_scope()`, with `host = url.host_key()` and
+    /// `port = Some(url.port())` exactly when that scope names a port. It takes the parsed URL,
+    /// not a string, so this store never works out a scheme's default port (Global Constraint 15,
+    /// coordinator ruling R4): "the scope names a port" is read off the parser's own answer — the
+    /// scope is longer than the host alone — and never decided here.
+    ///
+    /// Re-pinning a scope replaces its record, as `pin` replaces a fingerprint's: the in-memory
+    /// map is authoritative while the daemon runs, even when the write fails.
+    pub fn pin_web(
+        &self,
+        url: &hephaestus_fetch::FetchUrl,
+        at: Timestamp,
+    ) -> Result<(), PinStoreError> {
+        let scope = url.pin_scope();
+        let host = url.host_key();
+        let port = if scope == host {
+            None
+        } else {
+            Some(url.port())
+        };
+        let mut records = self.records.lock().expect("pin store mutex poisoned");
+        records.hosts.insert(
+            scope,
+            HostPin {
+                host,
+                port,
+                pinned_at: at,
+            },
+        );
+        self.persist(&records)
+    }
+
+    /// Writes the WHOLE store — MCP pins and host pins together — to `self.path`, mode preserved.
+    /// The one write site in this module; callers hold `self.records`' guard across it (the
+    /// argument on [`PinStore`]), which is why it takes the already-locked [`Records`] and never
+    /// locks.
+    fn persist(&self, records: &Records) -> Result<(), PinStoreError> {
+        fs::write(&self.path, encode_records(records)).map_err(|source| PinStoreError::Io {
             path: self.path.clone(),
             source,
         })
+    }
+}
+
+/// The web half of the pin store (webfetch.md §6.2, §6.4): what `AllowlistPolicy::decide` asks
+/// for a `webfetch` call. Implemented with the trait's full path and never imported by name, so
+/// that `store.status(..)` on a concrete `PinStore` keeps meaning [`McpApprovals::status`] here
+/// (the note on this module's imports).
+///
+/// `url` is the model's `url` argument byte-for-byte, and [`hephaestus_fetch::parse`] — the one
+/// parser, Global Constraint 15 — is the only thing here that reads it: a refusal is `Malformed`
+/// in the parser's own words (the tool will refuse it again before any network, so the policy
+/// `Allow`s it); otherwise the answer is `Pinned` when the store holds ANY of the URL's
+/// `covering_scopes()`, else `Unpinned`, carrying the scope "Allow always" would pin and
+/// §6.5's summary for it. It never connects and writes nothing: a lookup under the one lock.
+impl hephaestus_core::WebApprovals for PinStore {
+    fn status(&self, url: &str) -> WebApproval {
+        let parsed = match hephaestus_fetch::parse(url) {
+            Ok(parsed) => parsed,
+            Err(refusal) => {
+                return WebApproval::Malformed {
+                    reason: refusal.to_string(),
+                };
+            }
+        };
+        let pinned = {
+            let records = self.records.lock().expect("pin store mutex poisoned");
+            parsed
+                .covering_scopes()
+                .iter()
+                .any(|scope| records.hosts.contains_key(scope.as_str()))
+        };
+        if pinned {
+            return WebApproval::Pinned;
+        }
+        let scope = parsed.pin_scope();
+        let summary = unpinned_summary(&parsed, &scope);
+        WebApproval::Unpinned { scope, summary }
+    }
+}
+
+/// The approval card's text for a URL no pin covers (webfetch.md §6.5, coordinator ruling R4): it
+/// names exactly the `scope` "Allow always" will pin, in one of two forms — the default-ports form
+/// when the scope is the host alone, the `host:port` form otherwise. Both clients show it whole and
+/// neither parses the URL, so the scope can only come from here; `NoAsk` and Plan carry it
+/// verbatim into their denials.
+///
+/// The "80" and "443" in the first form are §6.5's words, not a computation: which port is a
+/// scheme's default is `FetchUrl::pin_scope`'s alone, and this function only compares its answer
+/// with the host.
+///
+/// PROVENANCE: the two sentences are webfetch.md §6.5's, byte for byte; `core`'s own tests carry
+/// the same two as fixtures (`SUMMARY_DEFAULT_PORT`, `SUMMARY_NON_DEFAULT_PORT`).
+fn unpinned_summary(url: &hephaestus_fetch::FetchUrl, scope: &str) -> String {
+    let host = url.host_key();
+    if scope == host {
+        format!(
+            "{scope} is not an approved webfetch host; \"Allow always\" approves every later \
+             fetch from {host} on the default ports (80 for http, 443 for https)"
+        )
+    } else {
+        format!(
+            "{scope} is not an approved webfetch host and port; \"Allow always\" approves every \
+             later fetch from {host} on port {}",
+            url.port()
+        )
     }
 }
 
@@ -731,7 +1050,7 @@ impl McpApprovals for PinStore {
             Err(approval) => return approval,
         };
         let records = self.records.lock().expect("pin store mutex poisoned");
-        if records.contains_key(&fingerprint) {
+        if records.mcp.contains_key(&fingerprint) {
             McpApproval::Pinned
         } else {
             McpApproval::Unpinned {
@@ -803,6 +1122,12 @@ impl McpApprovals for TurnScopedApprovals {
 /// `decide`'s own call, since `remember` runs strictly after `Proceed` and a definition could
 /// in principle have changed in between (mcp.md §6.5's own ordering argument, quoted in
 /// `core::orchestrator::gate`'s comment: "`remember` cannot manufacture a decision").
+///
+/// **`webfetch` (webfetch-plan.md Task 10, webfetch.md §6.4)** is recognized first, by
+/// `core::policy::WEBFETCH_TOOL_NAME`: `remember` parses the call's string `url` with
+/// `hephaestus_fetch::parse` and, on `Ok`, pins that URL's scope through [`PinStore::pin_web`]
+/// (a scope, not a fingerprint — there is no definition to hash and nothing to connect to); on
+/// anything else, a malformed URL included, it pins nothing.
 pub struct PinningPolicy {
     inner: AllowlistPolicy,
     pins: Arc<PinStore>,
@@ -816,8 +1141,9 @@ pub struct PinningPolicy {
 
 impl PinningPolicy {
     /// Builds the wrapper. `inner` should already carry `pins.clone()` (as `Arc<dyn
-    /// McpApprovals>`) via [`AllowlistPolicy::with_mcp_approvals`] — this constructor does not
-    /// wire that itself, so `decide` and `remember` are provably consulting the identical store.
+    /// McpApprovals>`) via [`AllowlistPolicy::with_mcp_approvals`] and, for `webfetch`, as `Arc<dyn
+    /// WebApprovals>` via [`AllowlistPolicy::with_web_approvals`] — this constructor wires neither
+    /// itself, so `decide` and `remember` are provably consulting the identical store.
     pub fn new(inner: AllowlistPolicy, pins: Arc<PinStore>, now: Timestamp) -> Self {
         PinningPolicy { inner, pins, now }
     }
@@ -859,6 +1185,23 @@ impl Policy for PinningPolicy {
 
     fn remember(&self, call: &ToolCallRef, cwd: &Path) {
         self.inner.remember(call, cwd);
+        // Before the MCP `pin_target` logic (webfetch.md §6.4): `webfetch` is not an MCP tool, so
+        // `pin_target` would answer `None` for it anyway, but the arm says what it does and
+        // returns. The URL is parsed by the one parser (Global Constraint 15) — the same function
+        // `decide` reached through `WebApprovals::status` — so what is pinned is the scope the
+        // approval card named. A write error is dropped, as MCP's is: the in-memory pin still
+        // holds for this daemon's lifetime.
+        if call.name == hephaestus_core::policy::WEBFETCH_TOOL_NAME {
+            let parsed = call
+                .args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(hephaestus_fetch::parse);
+            if let Some(Ok(url)) = parsed {
+                let _ = self.pins.pin_web(&url, self.now);
+            }
+            return;
+        }
         let Some((server, tool)) = Self::pin_target(call) else {
             return;
         };
@@ -1345,7 +1688,7 @@ mod tests {
         // Must not panic and must not write a pin for an unrelated tool.
         policy.remember(&call, Path::new("/tmp"));
         let records = store.records.lock().unwrap();
-        assert!(records.is_empty());
+        assert!(records.mcp.is_empty());
     }
 
     // ---- PinStore::observe: mcp-plan.md Task 14 ----
@@ -1459,6 +1802,893 @@ mod tests {
             store.observe("nope", &placeholder),
             Err(McpApproval::Unknown { .. })
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- host pins: webfetch-plan.md Task 10, webfetch.md §6.3-§6.5 --------------------------
+    //
+    // These tests open the store through `open_without_mcp` — the constructor a daemon with no
+    // `.mcp.json` uses — and read the web half's answers through `hephaestus_core::WebApprovals`
+    // by full path (`web_status`): this module imports only `McpApprovals`, so `store.status(..)`
+    // on a concrete `PinStore` stays unambiguous (the note on the module's imports).
+
+    /// Two 64-digit lowercase-hex keys: the shape `hex_sha256` gives a real fingerprint, so they
+    /// sort exactly where real MCP keys sort — ahead of every `webfetch:` key.
+    const MCP_KEY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const MCP_KEY_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    /// §6.5's two summaries, for `example.com`, copied from the spec: the default-ports form (the
+    /// URL is on its scheme's default port) and the `host:port` form (any other).
+    const SUMMARY_DEFAULT_PORT: &str = "example.com is not an approved webfetch host; \
+         \"Allow always\" approves every later fetch from example.com on the default ports \
+         (80 for http, 443 for https)";
+    const SUMMARY_NON_DEFAULT_PORT: &str = "example.com:8443 is not an approved webfetch host and \
+         port; \"Allow always\" approves every later fetch from example.com on port 8443";
+
+    /// `template` with `@A` and `@B` replaced by the two keys above, so a fixture reads as the
+    /// literal JSON it is.
+    fn with_keys(template: &str) -> String {
+        template.replace("@A", MCP_KEY_A).replace("@B", MCP_KEY_B)
+    }
+
+    /// A fresh `0700` directory — the mode `verify_or_create_dir` itself creates — for a test
+    /// that pre-writes the pin file.
+    fn private_dir(name: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn pin_file(dir: &Path) -> PathBuf {
+        dir.join("mcp-approvals.json")
+    }
+
+    /// Writes `contents` as `dir`'s pin file at mode `0600` and returns its path.
+    fn write_pin_file(dir: &Path, contents: &str) -> PathBuf {
+        let path = pin_file(dir);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    /// The pin file's bytes as text (they are always ASCII JSON).
+    fn file_text(path: &Path) -> String {
+        String::from_utf8(fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A host-pin store over `dir`'s pin file (`dir` need not exist yet).
+    fn web_store(dir: &Path) -> PinStore {
+        PinStore::open_without_mcp(pin_file(dir)).expect("open_without_mcp must succeed")
+    }
+
+    /// `text` through the one parser.
+    fn url(text: &str) -> hephaestus_fetch::FetchUrl {
+        hephaestus_fetch::parse(text)
+            .unwrap_or_else(|refusal| panic!("{text:?} must parse: {refusal}"))
+    }
+
+    /// What the store says about `text`, through the `WebApprovals` seam `AllowlistPolicy` reads.
+    fn web_status(store: &PinStore, text: &str) -> WebApproval {
+        hephaestus_core::WebApprovals::status(store, text)
+    }
+
+    /// The scope an `Unpinned` answer names; `None` for the other two answers. Exhaustive, no `_`
+    /// arm (webfetch-plan.md Global Constraint 9): a fourth `WebApproval` is a compile error here
+    /// too, not a test that quietly falls through.
+    fn unpinned_scope(approval: &WebApproval) -> Option<&str> {
+        match approval {
+            WebApproval::Unpinned { scope, .. } => Some(scope.as_str()),
+            WebApproval::Pinned | WebApproval::Malformed { .. } => None,
+        }
+    }
+
+    /// The summary an `Ask` carries; `None` for `Allow` and `Deny`. Exhaustive, for the same
+    /// reason as [`unpinned_scope`].
+    fn ask_summary(decision: &PolicyDecision) -> Option<&str> {
+        match decision {
+            PolicyDecision::Ask { summary } => Some(summary.as_str()),
+            PolicyDecision::Allow | PolicyDecision::Deny { .. } => None,
+        }
+    }
+
+    /// A `PinRecord` for the server `fixture`: server-level for `None`, tool-level for `Some`.
+    fn mcp_pin(tool: Option<&str>, pinned_at: u64) -> PinRecord {
+        PinRecord {
+            server: "fixture".to_string(),
+            tool: tool.map(str::to_string),
+            pinned_at: Timestamp(pinned_at),
+        }
+    }
+
+    /// A `webfetch` call carrying `args`, as the model would send it.
+    fn webfetch_call(args: serde_json::Value) -> ToolCallRef {
+        ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("call-1"),
+            slot: 0,
+            name: hephaestus_core::policy::WEBFETCH_TOOL_NAME.to_string(),
+            args,
+        }
+    }
+
+    /// A `PinningPolicy` over `store`, wired the way production wires it: the inner
+    /// `AllowlistPolicy` reads the store through `with_web_approvals`.
+    fn web_policy(store: &Arc<PinStore>, now: u64) -> PinningPolicy {
+        let inner = AllowlistPolicy::v1()
+            .with_web_approvals(Arc::clone(store) as Arc<dyn hephaestus_core::WebApprovals>);
+        PinningPolicy::new(inner, Arc::clone(store), Timestamp(now))
+    }
+
+    // ---- the file: today's format loads unchanged; mixed files round-trip byte for byte ----
+
+    #[test]
+    fn a_file_in_todays_mcp_only_format_loads_and_saves_byte_identically() {
+        // The fixture, and the proof that it IS today's format: what the pre-webfetch save wrote
+        // was `serde_json::to_vec` of exactly this `BTreeMap<McpFingerprint, PinRecord>`.
+        let legacy: BTreeMap<McpFingerprint, PinRecord> = BTreeMap::from([
+            (McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10)),
+            (McpFingerprint::new(MCP_KEY_B), mcp_pin(Some("echo"), 20)),
+        ]);
+        let contents = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""@B":{"server":"fixture","tool":"echo","pinned_at":20}}"#,
+        ));
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            contents,
+            "the fixture is today's format, field order and `null` included"
+        );
+
+        let dir = private_dir("legacy-bytes");
+        let path = write_pin_file(&dir, &contents);
+        let store = PinStore::open_without_mcp(path.clone()).expect("today's format must load");
+        {
+            let records = store.records.lock().unwrap();
+            assert_eq!(
+                records.mcp, legacy,
+                "every MCP record loads as it always did"
+            );
+            assert!(
+                records.hosts.is_empty(),
+                "a file with no webfetch: key holds no host pin"
+            );
+        }
+
+        // Pin each record again, unchanged: the whole store is rewritten from memory, and the
+        // bytes must not move — key order, `server`/`tool`/`pinned_at` field order, `null`.
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        assert_eq!(file_text(&path), contents);
+        store
+            .pin(McpFingerprint::new(MCP_KEY_B), mcp_pin(Some("echo"), 20))
+            .expect("pin must succeed");
+        assert_eq!(file_text(&path), contents);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mixed_file_round_trips_byte_identically_and_sorts_hex_keys_ahead_of_webfetch_keys() {
+        let expected = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""@B":{"server":"fixture","tool":"echo","pinned_at":20},"#,
+            r#""webfetch:example.com":{"host":"example.com","pinned_at":30},"#,
+            r#""webfetch:example.org":{"host":"example.org","pinned_at":40}}"#,
+        ));
+        let dir = temp_dir("mixed-build");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        // Built in the order furthest from sorted — host, MCP, host, MCP — and through a URL with
+        // a path and the other scheme, since neither is part of a scope.
+        store
+            .pin_web(&url("https://example.org/"), Timestamp(40))
+            .expect("pin_web must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_B), mcp_pin(Some("echo"), 20))
+            .expect("pin must succeed");
+        store
+            .pin_web(&url("http://example.com/some/page?q=1"), Timestamp(30))
+            .expect("pin_web must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        assert_eq!(
+            file_text(&path),
+            expected,
+            "hex keys first, then webfetch: keys, each group sorted"
+        );
+        drop(store);
+
+        // The file as written loads, with the host records keyed by scope in memory; and saving
+        // every record again, unchanged, rewrites the same bytes.
+        let reopened = web_store(&dir);
+        {
+            let records = reopened.records.lock().unwrap();
+            assert_eq!(records.mcp.len(), 2);
+            assert_eq!(
+                records.hosts.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["example.com", "example.org"]
+            );
+        }
+        reopened
+            .pin_web(&url("https://example.org/"), Timestamp(40))
+            .expect("pin_web must succeed");
+        assert_eq!(file_text(&path), expected);
+        reopened
+            .pin_web(&url("https://example.com/"), Timestamp(30))
+            .expect("pin_web must succeed");
+        reopened
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        assert_eq!(file_text(&path), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_port_record_round_trips_byte_identically_with_port_between_host_and_pinned_at() {
+        // `port` sits between `host` and `pinned_at` — not where a key-sorted `serde_json::Value`
+        // would put it (`host`, `pinned_at`, `port`) — and `webfetch:example.com` sorts ahead of
+        // `webfetch:example.com:8443`, its own prefix.
+        let expected = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""webfetch:example.com":{"host":"example.com","pinned_at":30},"#,
+            r#""webfetch:example.com:8443":{"host":"example.com","port":8443,"pinned_at":50}}"#,
+        ));
+
+        // Written by the store from nothing...
+        let built = temp_dir("port-build");
+        let built_path = pin_file(&built);
+        let store = web_store(&built);
+        store
+            .pin_web(&url("https://example.com:8443/admin"), Timestamp(50))
+            .expect("pin_web must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(30))
+            .expect("pin_web must succeed");
+        assert_eq!(file_text(&built_path), expected);
+        let _ = fs::remove_dir_all(&built);
+
+        // ...and read back from the literal file, which then saves to the same bytes.
+        let dir = private_dir("port-load");
+        let path = write_pin_file(&dir, &expected);
+        let loaded = PinStore::open_without_mcp(path.clone()).expect("a port record must load");
+        assert_eq!(
+            loaded.records.lock().unwrap().hosts.get("example.com:8443"),
+            Some(&HostPin {
+                host: "example.com".to_string(),
+                port: Some(8443),
+                pinned_at: Timestamp(50),
+            })
+        );
+        assert_eq!(
+            web_status(&loaded, "http://example.com:8443/"),
+            WebApproval::Pinned
+        );
+        loaded
+            .pin_web(&url("http://example.com:8443/"), Timestamp(50))
+            .expect("pin_web must succeed");
+        assert_eq!(file_text(&path), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_record_under_the_wrong_key_is_corrupt() {
+        for (name, contents) in [
+            (
+                "key-names-another-host",
+                r#"{"webfetch:example.org":{"host":"example.com","pinned_at":1}}"#,
+            ),
+            (
+                "key-has-the-wrong-case",
+                r#"{"webfetch:Example.com":{"host":"example.com","pinned_at":1}}"#,
+            ),
+            (
+                "key-has-no-scope",
+                r#"{"webfetch:":{"host":"example.com","pinned_at":1}}"#,
+            ),
+            (
+                // No `webfetch:` prefix: the record is read as an MCP `PinRecord`, which it is not.
+                "key-has-no-prefix",
+                r#"{"example.com":{"host":"example.com","pinned_at":1}}"#,
+            ),
+        ] {
+            assert_corrupt(name, contents);
+        }
+    }
+
+    #[test]
+    fn a_host_record_whose_port_disagrees_with_its_key_is_corrupt() {
+        for (name, contents) in [
+            (
+                "record-port-differs-from-key-port",
+                r#"{"webfetch:example.com:8443":{"host":"example.com","port":9443,"pinned_at":1}}"#,
+            ),
+            (
+                "key-names-a-port-the-record-lacks",
+                r#"{"webfetch:example.com:8443":{"host":"example.com","pinned_at":1}}"#,
+            ),
+            (
+                "record-has-a-port-the-key-lacks",
+                r#"{"webfetch:example.com":{"host":"example.com","port":8443,"pinned_at":1}}"#,
+            ),
+        ] {
+            assert_corrupt(name, contents);
+        }
+    }
+
+    #[test]
+    fn an_undecodable_record_of_either_kind_is_corrupt_and_left_as_it_was() {
+        for (name, contents) in [
+            (
+                "host-record-without-pinned-at",
+                r#"{"webfetch:example.com":{"host":"example.com"}}"#,
+            ),
+            (
+                "host-record-is-not-an-object",
+                r#"{"webfetch:example.com":"example.com"}"#,
+            ),
+            (
+                // `port` is a `u16`: 70000 does not decode, whatever the key says.
+                "host-port-out-of-range",
+                r#"{"webfetch:a.test:70000":{"host":"a.test","port":70000,"pinned_at":1}}"#,
+            ),
+            (
+                "mcp-record-without-server",
+                r#"{"0123456789abcdef":{"tool":null,"pinned_at":1}}"#,
+            ),
+            ("not-an-object", r#"[]"#),
+            ("not-json", "webfetch:example.com"),
+        ] {
+            assert_corrupt(name, contents);
+        }
+    }
+
+    /// Opens `contents` as the pin file of a fresh `0700` directory and asserts the refusal is
+    /// `Corrupt` — and that the file was left exactly as it was (refused, not rewritten).
+    fn assert_corrupt(name: &str, contents: &str) {
+        let dir = private_dir(name);
+        let path = write_pin_file(&dir, contents);
+        let result = PinStore::open_without_mcp(path.clone());
+        assert!(
+            matches!(result, Err(PinStoreError::Corrupt { .. })),
+            "{name}: {contents}: {result:?}"
+        );
+        assert_eq!(file_text(&path), contents, "{name}: refused, not rewritten");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- the scope (coordinator ruling R4): what a pin covers ----
+
+    #[test]
+    fn pin_web_on_a_default_port_url_covers_both_default_ports_and_nothing_else() {
+        let dir = temp_dir("scope-default");
+        let store = web_store(&dir);
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(1))
+            .expect("pin_web must succeed");
+
+        // Any path, on either scheme's default port — and the parser's own normalization (case,
+        // a trailing dot, an explicit default port, a fragment) is what the pin is compared by.
+        for covered in [
+            "https://example.com/",
+            "https://example.com/a/b?c=d#e",
+            "http://example.com/",
+            "http://example.com/docs",
+            "HTTPS://Example.COM./x",
+            "https://example.com:443/",
+            "http://example.com:80/",
+        ] {
+            assert_eq!(
+                web_status(&store, covered),
+                WebApproval::Pinned,
+                "{covered}"
+            );
+        }
+        // Not covered: another port, the other scheme's default port on this scheme, another
+        // host, a subdomain.
+        for (uncovered, scope) in [
+            ("https://example.com:8443/", "example.com:8443"),
+            ("http://example.com:443/", "example.com:443"),
+            ("https://example.com:80/", "example.com:80"),
+            ("https://docs.example.com/", "docs.example.com"),
+            ("https://example.org/", "example.org"),
+        ] {
+            let approval = web_status(&store, uncovered);
+            assert_eq!(
+                unpinned_scope(&approval),
+                Some(scope),
+                "{uncovered}: {approval:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_web_on_a_non_default_port_covers_that_port_on_either_scheme_and_not_the_default() {
+        let dir = temp_dir("scope-non-default");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        store
+            .pin_web(&url("https://example.com:8443/"), Timestamp(2))
+            .expect("pin_web must succeed");
+        assert_eq!(
+            file_text(&path),
+            r#"{"webfetch:example.com:8443":{"host":"example.com","port":8443,"pinned_at":2}}"#
+        );
+
+        for covered in [
+            "http://example.com:8443/",
+            "https://example.com:8443/",
+            "https://example.com:8443/any/path?q=1",
+        ] {
+            assert_eq!(
+                web_status(&store, covered),
+                WebApproval::Pinned,
+                "{covered}"
+            );
+        }
+        for (uncovered, scope) in [
+            ("https://example.com/", "example.com"),
+            ("http://example.com/", "example.com"),
+            ("https://example.com:9443/", "example.com:9443"),
+            ("https://docs.example.com:8443/", "docs.example.com:8443"),
+        ] {
+            let approval = web_status(&store, uncovered);
+            assert_eq!(
+                unpinned_scope(&approval),
+                Some(scope),
+                "{uncovered}: {approval:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_web_on_the_other_schemes_default_port_covers_the_default_url_too() {
+        // The card for `http://example.com:443/` said "port 443", and that is what "Allow always"
+        // sticks to: it pins `example.com:443`, which is also where `https://example.com/` looks.
+        let dir = temp_dir("scope-cross-scheme");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        store
+            .pin_web(&url("http://example.com:443/"), Timestamp(3))
+            .expect("pin_web must succeed");
+        assert_eq!(
+            file_text(&path),
+            r#"{"webfetch:example.com:443":{"host":"example.com","port":443,"pinned_at":3}}"#
+        );
+
+        for covered in [
+            "https://example.com/",
+            "https://example.com:443/",
+            "http://example.com:443/",
+        ] {
+            assert_eq!(
+                web_status(&store, covered),
+                WebApproval::Pinned,
+                "{covered}"
+            );
+        }
+        // It is not a pin on the host: `http`'s own default port, and every other port, still ask.
+        for (uncovered, scope) in [
+            ("http://example.com/", "example.com"),
+            ("http://example.com:80/", "example.com"),
+            ("https://example.com:8443/", "example.com:8443"),
+        ] {
+            let approval = web_status(&store, uncovered);
+            assert_eq!(
+                unpinned_scope(&approval),
+                Some(scope),
+                "{uncovered}: {approval:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_unpinned_answer_carries_its_scope_and_the_right_summary_byte_for_byte() {
+        let dir = temp_dir("summaries");
+        let store = web_store(&dir);
+        for (input, scope, summary) in [
+            // The default-ports form: the URL is on its scheme's default port, either scheme.
+            ("https://example.com/", "example.com", SUMMARY_DEFAULT_PORT),
+            (
+                "http://example.com/a/b?c#d",
+                "example.com",
+                SUMMARY_DEFAULT_PORT,
+            ),
+            // The `host:port` form: any other port, the other scheme's default included.
+            (
+                "https://example.com:8443/",
+                "example.com:8443",
+                SUMMARY_NON_DEFAULT_PORT,
+            ),
+            (
+                "http://example.com:443/",
+                "example.com:443",
+                "example.com:443 is not an approved webfetch host and port; \
+                 \"Allow always\" approves every later fetch from example.com on port 443",
+            ),
+            // A subdomain is another host.
+            (
+                "https://docs.example.com/",
+                "docs.example.com",
+                "docs.example.com is not an approved webfetch host; \"Allow always\" approves \
+                 every later fetch from docs.example.com on the default ports (80 for http, 443 \
+                 for https)",
+            ),
+            // An IPv6 literal keeps its brackets in both places; so does a dotted quad its dots.
+            (
+                "https://[2606:4700::1111]/",
+                "[2606:4700::1111]",
+                "[2606:4700::1111] is not an approved webfetch host; \"Allow always\" approves \
+                 every later fetch from [2606:4700::1111] on the default ports (80 for http, 443 \
+                 for https)",
+            ),
+            (
+                "http://[2606:4700::1111]:8080/",
+                "[2606:4700::1111]:8080",
+                "[2606:4700::1111]:8080 is not an approved webfetch host and port; \
+                 \"Allow always\" approves every later fetch from [2606:4700::1111] on port 8080",
+            ),
+            (
+                "https://93.184.216.34/",
+                "93.184.216.34",
+                "93.184.216.34 is not an approved webfetch host; \"Allow always\" approves every \
+                 later fetch from 93.184.216.34 on the default ports (80 for http, 443 for https)",
+            ),
+        ] {
+            assert_eq!(
+                web_status(&store, input),
+                WebApproval::Unpinned {
+                    scope: scope.to_string(),
+                    summary: summary.to_string(),
+                },
+                "{input}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_of_a_url_the_parser_refuses_is_malformed_in_the_parsers_own_words() {
+        let dir = temp_dir("malformed");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+
+        // The plan's own case, and the rule it hits.
+        assert_eq!(
+            hephaestus_fetch::parse("ftp://x"),
+            Err(hephaestus_fetch::UrlRefusal::Scheme)
+        );
+        assert_eq!(
+            web_status(&store, "ftp://x"),
+            WebApproval::Malformed {
+                reason: hephaestus_fetch::UrlRefusal::Scheme.to_string(),
+            }
+        );
+        // Whatever the parser refuses, the answer carries ITS words — never a second opinion.
+        for text in [
+            "",
+            "example.com",
+            "https://user@example.com/",
+            "https://127.1/",
+            "https://example.com:0/",
+            "https://exa mple.com/",
+        ] {
+            let reason = hephaestus_fetch::parse(text)
+                .expect_err("the parser must refuse this URL")
+                .to_string();
+            assert_eq!(
+                web_status(&store, text),
+                WebApproval::Malformed { reason },
+                "{text:?}"
+            );
+        }
+        assert_eq!(file_text(&path), "{}", "asking about a URL pins nothing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_pins_survive_reopening_the_store() {
+        let dir = temp_dir("reopen");
+        let store = web_store(&dir);
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(1))
+            .expect("pin_web must succeed");
+        store
+            .pin_web(&url("https://example.com:8443/"), Timestamp(2))
+            .expect("pin_web must succeed");
+        store
+            .pin_web(&url("http://example.org:443/"), Timestamp(3))
+            .expect("pin_web must succeed");
+        drop(store);
+
+        let store = web_store(&dir);
+        for covered in [
+            "http://example.com/",
+            "https://example.com/x",
+            "http://example.com:8443/",
+            "https://example.com:8443/y",
+            "https://example.org/",
+            "http://example.org:443/",
+        ] {
+            assert_eq!(
+                web_status(&store, covered),
+                WebApproval::Pinned,
+                "{covered}"
+            );
+        }
+        for (uncovered, scope) in [
+            ("https://example.com:9443/", "example.com:9443"),
+            ("http://example.org/", "example.org"),
+            ("https://example.net/", "example.net"),
+        ] {
+            let approval = web_status(&store, uncovered);
+            assert_eq!(
+                unpinned_scope(&approval),
+                Some(scope),
+                "{uncovered}: {approval:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ipv6_host_pin_keeps_its_brackets_in_the_key_and_reloads() {
+        // The key holds more colons than a `host:port` split could tell apart, so the load check
+        // is an equality against the key rebuilt from the record, never a split of the key.
+        let dir = temp_dir("ipv6");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        store
+            .pin_web(
+                &url("https://[2606:4700:0:0:0:0:0:1111]:8443/x"),
+                Timestamp(7),
+            )
+            .expect("pin_web must succeed");
+        assert_eq!(
+            file_text(&path),
+            concat!(
+                r#"{"webfetch:[2606:4700::1111]:8443":"#,
+                r#"{"host":"[2606:4700::1111]","port":8443,"pinned_at":7}}"#,
+            )
+        );
+        drop(store);
+
+        let store = web_store(&dir);
+        assert_eq!(
+            web_status(&store, "http://[2606:4700::1111]:8443/"),
+            WebApproval::Pinned
+        );
+        let default_port = web_status(&store, "https://[2606:4700::1111]/");
+        assert_eq!(
+            unpinned_scope(&default_port),
+            Some("[2606:4700::1111]"),
+            "{default_port:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- PinningPolicy::remember on a webfetch call ----
+
+    #[test]
+    fn pinning_policy_remember_pins_the_scope_of_an_allow_always_webfetch_call() {
+        let dir = temp_dir("policy-webfetch");
+        let store = Arc::new(web_store(&dir));
+        let policy = web_policy(&store, 42);
+        let cwd = Path::new("/tmp");
+        let fetch = |text: &str| webfetch_call(serde_json::json!({ "url": text }));
+
+        // Unpinned: the decision is the card's `Ask`, carrying §6.5's summary through the policy
+        // untouched.
+        let first = fetch("https://example.com/docs?q=1");
+        let before = policy.decide(&first, cwd);
+        assert_eq!(
+            ask_summary(&before),
+            Some(SUMMARY_DEFAULT_PORT),
+            "an unpinned host asks: {before:?}"
+        );
+        // `orchestrator::gate` calls `remember` after an `AllowAlways`. The host is then approved
+        // on both default ports, and on nothing else.
+        policy.remember(&first, cwd);
+        assert_eq!(policy.decide(&first, cwd), PolicyDecision::Allow);
+        assert_eq!(
+            policy.decide(&fetch("http://example.com/"), cwd),
+            PolicyDecision::Allow
+        );
+        let other_port = policy.decide(&fetch("https://example.com:8443/"), cwd);
+        assert_eq!(
+            ask_summary(&other_port),
+            Some(SUMMARY_NON_DEFAULT_PORT),
+            "a port nobody approved still asks: {other_port:?}"
+        );
+
+        // A non-default port pins THAT scope — on either scheme — and not the host's defaults.
+        policy.remember(&fetch("http://example.org:8080/x"), cwd);
+        assert_eq!(
+            policy.decide(&fetch("https://example.org:8080/"), cwd),
+            PolicyDecision::Allow
+        );
+        let defaults = policy.decide(&fetch("http://example.org/"), cwd);
+        assert!(
+            ask_summary(&defaults).is_some(),
+            "the host's default ports were not approved: {defaults:?}"
+        );
+
+        // The records carry the policy's own clock read, and no MCP pin was written.
+        assert_eq!(
+            file_text(&pin_file(&dir)),
+            concat!(
+                r#"{"webfetch:example.com":{"host":"example.com","pinned_at":42},"#,
+                r#""webfetch:example.org:8080":{"host":"example.org","port":8080,"pinned_at":42}}"#,
+            )
+        );
+        assert!(store.records.lock().unwrap().mcp.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinning_policy_remember_pins_nothing_for_a_malformed_webfetch_url() {
+        let dir = temp_dir("policy-webfetch-malformed");
+        let store = Arc::new(web_store(&dir));
+        let policy = web_policy(&store, 42);
+        let cwd = Path::new("/tmp");
+
+        // A URL the parser refuses, a `url` that is not a string, and no `url` at all: `decide`
+        // already allowed these without asking (the tool refuses them before any network), so an
+        // `AllowAlways` can only reach `remember` by a stray call — which must pin nothing.
+        for args in [
+            serde_json::json!({ "url": "ftp://example.com/" }),
+            serde_json::json!({ "url": "https://user:pw@example.com/" }),
+            serde_json::json!({ "url": "" }),
+            serde_json::json!({ "url": 5 }),
+            serde_json::json!({}),
+        ] {
+            policy.remember(&webfetch_call(args), cwd);
+        }
+        assert!(store.records.lock().unwrap().hosts.is_empty());
+        assert!(store.records.lock().unwrap().mcp.is_empty());
+        assert_eq!(file_text(&pin_file(&dir)), "{}", "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- open_without_mcp, and the directory's refusal (coordinator ruling R8) ----
+
+    #[test]
+    fn open_without_mcp_on_a_fresh_directory_creates_the_file_0600_in_a_0700_directory() {
+        // Not pre-created: `open_without_mcp` must create the directory itself, at `0700`.
+        let dir = temp_dir("without-mcp-fresh");
+        let path = pin_file(&dir);
+        let store = PinStore::open_without_mcp(path.clone()).expect("a fresh directory opens");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(file_text(&path), "{}", "a fresh store is the empty object");
+        // No servers are configured, so every MCP question is Unknown — it is a host-pin store.
+        assert!(matches!(
+            store.status("anything", None),
+            McpApproval::Unknown { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_too_permissive_pin_directory_names_the_path_the_mode_and_the_exact_fix() {
+        let message = PinStoreError::Directory {
+            path: PathBuf::from("/root/.hephaestus"),
+            reason: DirectoryReason::TooPermissive { mode: 0o755 },
+        }
+        .to_string();
+        assert!(
+            message.starts_with("/root/.hephaestus: mode 755 "),
+            "must lead with the path and the offending mode: {message}"
+        );
+        assert!(
+            message.ends_with("chmod 700 /root/.hephaestus"),
+            "must end with the exact fix, naming the path: {message}"
+        );
+        // The whole text, as the plan quotes it: `gateway`'s suffix, verbatim.
+        assert_eq!(
+            message,
+            "/root/.hephaestus: mode 755 is group- or other-accessible; refused, not repaired — \
+             fix it with: chmod 700 /root/.hephaestus"
+        );
+    }
+
+    #[test]
+    fn only_the_too_permissive_reason_carries_the_chmod_fix() {
+        // For a symlink, a non-directory or another owner, `chmod` would be wrong advice.
+        let path = PathBuf::from("/root/.hephaestus");
+        for reason in [
+            DirectoryReason::Symlink,
+            DirectoryReason::NotADirectory,
+            DirectoryReason::WrongOwner {
+                owner_uid: 0,
+                current_uid: 501,
+            },
+        ] {
+            let label = format!("{reason:?}");
+            let message = PinStoreError::Directory {
+                path: path.clone(),
+                reason,
+            }
+            .to_string();
+            assert!(
+                !message.contains("chmod"),
+                "{label} is not fixed by chmod, so its message must not say so: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chmod_hint_quotes_a_path_a_shell_would_split() {
+        // `gateway`'s own rule (`registry.rs`, the state-dir fix `3530747`): a path a shell would
+        // split or expand is single-quoted, an embedded `'` as `'\''`; an ordinary one stays bare.
+        let message = |path: &str| {
+            PinStoreError::Directory {
+                path: PathBuf::from(path),
+                reason: DirectoryReason::TooPermissive { mode: 0o755 },
+            }
+            .to_string()
+        };
+
+        let spaced = message("/Users/Jo Smith/Library/Application Support/hephaestus");
+        assert!(
+            spaced.ends_with("chmod 700 '/Users/Jo Smith/Library/Application Support/hephaestus'"),
+            "{spaced}"
+        );
+        let quoted = message("/x/it's here");
+        assert!(quoted.ends_with(r"chmod 700 '/x/it'\''s here'"), "{quoted}");
+        let expanded = message("/x/$HOME");
+        assert!(expanded.ends_with("chmod 700 '/x/$HOME'"), "{expanded}");
+        let plain = message("/home/u/.hephaestus");
+        assert!(plain.ends_with("chmod 700 /home/u/.hephaestus"), "{plain}");
+    }
+
+    #[test]
+    fn a_real_0755_directory_handed_to_open_without_mcp_is_refused_with_the_fix_and_not_repaired() {
+        let dir = temp_dir("loose-directory");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = PinStore::open_without_mcp(pin_file(&dir))
+            .expect_err("a group- and other-accessible directory must be refused");
+        assert!(
+            matches!(
+                error,
+                PinStoreError::Directory {
+                    reason: DirectoryReason::TooPermissive { mode: 0o755 },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        // `shell_word`, not a bare `dir.display()`: a `$TMPDIR` with a space in it is quoted, and
+        // `the_chmod_hint_quotes_a_path_a_shell_would_split` pins that rule literally.
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("{}: mode 755 ", dir.display())),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!("chmod 700 {}", shell_word(&dir))),
+            "the refusal must name the exact fix for its own path: {message}"
+        );
+        // Refused, not repaired: the mode is untouched and no pin file was created.
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!pin_file(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

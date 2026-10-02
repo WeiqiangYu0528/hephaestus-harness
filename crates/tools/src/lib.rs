@@ -52,6 +52,7 @@ pub mod path;
 pub mod preview;
 pub mod roots;
 mod schema;
+pub mod special_tokens;
 pub mod tool;
 mod tools;
 mod walk;
@@ -76,3 +77,10 @@ pub use tools::memory::{MAX_MEMORY_BYTES, MAX_MEMORY_ENTRIES};
 // the outcome types `server`'s adapter returns and the `webfetch` tool words. `core` re-exports
 // all of them, the `McpOperations` precedent.
 pub use web::{NoWeb, WebFailure, WebOperations, WebOutcome, WebPage, WebRefusal, WebStatus};
+// Neutralization (webfetch.md §3.4 and §3.7, webfetch-plan.md Task 8b): the two functions and the
+// four constants behind them, public so the follow-up that covers every other tool's output calls
+// the same code. A caller runs `strip_tag_characters` BEFORE `neutralize_special_tokens`.
+pub use special_tokens::{
+    SPECIAL_TOKEN_LITERALS, SPECIAL_TOKEN_REPLACEMENT, TAG_CHARACTERS, TEMPLATE_FRAMING_TAGS,
+    neutralize_special_tokens, strip_tag_characters,
+};

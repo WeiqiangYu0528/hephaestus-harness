@@ -38,6 +38,10 @@ hephaestus-mcp = { path = "crates/mcp" }
 # internal consumer (`server`) — the identical story `hephaestus-mcp`'s own comment just above
 # records for itself, one subsystem earlier.
 hephaestus-hooks = { path = "crates/hooks" }
+# webfetch-plan.md Task 1 added the crate; no `workspace.dependencies` alias was needed until Task
+# 10 gave it a first internal consumer (`server`) — added here now, alongside every other crate's
+# own alias above, rather than back-dated onto Task 1's commit.
+hephaestus-fetch = { path = "crates/fetch" }
 hephaestus-protocol = { path = "crates/protocol" }
 hephaestus-server = { path = "crates/server" }
 hephaestus-tui = { path = "crates/tui" }

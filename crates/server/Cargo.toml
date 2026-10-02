@@ -27,6 +27,14 @@ hephaestus-vcs.workspace = true
 # subprocess/RPC mechanisms.
 hephaestus-hooks.workspace = true
 hephaestus-mcp.workspace = true
+# webfetch-plan.md Task 10 (docs/design/webfetch.md §6.4, §7.1, §7.5; Global Constraint 13):
+# `server` is the ONLY consumer of `hephaestus-fetch` — the CALLER and the ADAPTER, the same
+# caller/owner split the `vcs`/`mcp`/`hooks` rows above already use. Here it is the pin store
+# (`mcp_pins.rs`), which asks `fetch::parse` which scope a URL pins and which pins cover it (the one
+# parser, Global Constraint 15); Task 11's `WebAdapter` wraps `fetch::Fetcher` as `WebOperations`.
+# `fetch` itself owns the network edge — the URL parser, the SSRF guard, the HTTP client, the
+# converter — and names no `hephaestus-` crate (`ALLOWED["fetch"] = set()`, unchanged by this task).
+hephaestus-fetch.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `bundled` vendors SQLite: identical builds on macOS and Linux CI, and a version new enough
