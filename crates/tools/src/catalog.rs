@@ -209,6 +209,7 @@ mod tests {
             exec: &exec,
             exec_timeout: std::time::Duration::from_secs(5),
             mcp: &crate::mcp::NoMcpServers,
+            web: &crate::web::NoWeb,
         };
 
         let read = Read

@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::mcp::{CallOutcome, McpOperations, NoMcpServers, Roster};
 use crate::ops::{DirEntry, ExecOperations, ExecOutcome, ExecRequest, FileMeta, FsOperations};
 use crate::tool::ToolContext;
+use crate::web::{NoWeb, WebOperations, WebOutcome};
 
 /// Temporary directory under `std::env::temp_dir()`, named from the pid and an atomic
 /// counter, recursively deleted on `Drop`. Not `tempfile` — see spec §10.
@@ -168,9 +169,10 @@ impl ExecOperations for NoExec {
 
 static NO_EXEC: NoExec = NoExec;
 static NO_MCP: NoMcpServers = NoMcpServers;
+static NO_WEB: NoWeb = NoWeb;
 
-/// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, `NoMcpServers`, and a
-/// 1 s timeout.
+/// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, `NoMcpServers`, `NoWeb`,
+/// and a 1 s timeout.
 pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a> {
     ToolContext {
         cwd,
@@ -178,11 +180,12 @@ pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a
         exec: &NO_EXEC,
         exec_timeout: Duration::from_secs(1),
         mcp: &NO_MCP,
+        web: &NO_WEB,
     }
 }
 
-/// `ToolContext` over the given `fs`/`mcp` seams, `NoExec`, and a 1 s timeout — for a tool
-/// (`mcp_search`, `mcp_call`) whose test suite drives `McpOperations` directly instead of
+/// `ToolContext` over the given `fs`/`mcp` seams, `NoExec`, `NoWeb`, and a 1 s timeout — for a
+/// tool (`mcp_search`, `mcp_call`) whose test suite drives `McpOperations` directly instead of
 /// through the shipped `NoMcpServers` default. `cwd` is `std::env::temp_dir()`: neither proxy
 /// tool ever reads it (mcp-plan.md Task 9 — the seam is `ctx.mcp`, never `ctx.fs`), so a real
 /// per-test `TempDir` would be ceremony this helper does not need.
@@ -198,6 +201,28 @@ pub(crate) fn ctx_with_mcp<'a>(
         exec: &NO_EXEC,
         exec_timeout: Duration::from_secs(1),
         mcp,
+        web: &NO_WEB,
+    }
+}
+
+/// `ToolContext` over the given `fs`/`web` seams, `NoExec`, `NoMcpServers`, and a 1 s timeout —
+/// for the `webfetch` tool (webfetch-plan.md Task 9), whose test suite drives `WebOperations`
+/// directly instead of through the shipped `NoWeb` default. `cwd` is `std::env::temp_dir()`:
+/// `webfetch` never reads it (the seam is `ctx.web`, never `ctx.fs`), so a real per-test
+/// `TempDir` would be ceremony this helper does not need — `ctx_with_mcp`'s own reasoning.
+pub(crate) fn ctx_with_web<'a>(
+    fs: &'a dyn FsOperations,
+    web: &'a dyn WebOperations,
+) -> ToolContext<'a> {
+    static CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let cwd = CWD.get_or_init(std::env::temp_dir);
+    ToolContext {
+        cwd,
+        fs,
+        exec: &NO_EXEC,
+        exec_timeout: Duration::from_secs(1),
+        mcp: &NO_MCP,
+        web,
     }
 }
 
@@ -326,11 +351,49 @@ impl McpOperations for RecordingMcp {
     }
 }
 
+/// `WebOperations` that records every `fetch` invocation's `(url, max_text_bytes)`, in call
+/// order, and answers each with a caller-configured [`WebOutcome`] — beside `RecordingMcp`. Lets
+/// a `webfetch` test (webfetch-plan.md Task 9) assert exactly what the tool asked the seam for,
+/// and drive every outcome the tool must word, without a network.
+pub(crate) struct RecordingWeb {
+    outcome: WebOutcome,
+    fetch_calls: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+impl RecordingWeb {
+    /// A fake that answers every `fetch` with `outcome`.
+    pub(crate) fn new(outcome: WebOutcome) -> Self {
+        RecordingWeb {
+            outcome,
+            fetch_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `(url, max_text_bytes)` pair `fetch` was invoked with, in call order.
+    pub(crate) fn fetch_calls(&self) -> Vec<(String, usize)> {
+        self.fetch_calls
+            .lock()
+            .expect("RecordingWeb mutex poisoned")
+            .clone()
+    }
+}
+
+impl WebOperations for RecordingWeb {
+    fn fetch(&self, url: &str, max_text_bytes: usize) -> WebOutcome {
+        self.fetch_calls
+            .lock()
+            .expect("RecordingWeb mutex poisoned")
+            .push((url.to_string(), max_text_bytes));
+        self.outcome.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mcp::ServerEntry;
     use crate::ops::local::LocalFsOperations;
+    use crate::web::WebRefusal;
 
     #[test]
     fn temp_dir_write_creates_parents_and_is_readable() {
@@ -458,6 +521,73 @@ mod tests {
                 serde_json::json!({"a": 1}),
                 Duration::from_secs(2)
             )]
+        );
+    }
+
+    #[test]
+    fn ctx_defaults_web_to_no_web() {
+        let dir = TempDir::new("testutil-ctx-web-default");
+        let local = LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+
+        assert_eq!(
+            context.web.fetch("https://example.com/", 40_000),
+            WebOutcome::Refused(WebRefusal::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn ctx_with_web_hands_the_tool_the_given_seam_and_defaults_mcp_to_no_mcp_servers() {
+        let local = LocalFsOperations;
+        let outcome = WebOutcome::Redirected {
+            from: "https://a.test/".to_string(),
+            to: "https://b.test/".to_string(),
+            status: 301,
+        };
+        let recording = RecordingWeb::new(outcome.clone());
+        let context = ctx_with_web(&local, &recording);
+
+        assert_eq!(context.web.fetch("https://a.test/", 7), outcome);
+        assert_eq!(
+            recording.fetch_calls(),
+            vec![("https://a.test/".to_string(), 7)]
+        );
+        // The other seam a `ToolContext` carries is still the shipped default.
+        assert_eq!(
+            context.mcp.roster(None),
+            Roster {
+                servers: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn ctx_with_mcp_defaults_web_to_no_web() {
+        let local = LocalFsOperations;
+        let context = ctx_with_mcp(&local, &crate::mcp::NoMcpServers);
+
+        assert_eq!(
+            context.web.fetch("https://example.com/", 40_000),
+            WebOutcome::Refused(WebRefusal::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn recording_web_records_calls_in_order_and_returns_the_configured_outcome() {
+        let outcome = WebOutcome::Refused(WebRefusal::InvalidUrl {
+            reason: "no scheme".to_string(),
+        });
+        let recording = RecordingWeb::new(outcome.clone());
+
+        assert_eq!(recording.fetch("first", 100), outcome);
+        assert_eq!(recording.fetch("second", usize::MAX), outcome);
+
+        assert_eq!(
+            recording.fetch_calls(),
+            vec![
+                ("first".to_string(), 100),
+                ("second".to_string(), usize::MAX)
+            ]
         );
     }
 }

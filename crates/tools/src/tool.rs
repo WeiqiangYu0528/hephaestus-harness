@@ -11,6 +11,7 @@ use hephaestus_events::{
 use crate::mcp::McpOperations;
 use crate::ops::{ExecOperations, FsOperations};
 use crate::preview::{Eviction, PreviewBudget};
+use crate::web::WebOperations;
 
 /// A tool the model can call. Stateless: `execute` is a function of its arguments, the
 /// context, and the world (spec §1).
@@ -120,6 +121,10 @@ pub struct ToolContext<'a> {
     /// shipped-default-until-wired shape `set_controls` already established for
     /// `TurnControls`.
     pub mcp: &'a dyn McpOperations,
+    /// The web seam (docs/design/webfetch.md §7.5). `&NoWeb` for every session that has not
+    /// wired a live fetcher via `Agent::set_web` (webfetch-plan.md Task 8) — the same
+    /// shipped-default-until-wired shape as `mcp` above it. Only `webfetch` reads it.
+    pub web: &'a dyn WebOperations,
 }
 
 /// A tool that ran and could not do the job. Maps 1:1 onto `ToolOutcome::Failed`.

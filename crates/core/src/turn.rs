@@ -64,7 +64,7 @@ use hephaestus_events::{
 use hephaestus_providers::PrefixWitness;
 use hephaestus_providers::Provider;
 use hephaestus_sandbox::PolicyError;
-use hephaestus_tools::{LocalFsOperations, McpOperations, Tool, ToolContext};
+use hephaestus_tools::{LocalFsOperations, McpOperations, Tool, ToolContext, WebOperations};
 
 use crate::approver::Approver;
 use crate::compaction::{
@@ -261,6 +261,12 @@ pub struct Agent<'a> {
     /// `set_mcp` behaves byte-identically to before this seam existed — the same shape as
     /// `controls`, `compaction_hooks`, and `delegate` above it.
     mcp: Option<&'a dyn McpOperations>,
+    /// The web seam (webfetch.md §7.5, webfetch-plan.md Task 8): `None` (the default) unless the
+    /// caller wires a live fetcher via [`Agent::set_web`]. Every `ToolContext` this `Agent`
+    /// builds passes `web.unwrap_or(&hephaestus_tools::NoWeb)`, so a session that never calls
+    /// `set_web` behaves byte-identically to before this seam existed — the same shape as `mcp`
+    /// above it.
+    web: Option<&'a dyn WebOperations>,
     /// The `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5): `None` (the default —
     /// equivalent to [`crate::hooks::NoToolHooks`]) unless the caller wires one via
     /// [`Agent::set_tool_hooks`]. Passed to [`crate::step::run_step`] once per step and to
@@ -308,6 +314,7 @@ impl<'a> Agent<'a> {
             compaction_hooks: None,
             delegate: None,
             mcp: None,
+            web: None,
             tool_hooks: None,
         })
     }
@@ -347,6 +354,14 @@ impl<'a> Agent<'a> {
     /// live transport behaves byte-identically to before this seam existed."
     pub fn set_mcp(&mut self, mcp: &'a dyn McpOperations) {
         self.mcp = Some(mcp);
+    }
+
+    /// Wires the web seam (webfetch.md §7.5, webfetch-plan.md Task 8). A setter and not an
+    /// `Agent::new` parameter — copying [`Agent::set_mcp`]'s own recorded reason verbatim: "so
+    /// every existing constructor call site compiles unchanged and an `Agent` without a live
+    /// transport behaves byte-identically to before this seam existed."
+    pub fn set_web(&mut self, web: &'a dyn WebOperations) {
+        self.web = Some(web);
     }
 
     /// Wires the `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5). A separate setter —
@@ -751,6 +766,11 @@ impl<'a> Agent<'a> {
                 // via `Agent::set_mcp` (`set_controls`'s own precedent) — defaults to the
                 // shipped `NoMcpServers` so a session that never calls `set_mcp` is unchanged.
                 mcp: self.mcp.unwrap_or(&hephaestus_tools::NoMcpServers),
+                // webfetch-plan.md Task 8: `self.web` is `None` until a caller wires a live
+                // fetcher via `Agent::set_web` — the same default-until-wired shape as `mcp`
+                // above, so a session that never calls `set_web` is unchanged and `webfetch`
+                // answers `WebRefusal::NotConfigured`.
+                web: self.web.unwrap_or(&hephaestus_tools::NoWeb),
             };
             let provider_index = self.provider_index;
             // hooks.md §4.2, hooks-plan.md Task 5: resolved to a concrete `&mut dyn ToolHooks`
@@ -911,7 +931,10 @@ mod tests {
         CacheObservation, ProviderError, ProviderEvent, ProviderStream, RequestParams,
         ShapedRequest, ShapingDiagnostics, Usage,
     };
-    use hephaestus_tools::{CallOutcome, ResultView, Roster, ServerEntry, ToolFailure, ToolOutput};
+    use hephaestus_tools::{
+        CallOutcome, ResultView, Roster, ServerEntry, ToolFailure, ToolOutput, WebOutcome,
+        WebRefusal,
+    };
 
     use crate::approver::RecordingApprover;
     use crate::hooks::HookNarrowing;
@@ -1121,6 +1144,76 @@ mod tests {
         ) -> Result<ToolOutput, ToolFailure> {
             let servers = ctx.mcp.roster(None).servers.len();
             Ok(ToolOutput::plain(format!("servers={servers}")))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// The one URL and the one byte cap [`WebProbeTool`] hands `ToolContext.web.fetch`.
+    const WEB_PROBE_URL: &str = "https://probe.test/page";
+    const WEB_PROBE_MAX_TEXT_BYTES: usize = 321;
+
+    /// A `WebOperations` test double that records every `(url, max_text_bytes)` it is handed and
+    /// answers each with [`FakeWeb::answer`] — used only to prove [`Agent::set_web`] wiring
+    /// reaches `ToolContext.web` (webfetch-plan.md Task 8); `hephaestus_tools::testutil::
+    /// RecordingWeb` is `pub(crate)` to that crate and unreachable from here, the same reason
+    /// [`FakeMcp`] above keeps its own local double.
+    struct FakeWeb {
+        calls: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl FakeWeb {
+        /// The one outcome every `fetch` answers — chosen so it cannot be mistaken for
+        /// `NoWeb`'s own `Refused(NotConfigured)`.
+        fn answer() -> WebOutcome {
+            WebOutcome::Redirected {
+                from: "https://a.test/".to_string(),
+                to: "https://b.test/".to_string(),
+                status: 301,
+            }
+        }
+    }
+
+    impl WebOperations for FakeWeb {
+        fn fetch(&self, url: &str, max_text_bytes: usize) -> WebOutcome {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((url.to_string(), max_text_bytes));
+            FakeWeb::answer()
+        }
+    }
+
+    /// A `Tool` that fetches [`WEB_PROBE_URL`] through `ToolContext.web` and reports the
+    /// outcome's `Debug` text as its plain output — the probe `agent_*_web_*` tests below use to
+    /// observe what `Agent::set_web` (or its absence) actually wires into the `ToolContext`
+    /// `run_step` builds. Named "read" so the v1 allowlist lets it run without an approval.
+    struct WebProbeTool;
+
+    impl Tool for WebProbeTool {
+        fn name(&self) -> &'static str {
+            "read"
+        }
+        fn description(&self) -> &'static str {
+            "no-op test stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            let outcome = ctx.web.fetch(WEB_PROBE_URL, WEB_PROBE_MAX_TEXT_BYTES);
+            Ok(ToolOutput::plain(format!("{outcome:?}")))
         }
         fn render_call(&self, _args: &serde_json::Value) -> String {
             "stub call".to_string()
@@ -3189,20 +3282,22 @@ mod tests {
 
     // ---- Agent::set_mcp (mcp-plan.md Task 10, mcp.md §2.5) ----
 
-    /// The `(tools, provider, policy, approver, cfg)` a single-`McpProbeTool`-call turn needs —
-    /// pure values, borrowing neither `sink` nor `clock`, so both `agent_*_mcp_*` tests below
-    /// can build an `Agent` inline (over their OWN `sink`/`clock`) and still share this setup.
-    #[allow(clippy::type_complexity)]
-    fn mcp_probe_ingredients(
-        dir: &Path,
-    ) -> (
+    /// The `(tools, provider, policy, approver, cfg)` a single-probe-call turn needs — pure
+    /// values, borrowing neither `sink` nor `clock`, so every `agent_*_mcp_*` and
+    /// `agent_*_web_*` test can build an `Agent` inline (over their OWN `sink`/`clock`) and still
+    /// share this setup.
+    type ProbeIngredients = (
         Vec<Box<dyn Tool>>,
         Box<dyn Provider>,
         Box<dyn Policy>,
         Box<dyn Approver>,
         SessionConfig,
-    ) {
-        let tools: Vec<Box<dyn Tool>> = vec![Box::new(McpProbeTool)];
+    );
+
+    /// The turn's script and the rest of its ingredients, over `probe` — a tool named "read" —
+    /// as the only tool: one `read` call in the first step, a plain finish in the second.
+    fn probe_ingredients(dir: &Path, probe: Box<dyn Tool>) -> ProbeIngredients {
+        let tools: Vec<Box<dyn Tool>> = vec![probe];
         let call = tool_call("t0", 0, "read");
         let scripts = vec![
             vec![
@@ -3221,8 +3316,18 @@ mod tests {
         (tools, provider, policy, approver, session_config(dir))
     }
 
-    /// The probe tool's reported server count, read back out of a sink a completed turn just
-    /// ran against — `agent` must already be done being used by the time this is called (NLL:
+    /// [`probe_ingredients`] over [`McpProbeTool`].
+    fn mcp_probe_ingredients(dir: &Path) -> ProbeIngredients {
+        probe_ingredients(dir, Box::new(McpProbeTool))
+    }
+
+    /// [`probe_ingredients`] over [`WebProbeTool`].
+    fn web_probe_ingredients(dir: &Path) -> ProbeIngredients {
+        probe_ingredients(dir, Box::new(WebProbeTool))
+    }
+
+    /// The probe tool's plain output, read back out of a sink a completed turn just ran
+    /// against — `agent` must already be done being used by the time this is called (NLL:
     /// its internal `&mut sink` borrow must have ended), exactly like every other turn-level
     /// test's `sink.log()` read after `agent.run_turn(..)`.
     fn read_probe_output(sink: &MemorySink) -> String {
@@ -3312,6 +3417,87 @@ mod tests {
             .unwrap();
 
         assert_eq!(read_probe_output(&sink), "servers=2");
+    }
+
+    // ---- Agent::set_web (webfetch-plan.md Task 8, webfetch.md §7.5) ----
+
+    /// An `Agent` that never calls `set_web` reaches `ToolContext.web` as `NoWeb` — its one
+    /// answer, `Refused(NotConfigured)`, is what a session built before this seam existed gets
+    /// from any `webfetch` call (webfetch.md §3.3's last row). "Behaves byte-identically"
+    /// (`set_web`'s own recorded reason): this is the shipped default, not merely "some default".
+    #[test]
+    fn agent_with_no_set_web_defaults_to_no_web() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("web-probe-default");
+        let (tools, provider, policy, approver, cfg) = web_probe_ingredients(&dir);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(
+            read_probe_output(&sink),
+            format!("{:?}", WebOutcome::Refused(WebRefusal::NotConfigured))
+        );
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// `Agent::set_web` wires the fetcher into every `ToolContext` `run_step` builds for the
+    /// rest of the turn — the probe tool reaches the wired double (it records the call, and its
+    /// answer comes back), not `NoWeb`.
+    #[test]
+    fn agent_set_web_wires_the_fetcher_into_tool_context() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("web-probe-wired");
+        let (tools, provider, policy, approver, cfg) = web_probe_ingredients(&dir);
+        let web = FakeWeb {
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_web(&web);
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(read_probe_output(&sink), format!("{:?}", FakeWeb::answer()));
+        assert_eq!(
+            *web.calls.lock().unwrap(),
+            vec![(WEB_PROBE_URL.to_string(), WEB_PROBE_MAX_TEXT_BYTES)],
+            "the double must see the probe's one call, url and cap verbatim"
+        );
+        assert_turn_validates_clean(&sink);
     }
 
     // ---- hooks-plan.md Task 6: PostToolUse injection at the next step boundary, and Stop ----

@@ -84,9 +84,15 @@ pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // not `tools`), so `core` — already permitted to depend on both — is the one crate that can
 // honestly re-export any of this, the same argument this block's own comment already makes
 // for every symbol on it.
+//
+// webfetch-plan.md Task 8: `WebOperations`, `NoWeb` and the five outcome types (`WebOutcome`,
+// `WebPage`, `WebStatus`, `WebRefusal`, `WebFailure`) join the same line for the same reason —
+// `server`'s `WebOperations` impl (`crates/server/src/web_ops.rs`, Task 11) must construct and
+// return these exact types, and `server` may not depend on `tools` directly.
 pub use hephaestus_tools::{
     CallOutcome, CatalogFeatures, FsOperations, LocalFsOperations, McpOperations, NoMcpServers,
-    Roster, ServerEntry, Tool, ToolEntry, catalog, catalog_with,
+    NoWeb, Roster, ServerEntry, Tool, ToolEntry, WebFailure, WebOperations, WebOutcome, WebPage,
+    WebRefusal, WebStatus, catalog, catalog_with,
 };
 pub use ingredients::{
     AgentConfig, Dialect, ProviderProfile, Timeouts, build_agent_parts, resolve_profile,

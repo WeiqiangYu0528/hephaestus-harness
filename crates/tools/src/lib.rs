@@ -55,6 +55,7 @@ mod schema;
 pub mod tool;
 mod tools;
 mod walk;
+pub mod web;
 
 #[cfg(test)]
 mod testutil;
@@ -71,3 +72,7 @@ pub use tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput, outcome, 
 // (memory-plan Task 3, memory.md §4.5; `core -> tools` is the one direction the crate-graph
 // boundary map allows for this comparison).
 pub use tools::memory::{MAX_MEMORY_BYTES, MAX_MEMORY_ENTRIES};
+// The web seam (webfetch.md §7.5, webfetch-plan.md Task 8): the trait, its shipped default and
+// the outcome types `server`'s adapter returns and the `webfetch` tool words. `core` re-exports
+// all of them, the `McpOperations` precedent.
+pub use web::{NoWeb, WebFailure, WebOperations, WebOutcome, WebPage, WebRefusal, WebStatus};

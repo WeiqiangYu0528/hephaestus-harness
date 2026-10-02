@@ -1032,6 +1032,7 @@ mod tests {
             exec,
             exec_timeout: Duration::from_secs(5),
             mcp: &hephaestus_tools::NoMcpServers,
+            web: &hephaestus_tools::NoWeb,
         }
     }
 
