@@ -10,22 +10,35 @@
 //! seconds (§4). The hops, in order:
 //!
 //! 1. **The name rules, first** (§5.9, coordinator ruling R3, Global Constraint 16). When the
-//!    hop's host is a name, `guard::classify_name` decides before any lookup. A refusal is
-//!    [`Fetched::NameRefused`]; nothing is looked up, connected or sent. An IP literal is not a
-//!    name and never meets them. Webfetch-plan.md Task 6b puts the route decision (direct,
-//!    proxied, unusable) after this step and before the next; until then every hop is direct.
-//! 2. **One pinned hop** (§5.2, §5.5). `resolve_and_vet` resolves the host and classifies every
-//!    address it returned, and refuses the whole set if any one is refused
+//!    hop's host is a name, `guard::classify_name` decides before any lookup, on every route. A
+//!    refusal is [`Fetched::NameRefused`]; nothing is looked up, connected or sent. An IP literal
+//!    is not a name and never meets them.
+//! 2. **The route** (§5.8, Global Constraint 24), decided before anything is sent. The call asks
+//!    its [`ProxySource`] once, before the first hop and inside the budget, and every hop routes by
+//!    that one answer: `proxy::route` picks direct, proxied or unusable (an unusable
+//!    configuration is [`Fetched::BadProxy`], with nothing sent). The route is decided per hop,
+//!    because a followed redirect may change the scheme and so the proxy. **A failed hop is never
+//!    retried by the other route**: a proxied hop never tries direct and a direct hop never tries
+//!    a proxy.
+//! 3. **One pinned hop, direct** (§5.2, §5.5). `resolve_and_vet` resolves the host and classifies
+//!    every address it returned, and refuses the whole set if any one is refused
 //!    ([`Fetched::Blocked`]); `http::send` then connects to exactly the vetted set, through a
 //!    fresh `Agent`. A second hop resolves again, so DNS rebinding between hops meets the guard
 //!    again.
-//! 3. **A redirect** (§4): 301, 302, 303, 307 or 308. The `Location` is joined to the current
+//! 4. **One proxied hop** (§5.8). An IP-literal target meets the whole guard (`refuse_literal`:
+//!    any refused address refuses, whatever its reach). A name, already past the name rules, meets
+//!    `precheck_proxied`, a best-effort local lookup that refuses only a `Reach::Local` answer
+//!    ([`Fetched::Blocked`] with `proxied`), and the target's name is then left for the proxy to
+//!    resolve: the proxy's own host is resolved here, unclassified (`resolve_proxy_host`), and
+//!    `http::send_via_proxy` sends `CONNECT host:port`. **Every failure of a proxied hop names the
+//!    proxy** (`via`: `host:port (source)`, never its credentials).
+//! 5. **A redirect** (§4): 301, 302, 303, 307 or 308. The `Location` is joined to the current
 //!    URL by the one parser (a refusal, or no usable `Location`, is [`Fetched::BadRedirect`]).
 //!    It is followed only when **the URL asked for** covers it (`FetchUrl::covers`, coordinator
 //!    ruling R4): never the previous hop, so a chain cannot walk off the approved ports one hop at
 //!    a time. Any other redirect is [`Fetched::Redirected`], and nothing is requested of its
 //!    target. A followed hop counts against `MAX_REDIRECTS`.
-//! 4. **Anything else is the answer**, and the content gate (§3.4) runs on it from the headers
+//! 6. **Anything else is the answer**, and the content gate (§3.4) runs on it from the headers
 //!    **before the body is read**: a binary type is [`Fetched::Binary`], a declared length over
 //!    `MAX_BODY_BYTES` is [`Fetched::TooLarge`], and a charset other than UTF-8 or Windows-1252
 //!    is [`Fetched::UnsupportedCharset`]. Only then is the body read, through `read_capped`,
@@ -43,7 +56,9 @@
 //! bounds and the neutralization of §3.7 (Global Constraint 26) belong to `tools`, which frames
 //! the result.
 
+use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ureq::http;
@@ -51,20 +66,26 @@ use ureq::http::header::{CONTENT_TYPE, LOCATION};
 
 use crate::constants::{
     BINARY_SNIFF_BYTES, FETCH_TIMEOUT, MAX_BODY_BYTES, MAX_LINK_URL_BYTES, MAX_REDIRECTS,
+    PROXIED_PRECHECK_TIMEOUT,
 };
 use crate::guard;
 use crate::html;
-use crate::http::{read_capped, send};
-use crate::resolve::{Allowance, HopError, Resolver, resolve_and_vet};
+use crate::http::{read_capped, send, send_via_proxy};
+use crate::proxy::{self, Endpoint, ProxySettings, ProxySource, Route};
+use crate::resolve::{
+    Allowance, HopError, Resolver, precheck_proxied, refuse_literal, resolve_and_vet,
+    resolve_proxy_host,
+};
 use crate::url::{FetchUrl, Host};
 
 /// What one [`Fetcher::fetch`] call produced: plain owned data, one variant per row of
 /// webfetch.md §3.3, plus the two that carry text (`Page` and `Status`).
 ///
-/// The enum is defined whole, in its final shape, so webfetch-plan.md Task 6b adds behaviour and
-/// no variant: until then nothing produces `BadProxy` or `ProxyRefused`, every `via` is `None`,
-/// and `Blocked` is never `proxied`. `server`'s `WebAdapter` matches it exhaustively with no `_`
-/// arm (Global Constraint 9), so a variant added here is a compile error there.
+/// The enum was defined whole, in its final shape, by webfetch-plan.md Task 6, and Task 6b added
+/// behaviour and no variant: a proxied hop now produces `BadProxy` (an unusable configuration,
+/// nothing sent), `ProxyRefused`, a `via` on every failure that can name the proxy, and a
+/// `Blocked` that is `proxied`. `server`'s `WebAdapter` matches it exhaustively with no `_` arm
+/// (Global Constraint 9), so a variant added here is a compile error there.
 ///
 /// Every string is raw: see the module doc.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,8 +159,10 @@ pub enum Fetched {
         range: &'static str,
         /// What the range is (`a loopback address`).
         what: &'static str,
-        /// Refused by the local-answer check of a proxied hop (webfetch.md §5.8) and not by a
-        /// direct hop's address check.
+        /// Refused by the local-answer check of a proxied hop to a name (webfetch.md §5.8), where
+        /// `address` is what this machine's resolver answered for it, and not by a direct hop's
+        /// address check. An IP-literal target of a proxied hop meets the whole guard exactly as on
+        /// a direct hop, and is `false` here.
         proxied: bool,
     },
     /// A name rule (webfetch.md §5.9), on either route: nothing was looked up or sent.
@@ -172,30 +195,34 @@ pub enum Fetched {
         /// The last URL requested: the one whose redirect would have been followed next.
         last: FetchUrl,
     },
-    /// An unusable proxy configuration (webfetch.md §5.8); nothing was sent. Produced by
-    /// webfetch-plan.md Task 6b.
+    /// An unusable proxy configuration (webfetch.md §5.8): the scheme's setting says so, or its
+    /// endpoint is not an `http` or `https` proxy. Nothing was sent, and the hop was not retried
+    /// direct.
     BadProxy {
         /// Where the configuration came from, as displayed (`HTTPS_PROXY`).
         source: String,
         /// Why it cannot be used.
         reason: String,
     },
-    /// The name could not be resolved.
+    /// The name could not be resolved, on a direct hop. (On a proxied hop the target is never
+    /// resolved for connecting, and a proxy host that does not resolve is a [`Fetched::Connect`]
+    /// naming the proxy.)
     Dns {
         /// The host that did not resolve.
         host: String,
         /// The resolver's own text.
         detail: String,
     },
-    /// The connection could not be made, or broke before a response head arrived.
+    /// The connection could not be made, or broke before a response head arrived. On a proxied
+    /// hop this includes the proxy's own host not resolving.
     Connect {
         /// The operating system's text.
         detail: String,
         /// The proxy, displayed as `host:port (source)`, when the hop went through one.
         via: Option<String>,
     },
-    /// The proxy answered `CONNECT` with something other than 200 (webfetch.md §5.8). Produced by
-    /// webfetch-plan.md Task 6b.
+    /// The proxy answered `CONNECT` with something other than 200 (webfetch.md §5.8), or did not
+    /// answer it.
     ProxyRefused {
         /// The proxy, displayed as `host:port (source)`.
         via: String,
@@ -227,22 +254,54 @@ pub enum Fetched {
 
 /// The web fetcher: one value serves every call, from any thread. It holds no connection and no
 /// answer between calls; every hop builds a fresh `ureq::Agent` (webfetch.md §5.5).
-#[derive(Debug)]
 pub struct Fetcher {
     resolver: Resolver,
     allowance: Allowance,
     timeout: Duration,
+    /// How long a proxied hop waits for the local lookup of its target's name: the
+    /// `PROXIED_PRECHECK_TIMEOUT` of §3.5 in every build, which only this crate's own tests lower.
+    precheck_timeout: Duration,
+    /// Where the proxy configuration comes from, asked once per call (webfetch.md §5.8). `None` is
+    /// every hop direct, which is what [`Fetcher::new`] builds.
+    proxy_source: Option<Arc<dyn ProxySource>>,
+}
+
+impl fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `dyn ProxySource` is not `Debug`, and a source may hold anything: say only whether one is
+        // set.
+        f.debug_struct("Fetcher")
+            .field("resolver", &self.resolver)
+            .field("allowance", &self.allowance)
+            .field("timeout", &self.timeout)
+            .field("precheck_timeout", &self.precheck_timeout)
+            .field("proxy_source", &self.proxy_source.is_some())
+            .finish()
+    }
 }
 
 impl Fetcher {
     /// The only constructor outside this crate's own tests: the system resolver, public
-    /// addresses only, and the `FETCH_TIMEOUT` budget (webfetch.md §7.7). It does no IO.
+    /// addresses only, no proxy source (every hop direct) and the `FETCH_TIMEOUT` budget
+    /// (webfetch.md §7.7). It does no IO.
     pub fn new() -> Self {
         Fetcher {
             resolver: Resolver::System,
             allowance: Allowance::PublicOnly,
             timeout: FETCH_TIMEOUT,
+            precheck_timeout: PROXIED_PRECHECK_TIMEOUT,
+            proxy_source: None,
         }
+    }
+
+    /// This fetcher, asking `source` for its proxy configuration once per [`fetch`](Self::fetch)
+    /// call (webfetch.md §5.8). **A builder, not a constructor**: it touches neither the resolver
+    /// nor the allowance (§7.7), so `Fetcher::new().with_proxy_source(source)` is the production
+    /// build and the test constructor's fetcher takes a source the same way. Without one, every
+    /// hop is direct, exactly as before.
+    pub fn with_proxy_source(mut self, source: Arc<dyn ProxySource>) -> Self {
+        self.proxy_source = Some(source);
+        self
     }
 
     /// A fetcher over fixed names and one admitted socket address, with a short budget so that a
@@ -258,27 +317,56 @@ impl Fetcher {
             resolver: Resolver::table(names),
             allowance: Allowance::TestServer(server),
             timeout,
+            precheck_timeout: PROXIED_PRECHECK_TIMEOUT,
+            proxy_source: None,
         }
+    }
+
+    /// Scales the proxied hop's local-lookup bound down from `PROXIED_PRECHECK_TIMEOUT`, so that a
+    /// test of a lookup that outlasts it does not wait five seconds.
+    #[cfg(test)]
+    pub(crate) fn with_precheck_timeout(mut self, bound: Duration) -> Self {
+        self.precheck_timeout = bound;
+        self
+    }
+
+    /// Delays every lookup of `name` by `delay`, so that a lookup can outlive the precheck bound or
+    /// the budget.
+    #[cfg(test)]
+    pub(crate) fn with_lookup_delay(mut self, name: &str, delay: Duration) -> Self {
+        self.resolver = self.resolver.delaying(name, delay);
+        self
     }
 
     /// The whole call: hops, content gate, decoding, conversion and the text cap. At most
     /// `max_text_bytes` bytes of text come back, and every lookup, hop and body read shares one
     /// budget. Total: every outcome is a [`Fetched`].
+    ///
+    /// With a [`ProxySource`] (webfetch.md §5.8) the call asks it once, before the first hop and
+    /// inside the budget, and each hop takes the route that one answer gives it: direct, through a
+    /// proxy, or refused as unusable. A hop is never retried by another route.
     pub fn fetch(&self, url: &FetchUrl, max_text_bytes: usize) -> Fetched {
         let deadline = Instant::now() + self.timeout;
+        // The one proxy snapshot of this call (webfetch.md §5.8): asked before the first hop,
+        // inside the budget, and every hop below routes by it.
+        let settings = self
+            .proxy_source
+            .as_ref()
+            .map(|source| source.settings(deadline))
+            .unwrap_or_default();
         let mut current = url.clone();
         let mut followed: u32 = 0;
         loop {
             if let Some(refused) = name_refusal(&current) {
                 return refused;
             }
-            let response = match self.direct_hop(&current, deadline) {
-                Ok(response) => response,
-                Err(error) => return direct_failure(error, &current, self.timeout),
+            let (response, via) = match self.hop(&current, &settings, deadline) {
+                Hop::Answered { response, via } => (response, via),
+                Hop::Failed(outcome) => return outcome,
             };
             let status = response.status().as_u16();
             if !is_redirect(status) {
-                return self.answer(url, current, response, max_text_bytes);
+                return self.answer(url, current, response, via.as_deref(), max_text_bytes);
             }
 
             // A redirect (webfetch.md §4). Its body is never read: dropping the response closes
@@ -295,6 +383,34 @@ impl Fetcher {
                 }
                 Redirect::Stop(outcome) => return outcome,
             }
+        }
+    }
+
+    /// One hop, by its route (webfetch.md §5.8, Global Constraint 24). The route is decided before
+    /// anything is sent, by [`proxy::route`] over the call's one snapshot, and the hop takes it and
+    /// no other: a failure is the hop's outcome, never a second attempt by the other route.
+    fn hop(&self, url: &FetchUrl, settings: &ProxySettings, deadline: Instant) -> Hop {
+        match proxy::route(url, settings) {
+            Route::Direct => match self.direct_hop(url, deadline) {
+                Ok(response) => Hop::Answered {
+                    response,
+                    via: None,
+                },
+                Err(error) => Hop::Failed(direct_failure(error, url, self.timeout)),
+            },
+            Route::Proxied(endpoint) => match self.proxied_hop(url, &endpoint, deadline) {
+                Ok(response) => Hop::Answered {
+                    response,
+                    via: Some(endpoint.display),
+                },
+                Err(error) => Hop::Failed(hop_failure(
+                    error,
+                    url,
+                    self.timeout,
+                    Some(&endpoint.display),
+                )),
+            },
+            Route::Unusable { source, reason } => Hop::Failed(Fetched::BadProxy { source, reason }),
         }
     }
 
@@ -315,13 +431,44 @@ impl Fetcher {
         send(url, addrs, deadline)
     }
 
+    /// One proxied hop (webfetch.md §5.8, "the check on a proxied hop"). The target is checked
+    /// first and the proxy is contacted only if it passes: an IP literal meets the whole guard, a
+    /// name (already past the name rules, which every hop meets first) meets the local-answer
+    /// check, which refuses only a class a proxy here could reach and lets a failed or late lookup
+    /// through. Then the proxy's own host is resolved, unclassified (Global Constraint 25), and
+    /// `CONNECT host:port` goes to it with the target's name, for the proxy to resolve. No
+    /// [`Allowance`] is consulted anywhere on this route (§7.7).
+    fn proxied_hop(
+        &self,
+        url: &FetchUrl,
+        endpoint: &Endpoint,
+        deadline: Instant,
+    ) -> Result<http::Response<ureq::Body>, HopError> {
+        match url.host() {
+            Host::V4(address) => refuse_literal(IpAddr::V4(*address))?,
+            Host::V6(address) => refuse_literal(IpAddr::V6(*address))?,
+            Host::Name(name) => precheck_proxied(
+                name,
+                url.port(),
+                deadline,
+                &self.resolver,
+                self.precheck_timeout,
+            )?,
+        }
+        let proxy_addrs =
+            resolve_proxy_host(&endpoint.host, endpoint.port, deadline, &self.resolver)?;
+        send_via_proxy(url, endpoint, proxy_addrs, deadline)
+    }
+
     /// The final response: the content gate from its headers, the body, the text. `requested` is
-    /// the URL asked for and `url` the one that answered.
+    /// the URL asked for and `url` the one that answered. `via` is the proxy the answering hop went
+    /// through, which a failure while reading its body names.
     fn answer(
         &self,
         requested: &FetchUrl,
         url: FetchUrl,
         mut response: http::Response<ureq::Body>,
+        via: Option<&str>,
         max_text_bytes: usize,
     ) -> Fetched {
         let status = response.status().as_u16();
@@ -360,7 +507,7 @@ impl Fetcher {
         // The body, counted in decoded bytes and cut at the cap.
         let (bytes, more) = match read_capped(response.body_mut(), MAX_BODY_BYTES) {
             Ok(read) => read,
-            Err(error) => return direct_failure(error, &url, self.timeout),
+            Err(error) => return hop_failure(error, &url, self.timeout, via),
         };
         drop(response);
         if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
@@ -428,6 +575,21 @@ impl Default for Fetcher {
     fn default() -> Self {
         Fetcher::new()
     }
+}
+
+/// What one hop produced: a response, and the proxy it went through if it did, or the outcome the
+/// whole call ends with.
+enum Hop {
+    /// The head of a response arrived. `via` is the proxy, displayed as `host:port (source)`, when
+    /// the hop was a proxied one.
+    Answered {
+        /// The response, with its body unread.
+        response: http::Response<ureq::Body>,
+        /// The proxy the hop went through.
+        via: Option<String>,
+    },
+    /// The hop failed, or was refused, and the call returns this.
+    Failed(Fetched),
 }
 
 /// Whether `status` is one of the five webfetch.md §4 treats as a redirect when it carries a
@@ -523,17 +685,37 @@ fn bad_redirect(from: FetchUrl, location: String, reason: &str) -> Fetched {
     }
 }
 
-/// One direct hop's failure as the outcome the model sees (webfetch.md §3.3). `after` is the
-/// call's whole budget, which is what a timeout reports. Every `HopError` has an arm and there is
-/// no wildcard (Global Constraint 9).
-///
-/// `ProxyRefused` cannot arise on a direct hop, because no proxy is configured on one. It is
-/// still reported, as a protocol failure, rather than lost.
+/// One direct hop's failure as the outcome the model sees (webfetch.md §3.3): [`hop_failure`] with
+/// no proxy.
 fn direct_failure(error: HopError, url: &FetchUrl, after: Duration) -> Fetched {
+    hop_failure(error, url, after, None)
+}
+
+/// One hop's failure as the outcome the model sees (webfetch.md §3.3). `after` is the call's whole
+/// budget, which is what a timeout reports. `via` is the proxy the hop went through, displayed as
+/// `host:port (source)`: `None` on a direct hop, and on a proxied one **every failure that can
+/// name the proxy does** (Global Constraint 25: never its credentials). Every `HopError` has an
+/// arm and there is no wildcard (Global Constraint 9).
+///
+/// - `Blocked` is `proxied` when the hop went through a proxy **and** its target is a name: that is
+///   the local-answer check of §5.8, and `address` is what this machine answered for the name. A
+///   literal target meets the guard exactly as on a direct hop, and its refusal reads that way.
+/// - `Dns` on a proxied hop is the *proxy's* host failing to resolve (the target is never resolved
+///   for connecting), so it is a connect failure naming the proxy.
+/// - `ProxyRefused` cannot arise on a direct hop, because no proxy is configured on one. It is
+///   still reported there, as a protocol failure, rather than lost.
+fn hop_failure(error: HopError, url: &FetchUrl, after: Duration, via: Option<&str>) -> Fetched {
+    let via_owned = || via.map(str::to_string);
     match error {
-        HopError::Dns { detail } => Fetched::Dns {
-            host: url.host_key(),
-            detail,
+        HopError::Dns { detail } => match via {
+            None => Fetched::Dns {
+                host: url.host_key(),
+                detail,
+            },
+            Some(proxy) => Fetched::Connect {
+                detail: format!("could not resolve the proxy's host: {detail}"),
+                via: Some(proxy.to_string()),
+            },
         },
         HopError::Blocked {
             address,
@@ -544,16 +726,34 @@ fn direct_failure(error: HopError, url: &FetchUrl, after: Duration) -> Fetched {
             address,
             range,
             what,
-            proxied: false,
+            proxied: via.is_some() && matches!(url.host(), Host::Name(_)),
         },
-        HopError::Connect { detail } => Fetched::Connect { detail, via: None },
-        HopError::ProxyRefused { detail } => Fetched::Protocol {
-            detail: format!("a proxy refused the tunnel on a hop with no proxy: {detail}"),
-            via: None,
+        HopError::Connect { detail } => Fetched::Connect {
+            detail,
+            via: via_owned(),
         },
-        HopError::Tls { detail } => Fetched::Tls { detail, via: None },
-        HopError::Timeout => Fetched::Timeout { after, via: None },
-        HopError::Protocol { detail } => Fetched::Protocol { detail, via: None },
+        HopError::ProxyRefused { detail } => match via {
+            Some(proxy) => Fetched::ProxyRefused {
+                via: proxy.to_string(),
+                detail,
+            },
+            None => Fetched::Protocol {
+                detail: format!("a proxy refused the tunnel on a hop with no proxy: {detail}"),
+                via: None,
+            },
+        },
+        HopError::Tls { detail } => Fetched::Tls {
+            detail,
+            via: via_owned(),
+        },
+        HopError::Timeout => Fetched::Timeout {
+            after,
+            via: via_owned(),
+        },
+        HopError::Protocol { detail } => Fetched::Protocol {
+            detail,
+            via: via_owned(),
+        },
     }
 }
 
@@ -805,8 +1005,10 @@ fn link_target(base: &FetchUrl, href: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testserver::{Framing, Reply, TestServer};
+    use crate::proxy::{ProxyEndpoint, SchemeProxy};
+    use crate::testserver::{ConnectReply, Framing, Reply, TestProxy, TestServer};
     use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{Mutex, PoisonError};
 
     /// A budget no loopback test meets by accident.
     const AMPLE: Duration = Duration::from_secs(20);
@@ -2344,6 +2546,1085 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Fetcher>();
         assert_send_sync::<Fetched>();
+    }
+
+    // ---- the proxied hop (webfetch.md §5.8, webfetch-plan.md Task 6b) --------------------------
+    //
+    // The tests that go out on the wire use a fake `CONNECT` proxy that is also the target (they
+    // use `http://` targets, so there is no TLS inside the tunnel, except where a test says
+    // otherwise), and a witness `TestServer` standing for the target's own server: the allowance
+    // admits its address, and on a proxied hop it must hear nothing. **In every test that expects
+    // the `CONNECT` to go out, the target's table answer is absent, `NotLocal` or public**: the
+    // local-answer check never consults the allowance, so `a.test -> 127.0.0.1`, which a direct
+    // hop's tests use, would refuse the hop before the proxy was asked. (The retry-trap table
+    // below answers loopback on its *second* lookup, which only a direct retry would make.)
+
+    /// A documentation address: `NotLocal`, so a proxied hop ignores it (and a direct hop refuses
+    /// it).
+    const NOT_LOCAL: &str = "192.0.2.5";
+
+    /// A `ProxySource` that answers the same settings on every call and records the deadline of
+    /// each.
+    struct FixedProxy {
+        settings: ProxySettings,
+        asked: Mutex<Vec<Instant>>,
+    }
+
+    impl FixedProxy {
+        fn new(settings: ProxySettings) -> Arc<FixedProxy> {
+            Arc::new(FixedProxy {
+                settings,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<Instant> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl ProxySource for FixedProxy {
+        fn settings(&self, deadline: Instant) -> ProxySettings {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(deadline);
+            self.settings.clone()
+        }
+    }
+
+    fn proxy_endpoint(url: &str, source: &str) -> SchemeProxy {
+        SchemeProxy::Via(ProxyEndpoint {
+            url: url.to_string(),
+            source: source.to_string(),
+        })
+    }
+
+    /// Both schemes through `proxy`: `HTTPS_PROXY` for `https://` targets, `HTTP_PROXY` for
+    /// `http://` ones.
+    fn through(proxy: &TestProxy) -> ProxySettings {
+        let url = format!("http://{}", proxy.addr());
+        ProxySettings {
+            https: proxy_endpoint(&url, "HTTPS_PROXY"),
+            http: proxy_endpoint(&url, "HTTP_PROXY"),
+            ..ProxySettings::default()
+        }
+    }
+
+    /// How an outcome names `proxy`, for the source given: `host:port (source)`.
+    fn shown(proxy: &TestProxy, source: &str) -> String {
+        format!("{} ({source})", proxy.addr())
+    }
+
+    /// A table answering `name` with `addresses`, in order.
+    fn answers(name: &str, addresses: &[&str]) -> Vec<(String, Vec<IpAddr>)> {
+        vec![(
+            name.to_string(),
+            addresses.iter().map(|address| ip(address)).collect(),
+        )]
+    }
+
+    /// A fetcher over `table` whose allowance admits `witness`'s address, asking `settings` of a
+    /// source it returns, so a test can read what the source was asked.
+    fn behind(
+        table: Vec<(String, Vec<IpAddr>)>,
+        witness: &TestServer,
+        settings: ProxySettings,
+    ) -> (Fetcher, Arc<FixedProxy>) {
+        let source = FixedProxy::new(settings);
+        let fetcher =
+            Fetcher::for_tests(table, witness.addr(), AMPLE).with_proxy_source(source.clone());
+        (fetcher, source)
+    }
+
+    /// A proxy whose script serves `body` at `/p`, after a `200`.
+    fn serving(body: &str) -> TestProxy {
+        TestProxy::start(
+            ConnectReply::Established,
+            vec![("/p", Reply::text(200, "text/plain", body))],
+        )
+    }
+
+    /// An address nothing listens on: bound, then closed.
+    fn closed_port() -> std::net::SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+        listener.local_addr().expect("an address")
+    }
+
+    /// A table that sets a trap for a hop retried direct. `a.test` answers `NotLocal` the first
+    /// time, which the proxied hop's local-answer check passes, and `127.0.0.1` every time after,
+    /// which a *direct* hop to the witness's address would be admitted on. So a failed proxied hop
+    /// that silently fell back to direct would reach the witness and return its page, and a second
+    /// lookup would show in `lookups()`; the tests that use it assert neither happened.
+    fn direct_retry_trap() -> Vec<(String, Vec<IpAddr>)> {
+        vec![
+            ("a.test".to_string(), vec![ip(NOT_LOCAL)]),
+            ("a.test".to_string(), vec![loopback()]),
+        ]
+    }
+
+    /// Webfetch plan test 1: the target goes over the wire as `CONNECT a.test:80 HTTP/1.1` with
+    /// `Host: a.test:80`, the inner request arrives in origin form, and its page comes back as a
+    /// `Page`.
+    #[test]
+    fn a_proxied_hop_sends_connect_with_the_name_and_the_page_comes_back() {
+        let proxy = serving("via the proxy");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, through(&proxy));
+        let asked = url("http://a.test/p");
+
+        let outcome = fetcher.fetch(&asked, TEXT);
+
+        assert_eq!(
+            outcome,
+            Fetched::Page {
+                requested: asked.clone(),
+                url: asked,
+                status: 200,
+                content_type: "text/plain".to_string(),
+                converted: false,
+                received_bytes: 13,
+                text: "via the proxy".to_string(),
+                truncated: false,
+            }
+        );
+        let requests = proxy.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the CONNECT, then the request: {requests:?}"
+        );
+        assert!(
+            requests[0]
+                .raw
+                .starts_with("CONNECT a.test:80 HTTP/1.1\r\n"),
+            "{}",
+            requests[0].raw
+        );
+        assert_eq!(requests[0].header("host"), Some("a.test:80"));
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].target, "/p", "origin form");
+        assert_eq!(
+            fetcher.resolver.lookups(),
+            ["a.test"],
+            "the one local lookup of the check"
+        );
+        assert!(witness.connections().is_empty(), "the target heard nothing");
+    }
+
+    /// A proxy that is itself named by a host name is looked up through the resolver, and its
+    /// answer is not classified: it is configuration (Global Constraint 25), and here it answers
+    /// loopback, which no allowance admits. The target is looked up once, for the check, and
+    /// travels as a name in the `CONNECT`.
+    #[test]
+    fn a_proxy_named_by_a_host_name_is_resolved_unclassified_and_the_target_still_travels_as_a_name()
+     {
+        let proxy = serving("named proxy");
+        let witness = TestServer::start(vec![]);
+        let settings = ProxySettings {
+            http: proxy_endpoint(
+                &format!("http://proxy.test:{}", proxy.addr().port()),
+                "HTTP_PROXY",
+            ),
+            ..ProxySettings::default()
+        };
+        let table = vec![
+            ("a.test".to_string(), vec![ip(NOT_LOCAL)]),
+            ("proxy.test".to_string(), vec![loopback()]),
+        ];
+        let (fetcher, _) = behind(table, &witness, settings);
+
+        let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+        assert_eq!(page_text(&outcome), "named proxy");
+        assert_eq!(fetcher.resolver.lookups(), ["a.test", "proxy.test"]);
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "a.test:80");
+    }
+
+    /// A proxy host that does not resolve is a connect failure naming the proxy, with nothing sent
+    /// anywhere: the target is not tried instead.
+    #[test]
+    fn a_proxy_host_that_does_not_resolve_is_a_connect_failure_naming_the_proxy() {
+        let witness = TestServer::start(vec![]);
+        let settings = ProxySettings {
+            http: proxy_endpoint("http://missing-proxy.test:3128", "HTTP_PROXY"),
+            ..ProxySettings::default()
+        };
+        let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, settings);
+
+        let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+        match &outcome {
+            Fetched::Connect { detail, via } => {
+                assert!(
+                    detail.starts_with("could not resolve the proxy's host: "),
+                    "{detail}"
+                );
+                assert_eq!(via.as_deref(), Some("missing-proxy.test:3128 (HTTP_PROXY)"));
+            }
+            other => panic!("expected a connect failure, got {other:?}"),
+        }
+        assert!(witness.connections().is_empty());
+    }
+
+    /// Webfetch plan test 3: a name whose local answer is loopback is refused before the proxy is
+    /// contacted. It is `proxied`: the answer is what this machine says, and the proxy would have
+    /// resolved the name itself.
+    #[test]
+    fn a_name_whose_local_answer_is_loopback_is_blocked_as_proxied_and_the_proxy_sees_nothing() {
+        let proxy = serving("never");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(answers("a.test", &["127.0.0.1"]), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+        let (address, range, what) = refusal_of("127.0.0.1");
+        assert_eq!(
+            outcome,
+            Fetched::Blocked {
+                host: "a.test".to_string(),
+                address,
+                range,
+                what,
+                proxied: true,
+            }
+        );
+        assert!(proxy.connections().is_empty(), "zero proxy connections");
+        assert!(witness.connections().is_empty());
+        assert_eq!(fetcher.resolver.lookups(), ["a.test"]);
+    }
+
+    /// Webfetch plan test 3, second half (coordinator ruling R5): the fake-IP pool answer
+    /// `198.18.0.5` refuses a proxied hop too, so the pool a fake-IP DNS hands out for every name
+    /// can never reach a proxy that would hand it to a local interface.
+    #[test]
+    fn a_name_whose_local_answer_is_the_fake_ip_pool_is_blocked_as_proxied_and_the_proxy_sees_nothing()
+     {
+        let proxy = serving("never");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(
+            answers("a.test", &["198.18.0.5"]),
+            &witness,
+            through(&proxy),
+        );
+
+        let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+        let (address, range, what) = refusal_of("198.18.0.5");
+        assert_eq!(range, "198.18.0.0/15");
+        assert_eq!(
+            outcome,
+            Fetched::Blocked {
+                host: "a.test".to_string(),
+                address,
+                range,
+                what,
+                proxied: true,
+            }
+        );
+        assert!(proxy.connections().is_empty());
+    }
+
+    /// Webfetch plan test 4: a private literal is refused, with zero proxy connections. A literal
+    /// meets the whole guard exactly as on a direct hop, so it is not `proxied` (the model reads
+    /// the direct wording: nothing here resolved), and whatever its reach: Teredo, which a name's
+    /// local answer would be allowed to carry, is refused as a literal.
+    #[test]
+    fn a_private_literal_is_blocked_on_a_proxied_hop_and_the_proxy_sees_nothing() {
+        let proxy = serving("never");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(Vec::new(), &witness, through(&proxy));
+
+        for (target, host, address) in [
+            ("http://10.0.0.1/", "10.0.0.1", "10.0.0.1"),
+            (
+                "https://169.254.169.254/latest",
+                "169.254.169.254",
+                "169.254.169.254",
+            ),
+            ("http://[::1]/", "[::1]", "::1"),
+            ("http://[2001::1]/", "[2001::1]", "2001::1"),
+            ("http://192.0.2.5/", "192.0.2.5", "192.0.2.5"),
+        ] {
+            let outcome = fetcher.fetch(&url(target), TEXT);
+
+            let (address, range, what) = refusal_of(address);
+            assert_eq!(
+                outcome,
+                Fetched::Blocked {
+                    host: host.to_string(),
+                    address,
+                    range,
+                    what,
+                    proxied: false,
+                },
+                "{target}"
+            );
+        }
+        assert!(proxy.connections().is_empty(), "zero proxy connections");
+        assert!(witness.connections().is_empty());
+        assert!(
+            fetcher.resolver.lookups().is_empty(),
+            "a literal is never looked up"
+        );
+    }
+
+    /// A public literal is tunnelled as the literal: no local lookup, and the allowance (which
+    /// would admit nothing here) is not consulted.
+    #[test]
+    fn a_public_literal_is_tunnelled_as_the_literal_with_no_local_lookup() {
+        let proxy = serving("a literal");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(Vec::new(), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("http://93.184.216.34/p"), TEXT);
+
+        assert_eq!(page_text(&outcome), "a literal");
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "93.184.216.34:80");
+        assert!(fetcher.resolver.lookups().is_empty());
+    }
+
+    /// Webfetch plan test 5, the two halves of §5.8's second ruled-out design: the poisoned pair
+    /// measured for `www.google.com` (`2001::1`, Teredo, and a public address that is not Google)
+    /// passes through the proxy, and the same set is refused on a direct hop.
+    #[test]
+    fn the_poisoned_pair_for_google_passes_through_a_proxy_and_is_blocked_with_none() {
+        let proxy = serving("google, from the proxy");
+        let witness = TestServer::start(vec![]);
+        let table = answers("www.google.com", &["2001::1", "185.45.5.35"]);
+        let (proxied, _) = behind(table.clone(), &witness, through(&proxy));
+        let direct = Fetcher::for_tests(table, witness.addr(), AMPLE);
+        let asked = url("http://www.google.com/p");
+
+        let through_the_proxy = proxied.fetch(&asked, TEXT);
+        let with_no_proxy = direct.fetch(&asked, TEXT);
+
+        assert_eq!(page_text(&through_the_proxy), "google, from the proxy");
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "www.google.com:80");
+        let (address, range, what) = refusal_of("2001::1");
+        assert_eq!(
+            with_no_proxy,
+            Fetched::Blocked {
+                host: "www.google.com".to_string(),
+                address,
+                range,
+                what,
+                proxied: false,
+            }
+        );
+        assert_eq!(proxy.connections().len(), 1, "the direct hop never used it");
+    }
+
+    /// Webfetch plan test 6: a bypassed host takes the direct route, under the full §5.2 guard: a
+    /// loopback answer the allowance does not admit is refused, the allowance's own test server is
+    /// fetched, and the proxy sees no connection either way.
+    #[test]
+    fn a_bypassed_host_goes_direct_under_the_full_guard_and_the_proxy_sees_nothing() {
+        let proxy = serving("via the proxy");
+        let target = TestServer::start(vec![("/p", Reply::text(200, "text/plain", "direct"))]);
+        let settings = ProxySettings {
+            bypass: vec!["a.test".to_string()],
+            ..through(&proxy)
+        };
+        let fetched = Fetcher::for_tests(answers("a.test", &["127.0.0.1"]), target.addr(), AMPLE)
+            .with_proxy_source(FixedProxy::new(settings.clone()));
+        let refused = Fetcher::for_tests(answers("a.test", &["127.0.0.2"]), target.addr(), AMPLE)
+            .with_proxy_source(FixedProxy::new(settings));
+
+        let page = fetched.fetch(&target.url("a.test", "/p"), TEXT);
+        let blocked = refused.fetch(&target.url("a.test", "/p"), TEXT);
+
+        assert_eq!(page_text(&page), "direct");
+        let (address, range, what) = refusal_of("127.0.0.2");
+        assert_eq!(
+            blocked,
+            Fetched::Blocked {
+                host: "a.test".to_string(),
+                address,
+                range,
+                what,
+                proxied: false,
+            }
+        );
+        assert!(
+            proxy.connections().is_empty(),
+            "no proxy connection either way"
+        );
+        assert_eq!(
+            target.requests().len(),
+            1,
+            "only the admitted fetch reached it"
+        );
+    }
+
+    /// Webfetch plan test 7, first half: every name rule refuses with a proxy configured, with no
+    /// lookup recorded and no proxy connection, each also spelled in upper case and with a trailing
+    /// dot: the same rules a direct hop meets (coordinator ruling R3). Each name is in the table with
+    /// a `NotLocal` answer, so without its rule the `CONNECT` would go out and the proxy would
+    /// serve it.
+    #[test]
+    fn every_name_rule_refuses_with_a_proxy_configured_with_no_lookup_and_no_proxy_connection() {
+        const METADATA: &str = "a cloud metadata name";
+        const LOOPBACK: &str = "a loopback name";
+        const LOCAL: &str = "a local-network name";
+        const SINGLE: &str = "a single-label name";
+        // (as the model wrote it, as the parser normalizes it, what the rule calls it)
+        let cases = [
+            ("localhost", "localhost", LOOPBACK),
+            ("LOCALHOST", "localhost", LOOPBACK),
+            ("localhost.", "localhost", LOOPBACK),
+            ("foo.localhost", "foo.localhost", LOOPBACK),
+            ("localhost.localdomain", "localhost.localdomain", LOOPBACK),
+            ("printer.local", "printer.local", LOCAL),
+            ("nas.lan", "nas.lan", LOCAL),
+            ("db.internal", "db.internal", LOCAL),
+            ("router.home.arpa", "router.home.arpa", LOCAL),
+            ("host.localdomain", "host.localdomain", LOCAL),
+            (
+                "metadata.google.internal",
+                "metadata.google.internal",
+                METADATA,
+            ),
+            (
+                "metadata.google.internal.",
+                "metadata.google.internal",
+                METADATA,
+            ),
+            ("METADATA.GOOG", "metadata.goog", METADATA),
+            ("intranet", "intranet", SINGLE),
+            ("router", "router", SINGLE),
+        ];
+        let proxy = serving("reached");
+        let witness = TestServer::start(vec![]);
+        let mut table: Vec<(String, Vec<IpAddr>)> = cases
+            .iter()
+            .map(|(_, host, _)| ((*host).to_string(), vec![ip(NOT_LOCAL)]))
+            .collect();
+        table.push(("a.test".to_string(), vec![ip(NOT_LOCAL)]));
+        let (fetcher, _) = behind(table, &witness, through(&proxy));
+
+        for (written, host, what) in cases {
+            for scheme in ["http", "https"] {
+                let outcome = fetcher.fetch(&url(&format!("{scheme}://{written}/p")), TEXT);
+
+                assert_eq!(
+                    outcome,
+                    Fetched::NameRefused {
+                        host: host.to_string(),
+                        what,
+                    },
+                    "{scheme}://{written}"
+                );
+            }
+        }
+
+        assert!(
+            fetcher.resolver.lookups().is_empty(),
+            "a refused name is never looked up: {:?}",
+            fetcher.resolver.lookups()
+        );
+        assert!(
+            proxy.connections().is_empty(),
+            "no proxy connection for a refused name"
+        );
+        assert!(witness.connections().is_empty());
+        // The control: a public-shaped name in the same table goes out as a `CONNECT`.
+        let control = fetcher.fetch(&url("http://a.test/p"), TEXT);
+        assert_eq!(page_text(&control), "reached");
+        assert_eq!(proxy.connects().len(), 1);
+    }
+
+    /// Webfetch plan test 7, second half (design review, 2026-10-02): an answer of sixteen public
+    /// addresses followed by `127.0.0.1` is refused on a proxied hop, with zero proxy connections:
+    /// the check judges every answer, because the proxy resolves again and may pick any of them.
+    #[test]
+    fn sixteen_public_answers_then_loopback_are_blocked_on_a_proxied_hop() {
+        let proxy = serving("never");
+        let witness = TestServer::start(vec![]);
+        let mut addresses: Vec<String> = (1..=16).map(|i| format!("93.184.216.{i}")).collect();
+        addresses.push("127.0.0.1".to_string());
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        let (fetcher, _) = behind(answers("a.test", &addresses), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+        let (address, range, what) = refusal_of("127.0.0.1");
+        assert_eq!(
+            outcome,
+            Fetched::Blocked {
+                host: "a.test".to_string(),
+                address,
+                range,
+                what,
+                proxied: true,
+            }
+        );
+        assert!(proxy.connections().is_empty());
+    }
+
+    /// Webfetch plan test 8, first half: a name the table lacks fails its local lookup, which
+    /// refuses nothing, so the `CONNECT` goes out for the proxy to resolve.
+    #[test]
+    fn a_name_the_local_lookup_cannot_resolve_still_gets_its_connect() {
+        let proxy = serving("resolved by the proxy");
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(Vec::new(), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("http://blocked-here.test/p"), TEXT);
+
+        assert_eq!(page_text(&outcome), "resolved by the proxy");
+        assert_eq!(
+            fetcher.resolver.lookups(),
+            ["blocked-here.test"],
+            "the lookup was asked, and failed"
+        );
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "blocked-here.test:80");
+    }
+
+    /// Webfetch plan test 8, second half: a lookup that outlasts the (scaled-down) precheck bound
+    /// refuses nothing either, and is not waited for. Its answer is loopback, so a check that
+    /// waited for it would have refused the hop: a page here means it was given up on.
+    #[test]
+    fn a_lookup_slower_than_the_precheck_bound_still_gets_its_connect() {
+        let proxy = serving("not waited for");
+        let witness = TestServer::start(vec![]);
+        let source = FixedProxy::new(through(&proxy));
+        let fetcher =
+            Fetcher::for_tests(answers("slow.test", &["127.0.0.1"]), witness.addr(), AMPLE)
+                .with_precheck_timeout(Duration::from_millis(150))
+                .with_lookup_delay("slow.test", Duration::from_secs(5))
+                .with_proxy_source(source);
+        let started = Instant::now();
+
+        let outcome = fetcher.fetch(&url("http://slow.test/p"), TEXT);
+
+        assert_eq!(page_text(&outcome), "not waited for");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the check waited for the 5 s lookup: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(proxy.connects().len(), 1);
+    }
+
+    /// Webfetch plan test 9: a proxy that is down gives a failure naming `127.0.0.1:<port>` and the
+    /// source, and the target's test server saw zero connections: no direct retry (Global
+    /// Constraint 24). The table is the retry trap: a direct retry would have reached the witness.
+    #[test]
+    fn a_proxy_that_is_down_is_a_connect_failure_naming_it_and_the_target_sees_nothing() {
+        let dead = closed_port();
+        let witness = TestServer::start(vec![("/p", Reply::text(200, "text/plain", "reached"))]);
+        let settings = ProxySettings {
+            http: proxy_endpoint(&format!("http://{dead}"), "macOS system proxy"),
+            ..ProxySettings::default()
+        };
+        let (fetcher, _) = behind(direct_retry_trap(), &witness, settings);
+
+        let outcome = fetcher.fetch(&witness.url("a.test", "/p"), TEXT);
+
+        match &outcome {
+            Fetched::Connect { detail, via } => {
+                assert!(!detail.is_empty());
+                assert_eq!(
+                    via.as_deref(),
+                    Some(format!("{dead} (macOS system proxy)").as_str())
+                );
+            }
+            other => panic!("expected a connect failure, got {other:?}"),
+        }
+        assert!(
+            witness.connections().is_empty(),
+            "the target saw a connection: no direct retry"
+        );
+        assert!(witness.requests().is_empty());
+        assert_eq!(
+            fetcher.resolver.lookups(),
+            ["a.test"],
+            "only the proxied check looked the name up; a direct retry would have looked again"
+        );
+    }
+
+    /// Webfetch plan test 10, first half: a `403` to the `CONNECT` is `ProxyRefused`, naming the
+    /// proxy and carrying `ureq`'s text; the proxy is never asked for the request, and the target
+    /// never hears of it, nor is it retried direct.
+    #[test]
+    fn a_403_to_connect_is_proxy_refused_with_ureqs_text() {
+        let proxy = TestProxy::start(ConnectReply::Refused(403), vec![("/p", Reply::new(200))]);
+        let witness = TestServer::start(vec![("/p", Reply::text(200, "text/plain", "reached"))]);
+        let (fetcher, _) = behind(direct_retry_trap(), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&witness.url("a.test", "/p"), TEXT);
+
+        assert_eq!(
+            outcome,
+            Fetched::ProxyRefused {
+                via: shown(&proxy, "HTTP_PROXY"),
+                detail: "proxy server responded 403/403".to_string(),
+            }
+        );
+        assert_eq!(proxy.requests().len(), 1, "only the CONNECT");
+        assert!(witness.connections().is_empty(), "no direct retry");
+        assert_eq!(fetcher.resolver.lookups(), ["a.test"]);
+    }
+
+    /// Webfetch plan test 10, second half: an unusable setting is `BadProxy` with its source and
+    /// reason word for word, nothing is looked up or sent, and the other scheme is unaffected.
+    #[test]
+    fn an_unusable_scheme_proxy_is_bad_proxy_with_nothing_sent_and_the_other_scheme_is_unaffected()
+    {
+        let reason = "the macOS system proxy enables only SOCKS (127.0.0.1:9091), which webfetch \
+                      cannot use; set HTTPS_PROXY to an HTTP proxy";
+        let proxy = serving("via the http proxy");
+        let witness = TestServer::start(vec![]);
+        let settings = ProxySettings {
+            https: SchemeProxy::Unusable {
+                source: "macOS system proxy".to_string(),
+                reason: reason.to_string(),
+            },
+            http: proxy_endpoint(&format!("http://{}", proxy.addr()), "HTTP_PROXY"),
+            ..ProxySettings::default()
+        };
+        let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, settings);
+
+        let outcome = fetcher.fetch(&url("https://a.test/p"), TEXT);
+
+        assert_eq!(
+            outcome,
+            Fetched::BadProxy {
+                source: "macOS system proxy".to_string(),
+                reason: reason.to_string(),
+            }
+        );
+        assert!(
+            fetcher.resolver.lookups().is_empty(),
+            "nothing is looked up for an unusable route"
+        );
+        assert!(proxy.connections().is_empty());
+        assert!(witness.connections().is_empty());
+        let other = fetcher.fetch(&url("http://a.test/p"), TEXT);
+        assert_eq!(page_text(&other), "via the http proxy");
+    }
+
+    /// Webfetch plan test 10, third part: a `socks5://`, `socks5h://`, `socks4://` or `ftp://`
+    /// endpoint is `BadProxy`, nothing sent, on either scheme: it never becomes a direct
+    /// connection, and `ureq` is never handed a SOCKS `Proxy` (which would panic inside it).
+    #[test]
+    fn a_socks_or_other_non_http_endpoint_is_bad_proxy_with_nothing_sent() {
+        let proxy = serving("never");
+        let witness = TestServer::start(vec![]);
+        for scheme in ["socks5", "socks5h", "socks4", "ftp"] {
+            let bad = proxy_endpoint(&format!("{scheme}://127.0.0.1:1080"), "HTTPS_PROXY");
+            let settings = ProxySettings {
+                https: bad.clone(),
+                http: bad,
+                ..ProxySettings::default()
+            };
+            let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, settings);
+
+            for target in ["https://a.test/p", "http://a.test/p"] {
+                let outcome = fetcher.fetch(&url(target), TEXT);
+
+                match &outcome {
+                    Fetched::BadProxy { source, reason } => {
+                        assert_eq!(source, "HTTPS_PROXY", "{scheme} {target}");
+                        assert!(reason.contains("HTTPS_PROXY"), "{scheme}: {reason}");
+                    }
+                    other => panic!("{scheme} {target}: expected BadProxy, got {other:?}"),
+                }
+            }
+            assert!(
+                fetcher.resolver.lookups().is_empty(),
+                "{scheme}: nothing was looked up"
+            );
+        }
+        assert!(proxy.connections().is_empty());
+        assert!(witness.connections().is_empty());
+    }
+
+    /// Webfetch plan test 11: the proxy receives `Proxy-Authorization`, and `secret` is in no
+    /// string the fetch returns, whichever way the hop ends: a tunnel that works, a proxy that
+    /// refuses it, and a proxy that is down.
+    #[test]
+    fn proxy_credentials_reach_the_proxy_and_appear_in_no_string_the_fetch_returns() {
+        let up = serving("ok");
+        let refusing = TestProxy::start(ConnectReply::Refused(407), vec![]);
+        let down = closed_port();
+        let witness = TestServer::start(vec![]);
+
+        for (label, address) in [
+            ("up", up.addr()),
+            ("refusing", refusing.addr()),
+            ("down", down),
+        ] {
+            let settings = ProxySettings {
+                http: proxy_endpoint(&format!("http://user:secret@{address}"), "HTTP_PROXY"),
+                ..ProxySettings::default()
+            };
+            let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, settings);
+
+            let outcome = fetcher.fetch(&url("http://a.test/p"), TEXT);
+
+            let printed = format!("{outcome:?}");
+            assert!(!printed.contains("secret"), "{label}: {printed}");
+            assert!(!printed.contains("user:"), "{label}: {printed}");
+            let named = format!("{address} (HTTP_PROXY)");
+            match (label, &outcome) {
+                ("up", Fetched::Page { .. }) => {}
+                ("refusing", Fetched::ProxyRefused { via, .. }) => assert_eq!(via, &named),
+                ("down", Fetched::Connect { via, .. }) => {
+                    assert_eq!(via.as_deref(), Some(named.as_str()));
+                }
+                other => panic!("{label}: unexpected outcome {other:?}"),
+            }
+        }
+        for reached in [&up, &refusing] {
+            assert_eq!(
+                reached.connects()[0].header("proxy-authorization"),
+                Some("Basic dXNlcjpzZWNyZXQ="),
+                "`user:secret`, as ureq sends it"
+            );
+        }
+    }
+
+    /// Webfetch plan test 12 (rewritten 2026-10-02, design review): a same-host `http` -> `https`
+    /// redirect changes route. `http` goes `Via` the fake proxy and `https` goes `Direct`, and
+    /// `a.test` answers `2001::1` in the table. The first hop goes out as `CONNECT a.test:80`, its
+    /// scripted `302 Location: https://a.test/` is followed, and the second hop takes the direct
+    /// route, where the same answer is refused (Teredo is refused on a direct hop whatever its
+    /// reach). The proxy recorded exactly one `CONNECT`.
+    #[test]
+    fn a_same_host_http_to_https_redirect_changes_route_from_the_proxy_to_direct() {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![("/", Reply::redirect(302, "https://a.test/"))],
+        );
+        let witness = TestServer::start(vec![]);
+        let settings = ProxySettings {
+            http: proxy_endpoint(&format!("http://{}", proxy.addr()), "HTTP_PROXY"),
+            https: SchemeProxy::Direct,
+            ..ProxySettings::default()
+        };
+        let (fetcher, source) = behind(answers("a.test", &["2001::1"]), &witness, settings);
+
+        let outcome = fetcher.fetch(&url("http://a.test/"), TEXT);
+
+        let (address, range, what) = refusal_of("2001::1");
+        assert_eq!(
+            outcome,
+            Fetched::Blocked {
+                host: "a.test".to_string(),
+                address,
+                range,
+                what,
+                proxied: false,
+            }
+        );
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1, "exactly one CONNECT, the first hop's");
+        assert_eq!(connects[0].target, "a.test:80");
+        assert_eq!(
+            fetcher.resolver.lookups(),
+            ["a.test", "a.test"],
+            "the proxied check, then the direct hop's own lookup"
+        );
+        assert!(witness.connections().is_empty());
+        assert_eq!(source.asked().len(), 1, "one snapshot served both hops");
+    }
+
+    /// The call asks its source once, before the first hop and inside the budget: three hops are
+    /// one snapshot, the deadline it is given is the call's own, and every hop used the proxy it
+    /// named. A second call asks again.
+    #[test]
+    fn the_proxy_source_is_asked_once_per_call_before_the_first_hop_and_every_hop_uses_the_answer()
+    {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![
+                ("/a", Reply::redirect(302, "/b")),
+                ("/b", Reply::redirect(302, "/c")),
+                ("/c", Reply::text(200, "text/plain", "end")),
+            ],
+        );
+        let witness = TestServer::start(vec![]);
+        let (fetcher, source) = behind(answers("a.test", &[NOT_LOCAL]), &witness, through(&proxy));
+        let before = Instant::now();
+
+        let first = fetcher.fetch(&url("http://a.test/a"), TEXT);
+
+        assert_eq!(page_text(&first), "end");
+        let asked = source.asked();
+        assert_eq!(asked.len(), 1, "three hops, one snapshot");
+        assert!(
+            asked[0] >= before + AMPLE && asked[0] <= Instant::now() + AMPLE,
+            "the deadline it was given is the call's own: {:?}",
+            asked[0]
+        );
+        assert_eq!(
+            proxy.connects().len(),
+            3,
+            "every hop went through the proxy, on a fresh connection"
+        );
+        let second = fetcher.fetch(&url("http://a.test/c"), TEXT);
+        assert_eq!(page_text(&second), "end");
+        assert_eq!(source.asked().len(), 2, "a second call asks again");
+    }
+
+    /// A source that says nothing but `Direct` is a fetcher with no source: the direct path,
+    /// unchanged, and the proxy is never involved.
+    #[test]
+    fn a_source_that_says_direct_behaves_as_no_source_at_all() {
+        let server = TestServer::start(vec![("/p", Reply::text(200, "text/plain", "direct"))]);
+        let fetcher = Fetcher::for_tests(answers("a.test", &["127.0.0.1"]), server.addr(), AMPLE)
+            .with_proxy_source(FixedProxy::new(ProxySettings::default()));
+
+        let outcome = fetcher.fetch(&server.url("a.test", "/p"), TEXT);
+
+        assert_eq!(page_text(&outcome), "direct");
+        assert!(format!("{fetcher:?}").contains("proxy_source: true"));
+        assert!(format!("{:?}", Fetcher::new()).contains("proxy_source: false"));
+    }
+
+    /// A cross-host redirect on a proxied hop is returned and never requested, exactly as on a
+    /// direct one (§4): the second host is not looked up and the proxy is asked for the first only.
+    #[test]
+    fn a_cross_host_redirect_on_a_proxied_hop_is_returned_and_nothing_is_requested_of_it() {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![("/go", Reply::redirect(302, "http://b.test/new"))],
+        );
+        let witness = TestServer::start(vec![]);
+        let table = vec![
+            ("a.test".to_string(), vec![ip(NOT_LOCAL)]),
+            ("b.test".to_string(), vec![ip(NOT_LOCAL)]),
+        ];
+        let (fetcher, _) = behind(table, &witness, through(&proxy));
+        let asked = url("http://a.test/go");
+
+        let outcome = fetcher.fetch(&asked, TEXT);
+
+        assert_eq!(
+            outcome,
+            Fetched::Redirected {
+                from: asked,
+                to: url("http://b.test/new"),
+                status: 302,
+            }
+        );
+        assert_eq!(proxy.connects().len(), 1);
+        assert_eq!(fetcher.resolver.lookups(), ["a.test"]);
+    }
+
+    /// Every failure of a proxied hop names the proxy: a budget that runs out while the proxy
+    /// reads the `CONNECT` and never answers it, and a body cut off inside the tunnel.
+    #[test]
+    fn a_proxied_hop_that_runs_out_of_budget_or_loses_its_body_names_the_proxy() {
+        let silent = TestProxy::start(ConnectReply::Silent, vec![]);
+        let cut = TestProxy::start(
+            ConnectReply::Established,
+            vec![(
+                "/p",
+                Reply::new(200)
+                    .header("Content-Type", "text/plain")
+                    .declare_length(1_000)
+                    .piece("only this much"),
+            )],
+        );
+        let witness = TestServer::start(vec![]);
+        let budget = Duration::from_millis(800);
+        let slow = Fetcher::for_tests(answers("a.test", &[NOT_LOCAL]), witness.addr(), budget)
+            .with_proxy_source(FixedProxy::new(through(&silent)));
+        let (broken, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, through(&cut));
+        let started = Instant::now();
+
+        let timed_out = slow.fetch(&url("http://a.test/p"), TEXT);
+        let lost = broken.fetch(&url("http://a.test/p"), TEXT);
+
+        assert_eq!(
+            timed_out,
+            Fetched::Timeout {
+                after: budget,
+                via: Some(shown(&silent, "HTTP_PROXY")),
+            }
+        );
+        assert!(
+            started.elapsed() < budget + SLACK,
+            "{:?}",
+            started.elapsed()
+        );
+        match &lost {
+            Fetched::Protocol { via, .. } => {
+                assert_eq!(via.as_deref(), Some(shown(&cut, "HTTP_PROXY").as_str()));
+            }
+            other => panic!("expected a protocol failure, got {other:?}"),
+        }
+    }
+
+    /// An `https://` target goes out as `CONNECT a.test:443`, and a TLS failure inside the tunnel
+    /// is a TLS failure that names the proxy, not a proxy refusal and not a connect failure: the
+    /// handshake runs after the `200`, over the tunnel, and fails there (the "target" answers the
+    /// `ClientHello` in plaintext).
+    #[test]
+    fn a_tls_failure_inside_the_tunnel_is_a_tls_failure_naming_the_proxy() {
+        let proxy = TestProxy::start_raw(vec![(
+            Duration::ZERO,
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )]);
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("https://a.test/p"), TEXT);
+
+        match &outcome {
+            Fetched::Tls { detail, via } => {
+                assert!(!detail.is_empty());
+                assert_eq!(
+                    via.as_deref(),
+                    Some(shown(&proxy, "HTTPS_PROXY").as_str()),
+                    "the https target used HTTPS_PROXY"
+                );
+            }
+            other => panic!("expected a TLS failure naming the proxy, got {other:?}"),
+        }
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "a.test:443");
+        assert!(witness.connections().is_empty());
+    }
+
+    /// `hop_failure` on a proxied route, pure: every `HopError` has its outcome and every one that
+    /// can names the proxy. A refusal of a name's local answer is `proxied`; a literal's is the
+    /// direct kind.
+    #[test]
+    fn every_hop_error_on_a_proxied_hop_names_the_proxy_and_a_refusal_says_whose() {
+        let via = "127.0.0.1:9090 (HTTPS_PROXY)";
+        let named = url("https://example.com/");
+        let literal = url("http://10.0.0.1/");
+        let (address, range, what) = refusal_of("10.0.0.1");
+        let budget = Duration::from_secs(30);
+        let cases = [
+            (
+                HopError::Dns {
+                    detail: "no such host".to_string(),
+                },
+                Fetched::Connect {
+                    detail: "could not resolve the proxy's host: no such host".to_string(),
+                    via: Some(via.to_string()),
+                },
+            ),
+            (
+                HopError::Connect {
+                    detail: "refused".to_string(),
+                },
+                Fetched::Connect {
+                    detail: "refused".to_string(),
+                    via: Some(via.to_string()),
+                },
+            ),
+            (
+                HopError::ProxyRefused {
+                    detail: "proxy server responded 403/403".to_string(),
+                },
+                Fetched::ProxyRefused {
+                    via: via.to_string(),
+                    detail: "proxy server responded 403/403".to_string(),
+                },
+            ),
+            (
+                HopError::Tls {
+                    detail: "bad certificate".to_string(),
+                },
+                Fetched::Tls {
+                    detail: "bad certificate".to_string(),
+                    via: Some(via.to_string()),
+                },
+            ),
+            (
+                HopError::Timeout,
+                Fetched::Timeout {
+                    after: budget,
+                    via: Some(via.to_string()),
+                },
+            ),
+            (
+                HopError::Protocol {
+                    detail: "bad head".to_string(),
+                },
+                Fetched::Protocol {
+                    detail: "bad head".to_string(),
+                    via: Some(via.to_string()),
+                },
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(
+                hop_failure(error.clone(), &named, budget, Some(via)),
+                expected,
+                "{error}"
+            );
+        }
+        let blocked = HopError::Blocked {
+            address,
+            range,
+            what,
+        };
+        assert_eq!(
+            hop_failure(blocked.clone(), &named, budget, Some(via)),
+            Fetched::Blocked {
+                host: "example.com".to_string(),
+                address,
+                range,
+                what,
+                proxied: true,
+            },
+            "a name's local answer"
+        );
+        assert_eq!(
+            hop_failure(blocked.clone(), &literal, budget, Some(via)),
+            Fetched::Blocked {
+                host: "10.0.0.1".to_string(),
+                address,
+                range,
+                what,
+                proxied: false,
+            },
+            "a literal meets the guard as on a direct hop"
+        );
+        assert_eq!(
+            hop_failure(blocked.clone(), &named, budget, None),
+            Fetched::Blocked {
+                host: "example.com".to_string(),
+                address,
+                range,
+                what,
+                proxied: false,
+            },
+            "a direct hop"
+        );
+        // The direct wrapper is the same function with no route.
+        for error in [
+            blocked,
+            HopError::Timeout,
+            HopError::Dns {
+                detail: "d".to_string(),
+            },
+        ] {
+            assert_eq!(
+                direct_failure(error.clone(), &named, budget),
+                hop_failure(error, &named, budget, None)
+            );
+        }
     }
 
     // ---- the pure pieces ---------------------------------------------------------------------

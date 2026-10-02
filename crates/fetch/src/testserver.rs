@@ -2,6 +2,15 @@
 //! connection and request head, and a fake `CONNECT` proxy. `#[cfg(test)]` only, declared so in
 //! `lib.rs`: no build a user runs contains it.
 //!
+//! **The fake proxy ([`TestProxy`], webfetch-plan.md Task 6b).** It is the same server with one
+//! thing in front: each connection first reads a `CONNECT`, records its head, and answers with a
+//! scripted [`ConnectReply`]. After a `200` it reads the inner request and serves a scripted
+//! [`Reply`] itself, exactly as [`TestServer`] does, and it never connects anywhere: the tests use
+//! `http://` targets, so there is no TLS inside the tunnel, and the proxy plays the target too.
+//! ([`ConnectReply::Raw`] is the one exception: a tunnel that speaks no HTTP, for a TLS handshake
+//! that fails inside it.) Every request head it reads, the `CONNECT` first, is recorded on its
+//! connection.
+//!
 //! **What Task 5 builds: [`TestServer`].** It binds `127.0.0.1:0` and serves a script: for each
 //! request path a [`Reply`], which is a status, headers and a body written as pieces, each after
 //! its own optional pause. A path the script does not name gets a recorded `404`. The server keeps
@@ -27,9 +36,8 @@
 //! first and writes a script of byte pieces with pauses, for what an HTTP script cannot say, such
 //! as a TLS handshake that trickles in (the deadline tests in `http.rs`).
 //!
-//! The fake `CONNECT` proxy is webfetch-plan.md Task 6b's, added to this file; the private pieces
-//! below (`Shared`, `RequestHead::parse`, `read_head`, `send_bytes`) are written to be reused by
-//! it.
+//! The private pieces below (`Shared`, `RequestHead::parse`, `read_head`, `send_bytes`) are shared
+//! by both servers.
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -71,6 +79,15 @@ const FENCE_WAIT: Duration = Duration::from_secs(10);
 /// How long [`TestServer::connections_settled`] waits for every handler to finish. It covers the
 /// slowest legitimate case: a handler blocked in a write until [`WRITE_STALL`] elapses.
 const SETTLE_WAIT: Duration = Duration::from_secs(15);
+
+/// How long a [`ConnectReply::Silent`] proxy sits on a `CONNECT` it never answers before it gives
+/// up on the peer. Dropping the server ends the wait at once, so this bounds only a test that
+/// leaked its proxy; it is above any deadline a test sets and below the nextest slow-test period.
+const SILENT_WAIT: Duration = Duration::from_secs(60);
+
+/// The answer to a `CONNECT` that opens the tunnel, byte for byte. A test that counts what a proxy
+/// wrote adds this to the length of the script that followed it.
+pub(crate) const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 
 // ---- the script ---------------------------------------------------------------------------------
 
@@ -336,6 +353,9 @@ struct Shared {
     routes: Vec<(String, Reply)>,
     /// When set, the server speaks no HTTP: see [`TestServer::start_raw`].
     raw: Option<Vec<Piece>>,
+    /// When set, the server is a proxy: every connection opens with a `CONNECT`, answered as the
+    /// script says. See [`TestProxy`].
+    proxy: Option<ProxyScript>,
     state: Mutex<State>,
     /// Notified on every change of `state`: a connection, a request, a write, a settle, a stop.
     changed: Condvar,
@@ -440,7 +460,7 @@ impl TestServer {
     pub(crate) fn start_with(
         routes: impl FnOnce(SocketAddr) -> Vec<(String, Reply)>,
     ) -> TestServer {
-        TestServer::spawn(routes, None)
+        TestServer::spawn(routes, None, None)
     }
 
     /// A server that speaks no HTTP. On every connection it reads whatever the client sends first
@@ -454,18 +474,20 @@ impl TestServer {
                 pause_before,
             })
             .collect();
-        TestServer::spawn(|_| Vec::new(), Some(pieces))
+        TestServer::spawn(|_| Vec::new(), Some(pieces), None)
     }
 
     fn spawn(
         routes: impl FnOnce(SocketAddr) -> Vec<(String, Reply)>,
         raw: Option<Vec<Piece>>,
+        proxy: Option<ProxyScript>,
     ) -> TestServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
         let addr = listener.local_addr().expect("the bound address");
         let shared = Arc::new(Shared {
             routes: routes(addr),
             raw,
+            proxy,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             write_stall_ms: AtomicU64::new(WRITE_STALL.as_millis() as u64),
@@ -592,6 +614,162 @@ impl Drop for TestServer {
     }
 }
 
+// ---- the fake CONNECT proxy ---------------------------------------------------------------------
+
+/// How the fake proxy answers the `CONNECT` it is sent (webfetch.md §11, Layer 1b′).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectReply {
+    /// `200`: the tunnel is open. The proxy reads the inner request and serves its script itself.
+    Established,
+    /// This status, with no body, and the connection closed: `403` is "the proxy refuses the
+    /// tunnel", `407` "it wants credentials", `502` "it could not reach the target".
+    Refused(u16),
+    /// No answer at all: the `CONNECT` is read and recorded, and the proxy then waits for the peer
+    /// to give up, as a proxy that hangs does.
+    Silent,
+    /// No answer either, but the connection is closed at once: a proxy that drops the client.
+    Close,
+    /// `200`, and then a tunnel that speaks no HTTP: the proxy waits for the client's first bytes
+    /// (a TLS `ClientHello`, for an `https://` target), writes [`TestProxy::start_raw`]'s pieces,
+    /// each after its pause, whatever the client said, and waits for the peer to close. For what an
+    /// inner HTTP script cannot say: a target whose TLS handshake fails, or trickles in, inside the
+    /// tunnel.
+    Raw,
+}
+
+/// What a fake proxy does: how it answers the `CONNECT`, and, for [`ConnectReply::Raw`], what its
+/// tunnel then says.
+struct ProxyScript {
+    connect: ConnectReply,
+    tunnel: Vec<Piece>,
+}
+
+/// A loopback fake `CONNECT` proxy (webfetch.md §7.6, §11 Layer 1b′): it accepts, records each
+/// connection and every request head (the `CONNECT` first), answers the `CONNECT` with a scripted
+/// [`ConnectReply`], and after a `200` serves the inner requests from its own script. Dropping it
+/// stops it, as for [`TestServer`].
+///
+/// It is never told where the tunnel goes and never connects there: the proxy is also the target.
+/// The tests that need a "did the target hear anything?" witness start a [`TestServer`] of their
+/// own and assert it accepted nothing.
+pub(crate) struct TestProxy {
+    server: TestServer,
+}
+
+impl TestProxy {
+    /// Starts a proxy on `127.0.0.1:0` that answers every `CONNECT` with `connect` and, after a
+    /// `200`, answers each path of the inner requests with its reply and every other path with a
+    /// `404`.
+    pub(crate) fn start(connect: ConnectReply, routes: Vec<(&str, Reply)>) -> TestProxy {
+        TestProxy {
+            server: TestServer::spawn(
+                move |_| {
+                    routes
+                        .into_iter()
+                        .map(|(path, reply)| (path.to_string(), reply))
+                        .collect()
+                },
+                None,
+                Some(ProxyScript {
+                    connect,
+                    tunnel: Vec::new(),
+                }),
+            ),
+        }
+    }
+
+    /// A proxy that answers every `CONNECT` with a `200` and then speaks no HTTP
+    /// ([`ConnectReply::Raw`]): it reads whatever the client sends first, writes `pieces`, each
+    /// after its pause, and waits for the peer to close, as [`TestServer::start_raw`] does for a
+    /// server. For a TLS handshake that fails or trickles in inside the tunnel.
+    pub(crate) fn start_raw(pieces: Vec<(Duration, Vec<u8>)>) -> TestProxy {
+        let tunnel = pieces
+            .into_iter()
+            .map(|(pause_before, bytes)| Piece {
+                bytes,
+                pause_before,
+            })
+            .collect();
+        TestProxy {
+            server: TestServer::spawn(
+                |_| Vec::new(),
+                None,
+                Some(ProxyScript {
+                    connect: ConnectReply::Raw,
+                    tunnel,
+                }),
+            ),
+        }
+    }
+
+    /// The address it listens on: what a proxy URL names.
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.server.addr()
+    }
+
+    /// Every connection accepted so far, behind the same fence as [`TestServer::connections`], so
+    /// that "the proxy was never contacted" is a sound assertion.
+    pub(crate) fn connections(&self) -> Vec<Connection> {
+        self.server.connections()
+    }
+
+    /// Like [`connections`](Self::connections), after waiting for every handler to finish, so that
+    /// `bytes_written` and `cut_short` are final (see [`TestServer::connections_settled`]).
+    pub(crate) fn connections_settled(&self) -> Vec<Connection> {
+        self.server.connections_settled()
+    }
+
+    /// Every request head received so far, the `CONNECT`s and the inner requests alike, in arrival
+    /// order across connections.
+    pub(crate) fn requests(&self) -> Vec<RequestHead> {
+        self.server.requests()
+    }
+
+    /// The `CONNECT` heads only, in arrival order.
+    pub(crate) fn connects(&self) -> Vec<RequestHead> {
+        self.requests()
+            .into_iter()
+            .filter(|head| head.method == "CONNECT")
+            .collect()
+    }
+}
+
+/// The proxy's half of one connection: read the `CONNECT`, record it and answer it. `true` when
+/// the tunnel is open and the inner requests should be served.
+fn serve_connect(
+    stream: &mut TcpStream,
+    carry: &mut Vec<u8>,
+    script: &ProxyScript,
+    index: usize,
+    shared: &Shared,
+) -> bool {
+    let Some(head) = read_head(stream, carry) else {
+        return false;
+    };
+    shared.record_request(index, head);
+    match script.connect {
+        ConnectReply::Established => send_bytes(stream, ESTABLISHED, index, shared),
+        ConnectReply::Refused(status) => {
+            write_reply(stream, &Reply::new(status), true, index, shared);
+            false
+        }
+        ConnectReply::Silent => {
+            // Until the proxy is dropped, or `SILENT_WAIT` passes. The peer gives up and closes
+            // long before; nobody reads that, and the handler ends with the test.
+            shared.pause(SILENT_WAIT);
+            false
+        }
+        // The caller shuts the connection down.
+        ConnectReply::Close => false,
+        ConnectReply::Raw => {
+            if send_bytes(stream, ESTABLISHED, index, shared) {
+                serve_raw(stream, &script.tunnel, index, shared);
+            }
+            false
+        }
+    }
+}
+
 /// The connections a test may look at: every one but the fence probes.
 fn visible(state: &State) -> Vec<Connection> {
     state
@@ -633,19 +811,32 @@ fn serve_connection(mut stream: TcpStream, index: usize, shared: &Shared) {
         return;
     }
     let mut carry = Vec::new();
-    while let Some(head) = read_head(&mut stream, &mut carry) {
+    // A proxy opens every connection with a `CONNECT`; the requests inside its tunnel are served
+    // like any other.
+    let open = match &shared.proxy {
+        Some(script) => serve_connect(&mut stream, &mut carry, script, index, shared),
+        None => true,
+    };
+    if open {
+        serve_requests(&mut stream, &mut carry, index, shared);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    shared.settle(index);
+}
+
+/// Serves requests until the peer is done: read a head, record it, write its reply, repeat.
+fn serve_requests(stream: &mut TcpStream, carry: &mut Vec<u8>, index: usize, shared: &Shared) {
+    while let Some(head) = read_head(stream, carry) {
         shared.record_request(index, head.clone());
         let reply = shared.reply_for(&head.target);
         let client_closes = head
             .header("connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        let written = write_reply(&mut stream, &reply, client_closes, index, shared);
+        let written = write_reply(stream, &reply, client_closes, index, shared);
         if !written || client_closes || !reply.leaves_connection_open() {
             break;
         }
     }
-    let _ = stream.shutdown(Shutdown::Both);
-    shared.settle(index);
 }
 
 /// A connection to a raw server: wait for the client's first bytes, write the script, then wait
@@ -1272,5 +1463,216 @@ mod tests {
             format!("http://a.test:{}/p?q=1", server.addr().port())
         );
         assert_eq!(url.port(), server.addr().port());
+    }
+
+    // ---- the fake CONNECT proxy ---------------------------------------------------------------
+
+    /// `CONNECT target` as a client sends it, with the `Host` header `ureq` adds.
+    fn send_connect(stream: &mut TcpStream, target: &str) {
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .expect("send the CONNECT");
+    }
+
+    #[test]
+    fn a_fake_proxy_answers_connect_with_200_then_serves_the_inner_request_itself() {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![("/p", Reply::text(200, "text/plain", "inner"))],
+        );
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:80");
+        let (tunnel, early) = read_response_head(&mut client);
+        assert!(tunnel.starts_with("HTTP/1.1 200 "), "{tunnel}");
+        assert!(early.is_empty(), "nothing follows the 200 until asked");
+        send_get(&mut client, "/p", "Connection: close\r\n");
+        let mut everything = Vec::new();
+        client
+            .read_to_end(&mut everything)
+            .expect("read to the close");
+        let (head, body) = split_response(&everything);
+
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("Content-Type: text/plain\r\n"), "{head}");
+        assert_eq!(body, b"inner");
+    }
+
+    #[test]
+    fn a_fake_proxy_records_the_connect_and_the_inner_request_on_one_connection() {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![("/p", Reply::new(204))]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:80");
+        read_response_head(&mut client);
+        send_get(&mut client, "/p", "");
+        read_response_head(&mut client);
+
+        let connections = proxy.connections();
+        assert_eq!(connections.len(), 1, "one connection carries both");
+        let heads = &connections[0].requests;
+        assert_eq!(heads.len(), 2);
+        assert_eq!(heads[0].method, "CONNECT");
+        assert_eq!(heads[0].target, "a.test:80");
+        assert_eq!(heads[0].header("host"), Some("a.test:80"));
+        assert_eq!(heads[1].method, "GET");
+        assert_eq!(heads[1].target, "/p", "origin form inside the tunnel");
+        assert_eq!(proxy.requests().len(), 2);
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1, "the CONNECTs alone");
+        assert_eq!(connects[0].target, "a.test:80");
+    }
+
+    /// The tunnel is a connection like any other: it stays open for the next request.
+    #[test]
+    fn a_fake_proxy_keeps_its_tunnel_open_for_a_second_inner_request_and_404s_an_unscripted_path() {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![("/known", Reply::new(204))]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:80");
+        read_response_head(&mut client);
+        send_get(&mut client, "/known", "");
+        let (first, _) = read_response_head(&mut client);
+        send_get(&mut client, "/unknown", "");
+        let (second, _) = read_response_head(&mut client);
+
+        assert!(first.starts_with("HTTP/1.1 204 "), "{first}");
+        assert!(second.starts_with("HTTP/1.1 404 Not Found\r\n"), "{second}");
+        assert_eq!(proxy.connections().len(), 1);
+        assert_eq!(proxy.requests().len(), 3);
+    }
+
+    #[test]
+    fn a_fake_proxy_answers_a_refusing_status_with_no_body_and_closes() {
+        let proxy = TestProxy::start(ConnectReply::Refused(403), vec![("/p", Reply::new(204))]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:80");
+        let mut everything = Vec::new();
+        client
+            .read_to_end(&mut everything)
+            .expect("read to the close");
+        let (head, body) = split_response(&everything);
+
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+        assert!(head.contains("Content-Length: 0\r\n"), "{head}");
+        assert!(body.is_empty());
+        assert_eq!(proxy.connects().len(), 1, "the refused CONNECT is recorded");
+        assert_eq!(proxy.requests().len(), 1, "and nothing was served after it");
+    }
+
+    #[test]
+    fn a_silent_fake_proxy_records_the_connect_and_never_answers_it() {
+        let proxy = TestProxy::start(ConnectReply::Silent, vec![]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("set a read timeout");
+        send_connect(&mut client, "a.test:80");
+        let mut answer = [0u8; 64];
+        let read = client.read(&mut answer);
+
+        assert!(
+            read.is_err(),
+            "the proxy answered, or closed: {read:?} {:?}",
+            &answer[..read.as_ref().copied().unwrap_or(0)]
+        );
+        // The handler records the head before it goes quiet, but on its own thread: wait for it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while proxy.connects().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(proxy.connects().len(), 1);
+        drop(client);
+    }
+
+    #[test]
+    fn a_closing_fake_proxy_records_the_connect_and_closes_without_a_word() {
+        let proxy = TestProxy::start(ConnectReply::Close, vec![]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:80");
+        let mut everything = Vec::new();
+        client
+            .read_to_end(&mut everything)
+            .expect("read to the close");
+
+        assert!(
+            everything.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&everything)
+        );
+        assert_eq!(proxy.connects().len(), 1);
+        let connections = proxy.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].bytes_written, 0);
+    }
+
+    /// The tunnel of a raw proxy speaks no HTTP: after the `200` it waits for the client's first
+    /// bytes, answers with its script, and the one HTTP request it ever saw is the `CONNECT`.
+    #[test]
+    fn a_raw_tunnel_waits_for_the_first_bytes_after_the_200_and_answers_with_its_script() {
+        const FIRST: &[u8] = b"scripted ";
+        const SECOND: &[u8] = b"tunnel bytes";
+        let proxy = TestProxy::start_raw(vec![
+            (Duration::ZERO, FIRST.to_vec()),
+            (Duration::from_millis(250), SECOND.to_vec()),
+        ]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:443");
+        let (tunnel, early) = read_response_head(&mut client);
+        assert!(tunnel.starts_with("HTTP/1.1 200 "), "{tunnel}");
+        assert!(early.is_empty());
+        // Nothing more is written until the client has spoken: the proxy is waiting for a hello.
+        client
+            .set_read_timeout(Some(Duration::from_millis(150)))
+            .expect("set a read timeout");
+        let mut quiet = [0u8; 16];
+        assert!(
+            client.read(&mut quiet).is_err(),
+            "the tunnel spoke before the client did"
+        );
+        client
+            .set_read_timeout(None)
+            .expect("clear the read timeout");
+        let spoke = Instant::now();
+        client
+            .write_all(b"\x16\x03\x01 not really a hello")
+            .expect("send the first flight");
+        let mut answer = vec![0u8; FIRST.len() + SECOND.len()];
+        client.read_exact(&mut answer).expect("the scripted bytes");
+        assert_eq!(answer, b"scripted tunnel bytes");
+        assert!(
+            spoke.elapsed() >= Duration::from_millis(200),
+            "the second piece came after its pause: {:?}",
+            spoke.elapsed()
+        );
+        drop(client);
+
+        let connections = proxy.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(
+            connections[0].requests.len(),
+            1,
+            "only the CONNECT is an HTTP request"
+        );
+        assert_eq!(connections[0].requests[0].target, "a.test:443");
+        assert_eq!(
+            connections[0].bytes_written,
+            (ESTABLISHED.len() + FIRST.len() + SECOND.len()) as u64,
+            "the 200, then the script"
+        );
+        assert!(!connections[0].cut_short);
+    }
+
+    #[test]
+    fn a_fake_proxy_nothing_connected_to_reports_no_connection_and_no_connect() {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![]);
+
+        assert!(proxy.connections().is_empty());
+        assert!(proxy.connects().is_empty());
+        assert!(proxy.requests().is_empty());
     }
 }

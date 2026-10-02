@@ -15,27 +15,32 @@
 //! `resolve_async` pattern (Global Constraint 1). A lookup that outlives the deadline is
 //! abandoned, not cancelled.
 //!
+//! **A proxied hop's lookups** (webfetch.md §5.8, Task 6b). Through a proxy the connect is to the
+//! proxy and the proxy resolves the target, so §5.2's resolve, vet and connect-to-the-vetted-set
+//! cannot hold, and the target is never handed to `ureq`'s resolver. [`precheck_proxied`] resolves
+//! the target's *name* here, best-effort, and refuses only if some answer is in a class a proxy on
+//! this machine or its network could reach (the "Through a proxy" column of §5.3 and §5.4,
+//! `Reach::Local`); a failed or late lookup refuses nothing, because a blocked name may not resolve
+//! here at all. [`refuse_literal`] holds an IP-literal target to the whole guard, as on a direct
+//! hop. [`resolve_proxy_host`] resolves the *proxy's* host, **unclassified**: a proxy is
+//! configuration, and the guard never classifies it (Global Constraint 25). None of the three
+//! consults the [`Allowance`], which applies to direct hops only (§7.7).
+//!
 //! **The test seam** (webfetch.md §7.7, Global Constraint 16). `Resolver::Table` and
 //! `Allowance::TestServer` exist only under `#[cfg(test)]`: no build a user runs contains them,
 //! and the allowance admits exactly one `ip:port`, so the guard is exercised against loopback and
 //! never switched off. It applies to direct hops only.
 
-// `resolve_and_vet` has no caller until webfetch-plan.md Task 6 wires it into `fetch.rs`, and an
-// unused item in a private module is a `dead_code` warning that `clippy -- -D warnings` rejects.
-// Tests exercise all of it, so the allowance is for the non-test build only. It can go once Task 6
-// has landed; Task 6 does not own this file, Task 6b (which does) deletes it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Instant;
-#[cfg(test)]
-use std::{sync::Mutex, time::Duration};
+use std::time::{Duration, Instant};
 
 use crate::constants::MAX_RESOLVED_ADDRS;
-use crate::guard::{self, Verdict};
+use crate::guard::{self, Reach, Verdict};
 use crate::url::Host;
 
 /// Why one hop failed before it produced a response: the "DNS, connect, TLS, or a malformed
@@ -53,7 +58,8 @@ pub(crate) enum HopError {
     },
     /// An address the host resolves to is refused by the guard (webfetch.md §5.2). The whole answer
     /// set is refused, never a filtered subset; this names the first refused address in resolver
-    /// order.
+    /// order. On a proxied hop (§5.8) it is [`precheck_proxied`]'s refusal of a name's local answer
+    /// or [`refuse_literal`]'s of an IP-literal target; `fetch.rs` says which.
     Blocked {
         /// The refused address.
         address: IpAddr,
@@ -67,9 +73,10 @@ pub(crate) enum HopError {
         /// The operating system's text.
         detail: String,
     },
-    /// A proxy answered `CONNECT` with something other than 200 (webfetch.md §5.8, Task 6b).
+    /// A proxy answered `CONNECT` with something other than 200, or closed without answering it
+    /// (webfetch.md §5.8).
     ProxyRefused {
-        /// `ureq`'s text: "proxy server responded 403/403".
+        /// `ureq`'s text: "proxy server responded 403/403", or "proxy server did not respond".
         detail: String,
     },
     /// The TLS handshake or certificate check failed.
@@ -348,6 +355,12 @@ fn vet(answered: Vec<SocketAddr>, allowance: &Allowance) -> Result<Vec<SocketAdd
             }
         }
     }
+    Ok(keep_first(answered))
+}
+
+/// The first [`MAX_RESOLVED_ADDRS`] of `answered`, deduplicated, in resolver order. Never
+/// classifies: what is vetted first is [`vet`]'s work, and a proxy's host is not vetted at all.
+fn keep_first(answered: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let mut kept: Vec<SocketAddr> = Vec::with_capacity(answered.len().min(MAX_RESOLVED_ADDRS));
     for address in answered {
         if kept.len() == MAX_RESOLVED_ADDRS {
@@ -357,7 +370,99 @@ fn vet(answered: Vec<SocketAddr>, allowance: &Allowance) -> Result<Vec<SocketAdd
             kept.push(address);
         }
     }
-    Ok(kept)
+    kept
+}
+
+// ---- a proxied hop (webfetch.md §5.8) ---------------------------------------------------------
+
+/// The check by the local answer, for a proxied hop to a host **name** (webfetch.md §5.8, "the check
+/// on a proxied hop", step 2): resolve `name` here, best-effort, within the earlier of `deadline`
+/// and `bound` from now, and refuse the hop if **any** answer is in a class a proxy on this machine
+/// or its network could reach, which is the guard's `Reach::Local`: loopback, unspecified, private,
+/// CGNAT, link-local with the metadata endpoints, `192.0.0.0/24`, the benchmarking range (the
+/// fake-IP pool, coordinator ruling R5), unique-local, site-local, local-use NAT64 and the
+/// embedded-IPv4 forms of them. Answers no proxy will connect to (`Reach::NotLocal`: Teredo,
+/// documentation, multicast, reserved, broadcast, unallocated IPv6) are ignored, so the poisoned
+/// `2001::1` that local DNS gives `www.google.com` passes.
+///
+/// **A failed or late lookup refuses nothing** and returns `Ok(())`: a blocked name may not resolve
+/// here at all, and the proxy resolves it on its own side (hermes makes the same call, §5.8).
+/// `bound` is [`PROXIED_PRECHECK_TIMEOUT`](crate::constants::PROXIED_PRECHECK_TIMEOUT) in
+/// production; the caller owns it so that a test can scale it down.
+///
+/// **Every answer the resolver returned is judged**, never only the first 16 (design review,
+/// 2026-10-02): the proxy resolves again and may pick any of them. The refusal is the first local
+/// answer in resolver order, as a [`HopError::Blocked`]; the caller says it was a proxied hop's.
+/// The [`Allowance`] is not consulted.
+pub(crate) fn precheck_proxied(
+    name: &str,
+    port: u16,
+    deadline: Instant,
+    resolver: &Resolver,
+    bound: Duration,
+) -> Result<(), HopError> {
+    let within = deadline.min(Instant::now() + bound);
+    let Ok(answered) = lookup(resolver, name, port, within) else {
+        return Ok(());
+    };
+    for address in &answered {
+        match guard::classify(address.ip()) {
+            Verdict::Refused {
+                range,
+                what,
+                reach: Reach::Local,
+            } => {
+                return Err(HopError::Blocked {
+                    address: address.ip(),
+                    range,
+                    what,
+                });
+            }
+            Verdict::Refused {
+                reach: Reach::NotLocal,
+                ..
+            }
+            | Verdict::Public => {}
+        }
+    }
+    Ok(())
+}
+
+/// The check for a proxied hop to an **IP literal** (webfetch.md §5.8, step 1): the guard holds
+/// exactly as it does on a direct hop, so any refused address is refused, whatever its reach, and
+/// the tunnel goes to the literal only if it is public. The [`Allowance`] is not consulted.
+pub(crate) fn refuse_literal(address: IpAddr) -> Result<(), HopError> {
+    match guard::classify(address) {
+        Verdict::Public => Ok(()),
+        Verdict::Refused { range, what, .. } => Err(HopError::Blocked {
+            address,
+            range,
+            what,
+        }),
+    }
+}
+
+/// Resolves a proxy's host for the `PinnedResolver` of a proxied hop: within `deadline`, through
+/// `resolver`, **unclassified**, at most [`MAX_RESOLVED_ADDRS`], deduplicated, in resolver order.
+/// The proxy is configuration and the guard never classifies it (Global Constraint 25): it is
+/// usually on loopback, and the loopback allowance is not consulted.
+///
+/// `host` is spelled the way `ureq::Proxy::host` spells it, an IPv6 literal in brackets. A literal
+/// resolves to itself, with `port`, and no lookup is made.
+pub(crate) fn resolve_proxy_host(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    resolver: &Resolver,
+) -> Result<Vec<SocketAddr>, HopError> {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(address) = unbracketed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+    Ok(keep_first(lookup(resolver, host, port, deadline)?))
 }
 
 #[cfg(test)]
@@ -793,6 +898,336 @@ mod tests {
         );
 
         assert_eq!(answer, Err(HopError::Timeout));
+    }
+
+    // ---- a proxied hop: the local-answer check (webfetch.md §5.8) -----------------------------
+
+    /// How long a lookup may take before a proxied hop stops waiting for it, wide enough that no
+    /// test here meets it by accident.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    fn precheck(resolver: &Resolver, host: &str) -> Result<(), HopError> {
+        precheck_proxied(host, 80, far(), resolver, BOUND)
+    }
+
+    /// One address from every row marked *refused* in the "Through a proxy" column of §5.3 and
+    /// §5.4, and the embedded-IPv4 forms of them: classes a proxy on this machine or its network
+    /// could connect to.
+    #[test]
+    fn a_proxied_hop_refuses_a_name_that_answers_a_class_a_proxy_here_could_reach() {
+        for address in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "169.254.1.1",
+            "172.16.0.1",
+            "192.0.0.192",
+            "192.168.1.1",
+            "198.18.0.5",
+            "198.19.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "fec0::1",
+            "fc00::1",
+            "fd00:ec2::254",
+            "64:ff9b:1::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:7f00:1::",
+        ] {
+            let resolver = table(&[("a.test", vec![ip(address)])]);
+
+            assert_eq!(
+                precheck(&resolver, "a.test"),
+                Err(blocked(address)),
+                "{address}"
+            );
+            assert_eq!(resolver.lookups(), ["a.test"], "{address}");
+        }
+    }
+
+    /// The same rows' other half: answers no proxy will connect to are ignored, Teredo first (the
+    /// poisoned `2001::1` of §5.8).
+    #[test]
+    fn a_proxied_hop_ignores_answers_no_proxy_will_connect_to() {
+        for address in [
+            "2001::1",
+            "2001:2::1",
+            "192.0.2.5",
+            "198.51.100.7",
+            "203.0.113.9",
+            "2001:db8::1",
+            "3fff::1",
+            "224.0.0.1",
+            "ff02::1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.88.99.1",
+            "100::1",
+            "5f00::1",
+            "4000::1",
+            "e000::1",
+        ] {
+            let resolver = table(&[("a.test", vec![ip(address)])]);
+
+            assert_eq!(precheck(&resolver, "a.test"), Ok(()), "{address}");
+        }
+    }
+
+    #[test]
+    fn a_proxied_hop_passes_public_answers_and_the_poisoned_pair_measured_for_google() {
+        for answers in [
+            vec![ip("93.184.216.34")],
+            vec![ip("2606:4700::1111"), ip("93.184.216.34")],
+            // `www.google.com` on the maintainer's Mac: Teredo, and a public address that is not Google.
+            vec![ip("2001::1"), ip("185.45.5.35")],
+            vec![ip("2001::1"), ip("69.171.235.22")],
+        ] {
+            let resolver = table(&[("a.test", answers.clone())]);
+
+            assert_eq!(precheck(&resolver, "a.test"), Ok(()), "{answers:?}");
+        }
+    }
+
+    /// The first *local* answer in resolver order is the one reported, and ignored answers before
+    /// it do not hide it.
+    #[test]
+    fn the_first_local_answer_in_resolver_order_is_reported_after_ignored_ones() {
+        let resolver = table(&[(
+            "a.test",
+            vec![
+                ip("2001::1"),
+                ip("192.0.2.5"),
+                ip("10.0.0.1"),
+                ip("127.0.0.1"),
+            ],
+        )]);
+
+        assert_eq!(precheck(&resolver, "a.test"), Err(blocked("10.0.0.1")));
+    }
+
+    /// Design review, 2026-10-02 (webfetch.md §5.5, §5.8): every answer the resolver returned is
+    /// judged, not the first 16, because the proxy resolves again and may pick any of them.
+    #[test]
+    fn a_local_answer_past_the_sixteenth_is_still_refused() {
+        let mut answers: Vec<IpAddr> = (1..=16).map(public).collect();
+        answers.push(ip("127.0.0.1"));
+        assert_eq!(answers.len(), MAX_RESOLVED_ADDRS + 1);
+        let resolver = table(&[("a.test", answers)]);
+        assert_eq!(precheck(&resolver, "a.test"), Err(blocked("127.0.0.1")));
+
+        // After a long run of ignored answers too.
+        let mut ignored: Vec<IpAddr> = (1..=40).map(|i| ip(&format!("192.0.2.{i}"))).collect();
+        ignored.push(ip("10.9.8.7"));
+        let resolver = table(&[("b.test", ignored)]);
+        assert_eq!(precheck(&resolver, "b.test"), Err(blocked("10.9.8.7")));
+    }
+
+    #[test]
+    fn a_failed_lookup_does_not_refuse() {
+        let resolver = table(&[("a.test", vec![ip("127.0.0.1")])]);
+
+        assert_eq!(precheck(&resolver, "missing.test"), Ok(()));
+        assert_eq!(
+            resolver.lookups(),
+            ["missing.test"],
+            "the lookup was asked, and failed"
+        );
+        // An answer with no addresses in it is a failed lookup too.
+        let empty = table(&[("a.test", vec![])]);
+        assert_eq!(precheck(&empty, "a.test"), Ok(()));
+    }
+
+    /// The answer is loopback, so a check that waited for it would refuse: `Ok` means the lookup
+    /// was given up on at the bound, not that it was fast.
+    #[test]
+    fn a_lookup_slower_than_the_bound_does_not_refuse_and_is_not_waited_for() {
+        let resolver = table(&[("slow.test", vec![ip("127.0.0.1")])])
+            .delaying("slow.test", Duration::from_secs(5));
+        let started = Instant::now();
+
+        let outcome = precheck_proxied(
+            "slow.test",
+            80,
+            far(),
+            &resolver,
+            Duration::from_millis(100),
+        );
+
+        assert_eq!(outcome, Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the check must not wait for the 5 s lookup: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(resolver.lookups(), ["slow.test"], "asked, then abandoned");
+    }
+
+    /// The bound is `min(deadline, now + bound)`: it never extends the call's own deadline.
+    #[test]
+    fn the_bound_never_extends_the_call_deadline() {
+        let resolver = table(&[("slow.test", vec![ip("127.0.0.1")])])
+            .delaying("slow.test", Duration::from_secs(5));
+        let started = Instant::now();
+
+        let outcome = precheck_proxied(
+            "slow.test",
+            80,
+            Instant::now() + Duration::from_millis(100),
+            &resolver,
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(outcome, Ok(()));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_fits_the_bound_is_waited_for_and_judged() {
+        let resolver = table(&[("patient.test", vec![ip("127.0.0.1")])])
+            .delaying("patient.test", Duration::from_millis(200));
+
+        let outcome = precheck_proxied(
+            "patient.test",
+            80,
+            far(),
+            &resolver,
+            Duration::from_secs(10),
+        );
+
+        assert_eq!(outcome, Err(blocked("127.0.0.1")));
+    }
+
+    #[test]
+    fn a_deadline_that_has_passed_checks_nothing_and_looks_nothing_up() {
+        let resolver = table(&[("a.test", vec![ip("127.0.0.1")])]);
+
+        let outcome = precheck_proxied("a.test", 80, Instant::now(), &resolver, BOUND);
+
+        assert_eq!(outcome, Ok(()));
+        assert!(resolver.lookups().is_empty(), "{:?}", resolver.lookups());
+    }
+
+    // ---- a proxied hop: an IP-literal target ----------------------------------------------------
+
+    /// webfetch.md §5.8 rule 1: for a literal the guard holds exactly as it does on a direct hop,
+    /// so every refused class is refused, the "ignored" ones too.
+    #[test]
+    fn a_literal_on_a_proxied_hop_meets_the_whole_guard_whatever_its_reach() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "198.18.0.5",
+            "2001::1",
+            "192.0.2.5",
+            "224.0.0.1",
+            "ff02::1",
+            "4000::1",
+        ] {
+            assert_eq!(
+                refuse_literal(ip(address)),
+                Err(blocked(address)),
+                "{address}"
+            );
+        }
+        for address in ["93.184.216.34", "185.45.5.35", "2606:4700::1111"] {
+            assert_eq!(refuse_literal(ip(address)), Ok(()), "{address}");
+        }
+    }
+
+    // ---- a proxied hop: the proxy's own host ------------------------------------------------------
+
+    #[test]
+    fn a_literal_proxy_host_resolves_to_itself_with_the_port_and_no_lookup() {
+        let resolver = table(&[]);
+
+        for (host, expected) in [
+            ("127.0.0.1", "127.0.0.1:9090"),
+            ("[::1]", "[::1]:9090"),
+            ("::1", "[::1]:9090"),
+            ("10.1.2.3", "10.1.2.3:9090"),
+        ] {
+            let answer = resolve_proxy_host(host, 9090, far(), &resolver);
+
+            assert_eq!(
+                answer,
+                Ok(vec![expected.parse().expect("a socket address")]),
+                "{host}"
+            );
+        }
+        assert!(
+            resolver.lookups().is_empty(),
+            "a literal is never looked up"
+        );
+    }
+
+    /// Global Constraint 25: the proxy is configuration and the guard never classifies it, so a
+    /// loopback or private answer for the proxy's name is kept, and no allowance is asked.
+    #[test]
+    fn a_proxy_host_name_is_resolved_unclassified_so_a_loopback_or_private_answer_is_kept() {
+        let resolver = table(&[(
+            "proxy.test",
+            vec![ip("127.0.0.1"), ip("10.0.0.1"), ip("::1")],
+        )]);
+
+        let answer = resolve_proxy_host("proxy.test", 3128, far(), &resolver);
+
+        assert_eq!(
+            answer,
+            Ok(vec![
+                SocketAddr::new(ip("127.0.0.1"), 3128),
+                SocketAddr::new(ip("10.0.0.1"), 3128),
+                SocketAddr::new(ip("::1"), 3128),
+            ])
+        );
+        assert_eq!(resolver.lookups(), ["proxy.test"]);
+    }
+
+    #[test]
+    fn a_proxy_hosts_answer_is_cut_to_sixteen_deduplicated_in_resolver_order() {
+        let mut answers: Vec<IpAddr> = vec![public(1), public(2), public(1), public(3), public(2)];
+        answers.extend((4..=20).map(public));
+        let resolver = table(&[("proxy.test", answers)]);
+
+        let answer = resolve_proxy_host("proxy.test", 3128, far(), &resolver).expect("an answer");
+
+        let expected: Vec<SocketAddr> =
+            (1..=16).map(|i| SocketAddr::new(public(i), 3128)).collect();
+        assert_eq!(answer, expected);
+        assert_eq!(answer.len(), MAX_RESOLVED_ADDRS);
+    }
+
+    #[test]
+    fn a_proxy_host_that_does_not_resolve_is_a_dns_error_and_one_past_the_deadline_a_timeout() {
+        let resolver =
+            table(&[("slow.test", vec![public(1)])]).delaying("slow.test", Duration::from_secs(5));
+        let started = Instant::now();
+
+        let missing = resolve_proxy_host("missing.test", 80, far(), &resolver);
+        let late = resolve_proxy_host(
+            "slow.test",
+            80,
+            Instant::now() + Duration::from_millis(80),
+            &resolver,
+        );
+
+        assert!(matches!(missing, Err(HopError::Dns { .. })), "{missing:?}");
+        assert_eq!(late, Err(HopError::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     // ---- HopError ----------------------------------------------------------------------------

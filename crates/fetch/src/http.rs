@@ -9,10 +9,21 @@
 //! host ever differed from the parser's, the resolver refuses instead of connecting: a parser
 //! disagreement fails closed (webfetch.md §5.5 step 2).
 //!
+//! **A proxied hop** ([`send_via_proxy`], webfetch.md §5.8, Task 6b) pins differently, because
+//! `ureq` resolves differently: it connects to the proxy, resolving the proxy's host through the
+//! agent's own resolver, and writes `CONNECT host:port` with the target's name, which it never
+//! resolves (`resolve_target` is false and no `NO_PROXY` list exists, so `run.rs:372-387` hands the
+//! connector an empty address set). So the `PinnedResolver` of a proxied hop is pinned to the
+//! *proxy's* host and addresses, and refuses every other host, the target included: if `ureq` ever
+//! asked for the target, its proxied behaviour would have changed and the hop fails closed. Each row
+//! of §5.8's "How `ureq` 3.4.0 does it" table has a loopback test against a fake `CONNECT` proxy
+//! below, the regression net for a `cargo update -p ureq`.
+//!
 //! **The configuration is load-bearing** (Global Constraint 17), each line pinned by its own unit
 //! test on [`agent_config`], the one function that builds it: the proxy is `None` on a direct hop
-//! and never `Proxy::try_from_env()`, which `Config::default()` reads and would put the connect
-//! outside any check this crate made; `max_redirects(0)` (a redirect is the model's decision, §4);
+//! and the route's endpoint on a proxied one ([`proxied_config`]), and never
+//! `Proxy::try_from_env()`, which `Config::default()` reads and would put the connect outside any
+//! check this crate made; `max_redirects(0)` (a redirect is the model's decision, §4);
 //! `http_status_as_error(false)` (a 404 is a response); `timeout_global(remaining budget)`; the
 //! user agent of §3.6. A fresh `Agent` per hop means no connection is pooled across hops or calls.
 //!
@@ -37,12 +48,6 @@
 //! is the first line, and this is the backstop that makes the 30 seconds of webfetch.md §3.5 true
 //! against a server that does not cooperate.
 
-// `send` and `read_capped` have no caller until webfetch-plan.md Task 6 wires them into `fetch.rs`,
-// and an unused item in a private module is a `dead_code` warning that `clippy -- -D warnings`
-// rejects. Tests exercise all of it, so the allowance is for the non-test build only. It can go
-// once Task 6 has landed; Task 6 does not own this file, Task 6b (which does) deletes it.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fmt;
 use std::io::{self, Read};
 use std::net::SocketAddr;
@@ -58,6 +63,7 @@ use ureq::unversioned::transport::{
 use ureq::{Error, Timeout};
 
 use crate::constants::MAX_RESOLVED_ADDRS;
+use crate::proxy::Endpoint;
 use crate::resolve::HopError;
 use crate::url::FetchUrl;
 
@@ -92,8 +98,9 @@ const READ_CHUNK: usize = 32 * 1024;
 /// `host` is spelled the way `http`'s `Authority::host()` spells it, which is how `ureq` asks:
 /// an IPv6 literal keeps its brackets (`http-1.5.0/src/uri/authority.rs:435-440`), and
 /// [`FetchUrl::host_key`] renders it the same way. On a direct hop it is the approved host and the
-/// vetted addresses; on a proxied hop (Task 6b) it is the proxy's host and addresses, since `ureq`
-/// resolves the proxy through the agent's resolver and never the target (§5.8's table).
+/// vetted addresses; on a proxied hop it is the proxy's host and addresses
+/// ([`Endpoint::host`]), since `ureq` resolves the proxy through the agent's resolver and never
+/// the target (§5.8's table).
 #[derive(Debug)]
 pub(crate) struct PinnedResolver {
     host: String,
@@ -162,8 +169,8 @@ impl UreqResolver for PinnedResolver {
     }
 }
 
-/// The one function that builds the agent's config (Global Constraint 17). `proxy` is `None` on
-/// every hop Task 5 builds; Task 6b passes the route's endpoint on a proxied hop.
+/// The one function that builds the agent's config (Global Constraint 17). `proxy` is `None` on a
+/// direct hop and the route's endpoint on a proxied one ([`proxied_config`]).
 ///
 /// `Config::builder()` starts from `Config::default()`, which reads `ALL_PROXY`, `HTTPS_PROXY` and
 /// `HTTP_PROXY` (`ureq-3.4.0/src/config.rs:872`), so the `proxy` line below is not decoration:
@@ -202,8 +209,50 @@ pub(crate) fn send(
     )
 }
 
-/// [`send`], with the config and the resolver given: the seam a proxied hop (Task 6b) and the
-/// tests that wrap the resolver use. The agent is fresh, and dropped with the response's body.
+/// One GET to `url` through `endpoint`, whose host resolves to `proxy_addrs`: one proxied hop of
+/// webfetch.md §5.8, beside [`send`]. Returns status, headers and an unread body; never follows a
+/// redirect. `deadline` bounds the whole hop, the proxy leg, the tunnel, the target's TLS and the
+/// body included.
+///
+/// `proxy_addrs` are the proxy's own addresses (`resolve_proxy_host`), unclassified: the proxy is
+/// configuration (Global Constraint 25). The target is checked before this is called, by name and
+/// by its local answer or, for a literal, by the guard, and it is never resolved here: the agent's
+/// resolver is a [`PinnedResolver`] pinned to the proxy's host, and the target's name travels only
+/// in the `CONNECT` line, for the proxy to resolve. Never retried direct (Global Constraint 24):
+/// this function has no other route.
+///
+/// A failure is the hop's, as a [`HopError`] that does not name the proxy: `fetch.rs` knows the
+/// route and adds it, as `Fetched`'s `via`. `ureq::Error::ConnectProxyFailed` (any answer but `200`
+/// to the `CONNECT`, or none) is [`HopError::ProxyRefused`], with `ureq`'s own text.
+pub(crate) fn send_via_proxy(
+    url: &FetchUrl,
+    endpoint: &Endpoint,
+    proxy_addrs: Vec<SocketAddr>,
+    deadline: Instant,
+) -> Result<http::Response<ureq::Body>, HopError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(HopError::Timeout);
+    }
+    send_through(
+        url,
+        proxied_config(remaining, endpoint),
+        PinnedResolver::new(endpoint.host.clone(), proxy_addrs),
+        deadline,
+    )
+}
+
+/// The config of a proxied hop (Global Constraint 17): [`agent_config`] with `proxy(Some(..))` built
+/// from the route's endpoint, which `ureq::Proxy::new` made with no `NO_PROXY` list and
+/// `resolve_target` false, so `ureq` hands the target's name to the proxy and never resolves it
+/// (§5.8's table). Never `Proxy::try_from_env()` and never a SOCKS `Proxy`: [`crate::proxy::endpoint`]
+/// refuses one before an [`Endpoint`] exists.
+fn proxied_config(remaining: Duration, endpoint: &Endpoint) -> ureq::config::Config {
+    agent_config(remaining, Some(endpoint.proxy.clone()))
+}
+
+/// [`send`], with the config and the resolver given: the seam [`send_via_proxy`] and the tests that
+/// wrap the resolver use. The agent is fresh, and dropped with the response's body.
 pub(crate) fn send_through(
     url: &FetchUrl,
     config: ureq::config::Config,
@@ -428,7 +477,8 @@ mod tests {
 
     use ureq::config::AutoHeaderValue;
 
-    use crate::testserver::{Framing, Reply, TestServer};
+    use crate::proxy::{ProxyEndpoint, endpoint};
+    use crate::testserver::{ConnectReply, ESTABLISHED, Framing, Reply, TestProxy, TestServer};
     use crate::url::{ACCEPT_TABLE, Scheme, parse};
 
     /// A budget no test here meets by accident.
@@ -1478,5 +1528,440 @@ mod tests {
             hop_error(Error::BodyStalled, Phase::Body),
             HopError::Protocol { .. }
         ));
+    }
+
+    // ---- the proxied hop (webfetch.md §5.8, webfetch-plan.md Task 6b) -----------------------------
+    //
+    // Every test here runs against the fake `CONNECT` proxy of `testserver.rs`, which is also the
+    // target: the tests use `http://` targets, so there is no TLS inside the tunnel. Each row of
+    // §5.8's "How `ureq` 3.4.0 does it" table is pinned by one of the first three tests below.
+
+    /// The endpoint `url` reads as, by the reader production uses.
+    fn endpoint_at(url: &str) -> Endpoint {
+        endpoint(&ProxyEndpoint {
+            url: url.to_string(),
+            source: "HTTPS_PROXY".to_string(),
+        })
+        .unwrap_or_else(|reason| panic!("{url}: {reason}"))
+    }
+
+    /// The endpoint of a test proxy, over `http://` and its own address.
+    fn endpoint_for(proxy: &TestProxy) -> Endpoint {
+        endpoint_at(&format!("http://{}", proxy.addr()))
+    }
+
+    /// `send_via_proxy` to `target` through `proxy`, whose own address is the only one pinned.
+    fn proxied(
+        proxy: &TestProxy,
+        target: &str,
+        budget: Duration,
+    ) -> Result<http::Response<ureq::Body>, HopError> {
+        send_via_proxy(
+            &parse(target).unwrap_or_else(|reason| panic!("{target}: {reason}")),
+            &endpoint_for(proxy),
+            vec![proxy.addr()],
+            Instant::now() + budget,
+        )
+    }
+
+    /// §5.8's table, rows 1 and 3 (webfetch plan test 1): `ureq` connects to the proxy and writes
+    /// `CONNECT {host}:{port}` with `Host`, `User-Agent` and `Proxy-Connection`, for an `http://`
+    /// target too, and the request inside the tunnel is in origin form.
+    #[test]
+    fn a_proxied_hop_sends_connect_with_the_target_as_host_and_port_then_an_origin_form_request() {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![("/p", Reply::text(200, "text/plain", "through the tunnel"))],
+        );
+
+        let mut response = proxied(&proxy, "http://a.test/p?q=1", AMPLE).expect("a response");
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(drain(&mut response), b"through the tunnel");
+        let requests = proxy.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the CONNECT, then the request: {requests:?}"
+        );
+        let connect = &requests[0];
+        assert!(
+            connect.raw.starts_with("CONNECT a.test:80 HTTP/1.1\r\n"),
+            "{}",
+            connect.raw
+        );
+        assert_eq!(connect.header("host"), Some("a.test:80"));
+        assert_eq!(connect.header("user-agent"), Some(USER_AGENT));
+        assert_eq!(connect.header("proxy-connection"), Some("Keep-Alive"));
+        assert_eq!(
+            connect.header("proxy-authorization"),
+            None,
+            "no credentials"
+        );
+        let inner = &requests[1];
+        assert_eq!(inner.method, "GET");
+        assert_eq!(inner.target, "/p?q=1", "origin form, not absolute form");
+        assert_eq!(inner.header("host"), Some("a.test"));
+        assert_eq!(inner.header("user-agent"), Some(USER_AGENT));
+        assert_eq!(inner.header("accept"), Some(ACCEPT));
+        assert_eq!(proxy.connections().len(), 1, "one connection carries both");
+    }
+
+    /// The `CONNECT` target is whatever the parsed URL says: a name, a literal, a non-default port,
+    /// an IPv6 literal in brackets.
+    #[test]
+    fn a_proxied_hop_names_the_targets_own_port_and_literal_in_connect() {
+        for (target, connect) in [
+            ("http://a.test:8080/x", "CONNECT a.test:8080 HTTP/1.1"),
+            (
+                "http://93.184.216.34/x",
+                "CONNECT 93.184.216.34:80 HTTP/1.1",
+            ),
+            (
+                "http://93.184.216.34:81/x",
+                "CONNECT 93.184.216.34:81 HTTP/1.1",
+            ),
+            (
+                "http://[2606:4700::1111]/x",
+                "CONNECT [2606:4700::1111]:80 HTTP/1.1",
+            ),
+        ] {
+            let proxy = TestProxy::start(ConnectReply::Established, vec![("/x", Reply::new(204))]);
+
+            let response = proxied(&proxy, target, AMPLE).expect("a response");
+
+            assert_eq!(response.status(), 204, "{target}");
+            let connects = proxy.connects();
+            assert_eq!(connects.len(), 1, "{target}");
+            assert!(
+                connects[0].raw.starts_with(&format!("{connect}\r\n")),
+                "{target}: {}",
+                connects[0].raw
+            );
+        }
+    }
+
+    /// §5.8's table, row 1, last clause: "TLS to the target is then layered inside the tunnel". An
+    /// `https://` target is tunnelled as `CONNECT host:443`, and the handshake happens after the
+    /// `200`, over the tunnel: a "target" that answers the `ClientHello` in plaintext is a TLS
+    /// failure, not a proxy refusal and not a connect failure, and the proxy saw the client speak
+    /// after the `200` (it answered the first bytes it read). A successful handshake would need a
+    /// certificate this crate's tests do not have, so this stops at the failure.
+    #[test]
+    fn an_https_target_is_tunnelled_as_host_443_and_tls_is_layered_inside_the_tunnel() {
+        const REPLY: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+        let proxy = TestProxy::start_raw(vec![(Duration::ZERO, REPLY.to_vec())]);
+
+        let outcome = proxied(&proxy, "https://a.test/p", AMPLE);
+
+        match outcome {
+            Err(HopError::Tls { detail }) => assert!(!detail.is_empty()),
+            other => panic!(
+                "expected a TLS failure inside the tunnel, got {:?}",
+                other.map(|r| r.status())
+            ),
+        }
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert!(
+            connects[0]
+                .raw
+                .starts_with("CONNECT a.test:443 HTTP/1.1\r\n"),
+            "{}",
+            connects[0].raw
+        );
+        assert_eq!(connects[0].header("host"), Some("a.test:443"));
+        let connections = proxy.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(
+            connections[0].bytes_written,
+            (ESTABLISHED.len() + REPLY.len()) as u64,
+            "the proxy answered the first bytes the client sent after the 200"
+        );
+    }
+
+    /// §5.8's table, rows 2 and 4 (webfetch plan test 2): the proxy's host is resolved through the
+    /// agent's own resolver, and the target's name never reaches it. A recording wrapper around the
+    /// `PinnedResolver` of a proxied hop sees the proxy's host once and nothing else.
+    #[test]
+    fn on_a_proxied_hop_ureq_asks_the_resolver_for_the_proxys_host_only_never_the_target() {
+        let proxy = TestProxy::start(
+            ConnectReply::Established,
+            vec![("/p", Reply::text(200, "text/plain", "ok"))],
+        );
+        let endpoint = endpoint_for(&proxy);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let resolver = Recording {
+            inner: PinnedResolver::new(endpoint.host.clone(), vec![proxy.addr()]),
+            asked: Arc::clone(&asked),
+        };
+        let url = parse("http://a.test/p").expect("a URL");
+
+        let mut response = send_through(&url, proxied_config(AMPLE, &endpoint), resolver, ample())
+            .expect("a response");
+        drain(&mut response);
+
+        assert_eq!(
+            *asked.lock().expect("not poisoned"),
+            ["127.0.0.1"],
+            "the proxy's host, once, and never a.test"
+        );
+        assert_eq!(proxy.connects().len(), 1);
+    }
+
+    /// The proxied hop's resolver is pinned to the proxy's host, so a resolver pinned to anything
+    /// else (the target, say) fails the hop closed before any connection, the way a direct hop's
+    /// does for a host it was not pinned to.
+    #[test]
+    fn a_proxied_hop_whose_resolver_is_pinned_to_another_host_fails_closed_before_any_connection() {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![("/p", Reply::new(200))]);
+        let endpoint = endpoint_for(&proxy);
+        let url = parse("http://a.test/p").expect("a URL");
+
+        for pinned in ["a.test", "localhost", "127.0.0.2"] {
+            let resolver = PinnedResolver::new(pinned, vec![proxy.addr()]);
+
+            let outcome = send_through(&url, proxied_config(AMPLE, &endpoint), resolver, ample());
+
+            match outcome {
+                Err(HopError::Protocol { detail }) => assert!(
+                    detail.contains("127.0.0.1") && detail.contains(pinned),
+                    "{pinned}: {detail}"
+                ),
+                other => panic!(
+                    "{pinned}: expected a refusal, got {:?}",
+                    other.map(|r| r.status())
+                ),
+            }
+        }
+        assert!(proxy.connections().is_empty(), "nothing connected");
+    }
+
+    /// §5.8's table, rows 5 and 6 (webfetch plan test 13): the config of a proxied hop names the
+    /// route's endpoint and nothing `Config::default()` read from the machine, resolves the target
+    /// remotely, and carries no `NO_PROXY` list, so `ureq` never matches the target against one.
+    #[test]
+    fn the_proxied_config_is_the_endpoint_resolving_the_target_remotely_with_no_no_proxy_list() {
+        let endpoint = endpoint_at("http://user:secret@127.0.0.1:9090/");
+
+        let config = proxied_config(Duration::from_secs(7), &endpoint);
+
+        let proxy = config.proxy().expect("a proxy on a proxied hop");
+        assert_eq!(
+            proxy, &endpoint.proxy,
+            "the route's endpoint, whatever the machine exports"
+        );
+        assert_eq!(proxy.host(), "127.0.0.1");
+        assert_eq!(proxy.port(), 9090);
+        assert_eq!(proxy.protocol(), ureq::ProxyProtocol::Http);
+        assert!(
+            !proxy.resolve_target(),
+            "the proxy resolves the target, not ureq"
+        );
+        for target in [
+            "http://a.test/",
+            "https://a.test/",
+            "http://localhost/",
+            "http://127.0.0.1/",
+            "https://[::1]/",
+            "http://10.0.0.1/",
+        ] {
+            let uri: http::Uri = target.parse().expect("a uri");
+            assert!(!proxy.is_no_proxy(&uri), "{target}");
+        }
+        // The rest of the config is the direct hop's, line for line.
+        assert_eq!(config.max_redirects(), 0);
+        assert!(!config.http_status_as_error());
+        assert_eq!(config.timeouts().global, Some(Duration::from_secs(7)));
+    }
+
+    /// Credentials in the proxy URL go to the proxy as `Proxy-Authorization` and nowhere else:
+    /// `Basic` and the base64 of `user:secret`, on the `CONNECT` only.
+    #[test]
+    fn a_proxy_with_credentials_gets_proxy_authorization_on_the_connect_and_not_inside_the_tunnel()
+    {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![("/p", Reply::new(204))]);
+        let endpoint = endpoint_at(&format!("http://user:secret@{}", proxy.addr()));
+        let url = parse("http://a.test/p").expect("a URL");
+
+        let response =
+            send_via_proxy(&url, &endpoint, vec![proxy.addr()], ample()).expect("a response");
+
+        assert_eq!(response.status(), 204);
+        let requests = proxy.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].header("proxy-authorization"),
+            Some("Basic dXNlcjpzZWNyZXQ=")
+        );
+        assert!(
+            !requests[1].raw.contains("dXNlcjpzZWNyZXQ=") && !requests[1].raw.contains("secret"),
+            "the target must not see the proxy's credentials: {}",
+            requests[1].raw
+        );
+        assert_eq!(requests[1].header("proxy-authorization"), None);
+    }
+
+    /// §5.8's "How `ureq` does it", row 1: anything but a `200` fails the tunnel with
+    /// `Error::ConnectProxyFailed`, which is a `ProxyRefused` carrying `ureq`'s own text, the code
+    /// printed twice (`StatusCode::as_str` is the number).
+    #[test]
+    fn a_refused_connect_is_a_proxy_refusal_carrying_ureqs_own_text() {
+        for status in [403u16, 407, 502] {
+            let proxy =
+                TestProxy::start(ConnectReply::Refused(status), vec![("/p", Reply::new(200))]);
+
+            let outcome = proxied(&proxy, "http://a.test/p", AMPLE);
+
+            assert_eq!(
+                outcome.map(|r| r.status()),
+                Err(HopError::ProxyRefused {
+                    detail: format!("proxy server responded {status}/{status}")
+                }),
+                "{status}"
+            );
+            assert_eq!(proxy.connects().len(), 1, "{status}");
+            assert_eq!(
+                proxy.requests().len(),
+                1,
+                "{status}: nothing was sent after the refusal"
+            );
+        }
+    }
+
+    /// The other half of `ConnectProxyFailed` (`connect.rs:130-137`): a proxy that closes the
+    /// connection without answering the `CONNECT` is also a refused tunnel, "did not respond",
+    /// and not a connect failure: the connection was made, and the proxy is who dropped it.
+    #[test]
+    fn a_proxy_that_closes_without_answering_the_connect_is_a_proxy_refusal() {
+        let proxy = TestProxy::start(ConnectReply::Close, vec![("/p", Reply::new(200))]);
+
+        let outcome = proxied(&proxy, "http://a.test/p", AMPLE);
+
+        assert_eq!(
+            outcome.map(|r| r.status()),
+            Err(HopError::ProxyRefused {
+                detail: "proxy server did not respond".to_string()
+            })
+        );
+        assert_eq!(proxy.connects().len(), 1);
+    }
+
+    /// A dead proxy is a connect failure, and the target hears nothing: this hop has no other
+    /// route (Global Constraint 24). The target here is a live listener, named by its literal, which
+    /// a silent direct fallback would have reached.
+    #[test]
+    fn a_dead_proxy_is_a_connect_error_and_a_live_target_is_never_reached_directly() {
+        let witness = TestServer::start(vec![("/x", Reply::text(200, "text/plain", "reached"))]);
+        let dead = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            listener.local_addr().expect("address")
+        };
+        let endpoint = endpoint_at(&format!("http://{dead}"));
+        let target = parse(&format!("http://{}/x", witness.addr())).expect("a URL");
+
+        let outcome = send_via_proxy(&target, &endpoint, vec![dead], ample());
+
+        assert!(
+            matches!(outcome, Err(HopError::Connect { .. })),
+            "{:?}",
+            outcome.map(|r| r.status())
+        );
+        assert!(witness.connections().is_empty(), "no direct retry");
+        assert!(witness.requests().is_empty());
+    }
+
+    /// The proxy leg is bound by the budget: a proxy that reads the `CONNECT` and never answers it
+    /// cannot hold the hop past its deadline. (`ureq`'s own `timeout_global` is what ends this one;
+    /// the next test is the one that needs the absolute stage.)
+    #[test]
+    fn a_proxy_that_never_answers_the_connect_runs_into_the_deadline() {
+        let proxy = TestProxy::start(ConnectReply::Silent, vec![]);
+        let started = Instant::now();
+
+        let outcome = proxied(&proxy, "http://a.test/p", BUDGET);
+
+        assert_eq!(outcome.map(|r| r.status()), Err(HopError::Timeout));
+        assert!(
+            started.elapsed() < BUDGET + SLACK,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(proxy.connects().len(), 1, "the CONNECT reached it");
+    }
+
+    /// The deadline stage wraps the tunnel too, "on a direct hop and a proxied one alike": the TLS
+    /// handshake of an `https://` target that trickles in inside the tunnel (a valid record header,
+    /// then one byte every 100 ms, the script of the direct test above) cannot outlive the budget.
+    /// Without the stage under TLS, every read of the handshake gets the initial remaining time and
+    /// this runs for the length of the drip.
+    #[test]
+    fn a_tls_handshake_that_trickles_in_inside_the_tunnel_cannot_outlive_the_deadline() {
+        let mut script = vec![(Duration::ZERO, vec![0x16, 0x03, 0x03, 0x40, 0x00])];
+        script.extend((0..200).map(|_| (Duration::from_millis(100), vec![0x01])));
+        let proxy = TestProxy::start_raw(script);
+        let started = Instant::now();
+
+        let outcome = proxied(&proxy, "https://a.test/p", BUDGET);
+
+        assert_eq!(outcome.map(|r| r.status()), Err(HopError::Timeout));
+        assert!(
+            started.elapsed() < BUDGET + SLACK,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(proxy.connects().len(), 1, "the tunnel was opened first");
+    }
+
+    /// `send_via_proxy` has an `Endpoint`, which only `proxy::endpoint` builds and which never holds
+    /// a SOCKS proxy. If one were built by hand anyway, the connector chain (which lost `ureq`'s
+    /// own SOCKS guard) must still refuse it, with nothing sent, instead of ignoring the proxy and
+    /// connecting to the target directly (the coordinator's carry-forward from Task 5).
+    #[test]
+    fn send_via_proxy_still_refuses_a_socks_endpoint_built_by_hand_and_nothing_connects() {
+        let witness = TestServer::start(vec![("/x", Reply::new(200))]);
+        let target = parse(&format!("http://{}/x", witness.addr())).expect("a URL");
+        for scheme in ["socks5", "socks5h", "socks4", "socks4a"] {
+            let by_hand = Endpoint {
+                proxy: ureq::Proxy::new(&format!("{scheme}://127.0.0.1:1080")).expect("a proxy"),
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                display: format!("127.0.0.1:1080 ({scheme})"),
+            };
+
+            let outcome = send_via_proxy(&target, &by_hand, vec![witness.addr()], ample());
+
+            match outcome {
+                Err(HopError::Protocol { detail }) => {
+                    assert!(
+                        detail.contains("only http and https proxies"),
+                        "{scheme}: {detail}"
+                    );
+                }
+                other => panic!(
+                    "{scheme}: expected a refusal, got {:?}",
+                    other.map(|r| r.status())
+                ),
+            }
+        }
+        assert!(
+            witness.connections().is_empty(),
+            "nothing was sent anywhere"
+        );
+    }
+
+    #[test]
+    fn a_proxied_hop_whose_deadline_has_passed_sends_nothing() {
+        let proxy = TestProxy::start(ConnectReply::Established, vec![("/p", Reply::new(200))]);
+
+        let outcome = send_via_proxy(
+            &parse("http://a.test/p").expect("a URL"),
+            &endpoint_for(&proxy),
+            vec![proxy.addr()],
+            Instant::now(),
+        );
+
+        assert_eq!(outcome.map(|r| r.status()), Err(HopError::Timeout));
+        assert!(proxy.connections().is_empty());
     }
 }
