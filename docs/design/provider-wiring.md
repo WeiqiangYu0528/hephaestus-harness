@@ -360,7 +360,10 @@ can name them: `pub use hephaestus_core::{AgentConfig, ProviderProfile, Dialect,
 New `crates/cli/src/config.rs`. Adds the **`toml`** external dependency (boundary edit, §3.7).
 
 - **Default file:** `./hephaestus.toml` — project-local, the sibling of the existing
-  `./hephaestus.db` default (`DEFAULT_DB` in `main.rs`). `--config PATH` overrides which file.
+  `./hephaestus.db` default *(amended 2026-10-02: the database default moved to
+  `$HEPH_STATE_DIR/projects/<key>/`, state-dir.md; `./hephaestus.toml` stays project-local because
+  it is user-authored config)* (`DEFAULT_DB` in `main.rs`, since deleted by state-dir.md §5).
+  `--config PATH` overrides which file.
 - **Precedence:** `--config` selects the *file*; per *field*, **env overlay > file value > built-in
   default**. Value-level CLI flags are out of v1 (SMALL; no `clap`, GC6). Env overlays reuse the
   names `live.rs` already reads, for continuity: `HEPH_OPENAI_BASE_URL`, `HEPH_OPENAI_MODEL`,
@@ -404,7 +407,8 @@ let server = match config::load(config_flag)? {
 In `run_repl` the config is loaded on the main thread and the `AgentConfig` (plain `Send` data)
 is `move`d into the server thread, which builds `LiveIngredients` there. The no-config case keeps
 the REPL fully usable for `new`/`sessions`/`log`/`context`; only `say` (a turn) reports the honest
-error. `db_path`'s bare linear scan gains a `--config PATH` twin.
+error. `db_path`'s bare linear scan gains a `--config PATH` twin (`db_path` is now `db_flag`,
+state-dir.md §5).
 
 ### 3.6 The session-model vs config-model rule
 

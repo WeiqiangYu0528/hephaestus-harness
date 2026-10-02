@@ -11,6 +11,11 @@
 //! `main.rs` is a thin driver over this crate: argv parsing, the pipe pair, the server thread,
 //! and `std::io::stdin`/`stdout` — the one place in the crate that touches any of those
 //! (Global Constraint 7, 10).
+//!
+//! [`state`] is the one module the REPL does not use (docs/design/state-dir.md §5): where a
+//! project folder's database, eviction side-cars and state directory live. It is a library module
+//! rather than part of `main.rs` so that `tests/end_to_end.rs`, which links this crate's library
+//! target only, can compute the exact default database path the binary will.
 
 pub mod command;
 pub mod config;
@@ -18,3 +23,4 @@ pub mod connection;
 pub mod render;
 pub mod repl;
 pub mod session;
+pub mod state;

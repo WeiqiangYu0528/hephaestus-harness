@@ -105,6 +105,31 @@ the config, which beats the built-in `Ask`.
   prints no notice; that needs a protocol change and is deferred. Unknown `[permission]` keys are
   ignored, like every other config key.
 
+*Amended 2026-10-02 — where `--db` points by default (state-dir.md).* Omitting `--db` no longer
+means `./hephaestus.db` in the project folder. The default is
+**`$HEPH_STATE_DIR/projects/<key>/hephaestus.db`** (`$HEPH_STATE_DIR` defaults to `~/.hephaestus`;
+`<key>` is the canonical cwd with `/` → `-` plus a 16-hex FNV-1a hash, state-dir.md §2). An explicit
+`--db` is unchanged: relative to the current directory, it never creates a folder and never prints
+the notice.
+- **One resolver.** `state::resolve_db` (`crates/cli/src/state.rs`) builds the default, in one
+  place; `main.rs` keeps only the bare `--db` scan (`db_flag`, `None` when the flag is absent). The
+  attach clients (`gui`, bare `hephaestus`) compute the default exactly as the daemon does and hand
+  it down as `--db <abs>`, so a daemon started by hand with no `--db` is the one a default `gui`
+  finds.
+- **The new open order.** Every process that builds a `Server` (`repl`, `tui --no-daemon`, `serve`,
+  `serve --listen`) runs canonical cwd → state directory → `state::ensure_project_dir`
+  (`projects/` and `projects/<key>/`, both `0700`; a loose `projects/` is refused, not repaired) →
+  `state::resolve_db` → the notice → `open_store` → the rest, whatever `--db` says: the eviction
+  side-cars live in that folder too (state-dir.md §7). These paths used to open the store first, so
+  an unset `$HOME` created `./hephaestus.db` and then failed. `gui`, bare `hephaestus` and `--help`
+  create nothing, and neither does a refused invocation (a bad `--listen`, `--permission-mode` or
+  `--idle-shutdown`).
+- **The notice.** When the database was defaulted and `./hephaestus.db` exists in the folder, one
+  line on **stderr** (never stdout) names the new path and the `--db ./hephaestus.db` that keeps the
+  old file in use. The old file is never opened, moved or deleted (state-dir.md §6).
+- `serve --listen` also refuses to start beside a still-live daemon from an older build serving the
+  same database (state-dir.md §3.4).
+
 ### 2.1 Correlation, and why there is no reader thread
 
 Responses and notifications interleave on pipe B. The rule is deliberately the simplest one
@@ -346,6 +371,7 @@ crates/cli/src/
   render.rs        ContextView / Event / RpcError → String
   session.rs       REPL state: current session, capabilities, next turn; builds the drafts
   repl.rs          the loop: read line → parse → act → render, generic over R/W
+  state.rs         default database path, legacy-db notice, project state folder (state-dir.md §5)
 ```
 
 `repl::run<R: BufRead, W: Write>(conn, input, output)` holds no IO of its own, which is what

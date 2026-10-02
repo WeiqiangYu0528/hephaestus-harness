@@ -65,7 +65,8 @@ cargo run -p hephaestus-cli -- gui [--db PATH] [--config PATH] [--no-open]  # fi
 
 `serve --listen` **is** the daemon; `gui` *finds or starts* one and exits — which is why they
 are two verbs and not `serve --open` (gateway-crate.md §8.2). One daemon per project directory,
-keyed by canonicalized cwd in `$HEPH_STATE_DIR/daemons/` (default `~/.hephaestus`), mode
+keyed by the canonicalized cwd's state key (state-dir.md §2, shared with
+`$HEPH_STATE_DIR/projects/`) in `$HEPH_STATE_DIR/daemons/` (default `~/.hephaestus`), mode
 `0600`; the per-boot secret rides the URL fragment, never a query string
 (gateway-crate.md §5.6, §6). An idle daemon exits after 300 s with no admitted connection and
 no running turn — `--idle-shutdown off|SECONDS` overrides it (gateway-crate.md §6.6).
@@ -86,7 +87,12 @@ entry. One consequence is a recorded gap, not a feature: an attaching client's `
 silently ignored when a daemon is already running, because `DaemonRecord` carries `db` but not
 `config` (gateway-crate.md §16 Q12).
 
-`--db` defaults to `./hephaestus.db`. With no config at all, providers are discovered: a
+`--db` defaults to `$HEPH_STATE_DIR/projects/<key>/hephaestus.db` (default `~/.hephaestus`;
+`<key>` is the canonical cwd with `/` → `-` plus a 16-hex FNV-1a hash —
+docs/design/state-dir.md §2). An explicit `--db` is still relative to the current directory.
+The project folder holds only user-authored files: `hephaestus.toml`, `.mcp.json`,
+`.hephaestus/` (memory and skills). An old `./hephaestus.db` is never opened unless `--db` names
+it, and a one-line stderr notice says so. With no config at all, providers are discovered: a
 running Ollama at 127.0.0.1:11434, then `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY` — models
 listed live from each (docs/design/provider-wiring.md §3.9). `./hephaestus.toml` / `--config` /
 `HEPH_OPENAI_*` override discovery: explicit beats discovered, and within explicit config the

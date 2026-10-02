@@ -54,6 +54,7 @@ use hephaestus_cli::config;
 use hephaestus_cli::connection::Connection;
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
+use hephaestus_cli::state::{self, DbChoice};
 use hephaestus_events::PermissionMode;
 use hephaestus_gateway::assets;
 use hephaestus_gateway::auth::Secret;
@@ -66,9 +67,6 @@ use hephaestus_server::{
     AgentConfig, CoreSystemClock, LiveIngredients, RediscoveringNoProviders, Server, SessionStore,
     serve, serve_stdio,
 };
-
-/// Where `--db` points when the flag is omitted.
-const DEFAULT_DB: &str = "./hephaestus.db";
 
 /// Where `--listen` points when the flag is omitted (gateway-crate.md §8.1): unchanged wire
 /// behavior, NDJSON on stdin/stdout.
@@ -138,7 +136,7 @@ fn main() -> ExitCode {
                 }
             };
             run_tui(
-                &db_path(&args),
+                db_flag(&args),
                 config_path(&args),
                 mcp_config_path(&args),
                 continue_flag(&args),
@@ -155,7 +153,7 @@ fn main() -> ExitCode {
                 }
             };
             run_repl(
-                &db_path(&args),
+                db_flag(&args),
                 config_path(&args),
                 mcp_config_path(&args),
                 permission_mode,
@@ -174,31 +172,34 @@ fn main() -> ExitCode {
     }
 }
 
-/// Reads `--db PATH` out of `args`, defaulting to `DEFAULT_DB`. No other flags exist, so a
-/// bare linear scan is the whole parser — the same "no `clap`" reasoning as `command::parse`
-/// (Global Constraint 6).
-fn db_path(args: &[String]) -> PathBuf {
+/// Reads `--db PATH` out of `args`: `Some(path)` when the flag is present with a value, `None`
+/// otherwise. **There is no default here** (state-dir.md §5): the default database depends on the
+/// state directory and the canonical cwd, neither of which a bare argv scan has, so it is built in
+/// one place — [`state::resolve_db`] — and `None` here means only "the user did not name one". No
+/// other flags exist, so a bare linear scan is the whole parser — the same "no `clap`" reasoning
+/// as `command::parse` (Global Constraint 6).
+fn db_flag(args: &[String]) -> Option<PathBuf> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if arg == "--db"
             && let Some(path) = rest.next()
         {
-            return PathBuf::from(path);
+            return Some(PathBuf::from(path));
         }
     }
-    PathBuf::from(DEFAULT_DB)
+    None
 }
 
 /// Whether `--continue` was passed (tui only — tui-crate.md §5 (v2)): resume the most
 /// recent open session whose cwd matches, instead of creating a fresh one. Same bare-scan
-/// reasoning as [`db_path`].
+/// reasoning as [`db_flag`].
 fn continue_flag(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--continue")
 }
 
-/// Reads `--config PATH` out of `args` — `db_path`'s twin, but with no built-in default value
-/// of its own: `None` here means "let `config::load` fall back to its own default
-/// (`./hephaestus.toml`)", not "no config at all" (provider-wiring plan Task 4).
+/// Reads `--config PATH` out of `args` — [`db_flag`]'s twin: `None` here means "let
+/// `config::load` fall back to its own default (`./hephaestus.toml`)", not "no config at all"
+/// (provider-wiring plan Task 4).
 fn config_path(args: &[String]) -> Option<PathBuf> {
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -508,8 +509,8 @@ fn canonical_cwd() -> Result<PathBuf, String> {
 /// transformation that provides one without resolving symlinks in a file that might not be
 /// there.
 ///
-/// The join alone is not enough (S1, adversarial review 2026-08-24): `DEFAULT_DB` is
-/// `"./hephaestus.db"`, so with no `--db` at all the un-normalized join produced
+/// The join alone is not enough (S1, adversarial review 2026-08-24): the default `--db` was the
+/// literal `"./hephaestus.db"`, so with no `--db` at all the un-normalized join produced
 /// `<cwd>/./hephaestus.db` — a string a later caller who canonicalizes (or simply joins
 /// without the redundant `.`) never reproduces byte-for-byte, and `registry::discover`
 /// compares `record.db` to the caller's own string with `!=`
@@ -519,6 +520,10 @@ fn canonical_cwd() -> Result<PathBuf, String> {
 /// resolved the same `--db` the ordinary way. [`normalize_lexically`] fixes this without
 /// touching the filesystem: `Path::canonicalize` needs the target to exist, which a
 /// not-yet-created database file usually does not.
+///
+/// That literal default is gone (state-dir.md §5): the default database is now an absolute path
+/// from [`state::default_db_path`]. The hazard survives for the one value state-dir.md §6's notice
+/// tells a user to type, `--db ./hephaestus.db`, and the S1 test now pins that.
 fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -597,6 +602,14 @@ fn resolve_state_dir() -> Result<PathBuf, String> {
 /// `HEPH_STATE_DIR` is refused outright rather than silently accepted as cwd-relative, for the
 /// same reason: the registry directory must be somewhere the user actually pointed at, not
 /// wherever the process happened to be started from.
+///
+/// **A non-empty but relative `$HOME` is refused the same way, one variable over (state-dir.md
+/// §4).** Before the default database moved, a relative `$HOME` made only the registry
+/// cwd-relative. Now the database lives under this directory too, so `HOME=rel` would put it at
+/// `./rel/.hephaestus/projects/…` — back inside whatever folder the process was started from,
+/// defeating the ruling that the project folder holds only files a human wrote. `$HOME` is
+/// consulted only when `HEPH_STATE_DIR` is unset or empty, so a relative `$HOME` beside an
+/// absolute `HEPH_STATE_DIR` is not an error here.
 fn resolve_state_dir_from(
     heph_state_dir: Option<String>,
     home: Option<String>,
@@ -614,12 +627,49 @@ fn resolve_state_dir_from(
         };
     }
     match home.filter(|h| !h.is_empty()) {
-        Some(home) => Ok(PathBuf::from(home).join(".hephaestus")),
+        Some(home) => {
+            let path = PathBuf::from(&home);
+            if path.is_absolute() {
+                Ok(path.join(".hephaestus"))
+            } else {
+                Err(format!(
+                    "HOME must be an absolute path, got {home:?} — a relative value would make \
+                     the default state directory ($HOME/.hephaestus), and with it every \
+                     database, depend on wherever the process happened to be started from"
+                ))
+            }
+        }
         None => Err(
             "cannot resolve the daemon state directory: neither $HEPH_STATE_DIR nor $HOME is set"
                 .to_string(),
         ),
     }
+}
+
+/// state-dir.md §5-§6, shared by all six call sites: resolves the database through the one
+/// resolver ([`state::resolve_db`]) and, when the user did not name one but an older
+/// `./hephaestus.db` is sitting in this folder, prints §6's one-line notice on **stderr**. Never
+/// stdout: that is NDJSON for `serve` on stdio, exactly one ready line for `serve --listen` and
+/// exactly one URL line for `gui`.
+///
+/// The `is_file()` below is the ONE look this process ever takes at the old file — a `stat`,
+/// never an open, read, copy, move or delete (state-dir-plan.md Global Constraint 7). It is
+/// skipped altogether when `--db` was given, because the notice cannot apply then. `cwd` is the
+/// canonical cwd and `cwd_string` its `to_string_lossy()` form, the string `DaemonRecord.cwd`
+/// carries and the key is computed from.
+fn resolve_db_with_notice(
+    db_flag: Option<PathBuf>,
+    state_dir: &Path,
+    cwd: &Path,
+    cwd_string: &str,
+) -> DbChoice {
+    let choice = state::resolve_db(db_flag, state_dir, cwd_string);
+    let legacy_present =
+        matches!(choice, DbChoice::Default(_)) && cwd.join(state::DB_FILE_NAME).is_file();
+    if let Some(notice) = state::legacy_db_notice(&choice, cwd, legacy_present) {
+        eprintln!("{notice}");
+    }
+    choice
 }
 
 /// spec §6.5 step 6's exact ready-line prefix — the one wire contract between
@@ -718,6 +768,10 @@ fn print_help() {
     );
     println!(
         "               HEPH_OPENAI_BASE_URL / HEPH_OPENAI_MODEL / HEPH_OPENAI_API_KEY overlay it"
+    );
+    println!(
+        "--db PATH      the event log (default $HEPH_STATE_DIR/projects/<folder key>/hephaestus.db; \
+         $HEPH_STATE_DIR defaults to ~/.hephaestus)"
     );
     println!();
     print!("{}", command::HELP);
@@ -932,10 +986,22 @@ fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConf
 /// builds afterward, so a `.mcp.json` configured on a daemon that started provider-less is no
 /// longer unwired until restart — the moment a provider appears, the rebuilt ingredients carry
 /// the pool too.
+///
+/// state-dir.md §7.2: `eviction_dir` — `state::eviction_dir(&state_dir, &cwd_string)`, which each
+/// of the four callers passes — is applied on BOTH branches (`LiveIngredients::with_eviction_dir`,
+/// and `RediscoveringNoProviders::with_eviction_dir`, which carries it onto every
+/// `LiveIngredients` its `rediscover` builds later), so every production session's oversized tool
+/// output is saved under `projects/<key>/evicted/` rather than in the project folder, and `core`
+/// changes by zero lines. It is a required parameter, not an `Option`: forgetting it is a compile
+/// error, not a silent in-project write.
+// Eight parameters: state-dir-plan.md T3 added `eviction_dir` to the seven that were already here.
+// Each is a distinct fact this one construction site needs, not an accretion to trim.
+#[allow(clippy::too_many_arguments)]
 fn server_for(
     store: SessionStore,
     cfg: Option<AgentConfig>,
     workspace: PathBuf,
+    eviction_dir: PathBuf,
     mcp_config: hephaestus_server::McpConfig,
     mcp_pin_path: PathBuf,
     hooks_config: hephaestus_server::HookConfig,
@@ -979,7 +1045,7 @@ fn server_for(
     let max_turns = cfg.as_ref().map(|c| c.concurrency.max_turns);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => {
-            let live = LiveIngredients::new(cfg, home.clone());
+            let live = LiveIngredients::new(cfg, home.clone()).with_eviction_dir(eviction_dir);
             if mcp_config.servers.is_empty() {
                 Box::new(live)
             } else {
@@ -990,7 +1056,7 @@ fn server_for(
             }
         }
         None => {
-            let rediscovering = RediscoveringNoProviders::new();
+            let rediscovering = RediscoveringNoProviders::new().with_eviction_dir(eviction_dir);
             let rediscovering = match home.clone() {
                 Some(dir) => rediscovering.with_home_dir(dir),
                 None => rediscovering,
@@ -1084,7 +1150,8 @@ fn open_store(path: &Path) -> Result<SessionStore, ExitCode> {
 /// [--dev-origin URL] [--idle-shutdown off|SECONDS]` (gateway-crate.md §8.1, plan Task 14).
 /// Parses `--listen` FIRST, before anything else touches the filesystem or the network: an
 /// invalid value must exit `FAILURE` having opened no store and bound no socket (this task's
-/// test 3) — a typo must never create a database.
+/// test 3) — a typo must never create a database, **or a state folder** (state-dir.md §4:
+/// `projects/<key>/` is prepared only after this parse and the argv validation below succeed).
 fn run_serve(args: &[String]) -> ExitCode {
     let endpoint = match parse_listen(args) {
         Ok(endpoint) => endpoint,
@@ -1114,7 +1181,7 @@ fn run_serve(args: &[String]) -> ExitCode {
         // stdio:// (the default, and a bare `hephaestus serve`): byte-identical to every
         // commit before this task (spec §10) — no `Listener`, no accept/dispatch threads.
         Endpoint::Stdio => run_serve_stdio(
-            &db_path(args),
+            db_flag(args),
             config_path(args),
             mcp_config_path(args),
             permission_mode,
@@ -1138,20 +1205,20 @@ fn run_serve(args: &[String]) -> ExitCode {
 /// before (no daemon registry entry for `stdio://`) — it does now, purely to resolve
 /// `.mcp.json`'s user scope and the approval pin store path, the same `resolve_state_dir` call
 /// `run_serve_ws`/`run_repl`/`run_tui` already make.
+///
+/// Amended a third time by state-dir.md §5 (state-dir-plan.md T3): the database is no longer
+/// `./hephaestus.db` by default, so this function now resolves the state directory FIRST and
+/// prepares the folder's state before the store is opened — canonical cwd → state directory →
+/// `state::ensure_project_dir` → `state::resolve_db` → the legacy notice (stderr) → `open_store`
+/// → the rest. This is the **third** named exception to the identity claim above, beside
+/// protocol-amendments-gui Task 9 and mcp-plan Task 12: it changes where the database lives, not
+/// the NDJSON framing or dispatch the claim is about. Stdout stays NDJSON and nothing else.
 fn run_serve_stdio(
-    db_path: &Path,
+    db_flag: Option<PathBuf>,
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
     permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
-    let store = match open_store(db_path) {
-        Ok(store) => store,
-        Err(code) => return code,
-    };
-    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
-        Ok(cfg) => cfg,
-        Err(code) => return code,
-    };
     let workspace = match canonical_cwd() {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -1166,6 +1233,20 @@ fn run_serve_stdio(
             return ExitCode::FAILURE;
         }
     };
+    let cwd_string = workspace.to_string_lossy().into_owned();
+    if let Err(e) = state::ensure_project_dir(&state_dir, &cwd_string) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let db = resolve_db_with_notice(db_flag, &state_dir, &workspace, &cwd_string);
+    let store = match open_store(db.path()) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
     let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
         Ok(cfg) => cfg,
         Err(code) => return code,
@@ -1178,6 +1259,7 @@ fn run_serve_stdio(
         store,
         cfg,
         workspace,
+        state::eviction_dir(&state_dir, &cwd_string),
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
@@ -1198,6 +1280,29 @@ fn run_serve_stdio(
     }
 }
 
+/// state-dir.md §3.4's refusal text, as plain data — what [`run_serve_ws`] prints on stderr before
+/// exiting `FAILURE` when [`registry::live_legacy_record`] found a daemon from a build before
+/// state-dir.md still serving this database under the old registry name (`legacy_path`, the one
+/// place this build no longer looks). Split out as a pure builder so the exact words are an
+/// ordinary unit test, the same "decision, not IO" split as [`version_gate`] and
+/// [`mcp_config_ignored_warning`]. `record.db` equals the database about to be opened: that is
+/// one of the guard's own conditions.
+///
+/// **Transitional**, with `registry::legacy_key_for_cwd`'s removal trigger (state-dir.md §3.4):
+/// delete this, the guard's call in `run_serve_ws` and their tests at 1.0, or earlier once the
+/// maintainer rules that no pre-change daemon can still be running.
+fn legacy_daemon_refusal(record: &DaemonRecord, legacy_path: &Path) -> String {
+    format!(
+        "hephaestus: refusing to start: a daemon from an older hephaestus build (pid {pid}) is \
+         still serving {db} for this folder, registered as {path}, where this build no longer \
+         looks — a second daemon would make two writers on one database; stop it (kill {pid}) \
+         and run this again",
+        pid = record.pid,
+        db = record.db,
+        path = legacy_path.display()
+    )
+}
+
 /// `--listen ws://IP:PORT`: spec §6.5's daemon-side order exactly, steps 5 and 6 inverted per
 /// Amendment A2 (`Listener::run` blocks, so the ready line must print between `bind` returning
 /// and `run` starting the accept thread, not after it — there is no readiness callback).
@@ -1215,6 +1320,17 @@ fn run_serve_stdio(
 /// call just published. Nothing in this function had to change to get that — it falls out of
 /// `listener` being an ordinary owned local on every path through this function, early returns
 /// included.
+///
+/// **state-dir.md §4-§5, §3.4: the order before `Listener::bind`.** Canonical cwd → state
+/// directory → this function's own argv validation (`--idle-shutdown`, `--permission-mode`) →
+/// `state::ensure_project_dir` → `state::resolve_db` → the legacy notice (stderr) → `db_abs` →
+/// the transitional guard ([`registry::live_legacy_record`]) → `Listener::bind` → `open_store`.
+/// The project folder is prepared whatever `--db` says (the eviction side-cars live there) and
+/// only after the argv validation, so a refused invocation creates nothing; and it is prepared
+/// BEFORE `bind`, so a daemon that cannot prepare its folder never publishes a record. The guard
+/// refuses to start beside a still-live daemon from an older build that registered under the
+/// retired key and serves this very database — the one way this build's new key would otherwise
+/// let a second writer open the file §6's notice tells a user to name.
 fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
     let cwd = match canonical_cwd() {
         Ok(cwd) => cwd,
@@ -1223,7 +1339,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let db_abs = absolute_path(&cwd, &db_path(args));
+    let cwd_string = cwd.to_string_lossy().into_owned();
     let state_dir = match resolve_state_dir() {
         Ok(dir) => dir,
         Err(e) => {
@@ -1249,9 +1365,45 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         }
     };
 
+    // state-dir.md §4-§6, after the argv validation above (a refused invocation creates nothing)
+    // and before `Listener::bind` (a daemon that cannot prepare its folder never publishes a
+    // record). `db_abs` comes from the choice: a spawned daemon's `--db <abs>` is `Explicit` and
+    // prints no notice; a hand-run `serve --listen` with no `--db` resolves the default exactly
+    // as its client does, so the two agree byte for byte (state-dir.md §5).
+    if let Err(e) = state::ensure_project_dir(&state_dir, &cwd_string) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let db = resolve_db_with_notice(db_flag(args), &state_dir, &cwd, &cwd_string);
+    let db_abs = absolute_path(&cwd, db.path());
+
+    // state-dir.md §3.4, the transitional guard — before `Listener::bind`, so a refused start
+    // publishes no record. The two strings are the `to_string_lossy()` forms a `DaemonRecord`
+    // carries. `FAILURE`, never `EXIT_DAEMON_EXISTS`, which a client reads as a lost start race
+    // (`lost_the_start_race`); a client that spawned this daemon reports the line through
+    // `SpawnError::Died`'s log tail like any other failed start.
+    let db_string = db_abs.to_string_lossy().into_owned();
+    match registry::live_legacy_record(&state_dir, &cwd_string, &db_string) {
+        Ok(None) => {}
+        Ok(Some(record)) => {
+            let legacy_path = state_dir.join("daemons").join(format!(
+                "{}.json",
+                registry::legacy_key_for_cwd(&cwd_string)
+            ));
+            eprintln!("{}", legacy_daemon_refusal(&record, &legacy_path));
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     // `cwd` is about to move into `config` below; `workspace` is the same canonicalized path,
     // kept around for `server_for` (gui.md §7.6, spec §4.6, Task 9).
     let workspace = cwd.clone();
+    // state-dir.md §7.2: computed while `state_dir` is still ours, before it moves into `config`.
+    let eviction_dir = state::eviction_dir(&state_dir, &cwd_string);
     // `state_dir` is about to move into `config` below too; mcp-plan.md Task 12 needs it again
     // afterward, for `.mcp.json`'s user scope and the approval pin store path — the same
     // "kept around, read twice" shape `workspace`'s own comment just above already has.
@@ -1310,6 +1462,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         store,
         cfg,
         workspace,
+        eviction_dir,
         mcp_config,
         state_dir_for_mcp.join("mcp-approvals.json"),
         hooks_config,
@@ -1784,23 +1937,23 @@ fn discover_or_start(
         match discover() {
             Ok(Discovery::Live(record)) => return Ok(record),
             Ok(Discovery::Foreign(record)) => {
-                // A38 (adversarial review 2026-08-25, new spec §16 Q11): a diagnostic-only
-                // addition, not a behaviour change — when the two cwds are DIFFERENT but
-                // flatten to the SAME registry key (spec §6.1's own named ambiguity: a `-` in
-                // a directory name can collide with a `/`), say so, so an operator sees the
-                // actual cause instead of needing to know `key_for_cwd`'s implementation to
-                // work it out themselves. A same-cwd-different-`--db` Foreign (the OTHER way
-                // this variant is reached, spec §6.5) is not a key collision at all — both
-                // sides are keyed identically because they name the same directory — so the
-                // note is correctly silent there; the existing message already says everything
-                // that case needs.
-                let note = if record.cwd != cwd
-                    && registry::key_for_cwd(&record.cwd) == registry::key_for_cwd(cwd)
-                {
-                    " (these two paths flatten to the same registry key — gateway-crate.md \
-                     §6.1's named ambiguity, a `-` in a directory name colliding with a `/`)"
+                // state-dir.md §3.3 (replacing the A38 key-collision note, retired with
+                // gateway-crate.md §16 Q11: the key is hashed now, so a Foreign record for
+                // ANOTHER folder is a 64-bit hash collision or a hand-planted file, and the
+                // message already names both folders). The shape that got MORE common is the
+                // other way this variant is reached (spec §6.5): the SAME folder on another
+                // database — a user following state-dir.md §6's notice alternates `--db
+                // ./hephaestus.db` with the default. That is this folder's own daemon, not a
+                // stranger's, so say so and name what to do. Behaviour is unchanged: an immediate
+                // refusal, nothing deleted, nothing spawned.
+                let note = if record.cwd == cwd {
+                    format!(
+                        " (it is this folder's own daemon, on another database: run with --db \
+                         {} to attach to it, or stop pid {} first)",
+                        record.db, record.pid
+                    )
                 } else {
-                    ""
+                    String::new()
                 };
                 return Err(format!(
                     "a daemon is already registered for this project directory, but for a \
@@ -1930,8 +2083,6 @@ fn run_gui(args: &[String]) -> ExitCode {
         }
     };
     let cwd_string = cwd.to_string_lossy().into_owned();
-    let db_abs = absolute_path(&cwd, &db_path(args));
-    let db_string = db_abs.to_string_lossy().into_owned();
     let state_dir = match resolve_state_dir() {
         Ok(dir) => dir,
         Err(e) => {
@@ -1961,6 +2112,14 @@ fn run_gui(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // state-dir.md §5-§6: the database comes from the one resolver, and the legacy notice — if
+    // one applies — goes to stderr only, so stdout stays exactly one URL line. After the argv
+    // validation above, so a refused invocation prints no notice. `gui` only COMPUTES the
+    // default and passes it down as `--db <db_abs>` to the daemon it spawns, which prepares the
+    // folder itself: this creates nothing (state-dir.md §4).
+    let db = resolve_db_with_notice(db_flag(args), &state_dir, &cwd, &cwd_string);
+    let db_abs = absolute_path(&cwd, db.path());
+    let db_string = db_abs.to_string_lossy().into_owned();
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
@@ -2045,7 +2204,10 @@ fn run_gui(args: &[String]) -> ExitCode {
 /// `hephaestus repl [--db PATH] [--config PATH]`: the whole topology
 /// (docs/design/cli-crate.md §2).
 ///
-/// 1. Opens the `SessionStore`.
+/// 1. Prepares this folder's state directory (`state::ensure_project_dir`), resolves the database
+///    (`state::resolve_db`, printing state-dir.md §6's legacy notice on stderr when one applies)
+///    and opens the `SessionStore`, in that order (state-dir.md §5) — the banner still prints
+///    first.
 /// 2. Loads the config on this (main) thread (`load_config`, then `load_mcp_and_report` —
 ///    mcp-plan.md Task 12) — any parse error, or a failure opening the MCP approval pin store,
 ///    is reported and exits here, before any pipe or thread exists to clean up.
@@ -2060,22 +2222,13 @@ fn run_gui(args: &[String]) -> ExitCode {
 /// 6. On `quit` or stdin EOF: drops the client's writer (pipe A's write end), which EOFs the
 ///    server's reader and lets `serve` return; joins the thread.
 fn run_repl(
-    db_path: &Path,
+    db_flag: Option<PathBuf>,
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
     permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
 
-    let store = match open_store(db_path) {
-        Ok(store) => store,
-        Err(code) => return code,
-    };
-
-    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
-        Ok(cfg) => cfg,
-        Err(code) => return code,
-    };
     let workspace = match canonical_cwd() {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -2090,6 +2243,21 @@ fn run_repl(
             return ExitCode::FAILURE;
         }
     };
+    let cwd_string = workspace.to_string_lossy().into_owned();
+    if let Err(e) = state::ensure_project_dir(&state_dir, &cwd_string) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let db = resolve_db_with_notice(db_flag, &state_dir, &workspace, &cwd_string);
+    let store = match open_store(db.path()) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
     let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
         Ok(cfg) => cfg,
         Err(code) => return code,
@@ -2102,6 +2270,7 @@ fn run_repl(
         store,
         cfg,
         workspace,
+        state::eviction_dir(&state_dir, &cwd_string),
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
@@ -2178,22 +2347,19 @@ fn run_repl(
 /// BEFORE `hephaestus_tui::run` takes the terminal, so their stderr hints ("no provider
 /// configured", a parse error, a disabled MCP server) print onto a normal screen, not into
 /// raw mode / the alternate screen.
+///
+/// state-dir.md §5: the folder's state directory is prepared and the database resolved BEFORE the
+/// store opens (canonical cwd → state directory → `state::ensure_project_dir` →
+/// `state::resolve_db` → the legacy notice → `open_store`). The notice is one more such stderr
+/// line: it prints just before the TUI takes the alternate screen and is visible again on exit
+/// (state-dir.md §6's accepted gap).
 fn run_tui(
-    db_path: &Path,
+    db_flag: Option<PathBuf>,
     config_flag: Option<PathBuf>,
     mcp_config_flag: Option<PathBuf>,
     continue_session: bool,
     permission_mode: Option<PermissionMode>,
 ) -> ExitCode {
-    let store = match open_store(db_path) {
-        Ok(store) => store,
-        Err(code) => return code,
-    };
-
-    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
-        Ok(cfg) => cfg,
-        Err(code) => return code,
-    };
     let workspace = match canonical_cwd() {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -2208,6 +2374,21 @@ fn run_tui(
             return ExitCode::FAILURE;
         }
     };
+    let cwd_string = workspace.to_string_lossy().into_owned();
+    if let Err(e) = state::ensure_project_dir(&state_dir, &cwd_string) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let db = resolve_db_with_notice(db_flag, &state_dir, &workspace, &cwd_string);
+    let store = match open_store(db.path()) {
+        Ok(store) => store,
+        Err(code) => return code,
+    };
+
+    let cfg = match load_config(config_flag.as_deref(), permission_mode) {
+        Ok(cfg) => cfg,
+        Err(code) => return code,
+    };
     let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
         Ok(cfg) => cfg,
         Err(code) => return code,
@@ -2220,6 +2401,7 @@ fn run_tui(
         store,
         cfg,
         workspace,
+        state::eviction_dir(&state_dir, &cwd_string),
         mcp_config,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
@@ -2323,8 +2505,6 @@ fn run_attach(args: &[String]) -> ExitCode {
         }
     };
     let cwd_string = cwd.to_string_lossy().into_owned();
-    let db_abs = absolute_path(&cwd, &db_path(args));
-    let db_string = db_abs.to_string_lossy().into_owned();
     let state_dir = match resolve_state_dir() {
         Ok(dir) => dir,
         Err(e) => {
@@ -2349,6 +2529,13 @@ fn run_attach(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // state-dir.md §5-§6: `run_gui`'s own resolution, ported verbatim — the one resolver, the
+    // legacy notice on stderr (after the validation above, so a refused invocation prints none),
+    // `db_abs` from the choice, and nothing created: the daemon this spawns, if it spawns one,
+    // prepares the folder itself from the explicit `--db <db_abs>` it is handed (state-dir.md §4).
+    let db = resolve_db_with_notice(db_flag(args), &state_dir, &cwd, &cwd_string);
+    let db_abs = absolute_path(&cwd, db.path());
+    let db_string = db_abs.to_string_lossy().into_owned();
     let log_path = state_dir
         .join("daemons")
         .join(format!("{}.log", registry::key_for_cwd(&cwd_string)));
@@ -2480,18 +2667,17 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// Test 5 (provider-wiring plan Task 4): the `--config PATH` argv scan, mirroring
-    /// `db_path`'s own shape. Lives here (not `tests/config.rs`) because `config_path` is
-    /// private to this binary crate — no existing `db_path` unit test to mirror either, so this
-    /// is the first coverage of the argv-scan pattern itself, not just its new twin.
+    /// Test 5 (provider-wiring plan Task 4): the `--config PATH` argv scan, the same shape as
+    /// `db_flag`'s. Lives here (not `tests/config.rs`) because `config_path` is private to this
+    /// binary crate.
     #[test]
     fn config_flag_parsed_from_argv() {
         let args: Vec<String> = vec!["--config".to_string(), "/tmp/custom.toml".to_string()];
         assert_eq!(config_path(&args), Some(PathBuf::from("/tmp/custom.toml")));
     }
 
-    /// No `--config` at all: `config_path` returns `None`, distinct from `db_path`'s own
-    /// built-in default — `config::load` owns the "what's the default file" decision instead.
+    /// No `--config` at all: `config_path` returns `None` — `config::load` owns the "what's the
+    /// default file" decision, as `state::resolve_db` owns the database's.
     #[test]
     fn config_flag_absent_from_argv_is_none() {
         let args: Vec<String> = vec!["--db".to_string(), "./somewhere.db".to_string()];
@@ -2499,7 +2685,7 @@ mod tests {
     }
 
     /// `--config` as the trailing flag with no value: same "no valid value found" behavior as
-    /// `db_path`'s scan, since `rest.next()` returns `None`.
+    /// `db_flag`'s scan, since `rest.next()` returns `None`.
     #[test]
     fn config_flag_with_no_value_is_none() {
         let args: Vec<String> = vec!["--config".to_string()];
@@ -2508,6 +2694,26 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// state-dir.md §5: `--db PATH` is a bare argv scan with NO default — `Some(path)` when the
+    /// flag carries a value (passed through verbatim, a relative or `./`-prefixed value included),
+    /// `None` for everything else. The default database is `state::resolve_db`'s to build, from
+    /// the state directory and the canonical cwd, which no argv scan has.
+    #[test]
+    fn db_flag_reads_the_value_or_none() {
+        assert_eq!(
+            db_flag(&argv(&["--db", "/tmp/custom.db"])),
+            Some(PathBuf::from("/tmp/custom.db"))
+        );
+        assert_eq!(
+            db_flag(&argv(&["--db", "./hephaestus.db"])),
+            Some(PathBuf::from("./hephaestus.db"))
+        );
+        assert_eq!(db_flag(&argv(&[])), None);
+        assert_eq!(db_flag(&argv(&["--config", "c.toml"])), None);
+        // A trailing `--db` with no value: no valid value found, so no `--db` at all.
+        assert_eq!(db_flag(&argv(&["--db"])), None);
     }
 
     /// THE DEFAULT IS THE TUI (cli-crate.md §6, amended 2026-08-22): a bare invocation, and
@@ -2574,10 +2780,16 @@ mod tests {
     #[test]
     fn flag_scans_ignore_a_leading_verb() {
         assert_eq!(
-            db_path(&argv(&["repl", "--db", "a.db"])),
-            PathBuf::from("a.db")
+            db_flag(&argv(&["repl", "--db", "a.db"])),
+            Some(PathBuf::from("a.db"))
         );
-        assert_eq!(db_path(&argv(&["--db", "b.db"])), PathBuf::from("b.db"));
+        assert_eq!(
+            db_flag(&argv(&["--db", "b.db"])),
+            Some(PathBuf::from("b.db"))
+        );
+        // No `--db` is `None` whatever the verb: the default is `state::resolve_db`'s to build,
+        // never an argv scan's (state-dir.md §5).
+        assert_eq!(db_flag(&argv(&["repl"])), None);
         assert_eq!(
             config_path(&argv(&["serve", "--config", "c.toml"])),
             Some(PathBuf::from("c.toml"))
@@ -2587,7 +2799,7 @@ mod tests {
         assert!(!continue_flag(&argv(&["repl"])));
 
         // Q1 (gateway-crate.md §8.4, §16 Q1), pinned rather than merely true: the four flags
-        // this task adds read the whole argv exactly like `db_path`/`config_path` do, so
+        // this task adds read the whole argv exactly like `db_flag`/`config_path` do, so
         // `hephaestus repl --listen ws://…` accepts and silently ignores a flag that means
         // nothing on `repl` — the same pre-existing property this test already pins for
         // `--db`/`--continue`, now extended rather than left to become stale as the scan count
@@ -3000,15 +3212,18 @@ mod tests {
         );
     }
 
-    /// The exact hazard S1 describes: `DEFAULT_DB` is `"./hephaestus.db"`, so with no `--db`
-    /// this must match what a caller who canonicalizes (or simply joins without the redundant
-    /// `.`) computes, or `registry::discover`'s byte-for-byte `record.db != db` comparison
+    /// The exact hazard S1 describes, re-pointed by state-dir.md §5. The default `--db` used to be
+    /// the literal `./hephaestus.db`; the default is now an absolute path from
+    /// `state::default_db_path`, but `--db ./hephaestus.db` is exactly what state-dir.md §6's
+    /// notice tells a user to type — so S1's protection moves to that value. It must match what a
+    /// caller who canonicalizes (or simply joins without the redundant `.`) computes, or
+    /// `registry::discover`'s byte-for-byte `record.db != db` comparison
     /// (`crates/gateway/src/registry.rs`) classifies the daemon as `Foreign` — refused and
     /// never deleted — forever.
     #[test]
-    fn absolute_path_of_the_default_db_has_no_redundant_current_dir_component() {
+    fn absolute_path_of_the_legacy_db_flag_has_no_redundant_current_dir_component() {
         assert_eq!(
-            absolute_path(Path::new("/cwd"), Path::new(DEFAULT_DB)),
+            absolute_path(Path::new("/cwd"), Path::new("./hephaestus.db")),
             PathBuf::from("/cwd/hephaestus.db")
         );
     }
@@ -3074,6 +3289,31 @@ mod tests {
         let err = result.expect_err("a relative HEPH_STATE_DIR must be rejected");
         assert!(err.contains("HEPH_STATE_DIR"), "{err:?}");
         assert!(err.contains("absolute"), "{err:?}");
+    }
+
+    /// state-dir.md §4's hardening — S5's reasoning one variable over: a non-empty but RELATIVE
+    /// `$HOME` would put the default state directory, and now the database under it, at
+    /// `./rel/home/.hephaestus/projects/…` — back inside whatever folder the process was started
+    /// from, defeating the ruling that the project folder holds only files a human wrote.
+    #[test]
+    fn resolve_state_dir_from_rejects_a_relative_home() {
+        let result = resolve_state_dir_from(None, Some("rel/home".to_string()));
+        let err = result.expect_err("a relative HOME must be rejected");
+        assert!(err.contains("HOME"), "{err:?}");
+        assert!(err.contains("absolute"), "{err:?}");
+        // An empty `HEPH_STATE_DIR` is "unset" (S5), so it falls through to the same refusal.
+        assert!(resolve_state_dir_from(Some(String::new()), Some("rel/home".to_string())).is_err());
+    }
+
+    /// The other side of the same rule: `$HOME` is only consulted when `HEPH_STATE_DIR` is unset
+    /// or empty, so a relative `$HOME` beside an absolute `HEPH_STATE_DIR` is not an error — the
+    /// state directory never depended on it.
+    #[test]
+    fn resolve_state_dir_from_ignores_a_relative_home_when_heph_state_dir_is_set() {
+        assert_eq!(
+            resolve_state_dir_from(Some("/abs/state".to_string()), Some("rel/home".to_string())),
+            Ok(PathBuf::from("/abs/state"))
+        );
     }
 
     // -- `ready_line` / `parse_ready_line` (S3, adversarial review 2026-08-24) ----------------
@@ -3775,29 +4015,23 @@ mod tests {
             "must return on the very first discover() call"
         );
         assert!(
-            !err.contains("registry key"),
-            "these two cwds do not share a flattened key, so the A38 collision note must not \
-             fire: {err:?}"
+            !err.contains("this folder's own daemon"),
+            "a record for ANOTHER folder is not this folder's own daemon, so state-dir.md \
+             §3.3's same-folder note must not fire: {err:?}"
         );
     }
 
-    /// A38 (adversarial review 2026-08-25, spec §16 Q11): the SAME `Foreign` refusal as above,
-    /// but for a registered entry whose `cwd` is DIFFERENT from ours yet flattens to the exact
-    /// same registry key (spec §6.1's own named ambiguity — `/proj/a/b` and `/proj/a-b` both
-    /// flatten to `-proj-a-b`) must additionally name the collision, so an operator is not left
-    /// to reverse-engineer `key_for_cwd` themselves to explain a permanent refusal. Behaviour
-    /// is unchanged (still an immediate refusal, still no delete, still no spawn) — this only
-    /// pins the added diagnostic text.
+    /// state-dir.md §3.3, replacing the retired A38 test: a `Foreign` record for the SAME folder
+    /// on ANOTHER database — the shape that gets more common once a user follows §6's legacy
+    /// notice and alternates `--db ./hephaestus.db` with the default — is this folder's own
+    /// daemon, not a stranger's, and the refusal says so, naming the database to pass and the pid
+    /// to stop. The surrounding sentence is unchanged, and so is the behaviour: still an
+    /// immediate refusal, still no delete, still no spawn.
     #[test]
-    fn discover_or_start_foreign_names_a_registry_key_collision_when_there_is_one() {
-        assert_eq!(
-            registry::key_for_cwd("/proj/a-b"),
-            registry::key_for_cwd("/proj/a/b"),
-            "sanity: these two paths must actually collide, or this test proves nothing"
-        );
+    fn discover_or_start_foreign_same_cwd_names_the_running_database() {
         let their_record = sample_record(
-            "/proj/a/b",
-            "/proj/a/b/db",
+            "/proj",
+            "/proj/hephaestus.db",
             "ws://127.0.0.1:9",
             &"f".repeat(64),
         );
@@ -3811,8 +4045,8 @@ mod tests {
         };
 
         let result = discover_or_start(
-            "/proj/a-b",
-            "/proj/a-b/db",
+            "/proj",
+            "/state/projects/-proj-k/hephaestus.db",
             discover,
             remove_if_unchanged,
             spawn,
@@ -3820,14 +4054,33 @@ mod tests {
         );
 
         let err = result.expect_err("a Foreign entry must be refused");
-        assert!(err.contains("/proj/a-b"), "must name our own cwd: {err:?}");
-        assert!(
-            err.contains("/proj/a/b"),
-            "must name the registered cwd: {err:?}"
+        assert_eq!(
+            err,
+            "a daemon is already registered for this project directory, but for a different \
+             project: we are \"/proj\" (db \"/state/projects/-proj-k/hephaestus.db\"), the \
+             registered entry is \"/proj\" (db \"/proj/hephaestus.db\") (it is this folder's own \
+             daemon, on another database: run with --db /proj/hephaestus.db to attach to it, or \
+             stop pid 4242 first) — refusing to overwrite it; nothing was changed"
         );
-        assert!(
-            err.contains("registry key"),
-            "must name the key collision as the cause when there genuinely is one: {err:?}"
+    }
+
+    /// state-dir.md §3.4: the exact words `run_serve_ws` prints, on stderr, before exiting
+    /// `FAILURE`, when a daemon from a build before state-dir.md is still serving this database
+    /// under the old registry name.
+    #[test]
+    fn legacy_daemon_refusal_is_the_spec_text() {
+        let record = sample_record(
+            "/proj",
+            "/proj/hephaestus.db",
+            "ws://127.0.0.1:9",
+            &"f".repeat(64),
+        );
+        assert_eq!(
+            legacy_daemon_refusal(&record, Path::new("/state/daemons/-proj.json")),
+            "hephaestus: refusing to start: a daemon from an older hephaestus build (pid 4242) is \
+             still serving /proj/hephaestus.db for this folder, registered as \
+             /state/daemons/-proj.json, where this build no longer looks — a second daemon would \
+             make two writers on one database; stop it (kill 4242) and run this again"
         );
     }
 

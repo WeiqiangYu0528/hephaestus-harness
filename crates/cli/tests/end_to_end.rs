@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hephaestus_cli::connection::{ClientError, Connection};
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{Clock, FixedClock, ReplState};
+use hephaestus_cli::state;
 use hephaestus_events::{
     ContentBlock, EventBody, JournalEvent, Preamble, SessionId, StepId, StopReason, SurfaceEvent,
     SystemPrompt, Timestamp, ToolCallId, ToolCallRef, TurnId, TurnTrigger, UserMessage, UserOrigin,
@@ -787,6 +788,11 @@ impl Drop for DaemonGuard {
 /// socket, so a typo'd `--listen` value can never create a database or publish a registry
 /// record. `ws://example.com:80` is spec §8.1's own worked example for the refusal text, and
 /// Amendment A23 additionally requires it to name DNS by name.
+///
+/// *Extended by state-dir.md §4 (state-dir-plan.md T4):* the same refusal must not create the
+/// project's state folder either. `projects/` is now what a daemon prepares before it binds, so
+/// "a typo must never create a database" (`run_serve`'s own doc) has to cover it too: `--listen`
+/// is parsed before anything resolves or prepares a folder, and this pins that ordering.
 #[test]
 fn invalid_listen_value_opens_no_store_and_no_socket() {
     let db_path = unique_temp_path("bad-listen", "db");
@@ -822,6 +828,10 @@ fn invalid_listen_value_opens_no_store_and_no_socket() {
     assert!(
         !state_dir.join("daemons").exists(),
         "an invalid --listen must never bind a socket or publish a registry record"
+    );
+    assert!(
+        !state_dir.join("projects").exists(),
+        "an invalid --listen must never create the project's state folder (state-dir.md §4)"
     );
 }
 
@@ -1136,12 +1146,15 @@ impl Drop for DaemonPidGuard {
 
 /// Test 3 (plan Task 15, spec §6.5): two `hephaestus gui --no-open` invocations, spawned before
 /// either is waited on so they genuinely race on the same `hard_link` rather than running
-/// sequentially, in the SAME fresh temp cwd. No `--db`: both default to `./hephaestus.db`
-/// relative to that cwd — the ordinary "open this project twice" shape, unlike the `serve` race
-/// test above, which deliberately gives the loser a DISTINCT db to prove it never opens SQLite.
-/// Here the point is the opposite: both invocations name the SAME project, so they must coalesce
-/// onto the SAME daemon and print the SAME URL — the whole reason the registry exists (spec
-/// §6.1). `--no-open` keeps this test from trying to launch a real browser.
+/// sequentially, in the SAME fresh temp cwd. No `--db`: both default to this folder's database
+/// in the state folder (`$HEPH_STATE_DIR/projects/<key>/hephaestus.db`, state-dir.md §5) — the
+/// ordinary "open this project twice" shape, unlike the `serve` race test above, which
+/// deliberately gives the loser a DISTINCT db to prove it never opens SQLite. Here the point is
+/// the opposite: both invocations name the SAME project, so they must coalesce onto the SAME
+/// daemon and print the SAME URL — the whole reason the registry exists (spec §6.1). `--no-open`
+/// keeps this test from trying to launch a real browser. (Since state-dir.md the two spawned
+/// daemons also race to prepare `projects/` and `projects/<key>/` before either binds; the
+/// loser's `AlreadyExists` on both must read as success, not as a failed start.)
 ///
 /// `state_dir/daemons` is deliberately NOT pre-created: the race starts from a state directory
 /// with no `daemons/` in it, which is what a fresh install actually looks like. An earlier draft
@@ -1165,6 +1178,7 @@ fn two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("gui-race-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
+    let cwd_str = cwd.to_string_lossy().into_owned();
     // Constructed before anything is spawned, precisely so that EVERY assertion below — exit
     // codes, matching URLs, a decodable registry record — can panic without leaking the daemon
     // this test is about to start (see `DaemonPidGuard`'s own doc for why this ordering matters
@@ -1173,7 +1187,7 @@ fn two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url() {
         state_dir: state_dir.clone(),
         cwd: cwd.clone(),
         project_dir: project_dir.clone(),
-        db_path: project_dir.join("hephaestus.db"),
+        db_path: state::default_db_path(&state_dir, &cwd_str),
     };
 
     let spawn_gui = || {
@@ -1284,10 +1298,12 @@ fn gui_recovers_from_a_genuinely_stale_registry_record() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("gui-stale-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
-    // The exact string `run_gui` itself computes with no `--db` flag (`absolute_path` joining
-    // `DEFAULT_DB` onto the canonicalized cwd, `.` normalized away) — the stale fixture's `db`
-    // field must match this byte-for-byte or `discover` reads it as `Foreign`, not `Stale`.
-    let db_path = cwd.join("hephaestus.db");
+    // The exact string `run_gui` itself computes with no `--db` flag: `state::resolve_db`'s
+    // default (`$HEPH_STATE_DIR/projects/<key>/hephaestus.db`, state-dir.md §5), passed through
+    // `absolute_path`, which leaves an already-absolute, already-normalized path as it is. The
+    // stale fixture's `db` field must match this byte-for-byte or `discover` reads it as
+    // `Foreign`, not `Stale`.
+    let db_path = state::default_db_path(&state_dir, &cwd.to_string_lossy());
 
     // Constructed before anything is spawned or published, for the same reason
     // `two_concurrent_gui_invocations_produce_one_daemon_and_the_same_url` above does this
@@ -1459,7 +1475,9 @@ fn bare_hephaestus_second_invocation_attaches_to_the_same_daemon() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("attach-same-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
-    let db_path = cwd.join("hephaestus.db");
+    // The database the daemon both invocations agree on opens by default (state-dir.md §5):
+    // named here only so the guard below can clean it up.
+    let db_path = state::default_db_path(&state_dir, &cwd.to_string_lossy());
     // Built before anything is spawned (same reasoning as the `gui` tests' own guards): every
     // assertion below can panic, and this guard reads whatever registry record exists at DROP
     // time, killing the real daemon by the pid it names.
@@ -1524,7 +1542,8 @@ fn bare_hephaestus_recovers_from_a_sigkilled_daemons_stale_registry_record() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("attach-stale-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
-    let db_path = cwd.join("hephaestus.db");
+    // The default database (state-dir.md §5), named only so the guard below can clean it up.
+    let db_path = state::default_db_path(&state_dir, &cwd.to_string_lossy());
     let _guard = DaemonPidGuard {
         state_dir: state_dir.clone(),
         cwd: cwd.clone(),
@@ -1579,13 +1598,19 @@ fn bare_hephaestus_recovers_from_a_sigkilled_daemons_stale_registry_record() {
 /// `discover_or_start`/`registry::publish`/`spawn_daemon`. Deadline-guarded like the tests
 /// above, for the same reason (this environment's `crossterm::terminal::enable_raw_mode`
 /// behavior is not this test's to assume).
+///
+/// *Extended by state-dir.md §5 (state-dir-plan.md T4):* the in-process topology opens its
+/// database at the default path in the state folder, not beside the project — `run_tui` resolves
+/// it through the same `state::resolve_db` the daemon and its clients use — and it still
+/// consults no registry, so `daemons/` stays absent even though `projects/` now exists.
 #[test]
 fn no_daemon_flag_writes_no_registry_entry() {
     let project_dir = unique_temp_path("no-daemon-project", "dir");
     std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("no-daemon-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
-    let db_path = project_dir.join("hephaestus.db");
+    let db_path = state::default_db_path(&state_dir, &cwd.to_string_lossy());
 
     let child = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
         .arg("--no-daemon")
@@ -1601,6 +1626,11 @@ fn no_daemon_flag_writes_no_registry_entry() {
     assert!(
         !state_dir.join("daemons").exists(),
         "--no-daemon must never touch the registry at all"
+    );
+    assert!(
+        db_path.is_file(),
+        "--no-daemon must open its database at the default path in the state folder \
+         (state-dir.md §5): {db_path:?}"
     );
 
     remove_db(&db_path);
@@ -1625,6 +1655,9 @@ fn daemon_death_mid_session_eofs_the_attach_transport() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("attach-death-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
+    // An explicit `--db` (state-dir.md §5: unchanged, relative to the cwd), passed below. This
+    // test never discovers through the registry, so it does not depend on where the default
+    // lives.
     let db_path = cwd.join("hephaestus.db");
 
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
@@ -1688,6 +1721,13 @@ fn daemon_death_mid_session_eofs_the_attach_transport() {
 /// `protocol_version` is overwritten before the attach attempt (the rest — `pid`, `secret`,
 /// `endpoint` — stays the real daemon's own, so `discover`'s cwd/db match and its liveness probe
 /// both still succeed).
+///
+/// *Amended by state-dir.md §11.4 (state-dir-plan.md T4):* the daemon is started WITHOUT `--db`.
+/// The bare client below passes none either, so it resolves the default database in the state
+/// folder; a daemon started with an explicit `--db` elsewhere (as this test used to) would now
+/// read as `Foreign` and the client would refuse there, never reaching `version_gate` at all.
+/// Both sides deriving the same default is exactly the identity
+/// `a_hand_started_default_daemon_is_live_to_a_default_gui` pins on its own.
 #[test]
 fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
     let project_dir = unique_temp_path("attach-version-project", "dir");
@@ -1695,14 +1735,13 @@ fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
     let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
     let state_dir = unique_temp_path("attach-version-state", "dir");
     std::fs::create_dir_all(&state_dir).expect("create state dir");
-    let db_path = cwd.join("hephaestus.db");
+    // The default database (state-dir.md §5), named only so the guard below can clean it up.
+    let db_path = state::default_db_path(&state_dir, &cwd.to_string_lossy());
 
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
         .arg("serve")
         .arg("--listen")
         .arg("ws://127.0.0.1:0")
-        .arg("--db")
-        .arg(&db_path)
         .current_dir(&project_dir)
         .env("HEPH_STATE_DIR", &state_dir)
         .stdin(Stdio::null())
@@ -1715,7 +1754,7 @@ fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
     // every assertion below can panic).
     let _guard = DaemonGuard {
         child: daemon,
-        db_path: db_path.clone(),
+        db_path,
         state_dir: state_dir.clone(),
     };
     let (ready_line, _reader) =
@@ -1776,6 +1815,12 @@ fn bare_hephaestus_refuses_a_protocol_version_mismatch_before_connecting() {
 /// at the SAME `cwd` refuses, names both `db` values, and leaves the file byte-identical — no
 /// real daemon needed at all, since `registry::discover`'s `Foreign` classification is a pure
 /// string comparison against `cwd`/`db`, decided before any liveness probe ever runs.
+///
+/// *Amended by state-dir.md §3.3 and §11.4 (state-dir-plan.md T4):* OUR db is now the default in
+/// the state folder (`state::default_db_path`), and because the record's `cwd` is this very
+/// folder, the `{note}` slot the retired A38 diagnostic used to fill carries §3.3's same-folder
+/// note instead — the user who alternates between `--db ./hephaestus.db` and the default lands
+/// exactly here, so the refusal must say whose daemon it is and how to attach to it.
 #[test]
 fn bare_hephaestus_refuses_a_foreign_record_different_db() {
     let project_dir = unique_temp_path("attach-foreign-db-project", "dir");
@@ -1821,10 +1866,22 @@ fn bare_hephaestus_refuses_a_foreign_record_different_db() {
         stderr.contains(&their_db.to_string_lossy().into_owned()),
         "must name the registered (foreign) db: {stderr}"
     );
-    let our_default_db = cwd.join("hephaestus.db");
+    let our_default_db = state::default_db_path(&state_dir, &cwd.to_string_lossy());
     assert!(
         stderr.contains(&our_default_db.to_string_lossy().into_owned()),
         "must name OUR db too: {stderr}"
+    );
+    // §3.3's exact note (the surrounding sentence is unchanged, so it follows `(db "…")`
+    // directly, hence the leading space).
+    let same_folder_note = format!(
+        " (it is this folder's own daemon, on another database: run with --db {} to attach to \
+         it, or stop pid {} first)",
+        their_db.display(),
+        foreign_record.pid
+    );
+    assert!(
+        stderr.contains(&same_folder_note),
+        "a same-folder, other-database Foreign must carry state-dir.md §3.3's note: {stderr}"
     );
     assert!(output.stdout.is_empty());
 
@@ -1839,87 +1896,894 @@ fn bare_hephaestus_refuses_a_foreign_record_different_db() {
     let _ = std::fs::remove_dir_all(&state_dir);
 }
 
-/// Test 5, second variant: a `Foreign` record whose `cwd` is a DIFFERENT directory that happens
-/// to hash to the SAME registry key (spec §6.1's own named ambiguity — a `-` in a directory
-/// name colliding with a `/`) also refuses, names both directories, and — the amendment A38
-/// diagnostic `discover_or_start` already carries — notes the key collision explicitly.
-#[test]
-fn bare_hephaestus_refuses_a_foreign_record_colliding_key_different_cwd() {
-    let parent = unique_temp_path("attach-foreign-cwd-parent", "dir");
-    std::fs::create_dir_all(&parent).expect("create parent dir");
-    // Canonicalized up front: `their_cwd` below is built by STRING manipulation on `parent`,
-    // so it must start from the same (fully-resolved, e.g. macOS's `/tmp` -> `/private/tmp`)
-    // form `ours` will independently resolve to via its own `canonicalize`, or the two strings
-    // never actually collide.
-    let parent = std::fs::canonicalize(&parent).expect("canonicalize parent dir");
-    let ours = parent.join("a");
-    std::fs::create_dir_all(&ours).expect("create our project dir");
-    let ours = std::fs::canonicalize(&ours).expect("canonicalize our project dir");
-    let state_dir = unique_temp_path("attach-foreign-cwd-state", "dir");
-    std::fs::create_dir_all(&state_dir).expect("create state dir");
+// =============================================================================================
+// The state directory (docs/design/state-dir.md §11.4; docs/plans/state-dir-plan.md T4).
+//
+// With no `--db`, every process that builds a `Server` now opens
+// `$HEPH_STATE_DIR/projects/<key>/hephaestus.db` rather than `./hephaestus.db`, and the attach
+// clients (`gui`, bare `hephaestus`) compute that same path so they find the daemon a
+// hand-started `serve --listen` registered (§5's client/daemon identity). The tests below pin
+// it on the real binary: where the database lands and what stays out of the project folder,
+// what the one-line legacy notice does and does NOT touch, the stdout contracts that notice
+// must not break, the two folders the old key flattened together, and the one guard the upgrade
+// window needs (§3.4).
+//
+// Every spawn goes through `hephaestus_in`, which sets a temp `HEPH_STATE_DIR`: after this
+// change a spawn without one and without `--db` would write into the developer's real
+// `~/.hephaestus/projects/` (plan Global Constraint 9).
+// =============================================================================================
 
-    // `key_for_cwd` flattens `/` to `-`: our real cwd is `<parent>/a`, and a record whose own
-    // `cwd` is LITERALLY `<parent>-a` (a sibling name with a hyphen where our path has a slash)
-    // hashes to the exact same registry file — the collision gateway-crate.md §6.1 names.
-    let their_cwd = format!("{}-a", parent.to_string_lossy());
+/// The OLD default database's file name, `./hephaestus.db` (state-dir.md §0). Spelled out here
+/// rather than borrowed from `state::DB_FILE_NAME`: it names the file a pre-change build left
+/// behind, which stays `hephaestus.db` whatever the new default's file name is.
+const LEGACY_DB_FILE_NAME: &str = "hephaestus.db";
+
+/// What the legacy-notice tests plant at `./hephaestus.db`: a fixed byte string that is NOT a
+/// SQLite database (state-dir.md §6, "What it never does"). Any accidental open of it fails
+/// loudly, because SQLite refuses it with "file is not a database": a clean exit proves the file
+/// was never opened, and a byte-for-byte comparison afterwards proves it was never touched.
+const LEGACY_DB_BYTES: &[u8] =
+    b"this is not a SQLite database - hephaestus must never open, move or delete it\n";
+
+/// A phrase unique to the legacy notice (state-dir.md §6), for counting it wherever it could
+/// have been written.
+const LEGACY_NOTICE_MARKER: &str = "the default database moved";
+
+/// How long [`run_bounded`] waits for a child to exit. It bounds a hang, not a speed.
+///
+/// PROVENANCE: `.config/nextest.toml`'s own record of the nine-hour gate run a test that waited
+/// on a child forever once blocked; the floor is `gateway_config::DAEMON_START_TIMEOUT` (10 s)
+/// plus the in-process provider discovery a `repl`/`serve` run does before it reads its stdin.
+const RUN_DEADLINE: Duration = Duration::from_secs(60);
+
+/// A fresh, empty project folder: `(as created, canonicalized)`. The binary keys everything on
+/// the canonical form (macOS's `/var` is `/private/var`), so a test computes every expectation
+/// from the second element and hands the first to `current_dir`, as the tests above do.
+fn make_project_dir(label: &str) -> (PathBuf, PathBuf) {
+    let project_dir = unique_temp_path(label, "dir");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let cwd = std::fs::canonicalize(&project_dir).expect("canonicalize project dir");
+    (project_dir, cwd)
+}
+
+/// A `hephaestus` invocation in `project_dir` whose `HEPH_STATE_DIR` is `state_dir`: the one way
+/// every test in this section spawns the binary, so none of them can forget the temp state
+/// directory (plan Global Constraint 9).
+fn hephaestus_in(project_dir: &Path, state_dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hephaestus"));
+    command
+        .current_dir(project_dir)
+        .env("HEPH_STATE_DIR", state_dir);
+    command
+}
+
+/// Runs `command` to completion with stdin null (an immediate EOF) and stdout and stderr
+/// captured, bounded by [`RUN_DEADLINE`]. `Command::output` has no deadline, and the likelier
+/// regression in this section is a process that never exits (a daemon that should have refused
+/// to start, a stdio verb that ignores EOF) rather than one that exits wrongly. This turns that
+/// into a loud failure that kills the child: the same std-only thread-plus-channel shape as
+/// [`wait_with_deadline_or_kill`].
+fn run_bounded(command: &mut Command) -> Output {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hephaestus");
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(RUN_DEADLINE) {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => panic!("waiting for hephaestus (pid {pid}) failed: {e}"),
+        Err(_) => {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+            panic!("hephaestus (pid {pid}) did not exit within {RUN_DEADLINE:?}")
+        }
+    }
+}
+
+/// state-dir.md §6's notice, character for character, for a defaulted database at `new_path`.
+/// Written out from the spec's own text rather than built by `state::legacy_db_notice`, so an
+/// implementation that drifted from the spec cannot agree with its own test.
+fn expected_legacy_notice(new_path: &Path) -> String {
+    format!(
+        "hephaestus: the default database moved — this folder's is now {}; the older \
+         ./hephaestus.db here is untouched and no longer opened by default (run with --db \
+         ./hephaestus.db to keep using it)",
+        new_path.display()
+    )
+}
+
+/// state-dir.md §3.4's refusal, character for character, for a live old daemon `pid` serving
+/// `db` and registered at `legacy_path` (the full path of its `daemons/<legacy key>.json`).
+fn expected_guard_refusal(pid: u32, db: &str, legacy_path: &Path) -> String {
+    format!(
+        "hephaestus: refusing to start: a daemon from an older hephaestus build (pid {pid}) is \
+         still serving {db} for this folder, registered as {}, where this build no longer \
+         looks — a second daemon would make two writers on one database; stop it (kill {pid}) \
+         and run this again",
+        legacy_path.display()
+    )
+}
+
+/// How many whole lines of `text` are exactly `line`.
+fn count_lines_equal(text: &str, line: &str) -> usize {
+    text.lines().filter(|candidate| *candidate == line).count()
+}
+
+/// Plants the old database in `project_dir`: [`LEGACY_DB_BYTES`] at `./hephaestus.db`.
+fn plant_legacy_db(project_dir: &Path) {
+    std::fs::write(project_dir.join(LEGACY_DB_FILE_NAME), LEGACY_DB_BYTES)
+        .expect("plant the legacy database");
+}
+
+/// The names of `dir`'s entries, sorted.
+fn dir_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The planted old database is exactly as it was left (same bytes, and no `-wal`/`-shm` or
+/// anything else beside it), so nothing was moved, deleted or created in the project folder
+/// (state-dir.md §6, "What it never does"). `context` names the invocation for the message.
+fn assert_legacy_db_untouched(project_dir: &Path, context: &str) {
+    let bytes = std::fs::read(project_dir.join(LEGACY_DB_FILE_NAME))
+        .unwrap_or_else(|e| panic!("{context}: the old database must still be there: {e}"));
     assert_eq!(
-        gateway_registry::key_for_cwd(&their_cwd),
-        gateway_registry::key_for_cwd(&ours.to_string_lossy()),
-        "test setup: the two cwds must actually collide, or this test proves nothing"
+        bytes.as_slice(),
+        LEGACY_DB_BYTES,
+        "{context}: the old database's bytes changed"
     );
-    let their_db = format!("{their_cwd}/hephaestus.db");
-    let secret = Secret::mint()
-        .expect("reading /dev/urandom must succeed on a Unix test host")
-        .to_registry_hex();
-    let foreign_record = gateway_registry::DaemonRecord {
-        cwd: their_cwd.clone(),
-        db: their_db,
-        endpoint: "ws://127.0.0.1:1".to_string(),
-        secret,
-        pid: 1,
-        started_at: 1,
-        protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
-        schema_version: hephaestus_events::SCHEMA_VERSION,
-        server_version: "0.0.0-foreign-cwd-fixture".to_string(),
-    };
-    gateway_registry::publish(&state_dir, &foreign_record)
-        .expect("planting the foreign-cwd fixture record must succeed");
-    let before = std::fs::read(registry_record_path(&state_dir, &ours))
-        .expect("the planted record must exist at our own key");
+    assert_eq!(
+        dir_entry_names(project_dir),
+        [LEGACY_DB_FILE_NAME],
+        "{context}: the project folder must hold only the old database, with no -wal/-shm or \
+         anything else beside it"
+    );
+}
 
-    let output = Command::new(env!("CARGO_BIN_EXE_hephaestus"))
-        .current_dir(&ours)
-        .env("HEPH_STATE_DIR", &state_dir)
-        .output()
-        .expect("spawn bare hephaestus");
+/// A path's permission bits (`0o700` style, the file-type bits masked off).
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
 
+/// `gui`'s whole stdout contract (gateway-crate.md §8.2, the machine interface the Electron
+/// shell reads): exactly one line, `http://127.0.0.1:PORT/#k=<64 lowercase hex digits>`. Returns
+/// `(port, secret)` for the caller to compare with the registry record.
+fn assert_one_url_line(stdout: &str) -> (u16, String) {
+    assert_eq!(
+        stdout.matches('\n').count(),
+        1,
+        "gui's stdout must be exactly one line: {stdout:?}"
+    );
+    let url = stdout
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("gui's stdout must end in its one newline: {stdout:?}"));
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap_or_else(|| panic!("not a loopback http URL: {url:?}"));
+    let (port, secret) = rest
+        .split_once("/#k=")
+        .unwrap_or_else(|| panic!("no `/#k=` fragment after the port: {url:?}"));
+    let port: u16 = port
+        .parse()
+        .unwrap_or_else(|_| panic!("the URL's port did not parse: {url:?}"));
+    assert!(
+        secret.len() == 64
+            && secret
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "the fragment must be the 64-hex-digit secret and nothing else: {url:?}"
+    );
+    (port, secret.to_string())
+}
+
+/// A `gui --no-open` that must have succeeded: exit 0 and exactly one URL line on stdout (see
+/// [`assert_one_url_line`]). `what` names the invocation for the message.
+fn expect_gui_url(output: &Output, what: &str) -> (u16, String) {
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "a Foreign (key-colliding) entry must refuse: {}",
+        Some(0),
+        "{what} must exit 0; stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_one_url_line(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The names of the published records under `state_dir/daemons/` (`*.json`), sorted. The
+/// `.tmp.<pid>` files a publish leaves mid-flight and the `<key>.log` files a spawning client
+/// creates are not records.
+fn registry_record_names(state_dir: &Path) -> Vec<String> {
+    dir_entry_names(&state_dir.join("daemons"))
+        .into_iter()
+        .filter(|name| name.ends_with(".json"))
+        .collect()
+}
+
+/// [`DaemonPidGuard`]'s counterpart for a test whose ONE state directory holds several daemons'
+/// records: two folders' `gui` daemons, say. `DaemonPidGuard` cannot simply be doubled up. Each
+/// instance deletes the shared `state_dir` as it drops, so the second finds no record left to
+/// read a pid from, and its daemon outlives the test (the S8 leak). This guard reads EVERY
+/// record under `daemons/` first, kills each pid they name, and only then deletes the
+/// directories.
+struct StateDirDaemonsGuard {
+    state_dir: PathBuf,
+    project_dirs: Vec<PathBuf>,
+}
+
+impl Drop for StateDirDaemonsGuard {
+    fn drop(&mut self) {
+        // Kill first, delete after: removing `state_dir` first would take the pids with it.
+        if let Ok(entries) = std::fs::read_dir(self.state_dir.join("daemons")) {
+            for entry in entries.filter_map(|entry| entry.ok()) {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(record) =
+                        serde_json::from_slice::<gateway_registry::DaemonRecord>(&bytes)
+                {
+                    let _ = Command::new("kill")
+                        .arg("-9")
+                        .arg(record.pid.to_string())
+                        .status();
+                }
+            }
+        }
+        for dir in &self.project_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_dir_all(&self.state_dir);
+    }
+}
+
+/// Starts `serve --listen ws://127.0.0.1:0` by hand in `project_dir` (with `--db db` only when
+/// one is given), puts the daemon in a [`DaemonGuard`] before anything can panic, and returns
+/// once it has printed its ready line: `(guard, the port that line names, the stdout reader)`.
+/// Keep the reader bound for as long as the daemon should live: dropping it closes the pipe
+/// under the daemon. `cleanup_db` is the database file the guard best-effort-removes, `stderr`
+/// where the daemon's stderr goes.
+fn start_daemon_by_hand(
+    project_dir: &Path,
+    state_dir: &Path,
+    db: Option<&Path>,
+    cleanup_db: &Path,
+    stderr: Stdio,
+) -> (DaemonGuard, u16, BufReader<ChildStdout>) {
+    let mut command = hephaestus_in(project_dir, state_dir);
+    command.arg("serve").arg("--listen").arg("ws://127.0.0.1:0");
+    if let Some(db) = db {
+        command.arg("--db").arg(db);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .expect("spawn the daemon");
+    let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    // Guards the daemon from here on: every assertion a caller makes afterwards can panic, and
+    // without this one that did would leave it running with nothing left to kill it (S8,
+    // adversarial review 2026-08-24).
+    let guard = DaemonGuard {
+        child,
+        db_path: cleanup_db.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+    };
+    let (ready_line, stdout) =
+        read_ready_line_or_panic(stdout, gateway_config::DAEMON_START_TIMEOUT);
+    let port = ready_line
+        .trim_end_matches('\n')
+        .strip_prefix(DAEMON_READY_PREFIX)
+        .unwrap_or_else(|| panic!("unexpected ready line shape: {ready_line:?}"))
+        .parse::<u16>()
+        .unwrap_or_else(|_| panic!("ready line's port did not parse: {ready_line:?}"));
+    (guard, port, stdout)
+}
+
+/// state-dir.md §11.4, new test 1 (state-dir-plan.md T4): the ruling itself, on the real binary.
+/// `serve` on stdio with stdin at EOF, in an empty project folder, from a state directory that
+/// does not exist yet:
+///
+/// - the project folder is still empty afterwards: no `hephaestus.db`, no `-wal`/`-shm`, no
+///   `.hephaestus-evicted/`;
+/// - the database is at `state::default_db_path`, and `projects/` and `projects/<key>/` were
+///   made `0700` on the way;
+/// - the registry was never consulted: `serve` on stdio neither reads nor writes it
+///   (state-dir.md §13.2), and `open_projects_dir` never creates `daemons/`.
+#[test]
+fn default_db_lands_in_the_state_folder_and_the_project_stays_empty() {
+    let (project_dir, cwd) = make_project_dir("default-db-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    // Deliberately not created: `projects/` has to come from the binary, from nothing.
+    let state_dir = unique_temp_path("default-db-state", "dir");
+    let default_db = state::default_db_path(&state_dir, &cwd_str);
+    let key_dir = gateway_registry::project_dir(&state_dir, &cwd_str);
+
+    let output = run_bounded(hephaestus_in(&project_dir, &state_dir).arg("serve"));
+
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(&their_cwd),
-        "must name the foreign cwd: {stderr}"
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "`serve` at stdin EOF must exit cleanly; stderr: {stderr}"
     );
     assert!(
-        stderr.contains(&ours.to_string_lossy().into_owned()),
-        "must name our own cwd too: {stderr}"
+        output.stdout.is_empty(),
+        "`serve` with no requests must print nothing on stdout: {:?}",
+        String::from_utf8_lossy(&output.stdout)
     );
     assert!(
-        stderr.contains("flatten to the same registry key"),
-        "amendment A38's diagnostic must fire for a genuine key collision: {stderr}"
+        !stderr.contains(LEGACY_NOTICE_MARKER),
+        "there is no old database here, so there must be no legacy notice: {stderr}"
     );
 
-    let after = std::fs::read(registry_record_path(&state_dir, &ours))
+    let in_project = dir_entry_names(&project_dir);
+    assert!(
+        in_project.is_empty(),
+        "Hephaestus's own files must not land in the project folder: {in_project:?}"
+    );
+
+    assert!(
+        default_db.is_file(),
+        "the database must be at state::default_db_path: {default_db:?}"
+    );
+    assert_eq!(
+        default_db.parent(),
+        Some(key_dir.as_path()),
+        "state::default_db_path must sit directly in registry::project_dir"
+    );
+    assert_eq!(
+        dir_entry_names(&state_dir.join("projects")),
+        [gateway_registry::key_for_cwd(&cwd_str)],
+        "projects/ must hold exactly this folder's key"
+    );
+    assert_eq!(
+        mode_of(&state_dir.join("projects")),
+        0o700,
+        "projects/ must be owner-only"
+    );
+    assert_eq!(
+        mode_of(&key_dir),
+        0o700,
+        "projects/<key>/ must be owner-only"
+    );
+    assert!(
+        !state_dir.join("daemons").exists(),
+        "`serve` on stdio never consults the registry, so it must not create daemons/"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// state-dir.md §6 and §11.4, new test 2 (state-dir-plan.md T4): the legacy notice on the real
+/// binary, and everything it must NOT do. An old `./hephaestus.db` sits in the project folder (a
+/// fixed non-SQLite byte string, so any open of it would fail loudly) and no `--db` is given:
+///
+/// - `repl`, `serve` (stdio) and `serve --listen` (a daemon run by hand) each print the notice
+///   exactly once on stderr, and never on stdout: `serve`'s stdout stays empty and the daemon's
+///   stays its one ready line. A second start in the same state folder prints it again, because
+///   no marker file remembers "already told" (§6, how often);
+/// - the old file's bytes are unchanged, nothing appears beside it, and the project folder holds
+///   nothing else;
+/// - with `--db` naming a file elsewhere there is no notice at all. The project's state folder
+///   is still prepared, because `evicted/` lives there whatever `--db` says (§4, §7), and the
+///   default database is not created.
+#[test]
+fn legacy_db_notice_prints_once_to_stderr_and_never_touches_the_old_file() {
+    let (project_dir, cwd) = make_project_dir("legacy-notice-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    plant_legacy_db(&project_dir);
+
+    // The two stdio verbs, each from its own fresh state folder.
+    for verb in ["repl", "serve"] {
+        let state_dir = unique_temp_path(&format!("legacy-notice-{verb}-state"), "dir");
+        let default_db = state::default_db_path(&state_dir, &cwd_str);
+        let expected = expected_legacy_notice(&default_db);
+
+        // Twice, in the same state folder: the notice is per start, not once ever.
+        for attempt in 1..=2 {
+            let context = format!("`{verb}`, start {attempt}");
+            let output = run_bounded(hephaestus_in(&project_dir, &state_dir).arg(verb));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{context} must exit cleanly; stderr: {stderr}"
+            );
+            assert_eq!(
+                count_lines_equal(&stderr, &expected),
+                1,
+                "{context}: stderr must carry state-dir.md §6's notice exactly once, as one \
+                 line ({expected}): {stderr}"
+            );
+            assert_eq!(
+                stderr.matches(LEGACY_NOTICE_MARKER).count(),
+                1,
+                "{context}: no second copy of the notice, in any wording: {stderr}"
+            );
+            assert!(
+                !stdout.contains(LEGACY_NOTICE_MARKER),
+                "{context}: the notice must never reach stdout: {stdout}"
+            );
+            if verb == "serve" {
+                assert!(
+                    stdout.is_empty(),
+                    "{context}: `serve`'s stdout is NDJSON, so it must stay empty: {stdout:?}"
+                );
+            }
+            assert_legacy_db_untouched(&project_dir, &context);
+        }
+
+        assert!(
+            default_db.is_file(),
+            "`{verb}` must have opened the default database in the state folder: {default_db:?}"
+        );
+        assert_eq!(
+            dir_entry_names(&state_dir),
+            ["projects"],
+            "`{verb}`: no marker file may remember that the notice was shown (state-dir.md §6)"
+        );
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    // `serve --listen`, run by hand, resolves the default itself too (the daemon side of §5's
+    // identity), so it prints the notice: before its ready line and on stderr, which keeps that
+    // line the one thing on stdout (gateway-crate.md §6.5, Amendment A3). The daemon's stderr
+    // goes to a file so it can be read back without a pipe nobody drains.
+    {
+        let state_dir = unique_temp_path("legacy-notice-listen-state", "dir");
+        let stderr_path = unique_temp_path("legacy-notice-listen-stderr", "log");
+        let default_db = state::default_db_path(&state_dir, &cwd_str);
+        let stderr_file =
+            std::fs::File::create(&stderr_path).expect("create the daemon's stderr file");
+        let (mut daemon, _port, stdout) = start_daemon_by_hand(
+            &project_dir,
+            &state_dir,
+            None,
+            &default_db,
+            Stdio::from(stderr_file),
+        );
+        // Killed rather than asked to stop, so stdout reaches EOF and "nothing after the ready
+        // line" is read, not assumed.
+        let _ = daemon.child.kill();
+        let _ = daemon.child.wait();
+        let rest = read_remaining_with_deadline(stdout, gateway_config::DAEMON_START_TIMEOUT);
+        assert!(
+            rest.is_empty(),
+            "the daemon must print nothing to stdout after its one ready line: {:?}",
+            String::from_utf8_lossy(&rest)
+        );
+        let stderr = std::fs::read_to_string(&stderr_path).expect("read the daemon's stderr");
+        assert_eq!(
+            count_lines_equal(&stderr, &expected_legacy_notice(&default_db)),
+            1,
+            "`serve --listen`: stderr must carry state-dir.md §6's notice exactly once: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches(LEGACY_NOTICE_MARKER).count(),
+            1,
+            "`serve --listen`: no second copy of the notice, in any wording: {stderr}"
+        );
+        assert_legacy_db_untouched(&project_dir, "`serve --listen`");
+        let _ = std::fs::remove_file(&stderr_path);
+    }
+
+    // `--db` naming a file elsewhere: no notice, whichever verb.
+    for verb in ["repl", "serve"] {
+        let state_dir = unique_temp_path(&format!("legacy-notice-{verb}-flag-state"), "dir");
+        let elsewhere = unique_temp_path(&format!("legacy-notice-{verb}-flag"), "db");
+        let default_db = state::default_db_path(&state_dir, &cwd_str);
+        let context = format!("`{verb} --db <elsewhere>`");
+
+        let output = run_bounded(
+            hephaestus_in(&project_dir, &state_dir)
+                .arg(verb)
+                .arg("--db")
+                .arg(&elsewhere),
+        );
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{context} must exit cleanly; stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains(LEGACY_NOTICE_MARKER) && !stdout.contains(LEGACY_NOTICE_MARKER),
+            "{context}: an explicit --db is the notice's own advice, so it must print nothing: \
+             {stderr}"
+        );
+        assert!(
+            elsewhere.is_file(),
+            "{context} must have opened the database it was given: {elsewhere:?}"
+        );
+        assert!(
+            !default_db.exists(),
+            "{context} must not also create the default database: {default_db:?}"
+        );
+        assert!(
+            gateway_registry::project_dir(&state_dir, &cwd_str).is_dir(),
+            "{context}: the project's state folder is prepared whatever --db says (§4)"
+        );
+        assert_legacy_db_untouched(&project_dir, &context);
+        remove_db(&elsewhere);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+/// state-dir.md §6 and §11.4, new test 3 (state-dir-plan.md T4): one of the stdout contracts
+/// the notice must not break. `gui`'s stdout is a machine interface (gateway-crate.md §8.2: the
+/// Electron shell reads it), so with an old `./hephaestus.db` present and no `--db`,
+/// `gui --no-open` must still print exactly one URL line, with the notice on stderr, once.
+///
+/// The daemon `gui` spawns is handed an explicit `--db` by its client, so it never prints the
+/// notice itself: a user sees it once per invocation, never twice (§6, where). That is checked
+/// by reading the daemon's own log (`daemons/<key>.log`, its stderr).
+#[test]
+fn gui_stdout_stays_one_url_line_with_a_legacy_db_present() {
+    let (project_dir, cwd) = make_project_dir("gui-legacy-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let state_dir = unique_temp_path("gui-legacy-state", "dir");
+    let default_db = state::default_db_path(&state_dir, &cwd_str);
+    plant_legacy_db(&project_dir);
+    // Constructed before anything is spawned, like every `gui` test's guard (`DaemonPidGuard`'s
+    // own doc says why).
+    let _guard = DaemonPidGuard {
+        state_dir: state_dir.clone(),
+        cwd: cwd.clone(),
+        project_dir: project_dir.clone(),
+        db_path: default_db.clone(),
+    };
+
+    let output = run_bounded(
+        hephaestus_in(&project_dir, &state_dir)
+            .arg("gui")
+            .arg("--no-open"),
+    );
+
+    let (port, secret) = expect_gui_url(&output, "gui with an old database present");
+    let record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(
+        record.endpoint,
+        format!("ws://127.0.0.1:{port}"),
+        "the URL must name the daemon the registry holds"
+    );
+    assert_eq!(record.secret, secret);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        count_lines_equal(&stderr, &expected_legacy_notice(&default_db)),
+        1,
+        "gui's stderr must carry state-dir.md §6's notice exactly once: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(LEGACY_NOTICE_MARKER).count(),
+        1,
+        "gui: no second copy of the notice, in any wording: {stderr}"
+    );
+    let daemon_log = std::fs::read_to_string(
+        state_dir
+            .join("daemons")
+            .join(format!("{}.log", gateway_registry::key_for_cwd(&cwd_str))),
+    )
+    .expect("the daemon gui spawned must have a log");
+    assert!(
+        !daemon_log.contains(LEGACY_NOTICE_MARKER),
+        "the spawned daemon was handed an explicit --db, so it must not print the notice a \
+         second time: {daemon_log}"
+    );
+
+    assert_eq!(
+        record.db,
+        default_db.to_string_lossy().into_owned(),
+        "gui with no --db must have started its daemon on the default database"
+    );
+    assert!(
+        default_db.is_file(),
+        "the daemon must have created the default database in the state folder: {default_db:?}"
+    );
+    assert_legacy_db_untouched(&project_dir, "gui");
+}
+
+/// state-dir.md §5 and §11.4, new test 4 (state-dir-plan.md T4): the client/daemon identity the
+/// whole change leans on. `discover` compares a record's `db` with the caller's own string using
+/// `!=` (`registry.rs`), so a daemon and its client must derive the default database to the
+/// byte. A `serve --listen` started by hand with NO `--db` derives its own default; a
+/// `gui --no-open` started with no `--db` derives its own; and the second must find the first
+/// `Live`: the same port back, no second daemon, one record. The alternative is reading it as
+/// `Foreign` and refusing. (A daemon that `gui` itself spawns is handed `--db <abs>` explicitly,
+/// so only a hand-started one can catch the two derivations drifting apart.)
+#[test]
+fn a_hand_started_default_daemon_is_live_to_a_default_gui() {
+    let (project_dir, cwd) = make_project_dir("hand-daemon-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let state_dir = unique_temp_path("hand-daemon-state", "dir");
+    let default_db = state::default_db_path(&state_dir, &cwd_str);
+
+    let (_daemon, daemon_port, _daemon_stdout) =
+        start_daemon_by_hand(&project_dir, &state_dir, None, &default_db, Stdio::piped());
+    let record = read_registry_record(&state_dir, &cwd);
+    let record_bytes_before = std::fs::read(registry_record_path(&state_dir, &cwd))
+        .expect("the daemon must have published a record");
+    assert_eq!(
+        record.db,
+        default_db.to_string_lossy().into_owned(),
+        "a daemon started with no --db must register state::default_db_path as its db"
+    );
+
+    let output = run_bounded(
+        hephaestus_in(&project_dir, &state_dir)
+            .arg("gui")
+            .arg("--no-open"),
+    );
+
+    let (gui_port, gui_secret) = expect_gui_url(
+        &output,
+        "gui with no --db (it must find the hand-started default daemon Live, not refuse it \
+         as Foreign)",
+    );
+    assert_eq!(
+        gui_port, daemon_port,
+        "gui must print the hand-started daemon's own port"
+    );
+    assert_eq!(gui_secret, record.secret);
+    assert_eq!(
+        registry_record_names(&state_dir).len(),
+        1,
+        "one daemon, one record"
+    );
+    let record_bytes_after = std::fs::read(registry_record_path(&state_dir, &cwd))
         .expect("the record must still be there");
     assert_eq!(
-        before, after,
-        "a Foreign refusal must never touch the registered entry"
+        record_bytes_before, record_bytes_after,
+        "attaching must never touch the daemon's record"
     );
 
-    let _ = std::fs::remove_dir_all(&parent);
-    let _ = std::fs::remove_dir_all(&state_dir);
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+/// state-dir.md §3 and §11.4, new test 5 (state-dir-plan.md T4). It REPLACES
+/// `bare_hephaestus_refuses_a_foreign_record_colliding_key_different_cwd`, which planted a
+/// record for `<parent>-a` at the key `<parent>/a` flattened to and asserted that bare
+/// `hephaestus` refused, naming the collision (amendment A38). That is gateway-crate.md §16 Q11:
+/// the second of two such folders was denied `hephaestus gui` permanently. The key is hashed now
+/// (§2), so this is the positive pin: `<parent>/a` and `<parent>-a`, which still flatten to one
+/// name under the OLD key (checked below, so the setup proves something), each get their own
+/// daemon, URL, registry record and database.
+#[test]
+fn formerly_colliding_folders_each_get_their_own_daemon() {
+    let parent = unique_temp_path("collide-parent", "dir");
+    let slash_a = parent.join("a");
+    // `<parent>-a`: a sibling whose name has a hyphen where the other path has a slash.
+    let dash_a = PathBuf::from(format!("{}-a", parent.display()));
+    std::fs::create_dir_all(&slash_a).expect("create <parent>/a");
+    std::fs::create_dir_all(&dash_a).expect("create <parent>-a");
+    let state_dir = unique_temp_path("collide-state", "dir");
+    // Constructed before anything is spawned (`StateDirDaemonsGuard`'s doc says why this one
+    // and not two `DaemonPidGuard`s).
+    let _guard = StateDirDaemonsGuard {
+        state_dir: state_dir.clone(),
+        project_dirs: vec![parent.clone(), dash_a.clone()],
+    };
+    // Canonicalized: the binary keys on the canonical path, and `dash_a` was built by string
+    // manipulation on `parent`, so both must be in the form the binary will resolve them to
+    // (macOS's `/var` is `/private/var`) or the two never collide under the old key at all.
+    let slash_a = std::fs::canonicalize(&slash_a).expect("canonicalize <parent>/a");
+    let dash_a = std::fs::canonicalize(&dash_a).expect("canonicalize <parent>-a");
+    let slash_a_str = slash_a.to_string_lossy().into_owned();
+    let dash_a_str = dash_a.to_string_lossy().into_owned();
+    assert_eq!(
+        gateway_registry::legacy_key_for_cwd(&slash_a_str),
+        gateway_registry::legacy_key_for_cwd(&dash_a_str),
+        "test setup: the OLD key must flatten the two folders together, or this test proves \
+         nothing"
+    );
+    assert_ne!(
+        gateway_registry::key_for_cwd(&slash_a_str),
+        gateway_registry::key_for_cwd(&dash_a_str),
+        "the hashed key must tell the two folders apart (state-dir.md §2)"
+    );
+
+    let output_a = run_bounded(
+        hephaestus_in(&slash_a, &state_dir)
+            .arg("gui")
+            .arg("--no-open"),
+    );
+    let output_b = run_bounded(
+        hephaestus_in(&dash_a, &state_dir)
+            .arg("gui")
+            .arg("--no-open"),
+    );
+
+    let (port_a, secret_a) = expect_gui_url(&output_a, "gui in <parent>/a");
+    let (port_b, secret_b) = expect_gui_url(&output_b, "gui in <parent>-a");
+    assert_ne!(
+        port_a, port_b,
+        "two folders, two daemons: they cannot share a port"
+    );
+    assert_ne!(secret_a, secret_b, "two daemons mint two secrets");
+
+    let records = registry_record_names(&state_dir);
+    assert_eq!(
+        records.len(),
+        2,
+        "two folders must publish two registry records: {records:?}"
+    );
+    let record_a = read_registry_record(&state_dir, &slash_a);
+    let record_b = read_registry_record(&state_dir, &dash_a);
+    assert_eq!(record_a.cwd, slash_a_str);
+    assert_eq!(record_b.cwd, dash_a_str);
+    assert_eq!(record_a.endpoint, format!("ws://127.0.0.1:{port_a}"));
+    assert_eq!(record_b.endpoint, format!("ws://127.0.0.1:{port_b}"));
+    assert_eq!(record_a.secret, secret_a);
+    assert_eq!(record_b.secret, secret_b);
+    assert_ne!(record_a.pid, record_b.pid, "two folders, two processes");
+
+    // Each daemon opened its own folder's database.
+    let db_a = state::default_db_path(&state_dir, &slash_a_str);
+    let db_b = state::default_db_path(&state_dir, &dash_a_str);
+    assert_ne!(db_a, db_b, "two folders must not share a database");
+    assert_eq!(record_a.db, db_a.to_string_lossy().into_owned());
+    assert_eq!(record_b.db, db_b.to_string_lossy().into_owned());
+    assert!(db_a.is_file(), "missing {db_a:?}");
+    assert!(db_b.is_file(), "missing {db_b:?}");
+}
+
+/// state-dir.md §3.4 and §11.4, new test 6 (state-dir-plan.md T4): the upgrade window's one
+/// guard. A daemon from a build before this change registered under the OLD key
+/// (`legacy_key_for_cwd`), a name this build never looks at. Without the guard,
+/// `serve --listen --db <the old daemon's own file>`, which is exactly what §6's notice tells a
+/// user to type, would find the new key `Absent` and start a SECOND WRITER on the same database.
+///
+/// Staged with a real daemon on `--db D`, whose record is then renamed to the legacy key's
+/// name. After that:
+///
+/// - the same `--db D` exits `1` (never `EXIT_DAEMON_EXISTS`, which a client reads as a lost
+///   race) with §3.4's exact text, publishes nothing at the new key, and leaves the first
+///   daemon running as the only one;
+/// - a different `--db D2` starts: the guard fires only on the actual hazard.
+///
+/// Every daemon is a `Child` of this test inside a `DaemonGuard`, killed however it ends.
+#[test]
+fn a_live_legacy_registered_daemon_on_the_same_db_blocks_a_second_writer() {
+    let (project_dir, cwd) = make_project_dir("legacy-guard-project");
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let state_dir = unique_temp_path("legacy-guard-state", "dir");
+    let db_d = unique_temp_path("legacy-guard-d", "db");
+    let db_d2 = unique_temp_path("legacy-guard-d2", "db");
+
+    // The "old" daemon: a real one, on `--db D`.
+    let (mut first, first_port, _first_stdout) = start_daemon_by_hand(
+        &project_dir,
+        &state_dir,
+        Some(db_d.as_path()),
+        &db_d,
+        Stdio::piped(),
+    );
+    let record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(record.db, db_d.to_string_lossy().into_owned());
+    assert_eq!(record.endpoint, format!("ws://127.0.0.1:{first_port}"));
+    assert_eq!(
+        record.pid,
+        first.child.id(),
+        "the record must name the daemon this test started"
+    );
+
+    // ...registered, as a pre-change build would have, under the old key's name.
+    let new_key_record = registry_record_path(&state_dir, &cwd);
+    let legacy_name = format!("{}.json", gateway_registry::legacy_key_for_cwd(&cwd_str));
+    let legacy_record = state_dir.join("daemons").join(&legacy_name);
+    std::fs::rename(&new_key_record, &legacy_record)
+        .expect("rename the record to the legacy key's name");
+    let legacy_bytes = std::fs::read(&legacy_record).expect("read the renamed record");
+    assert!(
+        !new_key_record.exists(),
+        "test setup: nothing may be left at the new key"
+    );
+
+    // The same `--db`: refused, with §3.4's exact text and exit code 1.
+    let refusal = run_bounded(
+        hephaestus_in(&project_dir, &state_dir)
+            .args(["serve", "--listen", "ws://127.0.0.1:0", "--db"])
+            .arg(&db_d),
+    );
+    let stderr = String::from_utf8_lossy(&refusal.stderr);
+    assert_eq!(
+        refusal.status.code(),
+        Some(1),
+        "the guard must exit FAILURE, never EXIT_DAEMON_EXISTS ({}), which a client reads as a \
+         lost race; stderr: {stderr}",
+        gateway_config::EXIT_DAEMON_EXISTS
+    );
+    assert!(
+        refusal.stdout.is_empty(),
+        "a refused daemon must never print a ready line: {:?}",
+        String::from_utf8_lossy(&refusal.stdout)
+    );
+    let expected = expected_guard_refusal(record.pid, &record.db, &legacy_record);
+    assert_eq!(
+        count_lines_equal(&stderr, &expected),
+        1,
+        "stderr must carry state-dir.md §3.4's refusal exactly once:\n  expected: {expected}\n  \
+         stderr: {stderr}"
+    );
+    assert!(
+        !new_key_record.exists(),
+        "a refused start must publish nothing at the new key"
+    );
+    assert_eq!(
+        registry_record_names(&state_dir),
+        [legacy_name],
+        "the legacy-named record must be the only one"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_record).expect("the legacy record must still be there"),
+        legacy_bytes,
+        "a refused start must leave the old daemon's record untouched"
+    );
+    assert!(
+        first
+            .child
+            .try_wait()
+            .expect("try_wait on the first daemon")
+            .is_none(),
+        "the first daemon must still be running, and the only one"
+    );
+
+    // A different `--db`: the guard must not fire. It starts, and registers at the new key.
+    let (_second, second_port, _second_stdout) = start_daemon_by_hand(
+        &project_dir,
+        &state_dir,
+        Some(db_d2.as_path()),
+        &db_d2,
+        Stdio::piped(),
+    );
+    let second_record = read_registry_record(&state_dir, &cwd);
+    assert_eq!(second_record.db, db_d2.to_string_lossy().into_owned());
+    assert_eq!(
+        second_record.endpoint,
+        format!("ws://127.0.0.1:{second_port}")
+    );
+    assert_ne!(
+        second_record.pid, record.pid,
+        "a different --db is a different daemon"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_record).expect("the legacy record must still be there"),
+        legacy_bytes,
+        "starting the second daemon must leave the old daemon's record untouched"
+    );
+    assert!(
+        first
+            .child
+            .try_wait()
+            .expect("try_wait on the first daemon")
+            .is_none(),
+        "the first daemon must still be running"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_dir);
 }
