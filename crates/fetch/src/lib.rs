@@ -19,6 +19,7 @@ mod fetch;
 mod guard;
 mod html;
 mod http;
+mod post;
 mod proxy;
 mod resolve;
 mod url;
@@ -30,7 +31,9 @@ mod url;
 mod testserver;
 
 // The public surface (webfetch.md §7.6) goes below: `pub use` lines, each added by the task that
-// builds what it names (webfetch-plan.md Task 2 for `url`, Task 6 for `fetch`, Task 6b for `proxy`).
+// builds what it names (webfetch-plan.md Task 2 for `url`, Task 6 for `fetch`, Task 6b for `proxy`;
+// the websearch brief S1 for `post`: `Posted`, the outcome of `Fetcher::post_json`).
 pub use fetch::{Fetched, Fetcher};
+pub use post::Posted;
 pub use proxy::{ProxyEndpoint, ProxySettings, ProxySource, SchemeProxy};
 pub use url::{FetchUrl, Host, Scheme, UrlRefusal, parse};

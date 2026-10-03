@@ -74,9 +74,12 @@ pub use tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput, outcome, 
 // boundary map allows for this comparison).
 pub use tools::memory::{MAX_MEMORY_BYTES, MAX_MEMORY_ENTRIES};
 // The web seam (webfetch.md §7.5, webfetch-plan.md Task 8): the trait, its shipped default and
-// the outcome types `server`'s adapter returns and the `webfetch` tool words. `core` re-exports
-// all of them, the `McpOperations` precedent.
-pub use web::{NoWeb, WebFailure, WebOperations, WebOutcome, WebPage, WebRefusal, WebStatus};
+// the outcome types `server`'s adapter returns and the `webfetch` and `websearch` tools word.
+// `core` re-exports all of them, the `McpOperations` precedent.
+pub use web::{
+    NoWeb, SearchHit, SearchOutcome, WebFailure, WebOperations, WebOutcome, WebPage, WebRefusal,
+    WebStatus,
+};
 // Neutralization (webfetch.md §3.4 and §3.7, webfetch-plan.md Task 8b): the two functions and the
 // four constants behind them, public so the follow-up that covers every other tool's output calls
 // the same code. A caller runs `strip_tag_characters` BEFORE `neutralize_special_tokens`.

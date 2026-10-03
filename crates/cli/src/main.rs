@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-//! Entrypoint: argv → `repl` | `tui` | `serve` | `gui` | `--help` (docs/design/cli-crate.md §2,
-//! §6; tui-crate.md §7; gateway-crate.md §8.2).
+//! Entrypoint: argv → `repl` | `tui` | `serve` | `gui` | `configure` | `--help`
+//! (docs/design/cli-crate.md §2, §6; tui-crate.md §7; gateway-crate.md §8.2).
 //!
 //! The whole topology in one place: opens the `SessionStore`, wires two `std::io::pipe()`
 //! pairs, spawns the server thread, and hands the client ends to `hephaestus_cli::repl` (a
@@ -51,6 +51,7 @@ use std::time::Duration;
 
 use hephaestus_cli::command;
 use hephaestus_cli::config;
+use hephaestus_cli::configure;
 use hephaestus_cli::connection::Connection;
 use hephaestus_cli::proxy::{DaemonProxy, ProxyEnv};
 use hephaestus_cli::repl;
@@ -88,6 +89,10 @@ enum Invocation {
     /// (gateway-crate.md §8.2). The opposite of `Serve`: `serve` *is* the daemon; `gui` *finds
     /// or starts* one and then exits.
     Gui,
+    /// `configure` — save, report or remove a provider's API key (`configure web-search`,
+    /// websearch SPEC.md brief S4). Starts no server and no daemon and opens no project: it only
+    /// reads and writes `<state dir>/credentials.json`.
+    Configure,
     /// `--help` / `-h`.
     Help,
     /// A first argument that is neither a flag nor a known verb.
@@ -112,6 +117,7 @@ fn parse_invocation(args: &[String]) -> Invocation {
         Some("repl") => Invocation::Repl,
         Some("serve") => Invocation::Serve,
         Some("gui") => Invocation::Gui,
+        Some("configure") => Invocation::Configure,
         Some("--help") | Some("-h") => Invocation::Help,
         Some(flag) if flag.starts_with('-') => Invocation::Tui,
         Some(other) => Invocation::Unknown(other.to_string()),
@@ -162,6 +168,9 @@ fn main() -> ExitCode {
         }
         Invocation::Serve => run_serve(&args),
         Invocation::Gui => run_gui(&args),
+        // Everything after the verb: `configure`'s own parser reads a topic and flags, and no
+        // flag scan above applies to it.
+        Invocation::Configure => run_configure(&args[1..]),
         Invocation::Help => {
             print_help();
             ExitCode::SUCCESS
@@ -716,6 +725,51 @@ fn print_ready_line(addr: SocketAddr) -> std::io::Result<()> {
     out.flush()
 }
 
+/// `hephaestus configure web-search [--clear | --status]` (websearch SPEC.md, brief S4): save,
+/// report or remove the Tavily key in `<state dir>/credentials.json`. `args` is everything after
+/// the verb. The state directory is the one every other subcommand resolves (`HEPH_STATE_DIR`,
+/// else `~/.hephaestus`); stdin and stdout are touched here and nowhere else in this crate, so
+/// they are handed to [`configure`] rather than opened by it. Opens no project, builds no
+/// `Server`, starts no daemon: a typo'd flag must never create one.
+fn run_configure(args: &[String]) -> ExitCode {
+    let action = match configure::parse(args) {
+        Ok(action) => action,
+        Err(problem) => {
+            eprintln!("hephaestus configure: {problem}");
+            eprintln!("{}", configure::USAGE);
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_dir = match resolve_state_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("hephaestus configure: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The environment is read through the store's own seam, once, so `--status` and the note after
+    // a save see exactly what a daemon started from this shell would.
+    let store = hephaestus_server::credentials::CredentialStore::new(&state_dir, &|name| {
+        std::env::var(name).ok()
+    });
+    let stdin = std::io::stdin();
+    let is_terminal = std::io::IsTerminal::is_terminal(&stdin);
+    let mut read_key = || configure::acquire_key(is_terminal, &mut stdin.lock());
+    match configure::run(
+        action,
+        &store,
+        &state_dir,
+        &mut read_key,
+        &mut std::io::stdout(),
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("hephaestus configure: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn print_help() {
     println!("hephaestus 0.1.0-dev — event-sourced agent harness (pre-1.0)");
     println!();
@@ -759,6 +813,19 @@ fn print_help() {
     println!(
         "                                                (--no-open prints only; the URL is \
          always printed regardless)"
+    );
+    println!("  hephaestus configure web-search [--clear | --status]");
+    println!(
+        "                                                give the websearch tool its Tavily API \
+         key: typed at a hidden"
+    );
+    println!(
+        "                                                prompt, or piped in (pbpaste | hephaestus \
+         configure web-search); never"
+    );
+    println!(
+        "                                                taken as an argument (--status says where \
+         the key comes from, --clear removes it)"
     );
     println!("  hephaestus --help                              this text");
     println!();
@@ -2874,6 +2941,28 @@ mod tests {
         assert_eq!(
             parse_invocation(&argv(&["gui", "--no-open"])),
             Invocation::Gui
+        );
+    }
+
+    /// websearch brief S4: `configure` joins the verb table like `gui` did, and its typo does not
+    /// fall through to the default (it would open a UI instead of saving a key).
+    #[test]
+    fn configure_dispatches() {
+        assert_eq!(
+            parse_invocation(&argv(&["configure", "web-search"])),
+            Invocation::Configure
+        );
+        assert_eq!(
+            parse_invocation(&argv(&["configure", "web-search", "--status"])),
+            Invocation::Configure
+        );
+        assert_eq!(
+            parse_invocation(&argv(&["configure"])),
+            Invocation::Configure
+        );
+        assert_eq!(
+            parse_invocation(&argv(&["configur", "web-search"])),
+            Invocation::Unknown("configur".to_string())
         );
     }
 

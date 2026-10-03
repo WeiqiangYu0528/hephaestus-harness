@@ -88,11 +88,12 @@ pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // webfetch-plan.md Task 8: `WebOperations`, `NoWeb` and the five outcome types (`WebOutcome`,
 // `WebPage`, `WebStatus`, `WebRefusal`, `WebFailure`) join the same line for the same reason —
 // `server`'s `WebOperations` impl (`crates/server/src/web_ops.rs`, Task 11) must construct and
-// return these exact types, and `server` may not depend on `tools` directly.
+// return these exact types, and `server` may not depend on `tools` directly. `SearchOutcome` and
+// `SearchHit` (the websearch spec, user rulings 2026-10-03) are what its `search` returns.
 pub use hephaestus_tools::{
     CallOutcome, CatalogFeatures, FsOperations, LocalFsOperations, McpOperations, NoMcpServers,
-    NoWeb, Roster, ServerEntry, Tool, ToolEntry, WebFailure, WebOperations, WebOutcome, WebPage,
-    WebRefusal, WebStatus, catalog, catalog_with,
+    NoWeb, Roster, SearchHit, SearchOutcome, ServerEntry, Tool, ToolEntry, WebFailure,
+    WebOperations, WebOutcome, WebPage, WebRefusal, WebStatus, catalog, catalog_with,
 };
 pub use ingredients::{
     AgentConfig, Dialect, ProviderProfile, Timeouts, build_agent_parts, resolve_profile,
@@ -105,8 +106,8 @@ pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_p
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{
     AllowlistPolicy, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy, PolicyDecision,
-    WEBFETCH_TOOL_NAME, auto_mode_enforcement, auto_mode_unavailable_reason, plan_denial,
-    plan_fetch_denial, plan_safe_bash,
+    WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME, auto_mode_enforcement, auto_mode_unavailable_reason,
+    plan_denial, plan_fetch_denial, plan_safe_bash, plan_search_denial,
 };
 pub use prompt::{
     HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,
@@ -132,4 +133,4 @@ pub use steering::{STEERED_AWAY_MESSAGE, SteeringQueues};
 pub use step::{StepError, StepOutcome, run_step, speculation_safe};
 pub use task_tool::{INJECTION_FRAMING, TaskTool};
 pub use turn::{Agent, PreludeInjection, TurnError};
-pub use web_approvals::{WebApproval, WebApprovals};
+pub use web_approvals::{WEBSEARCH_APPROVAL_SUMMARY, WebApproval, WebApprovals};

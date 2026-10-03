@@ -19,6 +19,7 @@ import type { SkillView } from "./SkillView";
 import type { SteerChannel } from "./SteerChannel";
 import type { SteerItemId } from "./SteerItemId";
 import type { TurnId } from "./TurnId";
+import type { WebsearchKeySource } from "./WebsearchKeySource";
 
 /**
  * Server → client success payload, nested under `Outcome::Result`.
@@ -310,4 +311,18 @@ mode: PermissionMode,
  * (§7.1) rather than to the running one. The client renders that state rather than
  * lying about it, which is the whole reason this field exists and is not `()`.
  */
-pending: boolean, };
+pending: boolean, } | { "type": "websearch_key", 
+/**
+ * The provider the key is for: `"tavily"` today. A string rather than an enum so a
+ * second provider is a new value, not a new wire type.
+ */
+provider: string, 
+/**
+ * Whether a key is available to the daemon right now, from either source.
+ */
+configured: boolean, 
+/**
+ * Where the key the daemon would use comes from; `None` exactly when `configured` is
+ * `false`. An explicit `null` on the wire, never an omitted member.
+ */
+source: WebsearchKeySource | null, };

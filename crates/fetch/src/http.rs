@@ -288,7 +288,7 @@ pub(crate) fn send_via_proxy(
 /// `resolve_target` false, so `ureq` hands the target's name to the proxy and never resolves it
 /// (§5.8's table). Never `Proxy::try_from_env()` and never a SOCKS `Proxy`: [`crate::proxy::endpoint`]
 /// refuses one before an [`Endpoint`] exists.
-fn proxied_config(remaining: Duration, endpoint: &Endpoint) -> ureq::config::Config {
+pub(crate) fn proxied_config(remaining: Duration, endpoint: &Endpoint) -> ureq::config::Config {
     agent_config(remaining, Some(endpoint.proxy.clone()))
 }
 
@@ -313,12 +313,28 @@ fn send_through_with_budget(
     deadline: Instant,
     raw_budget: u64,
 ) -> Result<http::Response<ureq::Body>, HopError> {
+    send_with(config, resolver, deadline, raw_budget, |agent| {
+        agent.get(url.as_string()).call()
+    })
+}
+
+/// One request on a fresh `Agent` over `config`, `resolver` and this crate's connector chain, with
+/// `raw_budget` the most raw bytes its connection may deliver: everything
+/// [`send_through_with_budget`] does, with the request itself a parameter. `request` builds and
+/// sends the one request on the agent it is handed, and a `ureq` failure of it is classified here
+/// as a failure of the head. So a request that is not a `GET` (`post.rs`'s key-bearing POST) meets
+/// the refusal of an unusable proxy, the absolute deadline and the byte budget from this one copy
+/// of them.
+pub(crate) fn send_with(
+    config: ureq::config::Config,
+    resolver: impl UreqResolver,
+    deadline: Instant,
+    raw_budget: u64,
+    request: impl FnOnce(&ureq::Agent) -> Result<http::Response<ureq::Body>, Error>,
+) -> Result<http::Response<ureq::Body>, HopError> {
     refuse_a_proxy_this_chain_cannot_use(&config)?;
     let agent = ureq::Agent::with_parts(config, connector(deadline, raw_budget), resolver);
-    agent
-        .get(url.as_string())
-        .call()
-        .map_err(|error| hop_error(error, Phase::Head))
+    request(&agent).map_err(|error| hop_error(error, Phase::Head))
 }
 
 /// `DefaultConnector`'s chain with one stage added, so that `deadline` is absolute.

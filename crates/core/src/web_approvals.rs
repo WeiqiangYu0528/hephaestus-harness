@@ -10,6 +10,26 @@
 //! module adds no dependency — a trait and an enum over `String`, nothing `core` did not already
 //! have.
 
+/// The approval card's text for a web search whose provider is not pinned, and what a fail-closed
+/// answer carries: the human sees where the query goes, and what "Allow always" covers.
+///
+/// PROVENANCE: the websearch spec (user rulings, 2026-10-03), verbatim — every search sends the
+/// query to the provider, so it asks first, once per provider, and "Allow always" remembers the
+/// provider. `server`'s pin store writes the same text for the `websearch:tavily` pin
+/// (`crates/server/src/mcp_pins.rs`); this copy is the default for a store that does not.
+pub const WEBSEARCH_APPROVAL_SUMMARY: &str = "Web search sends your query to Tavily \
+    (api.tavily.com). \"Allow always\" approves every later Tavily search.";
+
+/// The fail-closed answer about the search provider: not pinned, with the spec's card text and no
+/// scope. What [`WebApprovals::search_status`] answers by default, and what `AllowlistPolicy`
+/// uses when no store is wired at all — one value, so the two cannot drift apart.
+pub(crate) fn unpinned_search() -> WebApproval {
+    WebApproval::Unpinned {
+        scope: String::new(),
+        summary: WEBSEARCH_APPROVAL_SUMMARY.to_string(),
+    }
+}
+
 /// The pin store seam (webfetch.md §6.2). `core` never implements this for real — the analog of
 /// `mcp_approvals.rs`'s "no approvals wired" is `AllowlistPolicy` holding `None` (policy.rs),
 /// which answers `Ask` for a `webfetch` call with a string `url` without ever calling `status`.
@@ -19,6 +39,21 @@ pub trait WebApprovals: Send + Sync {
     /// implementor parses with the one parser there is. Called by `AllowlistPolicy::decide` only
     /// for a `webfetch` call that carries a string `url`, and at most once per decision.
     fn status(&self, url: &str) -> WebApproval;
+
+    /// What the store says about the web SEARCH provider — one pin per provider, covering every
+    /// later search (the websearch spec: pin key `websearch:tavily`). No argument: the answer is
+    /// about the provider the query goes to, never about what the query says. Called by
+    /// `AllowlistPolicy::decide` for every `websearch` call, whatever its arguments, and at most
+    /// once per decision.
+    ///
+    /// **Defaulted, and the default fails closed**: [`WebApproval::Unpinned`] with the spec's card
+    /// text and no scope, so every `WebApprovals` written before search existed compiles
+    /// unchanged and never lets a query leave unasked. An implementor that can answer for the
+    /// provider overrides it; `Malformed` is a URL answer and means nothing here —
+    /// `AllowlistPolicy` treats it as `Ask`.
+    fn search_status(&self) -> WebApproval {
+        unpinned_search()
+    }
 }
 
 /// One answer the pin store can give (webfetch.md §6.2's decision table). Exhaustive matches, no
@@ -80,5 +115,58 @@ mod tests {
         assert_ne!(pinned, malformed);
         assert_ne!(unpinned, malformed);
         let _ = format!("{pinned:?}{unpinned:?}{malformed:?}");
+    }
+
+    // ---- the search provider's pin (the websearch spec, user rulings 2026-10-03) ----
+
+    /// The approval card's text, character for character from the spec: it names the provider
+    /// and the host the query goes to, and says what "Allow always" covers.
+    const SPEC_SUMMARY: &str = "Web search sends your query to Tavily (api.tavily.com). \
+        \"Allow always\" approves every later Tavily search.";
+
+    #[test]
+    fn the_search_card_summary_is_the_specs_text_verbatim() {
+        assert_eq!(WEBSEARCH_APPROVAL_SUMMARY, SPEC_SUMMARY);
+    }
+
+    /// A `WebApprovals` written before search existed — `status` only — still compiles, and its
+    /// `search_status` is the fail-closed default: unpinned, with the spec's card text and no
+    /// scope, whatever it answers for a URL. A store that pinned every host pins no search.
+    #[test]
+    fn an_implementor_with_only_status_gets_the_fail_closed_search_status() {
+        struct StatusOnly;
+        impl WebApprovals for StatusOnly {
+            fn status(&self, _url: &str) -> WebApproval {
+                WebApproval::Pinned
+            }
+        }
+        assert_eq!(
+            StatusOnly.status("https://example.com/"),
+            WebApproval::Pinned
+        );
+        assert_eq!(
+            StatusOnly.search_status(),
+            WebApproval::Unpinned {
+                scope: String::new(),
+                summary: SPEC_SUMMARY.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_implementor_can_answer_search_status_for_itself() {
+        struct Pinning;
+        impl WebApprovals for Pinning {
+            fn status(&self, _url: &str) -> WebApproval {
+                WebApproval::Malformed {
+                    reason: "not a url".to_string(),
+                }
+            }
+            fn search_status(&self) -> WebApproval {
+                WebApproval::Pinned
+            }
+        }
+        assert_eq!(Pinning.search_status(), WebApproval::Pinned);
+        assert_ne!(Pinning.status("x"), Pinning.search_status());
     }
 }

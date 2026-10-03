@@ -254,6 +254,24 @@ pub enum Request {
         /// The mode requested.
         mode: PermissionMode,
     },
+
+    /// Manages the web-search provider's API key — the one method of the websearch feature
+    /// that carries a secret (the websearch spec, user rulings 2026-10-03). Its three actions
+    /// ask whether a key is configured, store one, or remove it, and every one answers
+    /// `Response::WebsearchKey`, which says WHETHER and FROM WHERE a key is configured and
+    /// never carries one: a key goes in and never comes back out.
+    ///
+    /// Daemon-level, not session-scoped: the key belongs to the daemon's credentials file, so
+    /// this names no session, can be asked before any session exists, and is never written
+    /// (nor is the fact that it was asked) to any session's event log. It maps to
+    /// `Capability::Models` — the standing the other session-less, deployment-scoped method
+    /// already has — rather than adding a capability arm the spec does not name.
+    ///
+    /// The params ARE the action enum (a newtype variant over an internally tagged enum), so
+    /// `params` is `{"action":"status"}`, `{"action":"set","key":"…"}` or `{"action":"clear"}`,
+    /// exactly the spec's shape.
+    #[serde(rename = "websearch/key")]
+    WebsearchKey(WebsearchKeyAction),
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -292,6 +310,65 @@ pub struct SkillInvocation {
     pub arguments: Option<String>,
 }
 
+/// The params of `websearch/key` (the websearch spec): an internally tagged enum, `action`
+/// naming the verb. Landed here, beside `Request`, because it is a *request* parameter, not
+/// part of anything the server hands back.
+///
+/// No validation lives on the wire type: what makes a key acceptable (length, characters) is
+/// the credential store's rule, enforced where the key is written, and a malformed `params`
+/// (an unknown action, a `set` with no `key`) is a decode error, never a defaulted action.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WebsearchKeyAction {
+    /// Asks whether a key is configured and where it comes from. Reads nothing secret.
+    Status,
+    /// Stores the key the user typed, replacing any stored one.
+    Set {
+        /// The key. A `SecretString`, so no `Debug` rendering of this action — or of any
+        /// container holding it — can put it in a log.
+        key: SecretString,
+    },
+    /// Removes the stored key. Whatever the daemon's own environment supplies is not the
+    /// protocol's to remove, and the answer says so by still reporting it.
+    Clear,
+}
+
+/// A secret string — an API key on its way from a client to the daemon. A newtype so the one
+/// property that matters survives every container it is put in: its `Debug` prints
+/// `[redacted]`, so no `{:?}` of a `Request`, a `ClientMessage`, a `Vec` of either, a failing
+/// `assert_eq!` or a stray `dbg!` can put the key in a log or a terminal. There is no
+/// `Display`, no `Deref` and no `AsRef`: the only way to the text is the explicit
+/// `SecretString::expose`.
+///
+/// Transparent on the wire (a plain JSON string, `string` in the generated TypeScript): the
+/// client types a key once and the daemon reads it once, so redaction is a property of `Debug`,
+/// not of the encoding. It is only ever a REQUEST member — `Response` has no member a secret
+/// could ride in — and, per the websearch spec's key rules, a key is never put in an event,
+/// never passed on a command line and never sent to the model.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wraps `secret`. No validation: the rules for an acceptable key belong to the credential
+    /// store that writes it, not to the wire type.
+    pub fn new(secret: impl Into<String>) -> Self {
+        SecretString(secret.into())
+    }
+
+    /// The secret text. Deliberate and greppable: every call site is a place a key leaves its
+    /// wrapper.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
 /// protocol-level restatement of "the writer mints every `Seq`" (Global Constraint 3).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -321,7 +398,10 @@ impl Request {
             Request::Subscribe { .. } | Request::Unsubscribe { .. } => {
                 Some(Capability::EventStream)
             }
-            Request::ListModels {} => Some(Capability::Models),
+            // `websearch/key` is daemon-level provider configuration asked with no session —
+            // the standing `models/list` already has — so it joins `Models` instead of adding
+            // a capability arm the websearch spec does not name.
+            Request::ListModels {} | Request::WebsearchKey(_) => Some(Capability::Models),
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             Request::TurnDiff { .. } => Some(Capability::Diffs),
@@ -341,7 +421,8 @@ impl Request {
     /// session-scoping the server resolves server-side. `models/list` is likewise session-
     /// agnostic: it is asked *before* any session exists (spec §4.1). `blob/put`/`blob/get`
     /// (Task 15) are session-agnostic too: a blob is content-addressed, not scoped to any one
-    /// session (spec §2.4). Exhaustive, no `_` arm.
+    /// session (spec §2.4). So is `websearch/key`: a provider key belongs to the daemon's
+    /// credentials file, not to a session. Exhaustive, no `_` arm.
     pub fn session(&self) -> Option<&SessionId> {
         match self {
             Request::Initialize { .. } => None,
@@ -369,6 +450,9 @@ impl Request {
             Request::GetBlob { .. } => None,
             Request::ListSkills { session } => Some(session),
             Request::SetMode { session, .. } => Some(session),
+            // Daemon-level: the key belongs to the daemon's credentials file, never to a
+            // session, so nothing about this request reaches any session's log.
+            Request::WebsearchKey(_) => None,
         }
     }
 
@@ -398,6 +482,7 @@ impl Request {
             Request::GetBlob { .. } => "blob/get",
             Request::ListSkills { .. } => "skill/list",
             Request::SetMode { .. } => "session/setMode",
+            Request::WebsearchKey(_) => "websearch/key",
         }
     }
 
@@ -429,6 +514,7 @@ impl Request {
         "blob/get",
         "skill/list",
         "session/setMode",
+        "websearch/key",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -447,6 +533,7 @@ mod tests {
     use hephaestus_events::{JournalEvent, StepId};
 
     use super::*;
+    use crate::rpc::{ClientMessage, JsonRpcVersion, RequestId};
 
     /// One value of every `Request` variant, in declaration order, paired with the exact
     /// method string the spec table (docs/design/server-crate.md §5.3) assigns it.
@@ -620,13 +707,19 @@ mod tests {
                 },
                 "session/setMode",
             ),
+            (
+                Request::WebsearchKey(WebsearchKeyAction::Set {
+                    key: SecretString::new("tvly-test-key"),
+                }),
+                "websearch/key",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 23, "Request has 23 variants");
+        assert_eq!(variants.len(), 24, "Request has 24 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -740,13 +833,29 @@ mod tests {
             .capability(),
             Some(Capability::Diffs)
         );
+        // `websearch/key` is daemon-level provider configuration, asked with no session —
+        // the same standing as `models/list`, so it joins `Models` rather than minting a new
+        // capability arm (the websearch spec names none) or squatting on `Sessions`.
+        for action in [
+            WebsearchKeyAction::Status,
+            WebsearchKeyAction::Set {
+                key: SecretString::new("k"),
+            },
+            WebsearchKeyAction::Clear,
+        ] {
+            assert_eq!(
+                Request::WebsearchKey(action).capability(),
+                Some(Capability::Models)
+            );
+        }
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
         // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`, `Diffs`
         // (diffs.md §5.3 — served in BOTH splits, unconditionally, joining `Models` and
         // `Blobs` as the third such capability), and `Skills` (skills.md §7.2 — served in
         // BOTH splits unconditionally too, the same `Diffs` reasoning: a fact about the
-        // build, not about the control inbox).
+        // build, not about the control inbox). `websearch/key` is in this set through
+        // `Models`.
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
@@ -841,6 +950,164 @@ mod tests {
         );
     }
 
+    /// The websearch spec's `websearch/key` params, pinned literally for all three actions:
+    /// `{"action":"status"}`, `{"action":"set","key":"…"}`, `{"action":"clear"}` under
+    /// `"method":"websearch/key"`. A round trip alone would accept any self-consistent
+    /// encoding, so the exact JSON is the assertion, in both directions.
+    #[test]
+    fn websearch_key_wire_shapes_are_pinned() {
+        let cases = [
+            (
+                Request::WebsearchKey(WebsearchKeyAction::Status),
+                serde_json::json!({"method": "websearch/key", "params": {"action": "status"}}),
+            ),
+            (
+                Request::WebsearchKey(WebsearchKeyAction::Set {
+                    key: SecretString::new("tvly-abc"),
+                }),
+                serde_json::json!({
+                    "method": "websearch/key",
+                    "params": {"action": "set", "key": "tvly-abc"}
+                }),
+            ),
+            (
+                Request::WebsearchKey(WebsearchKeyAction::Clear),
+                serde_json::json!({"method": "websearch/key", "params": {"action": "clear"}}),
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request.method(), "websearch/key");
+            assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+            let decoded: Request = serde_json::from_value(expected).unwrap();
+            assert_eq!(decoded, request);
+        }
+    }
+
+    /// The same three shapes arrive through the real client envelope, where `Request` is
+    /// `#[serde(flatten)]`ed into `ClientMessage` — the combination (flatten + adjacently
+    /// tagged + a newtype variant holding an internally tagged enum) is the one serde corner
+    /// this method adds, so it is decoded from a raw JSON-RPC line rather than assumed.
+    #[test]
+    fn websearch_key_decodes_inside_the_client_envelope() {
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"websearch/key","params":{"action":"set","key":"tvly-abc"}}"#;
+        let message: ClientMessage = serde_json::from_str(line).unwrap();
+        assert_eq!(message.id, Some(RequestId::Number(7)));
+        assert_eq!(
+            message.request,
+            Request::WebsearchKey(WebsearchKeyAction::Set {
+                key: SecretString::new("tvly-abc")
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        );
+
+        for (line, expected) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"websearch/key","params":{"action":"status"}}"#,
+                WebsearchKeyAction::Status,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"websearch/key","params":{"action":"clear"}}"#,
+                WebsearchKeyAction::Clear,
+            ),
+        ] {
+            let message: ClientMessage = serde_json::from_str(line).unwrap();
+            assert_eq!(message.request, Request::WebsearchKey(expected));
+        }
+    }
+
+    /// A malformed `websearch/key` is a decode error — never a silently-defaulted action, and
+    /// above all never a `set` with an empty key. The method itself is KNOWN, so transport can
+    /// answer `-32602` (bad params) rather than `-32601` (no such method).
+    #[test]
+    fn websearch_key_rejects_malformed_params() {
+        assert!(Request::is_known_method("websearch/key"));
+        for bad in [
+            r#"{"method":"websearch/key"}"#,
+            r#"{"method":"websearch/key","params":null}"#,
+            r#"{"method":"websearch/key","params":"status"}"#,
+            r#"{"method":"websearch/key","params":{}}"#,
+            r#"{"method":"websearch/key","params":{"action":"rotate"}}"#,
+            r#"{"method":"websearch/key","params":{"action":"Status"}}"#,
+            r#"{"method":"websearch/key","params":{"action":"set"}}"#,
+            r#"{"method":"websearch/key","params":{"action":"set","key":7}}"#,
+            r#"{"method":"websearch/key","params":{"action":"set","key":null}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(bad).is_err(),
+                "must not decode: {bad}"
+            );
+        }
+    }
+
+    /// The key-handling rule (websearch spec): a key is never put in a Debug string. The wire
+    /// type holds it in `SecretString`, whose `Debug` prints `[redacted]`, so every container
+    /// that derives `Debug` over it is safe by construction — the params enum, `Request`,
+    /// `ClientMessage`, a `Vec`/`Option` of either, in plain and pretty (`{:#?}`) form. Each
+    /// rendering is checked on its own, because a one-off check on `Request` alone would not
+    /// notice a later hand-written `Debug` on a container that forgot the redaction. (This is
+    /// also what keeps a failing `assert_eq!` on a key-bearing `Request` from printing it.)
+    #[test]
+    fn websearch_key_debug_never_prints_the_key() {
+        const KEY: &str = "tvly-DEBUG-MUST-NOT-SHOW-THIS-0123456789";
+        let secret = SecretString::new(KEY);
+        let action = WebsearchKeyAction::Set {
+            key: secret.clone(),
+        };
+        let request = Request::WebsearchKey(action.clone());
+        let message = ClientMessage {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(1)),
+            request: request.clone(),
+        };
+
+        let renderings = [
+            format!("{secret:?}"),
+            format!("{secret:#?}"),
+            format!("{action:?}"),
+            format!("{action:#?}"),
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{message:?}"),
+            format!("{message:#?}"),
+            format!("{:?}", vec![request.clone()]),
+            format!("{:?}", Some(&message)),
+        ];
+        for rendered in &renderings {
+            assert!(
+                !rendered.contains(KEY) && !rendered.contains("tvly"),
+                "a Debug rendering leaked the key: {rendered}"
+            );
+            assert!(
+                rendered.contains("[redacted]"),
+                "a Debug rendering of a key-bearing value must say it was redacted: {rendered}"
+            );
+        }
+        assert_eq!(format!("{secret:?}"), "[redacted]");
+
+        // The two non-secret actions have nothing to redact and say so plainly.
+        assert_eq!(format!("{:?}", WebsearchKeyAction::Status), "Status");
+        assert_eq!(format!("{:?}", WebsearchKeyAction::Clear), "Clear");
+        // `expose` is the one way out, and it is explicit.
+        assert_eq!(secret.expose(), KEY);
+    }
+
+    /// `SecretString` is a transparent string on the wire (the client types a key once and the
+    /// daemon reads it once), so redaction is a property of `Debug`, not of the encoding.
+    #[test]
+    fn secret_string_is_a_plain_string_on_the_wire() {
+        let secret = SecretString::new("tvly-abc");
+        assert_eq!(
+            serde_json::to_value(&secret).unwrap(),
+            serde_json::Value::String("tvly-abc".to_string())
+        );
+        let decoded: SecretString = serde_json::from_str("\"tvly-abc\"").unwrap();
+        assert_eq!(decoded, secret);
+        assert_eq!(decoded.expose(), "tvly-abc");
+    }
+
     /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —
     /// these structurally carry no `SessionId` (see the doc comment on `Request::session`).
     /// `Some` for every other variant. This is exhaustive over `all_variants()` deliberately:
@@ -856,6 +1123,8 @@ mod tests {
             "models/list",
             "blob/put",
             "blob/get",
+            // Daemon-level: a provider key belongs to the daemon, never to a session.
+            "websearch/key",
         ]
         .into_iter()
         .collect();

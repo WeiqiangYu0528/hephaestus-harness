@@ -237,7 +237,21 @@ pub use view::*;
 /// +0, `Notification::METHODS` +0, `Capability`'s arm count +0, `ErrorData::VARIANTS` +0,
 /// `Response::VARIANTS` +0. `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both
 /// unchanged too: the title is read, never written — no new column, no new event.
-pub const PROTOCOL_VERSION: u32 = 23;
+///
+/// 23 -> 24 (the websearch spec, user rulings 2026-10-03): one bump covering one protocol
+/// change — `Request::WebsearchKey` (`websearch/key`, params an `action`-tagged enum: `status`,
+/// `set` with a `key`, `clear`), `Response::WebsearchKey` (`provider`, `configured`, `source`),
+/// and the two wire types they need, `WebsearchKeyAction`/`SecretString` and
+/// `WebsearchKeySource`. The method is daemon-level and session-less and maps to the EXISTING
+/// `Capability::Models`, not a new arm. A client built before this change has no arm for the
+/// method and cannot decode its answer. The answer never carries a key — a key goes in and
+/// never comes back out — and `SecretString`'s `Debug` prints `[redacted]`, so no rendering of
+/// a key-bearing request can leak one. This spec's delta to the protocol census:
+/// `Request::METHODS` +1, `Response::VARIANTS` +1, `Notification::METHODS` +0, `Capability`'s
+/// arm count +0 (`websearch/key` joins `Models`), `ErrorData::VARIANTS` +0.
+/// `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both unchanged: a key is never
+/// an event and never in the database.
+pub const PROTOCOL_VERSION: u32 = 24;
 
 #[cfg(test)]
 mod tests {
@@ -380,6 +394,10 @@ mod tests {
     /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline one axis over.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// has since moved the live count again, so `baseline_request_methods` now carries `+ 2`:
+    /// one for each LATER method, `session/setMode` and `websearch/key`.
     #[test]
     fn protocol_census_unchanged_by_mcp_server_observed() {
         let baseline_request_methods = 22;
@@ -389,10 +407,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 1,
+            baseline_request_methods + 2,
             "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2); the \
-             +1 is permission-modes-plan.md Task 4's LATER session/setMode addition, not this \
-             task's own delta"
+             +2 is permission-modes-plan.md Task 4's LATER session/setMode addition and the \
+             websearch spec's LATER websearch/key addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -434,6 +452,11 @@ mod tests {
     /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline one axis over.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts again, so
+    /// `baseline_request_methods` and `baseline_response_variants` each now carry `+ 2`: one
+    /// for each LATER addition, `session/setMode`/`ModeSet` and `websearch/key`/`WebsearchKey`.
     #[test]
     fn protocol_census_unchanged_by_hook_events() {
         let baseline_request_methods = 22;
@@ -444,10 +467,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 1,
+            baseline_request_methods + 2,
             "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2); \
-             the +1 is permission-modes-plan.md Task 4's LATER session/setMode addition, not \
-             this task's own delta"
+             the +2 is permission-modes-plan.md Task 4's LATER session/setMode addition and the \
+             websearch spec's LATER websearch/key addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -468,10 +491,10 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 1,
+            baseline_response_variants + 2,
             "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8); \
-             the +1 is permission-modes-plan.md Task 4's LATER ModeSet addition, not this \
-             task's own delta"
+             the +2 is permission-modes-plan.md Task 4's LATER ModeSet addition and the \
+             websearch spec's LATER WebsearchKey addition, not this task's own delta"
         );
     }
 
@@ -512,6 +535,11 @@ mod tests {
     /// (`TurnInFlight`) has since moved the live count this task's zero-delta claim compares
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline this file's other census tests use.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts, so
+    /// `baseline_request_methods` and `baseline_response_variants` each now carry `+ 2`: this
+    /// task's own `+ 1` plus that LATER task's `+ 1`.
     #[test]
     fn protocol_census_deltas_for_permission_modes() {
         let baseline_request_methods = 22;
@@ -522,9 +550,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 1,
+            baseline_request_methods + 2,
             "permission-modes-plan.md Task 4 adds exactly one method, session/setMode \
-             (permission-modes.md §6.1)"
+             (permission-modes.md §6.1); the second +1 is the websearch spec's LATER \
+             websearch/key addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -549,9 +578,10 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 1,
+            baseline_response_variants + 2,
             "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
-             (permission-modes.md §6.2)"
+             (permission-modes.md §6.2); the second +1 is the websearch spec's LATER \
+             WebsearchKey addition, not this task's own delta"
         );
     }
 
@@ -610,14 +640,21 @@ mod tests {
     /// took at 17 -> 18. `before` is the value this constant carried immediately before this
     /// task landed (auto-mode-plan.md Task 4's own result), so this asserts the DELTA, not an
     /// absolute post-bump number — the same discipline as every test above.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* PROTOCOL_VERSION +1 (23 -> 24) for
+    /// `websearch/key`, so this can no longer assert against the LIVE `crate::PROTOCOL_
+    /// VERSION` — the same fate the tests above recorded for themselves one bump earlier. Kept
+    /// as a static historical record of ui-mac-native-plan.md T1's own bump, exactly as that
+    /// task's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_session_title() {
         let before = 22;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "ui-mac-native-plan.md T1 (docs/design/server-crate.md §5.5) bumps \
-             PROTOCOL_VERSION by exactly one for SessionSummary.title"
+            23,
+            "historical record of ui-mac-native-plan.md T1's own bump, kept as a delta rather \
+             than rewritten now that the websearch spec's websearch/key has moved the constant \
+             again"
         );
     }
 
@@ -627,6 +664,12 @@ mod tests {
     /// response variant, notification, capability arm or error variant. Asserted against the
     /// values concurrent-turns-plan.md Task 6's own investigation found on HEAD before landing
     /// — a DELTA of zero, not a fresh literal, exactly as Global Constraint 17 requires.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts this
+    /// task's zero-delta claim compares against, so `baseline_request_methods` and
+    /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's
+    /// own delta, layered on top of this task's own (zero) delta.
     #[test]
     fn protocol_census_deltas_for_auto_mode() {
         let baseline_request_methods = 23;
@@ -637,9 +680,11 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods,
+            baseline_request_methods + 1,
             "auto-mode-plan.md Task 4's delta to Request::METHODS must be zero \
-             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode)"
+             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode); \
+             the +1 is the websearch spec's LATER websearch/key addition, not this task's own \
+             delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -661,9 +706,11 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants,
+            baseline_response_variants + 1,
             "auto-mode-plan.md Task 4's delta to Response::VARIANTS must be zero \
-             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet)"
+             (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet); \
+             the +1 is the websearch spec's LATER WebsearchKey addition, not this task's own \
+             delta"
         );
     }
 
@@ -674,6 +721,12 @@ mod tests {
     /// DELTA of zero, not a fresh literal), while `ErrorData::VARIANTS` moves by exactly `+1`
     /// — asserted as a delta over the same baseline, never as an absolute, per this plan's own
     /// Global Constraint 14.
+    ///
+    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts this
+    /// task's zero-delta claim compares against, so `baseline_request_methods` and
+    /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's
+    /// own delta, layered on top of this task's own (zero) delta.
     #[test]
     fn protocol_census_deltas_for_concurrent_turns() {
         let baseline_request_methods = 23;
@@ -684,9 +737,10 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods,
+            baseline_request_methods + 1,
             "concurrent-turns-plan.md Task 6's delta to Request::METHODS must be zero \
-             (concurrent-turns.md §8.3 -- no new protocol method)"
+             (concurrent-turns.md §8.3 -- no new protocol method); the +1 is the websearch \
+             spec's LATER websearch/key addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -708,9 +762,72 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants,
+            baseline_response_variants + 1,
             "concurrent-turns-plan.md Task 6's delta to Response::VARIANTS must be zero -- \
-             TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1)"
+             TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1); the +1 is the \
+             websearch spec's LATER WebsearchKey addition, not this task's own delta"
+        );
+    }
+
+    /// The websearch spec (user rulings, 2026-10-03): `PROTOCOL_VERSION` moves by exactly one,
+    /// once, for `websearch/key` — the method (`Request::WebsearchKey`) and its answer
+    /// (`Response::WebsearchKey`, `WebsearchKeySource`) are one protocol change, not two. A
+    /// client built before this change has no arm for the method and cannot decode its answer.
+    /// `before` is the value this constant carried immediately before this change landed
+    /// (ui-mac-native-plan.md T1's own result), so this asserts the DELTA, not an absolute
+    /// post-bump number — the same discipline as every test above. The next bump turns this
+    /// into a static historical record, exactly as it did for the test before it.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_websearch_key() {
+        let before = 23;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "the websearch spec bumps PROTOCOL_VERSION by exactly one for websearch/key"
+        );
+    }
+
+    /// The websearch spec's own claim, as a test: `Request::METHODS` and `Response::VARIANTS`
+    /// each move by exactly `+1` (`websearch/key`, `WebsearchKey`), asserted as deltas over the
+    /// values this change's own investigation found on HEAD before landing (the auto-mode /
+    /// session-title tree: 23 methods, 22 responses) — never as fresh absolutes. Everything
+    /// else is unchanged: no notification (a key is never an event and never streamed),
+    /// no `Capability` arm (the method joins `Models`: daemon-level, session-less, served in
+    /// both splits, and the spec names no new capability) and no `ErrorData` variant (every
+    /// failure rides the existing envelope errors).
+    #[test]
+    fn protocol_census_deltas_for_websearch_key() {
+        let baseline_request_methods = 23;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 18;
+        let baseline_response_variants = 22;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods + 1,
+            "the websearch spec adds exactly one method, websearch/key"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "the websearch spec's delta to Notification::METHODS must be zero"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "the websearch spec's delta to Capability's arm count must be zero -- \
+             websearch/key joins the existing Models arm"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "the websearch spec's delta to ErrorData::VARIANTS must be zero"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants + 1,
+            "the websearch spec adds exactly one Response variant, WebsearchKey"
         );
     }
 }

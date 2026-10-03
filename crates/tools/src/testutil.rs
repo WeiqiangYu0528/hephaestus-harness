@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::mcp::{CallOutcome, McpOperations, NoMcpServers, Roster};
 use crate::ops::{DirEntry, ExecOperations, ExecOutcome, ExecRequest, FileMeta, FsOperations};
 use crate::tool::ToolContext;
-use crate::web::{NoWeb, WebOperations, WebOutcome};
+use crate::web::{NoWeb, SearchOutcome, WebOperations, WebOutcome};
 
 /// Temporary directory under `std::env::temp_dir()`, named from the pid and an atomic
 /// counter, recursively deleted on `Drop`. Not `tempfile` — see spec §10.
@@ -351,27 +351,47 @@ impl McpOperations for RecordingMcp {
     }
 }
 
-/// `WebOperations` that records every `fetch` invocation's `(url, max_text_bytes)`, in call
-/// order, and answers each with a caller-configured [`WebOutcome`] — beside `RecordingMcp`. Lets
-/// a `webfetch` test (webfetch-plan.md Task 9) assert exactly what the tool asked the seam for,
-/// and drive every outcome the tool must word, without a network.
+/// `WebOperations` that records every `fetch` invocation's `(url, max_text_bytes)` and every
+/// `search` invocation's `(query, max_results)`, each in call order, and answers each kind with a
+/// caller-configured outcome — beside `RecordingMcp`. Lets a `webfetch` or `websearch` test
+/// (webfetch-plan.md Task 9) assert exactly what the tool asked the seam for, and drive every
+/// outcome the tool must word, without a network. The two logs are separate.
 pub(crate) struct RecordingWeb {
     outcome: WebOutcome,
+    search_outcome: SearchOutcome,
     fetch_calls: std::sync::Mutex<Vec<(String, usize)>>,
+    search_calls: std::sync::Mutex<Vec<(String, usize)>>,
 }
 
 impl RecordingWeb {
-    /// A fake that answers every `fetch` with `outcome`.
+    /// A fake that answers every `fetch` with `outcome`, and every `search` with
+    /// [`SearchOutcome::NotConfigured`] until [`Self::with_search`] says otherwise.
     pub(crate) fn new(outcome: WebOutcome) -> Self {
         RecordingWeb {
             outcome,
+            search_outcome: SearchOutcome::NotConfigured,
             fetch_calls: std::sync::Mutex::new(Vec::new()),
+            search_calls: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same fake, answering every `search` with `outcome`.
+    pub(crate) fn with_search(mut self, outcome: SearchOutcome) -> Self {
+        self.search_outcome = outcome;
+        self
     }
 
     /// Every `(url, max_text_bytes)` pair `fetch` was invoked with, in call order.
     pub(crate) fn fetch_calls(&self) -> Vec<(String, usize)> {
         self.fetch_calls
+            .lock()
+            .expect("RecordingWeb mutex poisoned")
+            .clone()
+    }
+
+    /// Every `(query, max_results)` pair `search` was invoked with, in call order.
+    pub(crate) fn search_calls(&self) -> Vec<(String, usize)> {
+        self.search_calls
             .lock()
             .expect("RecordingWeb mutex poisoned")
             .clone()
@@ -385,6 +405,14 @@ impl WebOperations for RecordingWeb {
             .expect("RecordingWeb mutex poisoned")
             .push((url.to_string(), max_text_bytes));
         self.outcome.clone()
+    }
+
+    fn search(&self, query: &str, max_results: usize) -> SearchOutcome {
+        self.search_calls
+            .lock()
+            .expect("RecordingWeb mutex poisoned")
+            .push((query.to_string(), max_results));
+        self.search_outcome.clone()
     }
 }
 
@@ -589,5 +617,43 @@ mod tests {
                 ("second".to_string(), usize::MAX)
             ]
         );
+    }
+
+    #[test]
+    fn recording_web_search_defaults_to_not_configured_and_records_each_call() {
+        let recording = RecordingWeb::new(WebOutcome::Refused(WebRefusal::NotConfigured));
+
+        assert_eq!(recording.search("first", 5), SearchOutcome::NotConfigured);
+        assert_eq!(
+            recording.search("second", usize::MAX),
+            SearchOutcome::NotConfigured
+        );
+
+        assert_eq!(
+            recording.search_calls(),
+            vec![("first".to_string(), 5), ("second".to_string(), usize::MAX)]
+        );
+        assert!(
+            recording.fetch_calls().is_empty(),
+            "a search is not a fetch: the two logs are separate"
+        );
+    }
+
+    #[test]
+    fn recording_web_search_answers_the_configured_outcome_and_fetch_is_unchanged() {
+        let search = SearchOutcome::Status {
+            provider: "tavily".to_string(),
+            status: 432,
+            detail: "plan limit".to_string(),
+        };
+        let fetch = WebOutcome::Refused(WebRefusal::InvalidUrl {
+            reason: "no scheme".to_string(),
+        });
+        let recording = RecordingWeb::new(fetch.clone()).with_search(search.clone());
+
+        assert_eq!(recording.search("q", 3), search);
+        assert_eq!(recording.fetch("u", 7), fetch);
+        assert_eq!(recording.search_calls(), vec![("q".to_string(), 3)]);
+        assert_eq!(recording.fetch_calls(), vec![("u".to_string(), 7)]);
     }
 }

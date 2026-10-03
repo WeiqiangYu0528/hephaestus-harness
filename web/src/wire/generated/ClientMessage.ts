@@ -19,6 +19,7 @@ import type { SkillInvocation } from "./SkillInvocation";
 import type { SteerChannel } from "./SteerChannel";
 import type { SurfaceRange } from "./SurfaceRange";
 import type { TurnId } from "./TurnId";
+import type { WebsearchKeyAction } from "./WebsearchKeyAction";
 
 /**
  * Client → server.
@@ -234,4 +235,4 @@ session: SessionId,
 /**
  * The mode requested.
  */
-mode: PermissionMode, } });
+mode: PermissionMode, } } | { "method": "websearch/key", "params": WebsearchKeyAction });

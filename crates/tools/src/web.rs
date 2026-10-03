@@ -4,7 +4,8 @@
 //! has not wired a live fetcher.
 //!
 //! `tools` gains no dependency and no external crate for this seam: [`WebPage`], [`WebStatus`],
-//! [`WebRefusal`], [`WebFailure`] and [`WebOutcome`] are plain structs and enums over `String`s
+//! [`WebRefusal`], [`WebFailure`] and [`WebOutcome`] — and, for the `websearch` tool,
+//! [`SearchHit`] and [`SearchOutcome`] — are plain structs and enums over `String`s
 //! and integers, with no URL type, no address type and no HTTP type among them. The real
 //! implementation — the URL parser, the SSRF guard, the redirect loop, the limits and the HTML
 //! converter — lives in `crates/fetch`, and the [`WebOperations`] impl over it lives in `server`
@@ -33,6 +34,19 @@ pub trait WebOperations: Send + Sync {
     /// page text. `&self`, like [`crate::mcp::McpOperations::call`]: any interior mutability an
     /// implementation needs lives in the implementation, never in a `Tool`.
     fn fetch(&self, url: &str, max_text_bytes: usize) -> WebOutcome;
+
+    /// Search the web for `query` — the model's string, verbatim — returning at most
+    /// `max_results` hits (the `websearch` tool clamps it to 1–10 before it gets here). Total,
+    /// like [`Self::fetch`]: every outcome is a REPORTED [`SearchOutcome`], never an `Err`.
+    ///
+    /// **Defaulted**, so every `WebOperations` written before search existed compiles unchanged:
+    /// the default is [`SearchOutcome::NotConfigured`], the only truthful answer from an
+    /// implementation that has no provider and no key. The real implementation (`server`'s
+    /// adapter) owns the provider's request, the key and its redaction; this crate never sees a
+    /// key, and none of these types can carry one.
+    fn search(&self, _query: &str, _max_results: usize) -> SearchOutcome {
+        SearchOutcome::NotConfigured
+    }
 }
 
 /// The shipped default, reached by every `ToolContext` that has not wired a real seam
@@ -69,6 +83,56 @@ pub enum WebOutcome {
     Refused(WebRefusal),
     /// The fetch was attempted and failed.
     Failed(WebFailure),
+}
+
+/// One hit of a web search: plain owned data, no `fetch` crate names and no URL type. Every
+/// string is **provider-controlled runtime data**, carried unbounded and unneutralized — the
+/// `websearch` tool bounds and neutralizes each one before any of it reaches the model, exactly as
+/// `webfetch` does for a page (Global Constraint 26). The URL is only ever displayed here: this
+/// crate never parses one (Global Constraint 15).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SearchHit {
+    /// The page title, as the provider wrote it. May be empty.
+    pub title: String,
+    /// The page URL, as the provider wrote it.
+    pub url: String,
+    /// The provider's text excerpt for the page (Tavily's `content`). May be empty.
+    pub snippet: String,
+    /// When the page was published, as the provider wrote it (Tavily's `published_date`), when it
+    /// gave one.
+    pub published: Option<String>,
+}
+
+/// What one [`WebOperations::search`] produced. Every match on it is exhaustive, with no `_` arm
+/// (webfetch-plan.md Global Constraint 9), so a new variant stops the `websearch` tool compiling
+/// until it is worded.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SearchOutcome {
+    /// A 2xx answer with its hits, in the provider's order. May be empty: a search that found
+    /// nothing is a result, not a failure.
+    Results {
+        /// The provider's id, for example `tavily`.
+        provider: String,
+        /// The hits, best first.
+        hits: Vec<SearchHit>,
+    },
+    /// The provider answered outside 2xx.
+    Status {
+        /// The provider's id, for example `tavily`.
+        provider: String,
+        /// The HTTP status.
+        status: u16,
+        /// What the provider said, already cut and with any key replaced by the implementation.
+        /// Provider-controlled text: the tool neutralizes it. May be empty.
+        detail: String,
+    },
+    /// The search was refused: nothing was sent, or what came back was not returned. The same
+    /// vocabulary a fetch uses for the same conditions.
+    Refused(WebRefusal),
+    /// The search was attempted and failed. The same vocabulary a fetch uses.
+    Failed(WebFailure),
+    /// No API key is configured, so nothing was sent.
+    NotConfigured,
 }
 
 /// A fetched page (webfetch.md §3.2): the inputs of the facts line, and the text.
@@ -286,6 +350,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- the search seam: a defaulted method, so every existing impl compiles unchanged ----
+
+    #[test]
+    fn no_web_search_answers_not_configured() {
+        assert_eq!(
+            NoWeb.search("rust lifetimes", 5),
+            SearchOutcome::NotConfigured
+        );
+    }
+
+    /// "Total", as `fetch` is: no query and no count drives the default to anything but the one
+    /// answer, and it does no IO.
+    #[test]
+    fn no_web_search_never_panics_on_pathological_input() {
+        let huge = "a".repeat(1 << 20);
+        for query in ["", " ", "\0", "\u{202e}rtl", huge.as_str()] {
+            for max_results in [0, 1, 10, usize::MAX] {
+                assert_eq!(
+                    NoWeb.search(query, max_results),
+                    SearchOutcome::NotConfigured,
+                    "max_results {max_results}"
+                );
+            }
+        }
+    }
+
+    /// An implementation written before search existed — `fetch` only — still compiles, and its
+    /// search is the default: no key configured, nothing sent.
+    #[test]
+    fn an_impl_that_only_defines_fetch_gets_the_not_configured_search() {
+        struct FetchOnly;
+        impl WebOperations for FetchOnly {
+            fn fetch(&self, _url: &str, _max_text_bytes: usize) -> WebOutcome {
+                WebOutcome::Refused(WebRefusal::NotConfigured)
+            }
+        }
+        assert_eq!(FetchOnly.search("q", 5), SearchOutcome::NotConfigured);
+    }
+
+    /// The five answers are plain owned data: clone, compare and print, and are pairwise distinct.
+    #[test]
+    fn search_outcomes_are_clone_eq_debug_and_distinct() {
+        let hit = SearchHit {
+            title: "Rust".to_string(),
+            url: "https://www.rust-lang.org/".to_string(),
+            snippet: "A language".to_string(),
+            published: Some("2026-09-01".to_string()),
+        };
+        let all = [
+            SearchOutcome::Results {
+                provider: "tavily".to_string(),
+                hits: vec![hit.clone()],
+            },
+            SearchOutcome::Status {
+                provider: "tavily".to_string(),
+                status: 401,
+                detail: "Unauthorized".to_string(),
+            },
+            SearchOutcome::Refused(WebRefusal::NotConfigured),
+            SearchOutcome::Failed(WebFailure::Timeout {
+                after_ms: 30_000,
+                via: None,
+            }),
+            SearchOutcome::NotConfigured,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.clone(), *a);
+            let _ = format!("{a:?}");
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(i == j, a == b, "{a:?} vs {b:?}");
+            }
+        }
+        assert_eq!(hit.clone(), hit);
     }
 
     // ---- this crate never names the fetch crate (webfetch-plan.md Task 8) ----

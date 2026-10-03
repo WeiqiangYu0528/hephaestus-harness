@@ -19,6 +19,7 @@
 
 pub mod command;
 pub mod config;
+pub mod configure;
 pub mod connection;
 pub mod proxy;
 pub mod render;

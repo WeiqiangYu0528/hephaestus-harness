@@ -421,14 +421,19 @@ mod tests {
     use hephaestus_core::{CatalogFeatures, catalog_with, config::TASK_TOOL_NAME};
 
     // ---- the tool-name partition test (hooks.md §5.4): every entry of
-    // catalog_with(mcp: true) plus core's `task` is in exactly one of MAPPED/PASS_THROUGH ----
+    // catalog_with(ALL features) plus core's `task` is in exactly one of MAPPED/PASS_THROUGH.
+    // `websearch` is config-gated like the MCP pair, so a partition over `catalog()` or over
+    // `mcp: true` alone would never see it: every feature is on here. ----
 
     #[test]
     fn every_advertisable_tool_is_in_exactly_one_of_mapped_or_pass_through() {
-        let mut names: Vec<String> = catalog_with(CatalogFeatures { mcp: true })
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
+        let mut names: Vec<String> = catalog_with(CatalogFeatures {
+            mcp: true,
+            websearch: true,
+        })
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
         names.push(TASK_TOOL_NAME.to_string());
 
         for name in &names {

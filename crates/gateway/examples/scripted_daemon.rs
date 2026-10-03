@@ -1599,7 +1599,10 @@ impl AgentIngredients for QueueIngredients {
     /// (above) puts it at, since it also now reads `self.catalog()`.
     fn catalog(&self) -> Vec<Box<dyn Tool>> {
         let mut tools = if self.mcp_bundle.is_some() {
-            catalog_with(CatalogFeatures { mcp: true })
+            catalog_with(CatalogFeatures {
+                mcp: true,
+                websearch: false,
+            })
         } else {
             catalog()
         };

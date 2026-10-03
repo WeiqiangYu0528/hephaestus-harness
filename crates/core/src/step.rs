@@ -3520,6 +3520,20 @@ mod tests {
         );
     }
 
+    // ---- speculation_safe("websearch") is false ----
+
+    #[test]
+    fn speculation_safe_is_false_for_websearch() {
+        assert!(
+            !speculation_safe(crate::policy::WEBSEARCH_TOOL_NAME, &NoToolHooks),
+            "a `websearch` call must never start before its AssistantMessage lands (the \
+             websearch spec): a speculatively started call skips the gate, so the search would \
+             run with no approval at all, and the query leaves the machine the moment it is \
+             sent — speculation_safe's closed list does not change, and this pins that it \
+             already excludes \"websearch\""
+        );
+    }
+
     // ---- hooks-plan.md Task 5, hooks.md §4.4: configuring any PreToolUse handler makes
     // speculation_safe answer false for EVERY tool, not just the mutating ones ----
 

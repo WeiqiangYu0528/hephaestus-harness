@@ -20,7 +20,7 @@ use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine, probe_bac
 use crate::bash::{Command, commands_invoked};
 use crate::containment::{self, WriteTarget};
 use crate::mcp_approvals::{McpApproval, McpApprovals};
-use crate::web_approvals::{WebApproval, WebApprovals};
+use crate::web_approvals::{WebApproval, WebApprovals, unpinned_search};
 
 /// Swappable per design.md 2.5. v1 ships `AllowlistPolicy`; the deferred experiments
 /// (blast-radius classifier, reviewer model) are alternative impls, not forks of the loop.
@@ -85,6 +85,13 @@ pub const MCP_CALL_TOOL_NAME: &str = "mcp_call";
 /// constant is what makes `webfetch` ask about an unapproved host at all.
 pub const WEBFETCH_TOOL_NAME: &str = "webfetch";
 
+/// `websearch`'s tool name (the websearch spec, user rulings 2026-10-03). A `pub const` beside
+/// [`WEBFETCH_TOOL_NAME`] for the same reason: `server`'s `PinningPolicy` matches the very same
+/// constant rather than its own copy of the string, and `AllowlistPolicy` allows every tool it
+/// does not name, so this constant is what makes `websearch` ask about an unapproved provider at
+/// all.
+pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
+
 /// `write`'s tool name (auto-mode-plan.md Task 0b, auto-mode.md §10.5). Also the literal used
 /// in `MUTATING_TOOLS` below — kept as its own constant here because `decide` (this module)
 /// compares it structurally, the same way `BASH_TOOL_NAME` is compared, rather than as a
@@ -98,7 +105,8 @@ const EDIT_TOOL_NAME: &str = "edit";
 /// allowlist; every other tool is allowed unconditionally — except `mcp_search`/`mcp_call`
 /// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`, and
 /// `webfetch` (webfetch.md §6.2), which asks about every host the human has not approved with
-/// "Allow always", via `web_approvals`.
+/// "Allow always", via `web_approvals`, and `websearch`, which asks until the human has approved
+/// the search provider with "Allow always", via the same store's `search_status`.
 ///
 /// **`remember` (`impl Policy` below) is left at [`Policy::remember`]'s no-op default and stays
 /// that way.** This type owns the read half of MCP approvals (`decide`, over `McpApprovals`'s
@@ -305,6 +313,32 @@ impl AllowlistPolicy {
         Self::web_decision(approvals.status(url))
     }
 
+    /// Maps one `WebApproval` about the SEARCH provider to a `PolicyDecision`. Exhaustive, no `_`
+    /// arm (Global Constraint 9 of webfetch-plan.md). It is [`Self::web_decision`] in every arm
+    /// but one: `Malformed` is a URL answer, a search has no URL, and no conforming store returns
+    /// it for one — but were one to, `web_decision`'s `Allow` would let a query leave the machine
+    /// unasked. Here it is `Ask`, carrying the reason: the fail-closed choice.
+    fn search_decision(approval: WebApproval) -> PolicyDecision {
+        match approval {
+            WebApproval::Pinned => PolicyDecision::Allow,
+            WebApproval::Unpinned { summary, .. } => PolicyDecision::Ask { summary },
+            WebApproval::Malformed { reason } => PolicyDecision::Ask { summary: reason },
+        }
+    }
+
+    /// `websearch`'s decision: the store's answer about the search provider, mapped by
+    /// `search_decision` — and, with no store wired, the fail-closed answer, `Ask` with the same
+    /// card text. **It never looks at the arguments**: the question is whether the human has
+    /// approved sending queries to the provider, not what this query says. A call the tool will
+    /// refuse as malformed therefore asks like any other, and sends nothing if the human says no.
+    fn decide_websearch(&self) -> PolicyDecision {
+        let approval = match &self.web_approvals {
+            Some(approvals) => approvals.search_status(),
+            None => unpinned_search(),
+        };
+        Self::search_decision(approval)
+    }
+
     /// `true` when `cmd` clears every structural gate: not opaque, no assignment prefix, no
     /// write redirection, and a clean literal name that is either unconditionally allowlisted
     /// or — for a program with a subcommand rule — invoked with a bare, allowlisted subcommand.
@@ -416,6 +450,12 @@ impl Policy for AllowlistPolicy {
             // orders the plan around.
             return self.decide_webfetch(call);
         }
+        if call.name == WEBSEARCH_TOOL_NAME {
+            // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below, for
+            // the reason the `webfetch` arm above is: without it `websearch` would be `Allow`ed
+            // and every query would leave the machine unasked.
+            return self.decide_websearch();
+        }
         if call.name == WRITE_TOOL_NAME || call.name == EDIT_TOOL_NAME {
             // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below
             // (auto-mode.md §10.5 point 6): a `None` here (no string `path` argument) falls
@@ -519,7 +559,7 @@ impl Policy for NoAsk {
 /// the process; a remote tool carries no effect annotation this harness trusts").
 ///
 /// Sorted (Global Constraint 2) and covered by a partition test: every name in
-/// `hephaestus_tools::catalog_with(CatalogFeatures { mcp: true })` plus
+/// `hephaestus_tools::catalog_with(CatalogFeatures { mcp: true, websearch: true })` plus
 /// `crate::config::TASK_TOOL_NAME` must be in exactly one of this slice or the read-only set —
 /// a newly appended tool is a test failure, never a silent `Allow` in plan mode.
 pub const MUTATING_TOOLS: &[&str] = &["edit", "mcp_call", "mcp_search", "memory", "write"];
@@ -631,6 +671,30 @@ pub fn plan_fetch_denial(summary: &str) -> String {
          {summary}. Hosts already approved with \"Allow always\" can be fetched in plan mode, \
          on the ports they were approved for. The human approves a host or leaves plan mode, \
          not the model."
+    )
+}
+
+/// The reason a `Plan`-mode `websearch` the inner policy would `Ask` about (the provider is not
+/// pinned) was denied — [`plan_fetch_denial`]'s sentence for a provider instead of a host.
+/// `plan_denial`'s "may not change the world" is false for a search, and its text would tell the
+/// model the tool does not work in Plan at all, when an approved provider does. This text says
+/// what is true instead: plan mode never asks, an approved provider can still be searched, and
+/// the human approves a provider or leaves the mode. `summary` is the store's own approval-card
+/// text, spliced in verbatim so the model reads where its query would go; it ends a sentence
+/// already (the spec's text does), and one that does not is given a full stop rather than left
+/// to run into the next sentence. One function, like `plan_denial`, so the text
+/// `ModePolicy::decide` produces and the text a test pins are provably the same string.
+pub fn plan_search_denial(summary: &str) -> String {
+    let summary = summary.trim_end();
+    let stop = if summary.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!(
+        "\"{WEBSEARCH_TOOL_NAME}\" is refused in plan mode, which never asks for approval: \
+         {summary}{stop} A provider already approved with \"Allow always\" can be searched in \
+         plan mode. The human approves a provider or leaves plan mode, not the model."
     )
 }
 
@@ -794,6 +858,16 @@ impl Policy for ModePolicy {
                     PolicyDecision::Ask { summary } if call.name == WEBFETCH_TOOL_NAME => {
                         PolicyDecision::Deny {
                             reason: plan_fetch_denial(&summary),
+                        }
+                    }
+                    // The same cell for `websearch`: an `Ask` (the provider is not pinned) is
+                    // `Deny` in Plan with `plan_search_denial`'s text, for the reasons above —
+                    // "may not change the world" is false for a search, and `summary` says where
+                    // the query would go. A narrowing again; `MUTATING_TOOLS` is not edited, so a
+                    // pinned provider (inner `Allow`) is searched in Plan.
+                    PolicyDecision::Ask { summary } if call.name == WEBSEARCH_TOOL_NAME => {
+                        PolicyDecision::Deny {
+                            reason: plan_search_denial(&summary),
                         }
                     }
                     // Every other `Ask`, and every `Deny`. Spelled out rather than `_`
@@ -1505,15 +1579,22 @@ mod tests {
     /// for exactly one cell, is `lattice_auto_widens_exactly_one_cell` below, not this test).
     /// `PermissionMode` x `PolicyDecision` (3) x four representative tool classes — a
     /// `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), an ordinary read-only
-    /// tool untouched by either special rule (`read`), and `webfetch`, the one tool whose Plan
-    /// `Ask` cell has a denial text of its own (webfetch.md §6.5, webfetch-plan.md Task 7).
+    /// tool untouched by either special rule (`read`), and `webfetch` and `websearch`, the two
+    /// tools whose Plan `Ask` cell has a denial text of its own (webfetch.md §6.5,
+    /// webfetch-plan.md Task 7; the websearch spec, user rulings 2026-10-03).
     /// Asserts, for every cell: `Ask` is the
     /// identity function (compared directly against the inner policy's own answer); `Plan`
     /// never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell anywhere
     /// produces `Allow` from a non-`Allow` inner decision (Global Constraint 6).
     #[test]
     fn lattice_ask_is_identity_and_plan_never_asks_and_never_manufactures_allow() {
-        let tool_classes = ["write", "bash", "read", WEBFETCH_TOOL_NAME];
+        let tool_classes = [
+            "write",
+            "bash",
+            "read",
+            WEBFETCH_TOOL_NAME,
+            WEBSEARCH_TOOL_NAME,
+        ];
         let inner_decisions = [
             PolicyDecision::Allow,
             PolicyDecision::Ask {
@@ -1564,7 +1645,8 @@ mod tests {
     }
 
     /// Test 2: the partition (Global Constraint 19). Every name in
-    /// `catalog_with(CatalogFeatures { mcp: true })` plus `TASK_TOOL_NAME` is in exactly one of
+    /// `catalog_with(CatalogFeatures { mcp: true, websearch: true })` — every feature on, so the
+    /// config-gated `websearch` is seen — plus `TASK_TOOL_NAME` is in exactly one of
     /// `MUTATING_TOOLS` or the read-only set below — a newly appended tool fails here rather
     /// than silently landing `Allow` in plan mode.
     #[test]
@@ -1576,7 +1658,9 @@ mod tests {
         // only to the log, and `task`'s inherits the mode rather than being denied (§9).
         // `webfetch` (webfetch-plan.md Task 13) is outside `MUTATING_TOOLS` on purpose
         // (webfetch.md §6.5: a pinned host is `Allow` in Plan, and the one cell Plan refuses — an
-        // unpinned host's `Ask` — is `ModePolicy`'s own arm, not rule (a)).
+        // unpinned host's `Ask` — is `ModePolicy`'s own arm, not rule (a)). `websearch` is outside
+        // it for the same reason: a pinned provider is `Allow` in Plan, and an unpinned one's
+        // `Ask` is `ModePolicy`'s own arm.
         let read_only: &[&str] = &[
             "read",
             "grep",
@@ -1585,12 +1669,16 @@ mod tests {
             "todo",
             TASK_TOOL_NAME,
             WEBFETCH_TOOL_NAME,
+            WEBSEARCH_TOOL_NAME,
         ];
 
-        let mut names: Vec<String> = catalog_with(CatalogFeatures { mcp: true })
-            .iter()
-            .map(|tool| tool.name().to_string())
-            .collect();
+        let mut names: Vec<String> = catalog_with(CatalogFeatures {
+            mcp: true,
+            websearch: true,
+        })
+        .iter()
+        .map(|tool| tool.name().to_string())
+        .collect();
         names.push(TASK_TOOL_NAME.to_string());
 
         for name in &names {
@@ -1972,10 +2060,11 @@ mod tests {
     // ---- ModePolicy::Auto (auto-mode-plan.md Task 6, auto-mode.md §4, §8.3, Ruling A0) ----
 
     /// Test 1 (Task 6): the widened lattice, over `[write, edit, memory, bash, read, grep,
-    /// glob, mcp_search, mcp_call, webfetch, task, todo]` x inner `[Allow, Ask, Deny]` x
-    /// enforcement `[real auto_mode_enforcement() on this host, Unenforced::UnsupportedPlatform
-    /// { os: "test" }]` — 72 cells (66 before `webfetch` joined it, webfetch-plan.md Task 7:
-    /// webfetch.md §6.5 says Auto widens only `bash`, so `webfetch` must not add a cell).
+    /// glob, mcp_search, mcp_call, webfetch, websearch, task, todo]` x inner `[Allow, Ask, Deny]`
+    /// x enforcement `[real auto_mode_enforcement() on this host, Unenforced::UnsupportedPlatform
+    /// { os: "test" }]` — 78 cells (72 before `websearch` joined it, 66 before `webfetch` did,
+    /// webfetch-plan.md Task 7: webfetch.md §6.5 says Auto widens only `bash`, so neither tool
+    /// may add a cell).
     /// Counts every cell where Auto's answer differs from the inner
     /// policy's own answer and asserts the count is **exactly 1** (auto-mode-plan.md GC "A2.
     /// Exactly one widened cell"), and that the one cell is `(bash, Ask, enforced)` — Ruling
@@ -1995,6 +2084,7 @@ mod tests {
             MCP_SEARCH_TOOL_NAME,
             MCP_CALL_TOOL_NAME,
             WEBFETCH_TOOL_NAME,
+            WEBSEARCH_TOOL_NAME,
             TASK_TOOL_NAME,
             "todo",
         ];
@@ -3124,6 +3214,490 @@ mod tests {
             stack.decide(&webfetch_call("https://example.com/"), &cwd()),
             PolicyDecision::Deny {
                 reason: plan_fetch_denial(SUMMARY_DEFAULT_PORT)
+            }
+        );
+    }
+
+    // ---- WebApprovals::search_status and the `websearch` arm (the websearch spec, user rulings
+    // 2026-10-03). Every test calls `decide` (or a decorator over it) only: no network, no key,
+    // and no query is ever looked at — the decision is about the PROVIDER. ----
+
+    /// The approval card's text, verbatim from the spec: what `server`'s store writes, what the
+    /// fail-closed default carries, and what `NoAsk` and Plan splice into their own sentences.
+    const SEARCH_SUMMARY: &str = "Web search sends your query to Tavily (api.tavily.com). \
+         \"Allow always\" approves every later Tavily search.";
+
+    /// `websearch`'s call shape: one string `query` argument.
+    fn websearch_call(query: &str) -> ToolCallRef {
+        call(WEBSEARCH_TOOL_NAME, serde_json::json!({ "query": query }))
+    }
+
+    fn unpinned_search_answer() -> WebApproval {
+        WebApproval::Unpinned {
+            scope: "tavily".to_string(),
+            summary: SEARCH_SUMMARY.to_string(),
+        }
+    }
+
+    /// A `WebApprovals` double for the search side. `search_status` answers the same
+    /// `WebApproval` every time and counts the asks; `status` — the URL question — answers a
+    /// distinct `Unpinned` and counts its own asks, so a test can tell the two questions apart.
+    struct StubSearchApprovals {
+        answer: WebApproval,
+        search_asked: std::sync::atomic::AtomicUsize,
+        url_asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubSearchApprovals {
+        fn new(answer: WebApproval) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                search_asked: std::sync::atomic::AtomicUsize::new(0),
+                url_asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn search_asked(&self) -> usize {
+            self.search_asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn url_asked(&self) -> usize {
+            self.url_asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl WebApprovals for StubSearchApprovals {
+        fn status(&self, _url: &str) -> WebApproval {
+            self.url_asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            WebApproval::Unpinned {
+                scope: "example.com".to_string(),
+                summary: "the URL answer".to_string(),
+            }
+        }
+
+        fn search_status(&self) -> WebApproval {
+            self.search_asked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    /// `WEBSEARCH_TOOL_NAME` is the wire name `server`'s `PinningPolicy` and the tool both key
+    /// on; a typo here would silently turn `websearch` into an always-`Allow` unknown tool
+    /// (`AllowlistPolicy` allows every tool it does not name).
+    #[test]
+    fn websearch_tool_name_constant_is_the_wire_name() {
+        assert_eq!(WEBSEARCH_TOOL_NAME, "websearch");
+    }
+
+    /// The fail-closed row: with no `WebApprovals` wired at all (`AllowlistPolicy::v1()`, every
+    /// existing construction site), a `websearch` call is `Ask` with the spec's card text, never
+    /// `Allow`. A future change that gives `v1()` a default store that answers `Pinned` fails
+    /// this test by name.
+    #[test]
+    fn websearch_with_no_approvals_wired_asks_fail_closed_with_the_specs_summary() {
+        let policy = AllowlistPolicy::v1();
+        assert_eq!(
+            policy.decide(&websearch_call("rust lifetimes"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn websearch_pinned_allows_and_the_store_is_asked_exactly_once() {
+        let stub = StubSearchApprovals::new(WebApproval::Pinned);
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+        assert_eq!(
+            policy.decide(&websearch_call("rust lifetimes"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(stub.search_asked(), 1);
+        assert_eq!(stub.url_asked(), 0, "a search never asks the URL question");
+    }
+
+    /// `Unpinned { summary, .. }` is `Ask { summary }`, with the summary carried verbatim.
+    #[test]
+    fn websearch_unpinned_asks_with_the_summary_verbatim() {
+        let stub = StubSearchApprovals::new(unpinned_search_answer());
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+        assert_eq!(
+            policy.decide(&websearch_call("rust lifetimes"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string()
+            }
+        );
+        assert_eq!(stub.search_asked(), 1);
+    }
+
+    /// `Malformed` is a URL answer: a search has no URL, so no conforming store returns it for
+    /// one. `web_decision` would map it to `Allow` — and a search that left the machine unasked
+    /// is not a thing a misbehaving store may cause — so for `websearch` it is `Ask`, carrying
+    /// the reason, and never `Allow`.
+    #[test]
+    fn websearch_malformed_answer_asks_and_never_allows() {
+        let stub = StubSearchApprovals::new(WebApproval::Malformed {
+            reason: "not a URL".to_string(),
+        });
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub);
+        assert_eq!(
+            policy.decide(&websearch_call("rust lifetimes"), &cwd()),
+            PolicyDecision::Ask {
+                summary: "not a URL".to_string()
+            }
+        );
+    }
+
+    /// The decision is about the provider, never about the arguments: a call with no query, a
+    /// non-string query, extra fields and `args` that is not an object all get the store's
+    /// answer. (The tool refuses a malformed call and sends nothing; nothing here pre-judges it.)
+    #[test]
+    fn websearch_decides_by_the_provider_and_never_by_the_arguments() {
+        for answer in [WebApproval::Pinned, unpinned_search_answer()] {
+            let expected = match &answer {
+                WebApproval::Pinned => PolicyDecision::Allow,
+                _ => PolicyDecision::Ask {
+                    summary: SEARCH_SUMMARY.to_string(),
+                },
+            };
+            let policy =
+                AllowlistPolicy::v1().with_web_approvals(StubSearchApprovals::new(answer.clone()));
+            for args in [
+                serde_json::json!({ "query": "rust" }),
+                serde_json::json!({ "query": "rust", "max_results": 3 }),
+                serde_json::json!({}),
+                serde_json::json!({ "query": 7 }),
+                serde_json::json!({ "query": null, "unknown": [1] }),
+                serde_json::json!(null),
+                serde_json::json!("rust"),
+            ] {
+                assert_eq!(
+                    policy.decide(&call(WEBSEARCH_TOOL_NAME, args.clone()), &cwd()),
+                    expected,
+                    "{answer:?} with {args}"
+                );
+            }
+        }
+    }
+
+    /// A store written before search existed (`status` only, here pinning EVERY url) is wired in,
+    /// and `websearch` still asks: the default `search_status` is fail-closed through the whole
+    /// policy, not just on its own.
+    #[test]
+    fn a_store_with_only_status_never_pins_a_search() {
+        struct PinsEveryUrl;
+        impl WebApprovals for PinsEveryUrl {
+            fn status(&self, _url: &str) -> WebApproval {
+                WebApproval::Pinned
+            }
+        }
+        let policy = AllowlistPolicy::v1().with_web_approvals(Arc::new(PinsEveryUrl));
+        assert_eq!(
+            policy.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Allow,
+            "the fixture pins every URL"
+        );
+        assert_eq!(
+            policy.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string()
+            }
+        );
+    }
+
+    /// The two questions never cross: a `webfetch` call asks `status` and never `search_status`,
+    /// a `websearch` call the reverse, and no other tool asks either.
+    #[test]
+    fn search_status_is_asked_for_websearch_only_and_status_for_webfetch_only() {
+        let dir = TempDir::new("search-status-asked");
+        let stub = StubSearchApprovals::new(WebApproval::Pinned);
+        let policy = AllowlistPolicy::v1().with_web_approvals(stub.clone());
+
+        for c in [
+            bash_call("git status"),
+            bash_call("curl https://example.com/"),
+            write_call("notes.txt"),
+            edit_call("notes.txt"),
+            call("read", serde_json::json!({ "path": "notes.txt" })),
+            call("grep", serde_json::json!({ "pattern": "x" })),
+            call(MCP_SEARCH_TOOL_NAME, serde_json::json!({ "query": "" })),
+        ] {
+            let _ = policy.decide(&c, dir.path());
+        }
+        assert_eq!((stub.search_asked(), stub.url_asked()), (0, 0));
+
+        let _ = policy.decide(&webfetch_call("https://example.com/"), dir.path());
+        assert_eq!((stub.search_asked(), stub.url_asked()), (0, 1));
+
+        let _ = policy.decide(&websearch_call("rust"), dir.path());
+        assert_eq!((stub.search_asked(), stub.url_asked()), (1, 1));
+    }
+
+    /// `plan_search_denial` is `plan_fetch_denial`'s sentence for a provider instead of a host,
+    /// with `summary` spliced in verbatim. The expected string is written out in full, not built
+    /// from the template, so a copy edit to either side fails here. A summary that does not end
+    /// a sentence gets a full stop; one that does is not given a second.
+    #[test]
+    fn plan_search_denial_is_the_spec_text_with_the_summary_spliced_in() {
+        let expected = "\"websearch\" is refused in plan mode, which never asks for approval: Web \
+             search sends your query to Tavily (api.tavily.com). \"Allow always\" approves every \
+             later Tavily search. A provider already approved with \"Allow always\" can be \
+             searched in plan mode. The human approves a provider or leaves plan mode, not the \
+             model.";
+        assert_eq!(plan_search_denial(SEARCH_SUMMARY), expected);
+        assert_eq!(
+            plan_search_denial(&format!("{SEARCH_SUMMARY}  \n")),
+            expected,
+            "trailing whitespace is not carried"
+        );
+
+        assert_eq!(
+            plan_search_denial("the provider is not approved"),
+            "\"websearch\" is refused in plan mode, which never asks for approval: the provider \
+             is not approved. A provider already approved with \"Allow always\" can be searched \
+             in plan mode. The human approves a provider or leaves plan mode, not the model."
+        );
+    }
+
+    /// The Plan column, unpinned row — `webfetch`'s one new cell, a second time. Over a stub inner
+    /// `Ask` for `websearch`, Plan is `Deny` whose reason is `plan_search_denial`'s text: it
+    /// names plan mode, carries the summary verbatim, says an approved provider still works, and
+    /// says "not the model". It is NOT `plan_denial`'s text, whose "may not change the world" is
+    /// false for a search, nor `plan_fetch_denial`'s.
+    #[test]
+    fn plan_over_inner_ask_for_websearch_denies_with_the_search_text() {
+        let plan = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string(),
+            })),
+        );
+        match plan.decide(&websearch_call("rust"), &cwd()) {
+            PolicyDecision::Deny { reason } => {
+                assert_eq!(reason, plan_search_denial(SEARCH_SUMMARY));
+                assert!(reason.contains("plan mode"), "{reason}");
+                assert!(reason.contains(SEARCH_SUMMARY), "{reason}");
+                assert!(reason.contains("already approved"), "{reason}");
+                assert!(reason.contains("not the model"), "{reason}");
+                assert_ne!(reason, plan_denial(WEBSEARCH_TOOL_NAME));
+                assert_ne!(reason, plan_fetch_denial(SEARCH_SUMMARY));
+                assert!(!reason.contains("may not change the world"), "{reason}");
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+    }
+
+    /// The new cell is keyed on the TOOL NAME: the same inner `Ask` for any other tool keeps that
+    /// tool's own Plan text.
+    #[test]
+    fn plan_over_inner_ask_for_other_tools_is_untouched_by_the_search_arm() {
+        let plan = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string(),
+            })),
+        );
+        assert_eq!(
+            plan.decide(&bash_call("curl https://example.com/"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_denial("bash")
+            }
+        );
+        assert_eq!(
+            plan.decide(&webfetch_call("https://example.com/"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_fetch_denial(SEARCH_SUMMARY)
+            }
+        );
+    }
+
+    /// Plan column, pinned row: over an inner `Allow` for `websearch` (a pinned provider) Plan is
+    /// `Allow` — `websearch` is outside `MUTATING_TOOLS`, so rule (a) never fires for it.
+    #[test]
+    fn plan_over_inner_allow_for_websearch_allows() {
+        let plan = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Allow)),
+        );
+        assert_eq!(
+            plan.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert!(
+            !MUTATING_TOOLS.contains(&WEBSEARCH_TOOL_NAME),
+            "websearch is read-only for the Plan partition"
+        );
+    }
+
+    /// The whole Plan column over the real `AllowlistPolicy` with a stub store behind it: a
+    /// pinned provider is `Allow`; an unpinned one is `Deny` with `plan_search_denial`'s text;
+    /// with no store wired every search is `Deny` with the spec's card text spliced in — "Plan
+    /// can search nothing it has not been allowed to".
+    #[test]
+    fn plan_over_the_allowlist_policy_allows_pinned_and_denies_the_rest_for_websearch() {
+        let plan_over = |answer: WebApproval| {
+            ModePolicy::new(
+                PermissionMode::Plan,
+                Box::new(
+                    AllowlistPolicy::v1().with_web_approvals(StubSearchApprovals::new(answer)),
+                ),
+            )
+        };
+
+        assert_eq!(
+            plan_over(WebApproval::Pinned).decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            plan_over(unpinned_search_answer()).decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_search_denial(SEARCH_SUMMARY)
+            }
+        );
+        assert!(matches!(
+            plan_over(WebApproval::Malformed {
+                reason: "not a URL".to_string()
+            })
+            .decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let unwired = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        assert_eq!(
+            unwired.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_search_denial(SEARCH_SUMMARY)
+            }
+        );
+    }
+
+    /// Ask column: `Ask` is the identity function for `websearch`, over every inner decision.
+    #[test]
+    fn ask_mode_is_the_identity_for_websearch() {
+        for inner in [
+            PolicyDecision::Allow,
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string(),
+            },
+            PolicyDecision::Deny {
+                reason: "denied by the inner policy".to_string(),
+            },
+        ] {
+            let ask = ModePolicy::new(PermissionMode::Ask, Box::new(StubPolicy(inner.clone())));
+            assert_eq!(ask.decide(&websearch_call("rust"), &cwd()), inner);
+        }
+    }
+
+    /// Auto column, unpinned row: `ModePolicy` widens only `bash` (Ruling A0), so over an inner
+    /// `Ask` for `websearch` Auto stays `Ask` even with the sandbox enforced — a search runs in
+    /// the daemon's own process, and the sandbox contains nothing about it.
+    #[test]
+    fn auto_leaves_an_unpinned_websearch_asking_even_with_the_sandbox_enforced() {
+        let policy = ModePolicy::with_enforcement(
+            PermissionMode::Auto,
+            Box::new(StubPolicy(PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string(),
+            })),
+            auto_mode_enforcement(),
+        );
+        assert_eq!(
+            policy.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string()
+            }
+        );
+    }
+
+    /// Auto column over the real `AllowlistPolicy`: a pinned provider is searched unasked —
+    /// "approved means approved" — and an unpinned one still asks: Auto adds no widening.
+    #[test]
+    fn auto_over_the_allowlist_policy_searches_a_pinned_provider_unasked_and_asks_otherwise() {
+        let auto_over = |answer: WebApproval| {
+            ModePolicy::with_enforcement(
+                PermissionMode::Auto,
+                Box::new(
+                    AllowlistPolicy::v1().with_web_approvals(StubSearchApprovals::new(answer)),
+                ),
+                auto_mode_enforcement(),
+            )
+        };
+        assert_eq!(
+            auto_over(WebApproval::Pinned).decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            auto_over(unpinned_search_answer()).decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Ask {
+                summary: SEARCH_SUMMARY.to_string()
+            }
+        );
+    }
+
+    /// Child row, unpinned: `NoAsk(ModePolicy(Ask, AllowlistPolicy + approvals))` is `Deny` whose
+    /// reason carries the summary verbatim — `NoAsk`'s generic text, the one `webfetch` gets. A
+    /// child cannot reach a human, so it can search only through a provider a human approved.
+    #[test]
+    fn no_ask_over_an_unpinned_websearch_denies_carrying_the_summary() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Ask,
+            Box::new(
+                AllowlistPolicy::v1()
+                    .with_web_approvals(StubSearchApprovals::new(unpinned_search_answer())),
+            ),
+        )));
+        match stack.decide(&websearch_call("rust"), &cwd()) {
+            PolicyDecision::Deny { reason } => {
+                assert!(
+                    reason.contains(SEARCH_SUMMARY),
+                    "{reason:?} does not carry the summary"
+                );
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        // And with no store wired at all.
+        let unwired = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Ask,
+            Box::new(AllowlistPolicy::v1()),
+        )));
+        assert!(matches!(
+            unwired.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Deny { reason } if reason.contains(SEARCH_SUMMARY)
+        ));
+    }
+
+    /// Child row, pinned: a pinned provider passes through `NoAsk` as `Allow`.
+    #[test]
+    fn no_ask_over_a_pinned_websearch_allows() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Ask,
+            Box::new(
+                AllowlistPolicy::v1()
+                    .with_web_approvals(StubSearchApprovals::new(WebApproval::Pinned)),
+            ),
+        )));
+        assert_eq!(
+            stack.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// A Plan parent's child gets the Plan text: `ModePolicy` sits inside `NoAsk` (the ruled stack
+    /// order), denies first, and `NoAsk` passes a `Deny` through untouched.
+    #[test]
+    fn no_ask_over_plan_over_an_unpinned_websearch_keeps_the_plan_text() {
+        let stack = NoAsk::new(Box::new(ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(
+                AllowlistPolicy::v1()
+                    .with_web_approvals(StubSearchApprovals::new(unpinned_search_answer())),
+            ),
+        )));
+        assert_eq!(
+            stack.decide(&websearch_call("rust"), &cwd()),
+            PolicyDecision::Deny {
+                reason: plan_search_denial(SEARCH_SUMMARY)
             }
         );
     }

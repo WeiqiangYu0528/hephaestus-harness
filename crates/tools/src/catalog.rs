@@ -13,7 +13,7 @@ use hephaestus_events::ToolSchemaSnapshot;
 
 use crate::tool::Tool;
 use crate::tools::{
-    Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Webfetch, Write,
+    Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Webfetch, Websearch, Write,
 };
 
 /// The six built-ins, in design.md 3.3's order (read, write, edit, bash, grep, glob), with
@@ -49,21 +49,27 @@ pub fn catalog() -> Vec<Box<dyn Tool>> {
 }
 
 /// Which config-gated tool groups a catalog should include, beyond the built-ins [`catalog`]
-/// always returns (mcp.md §2.5, §10; mcp-plan.md Task 9). One field today — `mcp` — because MCP
-/// is the only config-gated group this crate knows how to append: subagents' `task` tool is
-/// `core`-owned and never enters this struct or this crate at all (mcp.md §2.5's revised note,
-/// 2026-09-01: *"subagents' `task` is `core`-owned and never enters `catalog_with` at all — it
-/// is pushed in `core::ingredients::build_agent_parts`"*). `Default` is "nothing extra" —
-/// exactly [`catalog`]'s own list.
+/// always returns (mcp.md §2.5, §10; mcp-plan.md Task 9). Two fields — `mcp` and `websearch` —
+/// because those are the only config-gated groups this crate knows how to append: subagents'
+/// `task` tool is `core`-owned and never enters this struct or this crate at all (mcp.md §2.5's
+/// revised note, 2026-09-01: *"subagents' `task` is `core`-owned and never enters `catalog_with`
+/// at all — it is pushed in `core::ingredients::build_agent_parts`"*). `Default` is "nothing
+/// extra" — exactly [`catalog`]'s own list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CatalogFeatures {
     /// When set, [`catalog_with`] appends `mcp_search` then `mcp_call`, in that order, after
-    /// the last built-in.
+    /// the last built-in and after `websearch` when that is set too.
     pub mcp: bool,
+    /// When set, [`catalog_with`] appends `websearch` right after the last built-in and BEFORE
+    /// the MCP pair. The server sets it at session creation when a search key is configured; with
+    /// no key the model is never offered the tool.
+    pub websearch: bool,
 }
 
-/// [`catalog`]'s built-ins, plus the config-gated MCP proxy pair when `features.mcp` is set
-/// (mcp.md §2.5). **Appends, never inserts, and never reorders [`catalog`]'s own output** — the
+/// [`catalog`]'s built-ins, plus `websearch` when `features.websearch` is set, then the
+/// config-gated MCP proxy pair when `features.mcp` is set (mcp.md §2.5) — in that order, so
+/// `websearch` is always right after the last built-in and the MCP pair is always the tail.
+/// **Appends, never inserts, and never reorders [`catalog`]'s own output** — the
 /// same argument todo.md and memory.md each made for their own landing, reused here: appending
 /// is the only position that leaves every earlier entry's cache-prefix contribution unchanged
 /// (design.md 2.7). `catalog()` itself does not change by one byte because of this function's
@@ -78,6 +84,9 @@ pub struct CatalogFeatures {
 /// both specs exist to close.
 pub fn catalog_with(features: CatalogFeatures) -> Vec<Box<dyn Tool>> {
     let mut tools = catalog();
+    if features.websearch {
+        tools.push(Box::new(Websearch));
+    }
     if features.mcp {
         tools.push(Box::new(McpSearch));
         tools.push(Box::new(McpCall));
@@ -857,10 +866,13 @@ mod tests {
     #[test]
     fn catalog_with_mcp_appends_mcp_search_then_mcp_call_after_every_built_in() {
         let base: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
-        let with_mcp: Vec<&str> = catalog_with(CatalogFeatures { mcp: true })
-            .iter()
-            .map(|tool| tool.name())
-            .collect();
+        let with_mcp: Vec<&str> = catalog_with(CatalogFeatures {
+            mcp: true,
+            websearch: false,
+        })
+        .iter()
+        .map(|tool| tool.name())
+        .collect();
 
         // A delta assertion, not a literal length (Global Constraint 18): exactly two more
         // entries than catalog(), appended last, never restated as an absolute count.
@@ -889,7 +901,10 @@ mod tests {
     /// `catalog()`'s own boundary.
     #[test]
     fn mcp_proxy_schemas_pass_the_same_crate_wide_invariants_as_the_built_ins() {
-        let with_mcp = catalog_with(CatalogFeatures { mcp: true });
+        let with_mcp = catalog_with(CatalogFeatures {
+            mcp: true,
+            websearch: false,
+        });
         let proxies = &with_mcp[with_mcp.len() - 2..];
 
         for tool in proxies {
@@ -1048,6 +1063,239 @@ mod tests {
                 web.fetch_calls().len(),
                 1,
                 "exactly one fetch per call, and nothing else reached ({outcome:?})"
+            );
+        }
+    }
+
+    // ---- catalog_with(websearch): the config-gated tool, appended before the MCP pair ----
+
+    /// Every feature on: the value the all-features golden and the partition tests mean by
+    /// "everything".
+    const ALL_FEATURES: CatalogFeatures = CatalogFeatures {
+        mcp: true,
+        websearch: true,
+    };
+
+    fn names_of(tools: &[Box<dyn Tool>]) -> Vec<&'static str> {
+        tools.iter().map(|tool| tool.name()).collect()
+    }
+
+    #[test]
+    fn catalog_features_default_has_every_feature_off() {
+        assert_eq!(
+            CatalogFeatures::default(),
+            CatalogFeatures {
+                mcp: false,
+                websearch: false
+            }
+        );
+    }
+
+    /// `catalog()` never contains `websearch`: with no key the model is not offered the tool at
+    /// all, and `catalog()` is the no-feature answer.
+    #[test]
+    fn catalog_itself_never_contains_websearch() {
+        assert!(
+            !names_of(&catalog()).contains(&"websearch"),
+            "websearch is config-gated: only catalog_with(websearch: true) may advertise it"
+        );
+    }
+
+    #[test]
+    fn catalog_with_websearch_appends_websearch_right_after_the_built_ins() {
+        let base = names_of(&catalog());
+        let with_search = names_of(&catalog_with(CatalogFeatures {
+            mcp: false,
+            websearch: true,
+        }));
+
+        // A delta assertion, not a literal length (Global Constraint 18): one more entry than
+        // catalog(), appended last, never restated as an absolute count.
+        assert_eq!(with_search.len(), base.len() + 1);
+        assert_eq!(
+            &with_search[..base.len()],
+            base.as_slice(),
+            "every catalog() entry's order must be unchanged as a prefix of catalog_with"
+        );
+        assert_eq!(&with_search[base.len()..], &["websearch"]);
+    }
+
+    /// With both features on, `websearch` sits between the last built-in and the MCP pair — the
+    /// order the spec fixes, and the reason `crates/server`'s MCP tail (everything past
+    /// `catalog().len()`) is `websearch` then the pair when both are on.
+    #[test]
+    fn catalog_with_every_feature_puts_websearch_before_the_mcp_pair() {
+        let base = names_of(&catalog());
+        let all = names_of(&catalog_with(ALL_FEATURES));
+        assert_eq!(all.len(), base.len() + 3);
+        assert_eq!(&all[..base.len()], base.as_slice());
+        assert_eq!(
+            &all[base.len()..],
+            &["websearch", "mcp_search", "mcp_call"],
+            "websearch must come right after the built-ins and before mcp_search/mcp_call"
+        );
+    }
+
+    /// Turning `websearch` on never disturbs what turning `mcp` on already produces: the MCP pair
+    /// is the same two entries, in the same order, at the tail.
+    #[test]
+    fn the_websearch_flag_leaves_the_mcp_tail_as_it_was() {
+        let mcp_only = names_of(&catalog_with(CatalogFeatures {
+            mcp: true,
+            websearch: false,
+        }));
+        let all = names_of(&catalog_with(ALL_FEATURES));
+        assert_eq!(&mcp_only[mcp_only.len() - 2..], &all[all.len() - 2..]);
+    }
+
+    /// The crate-wide invariants tests 1, 2 and 4 run over `catalog()`, which `websearch` is
+    /// never in, re-run over it here — as `mcp_proxy_schemas_pass_the_same_crate_wide_invariants`
+    /// does for the proxy pair — with no new exemption: a closed object, `required` inside
+    /// `properties`, a description on every property, an optional property that names its
+    /// default, and a schema that serializes identically across calls.
+    #[test]
+    fn websearch_schema_passes_the_same_crate_wide_invariants_as_the_built_ins() {
+        let tools = catalog_with(ALL_FEATURES);
+        let websearch = find(&tools, "websearch").expect("websearch must be in catalog_with(all)");
+        let schema = websearch.input_schema();
+
+        assert_eq!(schema["type"], serde_json::json!("object"));
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        let properties = schema["properties"].as_object().expect("properties");
+        let required: BTreeSet<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for name in &required {
+            assert!(properties.contains_key(*name), "required {name:?}");
+        }
+        for (name, property) in properties {
+            let description = property["description"].as_str().unwrap_or("");
+            assert!(!description.is_empty(), "{name:?} has no description");
+            if !required.contains(name.as_str()) {
+                assert!(
+                    description.to_ascii_lowercase().contains("default"),
+                    "optional {name:?} must name its default: {description:?}"
+                );
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&websearch.input_schema()).unwrap(),
+            serde_json::to_string(&websearch.input_schema()).unwrap()
+        );
+        assert!(
+            names_of(&tools)
+                .iter()
+                .filter(|n| **n == "websearch")
+                .count()
+                == 1,
+            "tool names stay unique with every feature on"
+        );
+    }
+
+    /// Test 5 (`renderers_never_panic`) over `websearch`: malformed args and every result shape
+    /// still render one non-empty line.
+    #[test]
+    fn websearch_renderers_never_panic() {
+        let tools = catalog_with(ALL_FEATURES);
+        let websearch = find(&tools, "websearch").expect("websearch must be in catalog_with(all)");
+        for args in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"query": 42}),
+            serde_json::json!({"unknown": "x"}),
+            serde_json::json!({"query": "rust", "max_results": {"a": {"b": "c"}}}),
+        ] {
+            assert!(!websearch.render_call(&args).is_empty(), "{args:?}");
+            for view in [
+                ResultView::Ok { body: "x" },
+                ResultView::Ok { body: "" },
+                ResultView::Failed {
+                    class: ErrorClass::ToolFailure,
+                    message: "m",
+                },
+                ResultView::Synthetic {
+                    reason: SyntheticReason::Denied,
+                    message: "m",
+                },
+                ResultView::Evicted {
+                    body: "x",
+                    path: "p",
+                    tokens: 1,
+                },
+            ] {
+                assert!(!websearch.render_result(&args, view).is_empty(), "{args:?}");
+            }
+        }
+    }
+
+    /// The `websearch` analogue of `webfetch_touches_neither_the_filesystem_nor_a_child_process`,
+    /// and the proof behind `no_tool_touches_a_path_it_was_not_given`'s silence about it (that
+    /// test iterates `catalog()`, which `websearch` is never in): `RecordingFs` records nothing
+    /// and `PanicExec` is never run, for one outcome of every shape the search seam can answer
+    /// with, the tool reached through `catalog_with`'s own entry — and exactly one search, no
+    /// fetch, per call.
+    #[test]
+    fn websearch_touches_neither_the_filesystem_nor_a_child_process() {
+        use crate::web::{SearchHit, SearchOutcome};
+
+        let tools = catalog_with(ALL_FEATURES);
+        let websearch = find(&tools, "websearch").expect("websearch must be in catalog_with(all)");
+
+        let outcomes = [
+            SearchOutcome::Results {
+                provider: "tavily".to_string(),
+                hits: vec![SearchHit {
+                    title: "t".to_string(),
+                    url: "https://example.com/".to_string(),
+                    snippet: "s".to_string(),
+                    published: None,
+                }],
+            },
+            SearchOutcome::Status {
+                provider: "tavily".to_string(),
+                status: 401,
+                detail: "x".to_string(),
+            },
+            SearchOutcome::Refused(WebRefusal::NotConfigured),
+            SearchOutcome::Failed(WebFailure::Timeout {
+                after_ms: 1,
+                via: None,
+            }),
+            SearchOutcome::NotConfigured,
+        ];
+
+        for outcome in outcomes {
+            let fs = RecordingFs::new();
+            let web =
+                RecordingWeb::new(WebOutcome::Page(smoke_page())).with_search(outcome.clone());
+            let context = ToolContext {
+                cwd: Path::new("/"),
+                fs: &fs,
+                exec: &PanicExec,
+                exec_timeout: std::time::Duration::from_secs(1),
+                mcp: &crate::mcp::NoMcpServers,
+                web: &web,
+            };
+
+            let _ = websearch.execute(&context, serde_json::json!({ "query": "rust" }));
+
+            assert!(
+                fs.recorded_calls().is_empty(),
+                "websearch must never reach FsOperations ({outcome:?}): {:?}",
+                fs.recorded_calls()
+            );
+            assert_eq!(
+                web.search_calls(),
+                vec![("rust".to_string(), 5)],
+                "exactly one search per call ({outcome:?})"
+            );
+            assert!(
+                web.fetch_calls().is_empty(),
+                "websearch must never fetch ({outcome:?})"
             );
         }
     }

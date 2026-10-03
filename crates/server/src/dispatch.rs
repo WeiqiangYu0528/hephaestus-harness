@@ -1478,8 +1478,10 @@ impl AgentIngredients for LiveIngredients {
         // here purely to find where the tail starts, never to rebuild the list this function
         // already has.
         if self.mcp.is_some() {
-            let mut with_mcp =
-                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true });
+            let mut with_mcp = hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
+                mcp: true,
+                websearch: false,
+            });
             let mcp_tail = with_mcp.split_off(hephaestus_core::catalog().len());
             tools.extend(mcp_tail);
         }
@@ -1555,7 +1557,10 @@ impl AgentIngredients for LiveIngredients {
     /// point of Constraint 18's test.
     fn catalog(&self) -> Vec<Box<dyn Tool>> {
         let mut tools = if self.mcp.is_some() {
-            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true })
+            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
+                mcp: true,
+                websearch: false,
+            })
         } else {
             hephaestus_core::catalog()
         };
@@ -4002,6 +4007,19 @@ impl Server {
             // path (spec Ruling P10) needs `controls.rs` to gain its own arm — a later task's
             // wiring, not a forced compile line of this one.
             Request::SetMode { session, mode } => self.dispatch_set_mode(id, session, mode, emit),
+
+            // The websearch spec: `websearch/key` is daemon-level (no session, no store, no
+            // event log) and joins `Capability::Models`. Until the credential store is wired
+            // in, every action gets the same typed refusal: the method is real and routed,
+            // this build just cannot honor it yet — `BadFrame`'s documented meaning (see
+            // `image_blocks_refusal`), never `-32601`. The params are deliberately not
+            // looked at, let alone echoed: a `set` carries a key.
+            Request::WebsearchKey(_) => emit(error_data(
+                Some(id),
+                ErrorData::BadFrame {
+                    detail: "websearch/key is not wired yet".to_string(),
+                },
+            )),
         }
     }
 
@@ -8693,7 +8711,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::ListSkills { .. }
         // `SetMode` carries only `session` and a `PermissionMode` (permission-modes-plan.md
         // Task 4) — no `ContentBlock` anywhere in its shape either.
-        | Request::SetMode { .. } => false,
+        | Request::SetMode { .. }
+        // `WebsearchKey` carries only an action tag and, for `set`, a key string — no
+        // `ContentBlock` anywhere in its shape either.
+        | Request::WebsearchKey(_) => false,
     }
 }
 
@@ -11607,7 +11628,10 @@ mod tests {
                 vec![Box::new(McpSearchThenEndProvider::new(&format!(
                     "mcp-search-call-{call_n}"
                 )))],
-                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true }),
+                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
+                    mcp: true,
+                    websearch: false,
+                }),
                 Box::new(AllowlistPolicy::v1()),
                 Box::new(RecordingApprover::new(ApprovalDecision::AllowOnce)),
                 SessionConfig {
@@ -22528,6 +22552,63 @@ mod tests {
             ErrorData::Session { .. } => {}
             other => panic!("expected ErrorData::Session, got {other:?}"),
         }
+    }
+
+    /// The websearch spec: `websearch/key` is a real, routed method whose server half is a
+    /// stub until the credential store is wired in. Every action gets the same typed
+    /// `BadFrame` refusal — never `-32601 MethodNotFound` (the method exists), never a panic —
+    /// and the refusal never echoes the params, so a `set` cannot reflect its key. The method
+    /// is daemon-level: a session open beside it gains no event. A later task replaces the
+    /// refusal with the real handler, and this test with the real ones.
+    #[test]
+    fn websearch_key_is_routed_and_refused_until_the_server_half_lands() {
+        const KEY: &str = "tvly-MUST-NOT-BE-ECHOED";
+        let event_count = |server: &Server, session: &SessionId| {
+            server
+                .store
+                .as_ref()
+                .expect("no turn in progress")
+                .log(session)
+                .expect("session is loaded")
+                .events()
+                .len()
+        };
+
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        let events_before = event_count(&server, &session);
+
+        let actions = [
+            hephaestus_protocol::WebsearchKeyAction::Status,
+            hephaestus_protocol::WebsearchKeyAction::Set {
+                key: hephaestus_protocol::SecretString::new(KEY),
+            },
+            hephaestus_protocol::WebsearchKeyAction::Clear,
+        ];
+        for (n, action) in actions.into_iter().enumerate() {
+            let out = server.handle(msg(10 + n as u64, Request::WebsearchKey(action)));
+            assert_eq!(
+                expect_error_code(&out),
+                hephaestus_protocol::codes::INVALID_REQUEST
+            );
+            match expect_error(&out) {
+                ErrorData::BadFrame { detail } => {
+                    assert_eq!(detail, "websearch/key is not wired yet")
+                }
+                other => panic!("expected BadFrame, got {other:?}"),
+            }
+            assert!(
+                !format!("{out:?}").contains(KEY),
+                "the refusal must not echo the params"
+            );
+        }
+
+        assert_eq!(
+            event_count(&server, &session),
+            events_before,
+            "websearch/key is daemon-level and must append to no session's log"
+        );
     }
 
     /// permission-modes-plan.md Task 4 (docs/design/permission-modes.md §5.2, Ruling P7):

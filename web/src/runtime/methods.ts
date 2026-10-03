@@ -154,8 +154,18 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * went through -- the partition stays a partition, still pairwise disjoint, still equal to
  * `REQUEST_METHODS`. `log/eventsBySeq` and `log/context` have no affordance of their own making
  * either argument for them, so they stay exactly where they were, for exactly the reason they
- * always were. */
-export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
+ * always were.
+ *
+ * `websearch/key` (the websearch spec, 2026-10-03; `Request::WebsearchKey`, PROTOCOL_VERSION
+ * 23 -> 24) ENTERS here as a brand-new method, not a re-bucketing: it grows `REQUEST_METHODS`
+ * and this bucket by one each, and is decided into `NEVER` only because no web-client code path
+ * sends it YET -- the Settings sheet's key field is a later task's own file list. That task
+ * moves it to `SLOT_BOUND` (an ordinary request on the in-flight slot: the daemon answers
+ * `status`/`set`/`clear` synchronously and nothing on the server blocks waiting for a client,
+ * so `CONTROL` would be the wrong bucket) in the same commit as its sender, the exact shape
+ * `blob/put`/`blob/get`/`session/delete` each went through. Until then no client can reach it,
+ * and the key it carries has no client-side home at all. */
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "websearch/key"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */

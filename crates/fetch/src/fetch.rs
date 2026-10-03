@@ -66,7 +66,7 @@
 //! the result.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -271,9 +271,12 @@ pub enum Fetched {
 /// The web fetcher: one value serves every call, from any thread. It holds no connection and no
 /// answer between calls; every hop builds a fresh `ureq::Agent` (webfetch.md §5.5).
 pub struct Fetcher {
-    resolver: Resolver,
+    /// Read by `post.rs` only in its own tests (the lookups a call made).
+    pub(crate) resolver: Resolver,
     allowance: Allowance,
-    timeout: Duration,
+    /// The whole call's budget, which `post.rs`'s `post_json` spends the same way [`Fetcher::fetch`]
+    /// does.
+    pub(crate) timeout: Duration,
     /// How long a proxied hop waits for the local lookup of its target's name: the
     /// `PROXIED_PRECHECK_TIMEOUT` of §3.5 in every build, which only this crate's own tests lower.
     precheck_timeout: Duration,
@@ -354,6 +357,17 @@ impl Fetcher {
         self
     }
 
+    /// The call's one proxy snapshot (webfetch.md §5.8): the [`ProxySource`]'s answer, asked for
+    /// once, before the first hop and inside the budget given by `deadline`. Every hop of the call
+    /// routes by it. With no source it is `ProxySettings::default()`: every hop direct.
+    /// [`Fetcher::fetch`] and `post.rs`'s `post_json` ask it the same way.
+    pub(crate) fn proxy_settings(&self, deadline: Instant) -> ProxySettings {
+        self.proxy_source
+            .as_ref()
+            .map(|source| source.settings(deadline))
+            .unwrap_or_default()
+    }
+
     /// The whole call: hops, content gate, decoding, conversion and the text cap. At most
     /// `max_text_bytes` bytes of text come back, and every lookup, hop and body read shares one
     /// budget. Total: every outcome is a [`Fetched`].
@@ -365,11 +379,7 @@ impl Fetcher {
         let deadline = Instant::now() + self.timeout;
         // The one proxy snapshot of this call (webfetch.md §5.8): asked before the first hop,
         // inside the budget, and every hop below routes by it.
-        let settings = self
-            .proxy_source
-            .as_ref()
-            .map(|source| source.settings(deadline))
-            .unwrap_or_default();
+        let settings = self.proxy_settings(deadline);
         let mut current = url.clone();
         let mut followed: u32 = 0;
         loop {
@@ -437,29 +447,54 @@ impl Fetcher {
         url: &FetchUrl,
         deadline: Instant,
     ) -> Result<http::Response<ureq::Body>, HopError> {
-        let addrs = resolve_and_vet(
+        let addrs = self.vet_direct(url, deadline)?;
+        send(url, addrs, deadline)
+    }
+
+    /// A direct hop's first half: resolve the host and vet the whole answer set (§5.2), the
+    /// addresses the connection may use. `post.rs`'s `post_json` takes this same half, so that the
+    /// guard of a key-bearing POST is this function and not a copy of it.
+    pub(crate) fn vet_direct(
+        &self,
+        url: &FetchUrl,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, HopError> {
+        resolve_and_vet(
             url.host(),
             url.port(),
             deadline,
             &self.resolver,
             &self.allowance,
-        )?;
-        send(url, addrs, deadline)
+        )
     }
 
-    /// One proxied hop (webfetch.md §5.8, "the check on a proxied hop"). The target is checked
-    /// first and the proxy is contacted only if it passes: an IP literal meets the whole guard, a
-    /// name (already past the name rules, which every hop meets first) meets the local-answer
-    /// check, which refuses only a class a proxy here could reach and lets a failed or late lookup
-    /// through. Then the proxy's own host is resolved, unclassified (Global Constraint 25), and
-    /// `CONNECT host:port` goes to it with the target's name, for the proxy to resolve. No
-    /// [`Allowance`] is consulted anywhere on this route (§7.7).
+    /// One proxied hop (webfetch.md §5.8, "the check on a proxied hop"): [`vet_proxied`] first, so
+    /// the proxy is contacted only if the target passes, then `CONNECT host:port` goes to the
+    /// proxy with the target's name, for the proxy to resolve.
+    ///
+    /// [`vet_proxied`]: Fetcher::vet_proxied
     fn proxied_hop(
         &self,
         url: &FetchUrl,
         endpoint: &Endpoint,
         deadline: Instant,
     ) -> Result<http::Response<ureq::Body>, HopError> {
+        let proxy_addrs = self.vet_proxied(url, endpoint, deadline)?;
+        send_via_proxy(url, endpoint, proxy_addrs, deadline)
+    }
+
+    /// A proxied hop's first half (§5.8, "the check on a proxied hop"). The target is checked
+    /// first: an IP literal meets the whole guard, a name (already past the name rules, which every
+    /// hop meets first) meets the local-answer check, which refuses only a class a proxy here could
+    /// reach and lets a failed or late lookup through. Then the proxy's own host is resolved,
+    /// unclassified (Global Constraint 25): the addresses the proxy leg may use. No [`Allowance`]
+    /// is consulted anywhere on this route (§7.7). `post.rs`'s `post_json` takes this same half.
+    pub(crate) fn vet_proxied(
+        &self,
+        url: &FetchUrl,
+        endpoint: &Endpoint,
+        deadline: Instant,
+    ) -> Result<Vec<SocketAddr>, HopError> {
         match url.host() {
             Host::V4(address) => refuse_literal(IpAddr::V4(*address))?,
             Host::V6(address) => refuse_literal(IpAddr::V6(*address))?,
@@ -471,9 +506,7 @@ impl Fetcher {
                 self.precheck_timeout,
             )?,
         }
-        let proxy_addrs =
-            resolve_proxy_host(&endpoint.host, endpoint.port, deadline, &self.resolver)?;
-        send_via_proxy(url, endpoint, proxy_addrs, deadline)
+        resolve_proxy_host(&endpoint.host, endpoint.port, deadline, &self.resolver)
     }
 
     /// The final response: the content gate from its headers, the body, the text. `requested` is

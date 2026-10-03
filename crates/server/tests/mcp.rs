@@ -560,7 +560,10 @@ impl AgentIngredients for McpFixtureIngredients {
             vec![Box::new(ScriptedProvider {
                 steps: Mutex::new(steps.into_iter().collect()),
             })],
-            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures { mcp: true }),
+            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
+                mcp: true,
+                websearch: false,
+            }),
             policy,
             Box::new(RecordingApprover::new(decision)),
             SessionConfig {

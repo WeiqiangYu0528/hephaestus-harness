@@ -1970,6 +1970,12 @@ impl<W: Write> App<W> {
                 }
                 self.mode_pending = pending;
             }
+            // `websearch/key`'s answer (the websearch spec): no TUI code path sends the request
+            // — a key is set from the web Settings card or `hephaestus configure web-search` —
+            // so this is the `Response::TurnDiff` shape again: a forced compile-time arm with
+            // no caller. It reads nothing from the answer, which carries no key and names only
+            // whether and from where one is configured.
+            Response::WebsearchKey { .. } => {}
         }
     }
 }

@@ -83,6 +83,12 @@ const WRITE_STALL: Duration = Duration::from_secs(5);
 /// broken client grow a test's memory.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
+/// The most bytes of one request body the server reads after its head, for the same reason as
+/// [`MAX_HEAD_BYTES`]: a test's request bodies are a few hundred bytes of JSON, and a broken
+/// client that announced a huge `Content-Length` must not grow a test's memory. A body announced
+/// as longer is read to this many bytes and no further.
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
 /// The most bytes one `write` call is handed, so that `bytes_written` advances in steps a failing
 /// peer can interrupt, and an 8 MB body is not one `write_all` whose progress cannot be seen.
 const WRITE_SLICE: usize = 64 * 1024;
@@ -283,8 +289,10 @@ fn reason(status: u16) -> &'static str {
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -305,10 +313,15 @@ pub(crate) struct RequestHead {
     pub(crate) target: String,
     /// The headers, names as sent and values trimmed, in the order they arrived.
     pub(crate) headers: Vec<(String, String)>,
+    /// The body the head announced with `Content-Length`, as received: a POST's JSON. Empty when
+    /// the head announced none (every `GET`, a `CONNECT`), and shorter than announced when the
+    /// peer closed or went quiet first.
+    pub(crate) body: Vec<u8>,
 }
 
 impl RequestHead {
-    /// Parses a head. Total: a malformed request line leaves `method` holding the whole line.
+    /// Parses a head. Total: a malformed request line leaves `method` holding the whole line. The
+    /// body is empty: [`read_head`] fills it in from the stream.
     fn parse(raw: &[u8]) -> RequestHead {
         let raw = String::from_utf8_lossy(raw).into_owned();
         let mut lines = raw.split("\r\n");
@@ -326,6 +339,7 @@ impl RequestHead {
             method,
             target,
             headers,
+            body: Vec::new(),
         }
     }
 
@@ -920,14 +934,23 @@ fn serve_raw(stream: &mut TcpStream, pieces: &[Piece], index: usize, shared: &Sh
     let _ = stream.read(&mut first_flight);
 }
 
-/// Reads one request head. `carry` holds bytes read past the previous head. `None` when the peer
-/// closed, went quiet for [`IDLE_READ`], sent more than [`MAX_HEAD_BYTES`] or the read failed.
+/// Reads one request head, and the body it announces with `Content-Length`. `carry` holds bytes
+/// read past the previous request. `None` when the peer closed, went quiet for [`IDLE_READ`], sent
+/// more than [`MAX_HEAD_BYTES`] or the read failed before a whole head arrived; a body cut short
+/// is still `Some`, with the bytes that did arrive.
 fn read_head(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<RequestHead> {
     let mut chunk = [0u8; 4096];
     loop {
         if let Some(end) = find_blank_line(carry) {
             let head: Vec<u8> = carry.drain(..end).collect();
-            return Some(RequestHead::parse(&head));
+            let mut head = RequestHead::parse(&head);
+            let announced = head
+                .header("content-length")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(MAX_REQUEST_BODY_BYTES);
+            head.body = read_body(stream, carry, announced);
+            return Some(head);
         }
         if carry.len() > MAX_HEAD_BYTES {
             return None;
@@ -939,6 +962,22 @@ fn read_head(stream: &mut TcpStream, carry: &mut Vec<u8>) -> Option<RequestHead>
             Err(_) => return None,
         }
     }
+}
+
+/// `announced` bytes of body: what `carry` already holds past the head, then the rest off the
+/// stream. Fewer when the peer closed, went quiet for [`IDLE_READ`] or the read failed first.
+fn read_body(stream: &mut TcpStream, carry: &mut Vec<u8>, announced: usize) -> Vec<u8> {
+    let mut chunk = [0u8; 4096];
+    while carry.len() < announced {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => carry.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let body_len = carry.len().min(announced);
+    carry.drain(..body_len).collect()
 }
 
 /// The end of the first head in `bytes`: the index just past its blank line.
@@ -1355,6 +1394,49 @@ mod tests {
         assert_eq!(requests[0].header("cookie"), None);
         assert_eq!(requests[0].header_names(), ["host", "connection"]);
         assert!(requests[0].raw.ends_with("\r\n\r\n"));
+    }
+
+    /// A request that announces a body with `Content-Length` has it read whole and recorded with
+    /// its head, whether the bytes came with the head or after it, and the reply waits for all of
+    /// them: a key-bearing POST's JSON is what a test of `Fetcher::post_json` asserts on. A head
+    /// that announces none (every `GET`) records an empty body.
+    #[test]
+    fn a_posts_body_is_read_whole_and_recorded_with_its_head() {
+        let server = TestServer::start(vec![(
+            "/search",
+            Reply::text(200, "application/json", "{}"),
+        )]);
+        let body = br#"{"query":"rust","max_results":5}"#;
+        let head = format!(
+            "POST /search HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let (first, second) = body.split_at(10);
+        let mut stream = TcpStream::connect(server.addr()).expect("connect");
+        // The head with the first ten bytes of the body in one write, the rest a moment later: the
+        // server must read the remainder off the socket, not only what arrived with the head.
+        stream
+            .write_all(&[head.as_bytes(), first].concat())
+            .expect("send the head");
+        thread::sleep(Duration::from_millis(100));
+        stream.write_all(second).expect("send the rest");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .expect("read the response");
+        assert!(
+            String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{response:?}"
+        );
+
+        raw_get(server.addr(), "/search");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].body, body);
+        assert_eq!(requests[1].method, "GET");
+        assert!(requests[1].body.is_empty(), "a GET announces no body");
     }
 
     #[test]

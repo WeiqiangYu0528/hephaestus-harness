@@ -266,10 +266,12 @@ pub enum Capability {
     Approvals,
     /// `turn/compact`.
     Compaction,
-    /// `models/list` (spec §4.2/§5.2). Its own capability rather than `Request::capability() ->
-    /// None`: `None` is reserved for `initialize`, the one method that runs before capability
-    /// negotiation exists — widening that hole to a second method would make "every method is
-    /// gated" false.
+    /// `models/list` (spec §4.2/§5.2), and `websearch/key` (the websearch spec — daemon-level
+    /// provider configuration, session-less like the roster, so it joins this arm rather than
+    /// minting one the spec does not name). Its own capability rather than
+    /// `Request::capability() -> None`: `None` is reserved for `initialize`, the one method
+    /// that runs before capability negotiation exists — widening that hole to a second method
+    /// would make "every method is gated" false.
     Models,
     /// `blob/put`, `blob/get` (Task 15, spec §2.4/§5.2). One capability covering both: splitting
     /// them across `Append` (a write) and `EventStream` (a read) would spread one client-facing

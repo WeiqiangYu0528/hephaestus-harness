@@ -18,13 +18,14 @@
 //!
 //! No non-deterministic hash-keyed map (CLAUDE.md, Determinism; hooks-plan.md Global
 //! Constraint 2): both lists are
-//! `&'static [...]` slices, walked linearly. Seven and five entries respectively — a linear scan
+//! `&'static [...]` slices, walked linearly. Eight and five entries respectively — a linear scan
 //! over either is not a hot path worth a map for.
 
 /// Hephaestus's own tool name, and the claude-code spelling it wears on the wire, for every
 /// built-in with a claude-code counterpart (hooks.md §5.4's table). Declaration order is
 /// `crates/tools::catalog()`'s own order (`read`, `write`, `edit`, `bash`, `grep`, `glob`, then
-/// `webfetch`, which landed last) — not load-bearing (this list is searched, not iterated for
+/// `webfetch`, which landed last) followed by the config-gated `websearch`, which only
+/// `catalog_with` advertises — not load-bearing (this list is searched, not iterated for
 /// output), but kept for a reader comparing the two side by side.
 ///
 /// `webfetch` wears claude-code's `WebFetch` (webfetch.md §9.1, webfetch-plan.md Task 13):
@@ -32,6 +33,12 @@
 /// verbatim, so a claude-code hook that reads `tool_input.url` works unchanged. This entry and
 /// the tool's place in `catalog()` land in one commit, because `crates/server`'s partition test
 /// fails if either lands without the other.
+///
+/// `websearch` wears claude-code's `WebSearch` (the websearch spec, user rulings 2026-10-03), for
+/// the same reason: claude-code has a real counterpart, so its spelling is the honest one, and the
+/// arguments travel verbatim (`tool_input.query` is claude-code's own field name). Its place in
+/// `catalog_with` and this entry land together under the same partition test, which covers
+/// `catalog_with` with every feature on.
 pub const MAPPED: &[(&str, &str)] = &[
     ("read", "Read"),
     ("write", "Write"),
@@ -40,6 +47,7 @@ pub const MAPPED: &[(&str, &str)] = &[
     ("grep", "Grep"),
     ("glob", "Glob"),
     ("webfetch", "WebFetch"),
+    ("websearch", "WebSearch"),
 ];
 
 /// Every tool with **no** claude-code counterpart — passed through under its own name, verbatim,
@@ -86,6 +94,22 @@ mod tests {
     #[test]
     fn webfetch_translates_to_claude_codes_webfetch() {
         assert_eq!(wire_tool_name("webfetch"), "WebFetch");
+    }
+
+    // ---- websearch translates to WebSearch (the websearch spec, user rulings 2026-10-03) ----
+
+    #[test]
+    fn websearch_translates_to_claude_codes_websearch() {
+        assert_eq!(wire_tool_name("websearch"), "WebSearch");
+        // The matcher a claude-code hook writes for its own tool matches; the Hephaestus
+        // spelling does not.
+        assert_ne!(wire_tool_name("websearch"), "websearch");
+    }
+
+    #[test]
+    fn websearch_is_mapped_and_not_passed_through() {
+        assert!(MAPPED.contains(&("websearch", "WebSearch")));
+        assert!(!PASS_THROUGH.contains(&"websearch"));
     }
 
     #[test]

@@ -167,12 +167,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 17 + 3 + 3 = 23 = REQUEST_METHODS.length (permission-modes-plan.md Task 5/8 adds session/setMode to SLOT_BOUND, was 16 + 3 + 3 = 22 -- UNLIKE session/delete's earlier re-bucketing, this one DOES grow REQUEST_METHODS itself: session/setMode is a brand-new protocol method, not a method moving between buckets, so both the numerator (SLOT_BOUND) and the universe (REQUEST_METHODS) grow by exactly one)", () => {
+  it("the arithmetic: 17 + 3 + 4 = 24 = REQUEST_METHODS.length (the websearch spec adds websearch/key to NEVER, was 17 + 3 + 3 = 23 -- like permission-modes-plan.md Task 5/8's session/setMode before it, and UNLIKE session/delete's re-bucketing, this one DOES grow REQUEST_METHODS itself: websearch/key is a brand-new protocol method, not a method moving between buckets, so both the numerator (NEVER) and the universe (REQUEST_METHODS) grow by exactly one)", () => {
     expect(SLOT_BOUND.length).toBe(17);
     expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(23);
-    expect(REQUEST_METHODS.length).toBe(23);
+    expect(NEVER.length).toBe(4);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(24);
+    expect(REQUEST_METHODS.length).toBe(24);
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -228,6 +228,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(SLOT_BOUND).toContain("session/setMode");
     expect(CONTROL).not.toContain("session/setMode");
     expect(NEVER).not.toContain("session/setMode");
+  });
+
+  it("NEVER names websearch/key, and SLOT_BOUND/CONTROL do not -- the websearch spec's decision for a brand-new method no web-client code path sends yet (the Settings key field is a later task, which re-buckets it to SLOT_BOUND in the same commit as its sender, the blob/put and session/delete shape), recorded here rather than a default", () => {
+    expect(NEVER).toContain("websearch/key");
+    expect(SLOT_BOUND).not.toContain("websearch/key");
+    expect(CONTROL).not.toContain("websearch/key");
   });
 
   it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty methods, disjoint from NEVER", () => {

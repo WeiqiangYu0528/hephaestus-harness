@@ -81,6 +81,7 @@ export const REQUEST_METHODS = [
   "blob/get",
   "skill/list",
   "session/setMode",
+  "websearch/key",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
@@ -163,9 +164,10 @@ export const RESPONSE_KINDS = [
   "compacted",
   "skills",
   "mode_set",
+  "websearch_key",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 23;
+export const PROTOCOL_VERSION = 24;

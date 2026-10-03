@@ -289,6 +289,36 @@ pub enum Response {
         /// lying about it, which is the whole reason this field exists and is not `()`.
         pending: bool,
     },
+    /// Answers `websearch/key` — all three actions, with the same shape (the websearch spec).
+    /// **Never carries a key, by construction:** its members say WHETHER a key is available
+    /// and WHERE it comes from, so there is no member a key could ride in, and a request that
+    /// stored one is answered exactly like a status query that found it. A key goes in and
+    /// never comes back out.
+    WebsearchKey {
+        /// The provider the key is for: `"tavily"` today. A string rather than an enum so a
+        /// second provider is a new value, not a new wire type.
+        provider: String,
+        /// Whether a key is available to the daemon right now, from either source.
+        configured: bool,
+        /// Where the key the daemon would use comes from; `None` exactly when `configured` is
+        /// `false`. An explicit `null` on the wire, never an omitted member.
+        source: Option<WebsearchKeySource>,
+    },
+}
+
+/// Where the web-search key the daemon would use comes from (the websearch spec), carried by
+/// `Response::WebsearchKey::source`. A fieldless enum, so a plain snake_case string is enough
+/// — no tag needed, the same shape `HiddenFilter` uses. The environment wins over the file
+/// when both exist, so `Env` means the key in use is one `websearch/key`'s `clear` cannot
+/// remove (that only removes the file's entry).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WebsearchKeySource {
+    /// The provider's environment variable in the daemon's own process (`TAVILY_API_KEY` for
+    /// Tavily).
+    Env,
+    /// The credentials file in the daemon's state directory.
+    File,
 }
 
 /// One skill the session's project would offer, as `skill/list` reports it (docs/design/
@@ -370,11 +400,14 @@ impl Response {
     /// 21 -> 22 (permission-modes-plan.md Task 4, docs/design/permission-modes.md §6.2,
     /// Ruling P9 — a delta, never a literal, per Global Constraint 11): `ModeSet` is the only
     /// addition, answering `session/setMode`.
-    pub const VARIANTS: usize = 22;
+    ///
+    /// 22 -> 23 (the websearch spec, 2026-10-03 — a delta, never a literal): `WebsearchKey` is
+    /// the only addition, answering `websearch/key`.
+    pub const VARIANTS: usize = 23;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
-    /// 21-entry list below plus `"models"` reinserted at its declared position.
+    /// 22-entry list below plus `"models"` reinserted at its declared position.
     pub const NAMES: [&'static str; Self::VARIANTS] = [
         "initialized",
         "session_created",
@@ -398,6 +431,7 @@ impl Response {
         "compacted",
         "skills",
         "mode_set",
+        "websearch_key",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -425,6 +459,7 @@ impl Response {
             Response::Compacted { .. } => "compacted",
             Response::Skills { .. } => "skills",
             Response::ModeSet { .. } => "mode_set",
+            Response::WebsearchKey { .. } => "websearch_key",
         }
     }
 }
@@ -801,6 +836,11 @@ mod tests {
                 mode: PermissionMode::Plan,
                 pending: false,
             },
+            Response::WebsearchKey {
+                provider: "tavily".to_string(),
+                configured: true,
+                source: Some(WebsearchKeySource::File),
+            },
         ]
     }
 
@@ -837,8 +877,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            21,
-            "Response has 21 variants (Models is exercised separately)"
+            22,
+            "Response has 22 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -903,6 +943,7 @@ mod tests {
             "compacted",
             "skills",
             "mode_set",
+            "websearch_key",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -1155,6 +1196,101 @@ mod tests {
         );
         let round_tripped: Response = serde_json::from_value(json).unwrap();
         assert_eq!(round_tripped, response);
+    }
+
+    /// The websearch spec's `websearch/key` result, pinned literally in all three honest
+    /// states: a key from the daemon's environment, a key from the credentials file, and no
+    /// key at all (`source` is an explicit `null`, never an omitted member — the spec writes
+    /// `"source":"env"|"file"|null`).
+    #[test]
+    fn websearch_key_wire_shape_is_pinned() {
+        let cases = [
+            (
+                Some(WebsearchKeySource::Env),
+                true,
+                serde_json::json!({
+                    "type": "websearch_key",
+                    "provider": "tavily",
+                    "configured": true,
+                    "source": "env",
+                }),
+            ),
+            (
+                Some(WebsearchKeySource::File),
+                true,
+                serde_json::json!({
+                    "type": "websearch_key",
+                    "provider": "tavily",
+                    "configured": true,
+                    "source": "file",
+                }),
+            ),
+            (
+                None,
+                false,
+                serde_json::json!({
+                    "type": "websearch_key",
+                    "provider": "tavily",
+                    "configured": false,
+                    "source": null,
+                }),
+            ),
+        ];
+        for (source, configured, expected) in cases {
+            let response = Response::WebsearchKey {
+                provider: "tavily".to_string(),
+                configured,
+                source,
+            };
+            assert_eq!(response.kind(), "websearch_key");
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!(json, expected);
+            let round_tripped: Response = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, response);
+        }
+    }
+
+    /// `websearch/key` "never echoes a key" (websearch spec): whatever the state, the answer's
+    /// members are exactly the tag plus `provider`, `configured` and `source` — there is no
+    /// member a key could ride in, so no later server code can put one there without first
+    /// changing this wire shape (and failing this test).
+    #[test]
+    fn websearch_key_response_has_no_member_a_key_could_ride_in() {
+        for (configured, source) in [
+            (true, Some(WebsearchKeySource::Env)),
+            (true, Some(WebsearchKeySource::File)),
+            (false, None),
+        ] {
+            let value = serde_json::to_value(Response::WebsearchKey {
+                provider: "tavily".to_string(),
+                configured,
+                source,
+            })
+            .unwrap();
+            let mut keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort();
+            assert_eq!(keys, vec!["configured", "provider", "source", "type"]);
+        }
+    }
+
+    /// The two `source` spellings a client matches on, pinned the way `HiddenFilter`'s are.
+    #[test]
+    fn websearch_key_source_wire_spellings_are_pinned() {
+        let variants = [
+            (WebsearchKeySource::Env, "env"),
+            (WebsearchKeySource::File, "file"),
+        ];
+        for (variant, expected) in variants {
+            let json = serde_json::to_value(variant).unwrap();
+            assert_eq!(json, serde_json::Value::String(expected.to_string()));
+            let round_tripped: WebsearchKeySource = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, variant);
+        }
     }
 
     /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`
