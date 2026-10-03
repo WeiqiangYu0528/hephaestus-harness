@@ -20,6 +20,7 @@
 pub mod command;
 pub mod config;
 pub mod connection;
+pub mod proxy;
 pub mod render;
 pub mod repl;
 pub mod session;

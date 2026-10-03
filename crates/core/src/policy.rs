@@ -1574,7 +1574,18 @@ mod tests {
 
         // Deliberately maintained by hand, not derived: `todo`'s own row (§3.2) says it writes
         // only to the log, and `task`'s inherits the mode rather than being denied (§9).
-        let read_only: &[&str] = &["read", "grep", "glob", "bash", "todo", TASK_TOOL_NAME];
+        // `webfetch` (webfetch-plan.md Task 13) is outside `MUTATING_TOOLS` on purpose
+        // (webfetch.md §6.5: a pinned host is `Allow` in Plan, and the one cell Plan refuses — an
+        // unpinned host's `Ask` — is `ModePolicy`'s own arm, not rule (a)).
+        let read_only: &[&str] = &[
+            "read",
+            "grep",
+            "glob",
+            "bash",
+            "todo",
+            TASK_TOOL_NAME,
+            WEBFETCH_TOOL_NAME,
+        ];
 
         let mut names: Vec<String> = catalog_with(CatalogFeatures { mcp: true })
             .iter()

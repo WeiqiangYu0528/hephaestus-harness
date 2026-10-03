@@ -2355,9 +2355,11 @@ fn legacy_db_notice_prints_once_to_stderr_and_never_touches_the_old_file() {
             default_db.is_file(),
             "`{verb}` must have opened the default database in the state folder: {default_db:?}"
         );
+        // The pin store isn't a notice marker: every daemon opens it since webfetch-plan.md Task 12
+        // (webfetch.md §6.4), so its file is expected; the assertion still proves no marker exists.
         assert_eq!(
             dir_entry_names(&state_dir),
-            ["projects"],
+            ["mcp-approvals.json", "projects"],
             "`{verb}`: no marker file may remember that the notice was shown (state-dir.md §6)"
         );
         let _ = std::fs::remove_dir_all(&state_dir);

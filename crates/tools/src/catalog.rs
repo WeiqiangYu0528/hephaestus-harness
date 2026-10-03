@@ -2,23 +2,27 @@
 //! crate-wide invariant tests that run once, over `catalog()`, rather than being re-derived
 //! per tool: a newly appended tool inherits every one of them for free, and a violation is
 //! caught by a test whose name says which rule broke. Todo-plan.md Task 3 was the first real
-//! test of that claim — `todo` was appended — and memory-plan.md Task 7 is the second —
-//! `memory` appended after it. The catalog's tool count is never restated as a number in this
-//! comment: it is whatever `catalog().len()` reports, pinned by the census in the committed
-//! snapshot (`crates/tools/tests/catalog.snapshot.txt`) and by the crate-wide invariant tests
-//! below, both of which record whether they held with no per-tool exception.
+//! test of that claim — `todo` was appended — memory-plan.md Task 7 the second — `memory`
+//! appended after it — and webfetch-plan.md Task 13 the third — `webfetch` appended after that.
+//! The catalog's tool count is never restated as a number in this comment: it is whatever
+//! `catalog().len()` reports, pinned by the census in the committed snapshot
+//! (`crates/tools/tests/catalog.snapshot.txt`) and by the crate-wide invariant tests below,
+//! both of which record whether they held with no per-tool exception.
 
 use hephaestus_events::ToolSchemaSnapshot;
 
 use crate::tool::Tool;
-use crate::tools::{Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Write};
+use crate::tools::{
+    Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Webfetch, Write,
+};
 
 /// The six built-ins, in design.md 3.3's order (read, write, edit, bash, grep, glob), with
-/// `todo` (docs/design/todo.md §1.4) appended after them as of todo-plan.md Task 3, and
-/// `memory` (memory.md §4.1) appended after `todo` as of memory-plan.md Task 7 — each appended
-/// **last** at its own landing, never inserted, because catalog order is part of the cache
-/// prefix (design.md 2.7) and appending is the only position that leaves every earlier entry's
-/// prefix contribution unchanged.
+/// `todo` (docs/design/todo.md §1.4) appended after them as of todo-plan.md Task 3,
+/// `memory` (memory.md §4.1) appended after `todo` as of memory-plan.md Task 7, and `webfetch`
+/// (webfetch.md §3, §9.1) appended after `memory` as of webfetch-plan.md Task 13 — each
+/// appended **last** at its own landing, never inserted, because catalog order is part of the
+/// cache prefix (design.md 2.7) and appending is the only position that leaves every earlier
+/// entry's prefix contribution unchanged.
 ///
 /// **Position "last", stated as a position, never as an ordinal or a total** (Global Constraint
 /// 18, memory-plan.md): this comment names no count for the catalog as a whole — the census is
@@ -40,6 +44,7 @@ pub fn catalog() -> Vec<Box<dyn Tool>> {
         Box::new(Glob),
         Box::new(Todo),
         Box::new(Memory),
+        Box::new(Webfetch),
     ]
 }
 
@@ -134,8 +139,25 @@ mod tests {
     use super::*;
     use crate::mcp::{CallOutcome, Roster};
     use crate::path::resolve;
-    use crate::testutil::{RecordingFs, RecordingMcp, TempDir, ctx, ctx_with_mcp};
-    use crate::tool::ResultView;
+    use crate::testutil::{RecordingFs, RecordingMcp, RecordingWeb, TempDir, ctx, ctx_with_mcp};
+    use crate::tool::{ResultView, ToolContext};
+    use crate::web::{WebFailure, WebOutcome, WebPage, WebRefusal, WebStatus};
+
+    /// A small successful page: the answer `RecordingWeb` gives every `webfetch` call a test
+    /// below makes, so the tool has something to frame.
+    fn smoke_page() -> WebPage {
+        WebPage {
+            requested: "https://example.com/".to_string(),
+            url: "https://example.com/".to_string(),
+            host: "example.com".to_string(),
+            status: 200,
+            content_type: "text/plain".to_string(),
+            converted: false,
+            received_bytes: 6,
+            text: "hello\n".to_string(),
+            truncated: false,
+        }
+    }
 
     // ---- 1: schemas_are_closed_objects ----
 
@@ -203,13 +225,15 @@ mod tests {
         let local = crate::ops::local::LocalFsOperations;
         let exec =
             crate::ops::local::LocalExecOperations::new().expect("bash must exist for this test");
-        let context = crate::tool::ToolContext {
+        // `webfetch`'s smoke call below needs a web seam that answers; no other tool reads it.
+        let web = RecordingWeb::new(WebOutcome::Page(smoke_page()));
+        let context = ToolContext {
             cwd: dir.path(),
             fs: &local,
             exec: &exec,
             exec_timeout: std::time::Duration::from_secs(5),
             mcp: &crate::mcp::NoMcpServers,
-            web: &crate::web::NoWeb,
+            web: &web,
         };
 
         let read = Read
@@ -255,6 +279,22 @@ mod tests {
             .execute(&context, serde_json::json!({ "pattern": "*.txt" }))
             .unwrap();
         assert!(!glob.body.is_empty());
+
+        // `webfetch` (webfetch-plan.md Task 13): over `RecordingWeb`, so the call reaches only
+        // the web seam, and the URL arrives there exactly as the model wrote it.
+        let webfetch = Webfetch
+            .execute(
+                &context,
+                serde_json::json!({ "url": "https://example.com/" }),
+            )
+            .unwrap();
+        assert!(!webfetch.body.is_empty());
+        let fetches = web.fetch_calls();
+        assert_eq!(fetches.len(), 1, "one webfetch call is one fetch");
+        assert_eq!(
+            fetches[0].0, "https://example.com/",
+            "the model's string crosses the web seam verbatim"
+        );
     }
 
     // ---- 2: schemas_are_stable ----
@@ -282,32 +322,37 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names must be unique");
     }
 
-    // ---- catalog() appends memory last (memory-plan.md Task 7, memory.md §4.1) ----
+    // ---- catalog() appends webfetch last (webfetch-plan.md Task 13, webfetch.md §9.1) ----
     //
-    // Supersedes the earlier `catalog_appends_todo_last_with_the_existing_prefix_unchanged`
-    // (todo-plan.md Task 3): the order change memory's landing makes is itself a cache-prefix
-    // change (design.md 2.7), so this test's expected list is updated deliberately in this same
-    // commit, per memory-plan.md Task 7 and Global Constraint 18.
+    // Supersedes the earlier `catalog_appends_memory_last_with_the_existing_prefix_unchanged`
+    // (memory-plan.md Task 7), which had itself superseded
+    // `catalog_appends_todo_last_with_the_existing_prefix_unchanged` (todo-plan.md Task 3): the
+    // order change webfetch's landing makes is itself a cache-prefix change (design.md 2.7), so
+    // this test's expected list is updated deliberately in this same commit, per
+    // webfetch-plan.md Task 13.
 
     #[test]
-    fn catalog_appends_memory_last_with_the_existing_prefix_unchanged() {
+    fn catalog_appends_webfetch_last_with_the_existing_prefix_unchanged() {
         let names: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             names.last(),
-            Some(&"memory"),
-            "memory must be catalog()'s last entry"
+            Some(&"webfetch"),
+            "webfetch must be catalog()'s last entry"
         );
 
-        // A prefix assertion, not a length assertion (Global Constraint 18: position, never an
-        // ordinal or a total, and Constraint 12's "never a literal" applied to the census as
-        // well as to the version constants): the point is that every pre-existing tool —
-        // including `todo`, already appended last before this task — keeps its exact order
-        // ahead of `memory`, not that the catalog's total length is any particular number.
+        // A prefix assertion, not a length assertion (position, never an ordinal or a total —
+        // memory-plan.md Global Constraint 18, and webfetch-plan.md Global Constraint 11's
+        // "never a literal" applied to the census as well as to the version constants): the
+        // point is that every pre-existing tool — including `memory`, appended last before this
+        // task — keeps its exact order ahead of `webfetch`, not that the catalog's total length
+        // is any particular number.
         let prefix = &names[..names.len() - 1];
         assert_eq!(
             prefix,
-            ["read", "write", "edit", "bash", "grep", "glob", "todo"],
-            "the seven pre-existing tools must remain in this exact order ahead of memory"
+            [
+                "read", "write", "edit", "bash", "grep", "glob", "todo", "memory"
+            ],
+            "the eight pre-existing tools must remain in this exact order ahead of webfetch"
         );
     }
 
@@ -718,22 +763,26 @@ mod tests {
             ),
         ];
 
-        // Coverage guard: the hand-enumerated cases above, plus the documented `bash` and
-        // `todo` exclusions, must cover exactly `catalog()`'s names — so a path-taking tool
-        // added later cannot silently escape this invariant by going unmentioned here. `bash`
-        // is excluded because its only seam is `ExecOperations` (spec §6) — it never calls
-        // `FsOperations` at all. `todo` (docs/design/todo.md §1.4, todo-plan.md Task 3) is
-        // excluded for the same reason one level further: its `execute` takes
+        // Coverage guard: the hand-enumerated cases above, plus the documented `bash`, `todo`
+        // and `webfetch` exclusions, must cover exactly `catalog()`'s names — so a path-taking
+        // tool added later cannot silently escape this invariant by going unmentioned here.
+        // `bash` is excluded because its only seam is `ExecOperations` (spec §6) — it never
+        // calls `FsOperations` at all. `todo` (docs/design/todo.md §1.4, todo-plan.md Task 3)
+        // is excluded for the same reason one level further: its `execute` takes
         // `_ctx: &ToolContext<'_>` and never reads it, so it calls neither `FsOperations` nor
-        // `ExecOperations` — there is no path argument for this invariant to check.
+        // `ExecOperations` — there is no path argument for this invariant to check. `webfetch`
+        // (docs/design/webfetch.md §3.1, webfetch-plan.md Task 13) is excluded because it takes
+        // no path argument and never reads `ctx.fs`: its one seam is `ctx.web`. That is proved,
+        // not assumed, by `webfetch_touches_neither_the_filesystem_nor_a_child_process` below.
         let mut covered: BTreeSet<&str> = cases.iter().map(|(tool, _, _)| tool.name()).collect();
         covered.insert("bash");
         covered.insert("todo");
+        covered.insert("webfetch");
         let all_names: BTreeSet<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             covered, all_names,
-            "this test's cases plus the documented bash/todo exclusions must cover every name \
-             in catalog() — a new tool must be added to one of the three"
+            "this test's cases plus the documented bash/todo/webfetch exclusions must cover \
+             every name in catalog() — a new tool must be added to one of the four"
         );
 
         for (tool, args, path_arg) in cases {
@@ -922,5 +971,84 @@ mod tests {
             "mcp_search/mcp_call must never reach FsOperations: {:?}",
             fs.recorded_calls()
         );
+    }
+
+    /// An `ExecOperations` that fails the test the moment a tool spawns anything. `NoExec`
+    /// would answer a spawn with an `Err` the tool could swallow; a panic cannot be swallowed.
+    struct PanicExec;
+
+    impl crate::ops::ExecOperations for PanicExec {
+        fn run(
+            &self,
+            _req: crate::ops::ExecRequest<'_>,
+        ) -> std::io::Result<crate::ops::ExecOutcome> {
+            panic!("webfetch must never spawn a child process");
+        }
+    }
+
+    /// The `webfetch` analogue of the MCP test above, and the proof behind
+    /// `no_tool_touches_a_path_it_was_not_given`'s `webfetch` exclusion (webfetch-plan.md
+    /// Task 13): `webfetch` has no path argument, so that test has no case to build for it —
+    /// an exclusion from its *cases list*, like `todo`'s. The invariant holds all the same:
+    /// `RecordingFs` records nothing and `PanicExec` is never run, for one outcome of every
+    /// shape the web seam can answer with, the tool reached through the catalog's own entry.
+    /// (`tools/webfetch.rs` proves the same over every outcome variant; this is the
+    /// catalog-level statement of it, which also fails if `webfetch` is not in `catalog()`.)
+    #[test]
+    fn webfetch_touches_neither_the_filesystem_nor_a_child_process() {
+        let tools = catalog();
+        let webfetch = find(&tools, "webfetch").expect("webfetch must be in catalog()");
+
+        let t = || "x".to_string();
+        let outcomes = [
+            WebOutcome::Page(smoke_page()),
+            WebOutcome::Status(WebStatus {
+                url: t(),
+                host: t(),
+                status: 404,
+                reason: t(),
+                text: t(),
+                truncated: false,
+            }),
+            WebOutcome::Redirected {
+                from: t(),
+                to: t(),
+                status: 301,
+            },
+            WebOutcome::Refused(WebRefusal::NotConfigured),
+            WebOutcome::Failed(WebFailure::Timeout {
+                after_ms: 1,
+                via: None,
+            }),
+        ];
+
+        for outcome in outcomes {
+            let fs = RecordingFs::new();
+            let web = RecordingWeb::new(outcome.clone());
+            let context = ToolContext {
+                cwd: Path::new("/"),
+                fs: &fs,
+                exec: &PanicExec,
+                exec_timeout: std::time::Duration::from_secs(1),
+                mcp: &crate::mcp::NoMcpServers,
+                web: &web,
+            };
+
+            let _ = webfetch.execute(
+                &context,
+                serde_json::json!({ "url": "https://example.com/" }),
+            );
+
+            assert!(
+                fs.recorded_calls().is_empty(),
+                "webfetch must never reach FsOperations ({outcome:?}): {:?}",
+                fs.recorded_calls()
+            );
+            assert_eq!(
+                web.fetch_calls().len(),
+                1,
+                "exactly one fetch per call, and nothing else reached ({outcome:?})"
+            );
+        }
     }
 }

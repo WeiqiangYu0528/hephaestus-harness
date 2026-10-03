@@ -1,10 +1,10 @@
 //! `webfetch` (docs/design/webfetch.md §3; docs/plans/webfetch-plan.md Task 9): fetch one
 //! http(s) URL through [`crate::web::WebOperations`] and word what came back for the model.
 //!
-//! **Not yet registered in [`crate::catalog`]** — `catalog()` is untouched (Global Constraint
-//! 10). `AllowlistPolicy` allows every tool it does not name, so Task 13 is the one commit that
-//! appends this tool, after the policy asks for it, the guard is the only way to build a fetcher,
-//! the output is neutralized (this file) and the production wiring is complete.
+//! Registered last in [`crate::catalog`] (webfetch-plan.md Task 13), once the policy arm, the
+//! guard, the neutralization (this file) and the production wiring had all landed —
+//! `AllowlistPolicy` allows every tool it does not name (Global Constraint 10), so it could not be
+//! advertised sooner.
 //!
 //! **This file never parses a URL** (Global Constraint 15). The model's string crosses the seam
 //! verbatim; every host and URL a result prints comes from the [`WebOutcome`] the implementation
@@ -28,16 +28,6 @@
 //! [`WEBFETCH_FIELD_BYTES`] for every other string, and never through the middle of a
 //! replacement. The harness's own fixed strings — the markers, the notice, the notes — are never
 //! rewritten, so the frame survives intact.
-
-// `Webfetch` has no caller until webfetch-plan.md Task 13 appends it to `catalog()`, and an unused
-// item in a private module is a `dead_code` warning that `clippy -- -D warnings` rejects. So is
-// everything reachable only through its `Tool` impl — about fifty items, and an allow on the struct
-// does not make what its impl calls live — which is why this is one module-level allowance and not
-// one per item, as `todo.rs` and `memory.rs` did. Tests exercise all of it, so the allowance is for
-// the non-test build only. It can go once Task 13 has landed; Task 13's file list does not
-// name this file, so that task must add it and delete this attribute (`#[expect]` cannot stand in:
-// an item an `expect` covers is never reported dead, so the expectation is never fulfilled).
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::borrow::Cow;
 

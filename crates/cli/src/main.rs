@@ -45,13 +45,14 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use hephaestus_cli::command;
 use hephaestus_cli::config;
 use hephaestus_cli::connection::Connection;
+use hephaestus_cli::proxy::{DaemonProxy, ProxyEnv};
 use hephaestus_cli::repl;
 use hephaestus_cli::session::{ReplState, SystemClock as ReplClock};
 use hephaestus_cli::state::{self, DbChoice};
@@ -994,6 +995,19 @@ fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConf
 /// output is saved under `projects/<key>/evicted/` rather than in the project folder, and `core`
 /// changes by zero lines. It is a required parameter, not an `Option`: forgetting it is a compile
 /// error, not a silent in-project write.
+///
+/// webfetch-plan.md Task 12 (webfetch.md §6.4): the pin store opens on EVERY server, with or
+/// without MCP, and `mcp_pin_path` keeps its name although `$HEPH_STATE_DIR/mcp-approvals.json`
+/// now holds the web hosts a human approved as well. [`ensure_pins_dir_is_owner_only`] runs for
+/// every server. MCP configured → `with_mcp` and its hard errors, exactly as before; no MCP →
+/// `with_pin_store(mcp_pin_path)`, and a failure of either step prints
+/// [`webfetch_pins_unavailable_warning`]'s one line and the daemon runs with no store (every
+/// fetch asks). [`pin_store_plan`] makes that choice, so the two arms are tested.
+///
+/// webfetch-plan.md Task 12b (webfetch.md §5.8): the proxy variables are read once here, with
+/// [`ProxyEnv::read`] over `std::env::var`, and one [`DaemonProxy`] — the daemon's `ProxySource` —
+/// goes to `with_web_proxy` on both branches. The signature, and so the four callers, are
+/// unchanged by both tasks.
 // Eight parameters: state-dir-plan.md T3 added `eviction_dir` to the seven that were already here.
 // Each is a distinct fact this one construction site needs, not an accretion to trim.
 #[allow(clippy::too_many_arguments)]
@@ -1007,21 +1021,42 @@ fn server_for(
     hooks_config: hephaestus_server::HookConfig,
     permission_mode: Option<PermissionMode>,
 ) -> Result<Server, String> {
-    // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp`) refuses a
-    // state directory looser than `0700` rather than repairing it, and `$HEPH_STATE_DIR` is
-    // routinely ALREADY loose by the time this runs (`run_serve_ws`'s own `Listener::bind`
-    // bootstraps it that way) — `ensure_pins_dir_is_owner_only`'s own doc has the full account.
-    // Only when an MCP config is actually in play: an MCP-less server never calls `with_mcp`,
-    // so preparing this directory for it would be pure side effect with no corresponding use.
-    if !mcp_config.servers.is_empty()
-        && let Err(e) = ensure_pins_dir_is_owner_only(&mcp_pin_path)
-    {
-        return Err(format!(
-            "failed to prepare the MCP approval pin store's directory ({}): {e}",
-            mcp_pin_path.display()
-        ));
-    }
+    // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp` or
+    // `with_pin_store`) refuses a state directory looser than `0700` rather than repairing it, and
+    // `$HEPH_STATE_DIR` is routinely ALREADY loose by the time this runs (`state::ensure_project_dir`
+    // and `run_serve_ws`'s own `Listener::bind` both create it that way) —
+    // `ensure_pins_dir_is_owner_only`'s own doc has the full account.
+    // webfetch-plan.md Task 12 (webfetch.md §6.4): the store now opens on EVERY daemon start, so
+    // this runs for every server, not only an MCP one. With MCP configured a failure here is the
+    // hard stop it always was; without it the daemon starts anyway, prints one line, and runs with
+    // no store (`host_pin_path` stays `None`: the store is not attempted over a directory that
+    // could not be prepared, so the failure is reported once).
+    let plan = pin_store_plan(!mcp_config.servers.is_empty());
+    let host_pin_path = match (plan, ensure_pins_dir_is_owner_only(&mcp_pin_path)) {
+        (PinStorePlan::McpBundle, Err(e)) => {
+            return Err(format!(
+                "failed to prepare the MCP approval pin store's directory ({}): {e}",
+                mcp_pin_path.display()
+            ));
+        }
+        (PinStorePlan::HostPinsOnly, Err(e)) => {
+            eprintln!("{}", webfetch_pins_unavailable_warning(&e));
+            None
+        }
+        (PinStorePlan::HostPinsOnly, Ok(())) => Some(mcp_pin_path.clone()),
+        (PinStorePlan::McpBundle, Ok(())) => None,
+    };
     let home = home_env().map(PathBuf::from);
+    // webfetch-plan.md Task 12b (webfetch.md §5.8): the proxy variables are read ONCE, here, next
+    // to the other environment read, and `DaemonProxy` is the daemon's one `ProxySource` — on
+    // macOS it also asks `scutil` per fetch, because the Dock-launched app does not see
+    // `~/.zshrc`. One `Arc` goes to whichever branch below runs (Global Constraint 19: `server`
+    // and `fetch` only ever receive the proxy through the trait).
+    let proxy_env = ProxyEnv::read(&|key| std::env::var(key).ok());
+    if let Some(notice) = proxy_env.startup_notice() {
+        eprintln!("{notice}");
+    }
+    let proxy: Arc<dyn hephaestus_server::ProxySource> = Arc::new(DaemonProxy::new(proxy_env));
     // auto-mode-plan.md Task 13 (spec §8.5): read BEFORE `cfg` is moved into the match below —
     // the identical `max_turns` pattern just below.
     let requested_mode = resolve_default_mode(permission_mode, cfg.as_ref());
@@ -1043,32 +1078,63 @@ fn server_for(
     // `Server::with_ingredients`'s own built-in default (the SAME `CONCURRENCY_MAX_TURNS`
     // constant, unchanged by this task) rather than fabricating a value nothing configured.
     let max_turns = cfg.as_ref().map(|c| c.concurrency.max_turns);
+    // Composition order, both branches (webfetch-plan.md Task 12): `with_eviction_dir`, then
+    // `with_web_proxy`, then — AFTER them — exactly one of `with_mcp` and `with_pin_store`. The
+    // builders consume `self`, and `with_pin_store` drops it when it fails, so "continue with no
+    // store" rebuilds the ingredients (the `AgentConfig` is cloned for that one chance; both
+    // constructors are IO-free).
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => {
-            let live = LiveIngredients::new(cfg, home.clone()).with_eviction_dir(eviction_dir);
-            if mcp_config.servers.is_empty() {
-                Box::new(live)
-            } else {
-                Box::new(
-                    live.with_mcp(mcp_config, mcp_pin_path)
+            let build_live = |cfg: AgentConfig| {
+                LiveIngredients::new(cfg, home.clone())
+                    .with_eviction_dir(eviction_dir.clone())
+                    .with_web_proxy(Arc::clone(&proxy))
+            };
+            match plan {
+                PinStorePlan::McpBundle => Box::new(
+                    build_live(cfg)
+                        .with_mcp(mcp_config, mcp_pin_path)
                         .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
-                )
+                ),
+                PinStorePlan::HostPinsOnly => Box::new(match host_pin_path {
+                    Some(path) => {
+                        build_live(cfg.clone())
+                            .with_pin_store(path)
+                            .unwrap_or_else(|e| {
+                                eprintln!("{}", webfetch_pins_unavailable_warning(&e));
+                                build_live(cfg)
+                            })
+                    }
+                    None => build_live(cfg),
+                }),
             }
         }
         None => {
-            let rediscovering = RediscoveringNoProviders::new().with_eviction_dir(eviction_dir);
-            let rediscovering = match home.clone() {
-                Some(dir) => rediscovering.with_home_dir(dir),
-                None => rediscovering,
+            let build_rediscovering = || {
+                let rediscovering = RediscoveringNoProviders::new()
+                    .with_eviction_dir(eviction_dir.clone())
+                    .with_web_proxy(Arc::clone(&proxy));
+                match home.clone() {
+                    Some(dir) => rediscovering.with_home_dir(dir),
+                    None => rediscovering,
+                }
             };
-            let rediscovering = if mcp_config.servers.is_empty() {
-                rediscovering
-            } else {
-                rediscovering
-                    .with_mcp(mcp_config, mcp_pin_path)
-                    .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?
-            };
-            Box::new(rediscovering)
+            match plan {
+                PinStorePlan::McpBundle => Box::new(
+                    build_rediscovering()
+                        .with_mcp(mcp_config, mcp_pin_path)
+                        .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
+                ),
+                PinStorePlan::HostPinsOnly => Box::new(match host_pin_path {
+                    Some(path) => build_rediscovering()
+                        .with_pin_store(path)
+                        .unwrap_or_else(|e| {
+                            eprintln!("{}", webfetch_pins_unavailable_warning(&e));
+                            build_rediscovering()
+                        }),
+                    None => build_rediscovering(),
+                }),
+            }
         }
     };
     let mut server = Server::with_ingredients(store, ingredients, Box::new(CoreSystemClock));
@@ -1091,6 +1157,44 @@ fn server_for(
     // this function, the same ordering `mcp_config` already has).
     server.set_hooks(hooks_config);
     Ok(server)
+}
+
+/// How `server_for` gives a daemon its ONE pin store (webfetch-plan.md Task 12, webfetch.md §6.4;
+/// Global Constraint 18: one `PinStore` per daemon per file, because two would be two `Mutex`es
+/// and lost updates). `LiveIngredients::with_mcp` and `with_pin_store` are mutually exclusive —
+/// the second panics after the first — so exactly one runs, chosen by [`pin_store_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinStorePlan {
+    /// A `.mcp.json` is configured: the MCP bundle's store IS the daemon's store (`with_mcp`),
+    /// exactly as before webfetch, and its failures stay the hard errors they were.
+    McpBundle,
+    /// No `.mcp.json`: `with_pin_store` opens the same file for host pins alone. A failure of it,
+    /// or of the directory step before it, prints [`webfetch_pins_unavailable_warning`] and the
+    /// daemon runs with no store (every fetch asks).
+    HostPinsOnly,
+}
+
+/// The branch choice as a pure function of the one fact it turns on, so that both arms are tested
+/// without building a `Server`: this file's tests cannot set environment variables
+/// (`std::env::set_var` is `unsafe`, and the crate forbids it), so they cannot vary `.mcp.json`
+/// through the real loader either.
+fn pin_store_plan(mcp_configured: bool) -> PinStorePlan {
+    if mcp_configured {
+        PinStorePlan::McpBundle
+    } else {
+        PinStorePlan::HostPinsOnly
+    }
+}
+
+/// The one line a daemon with no `.mcp.json` prints when its pin store, or the directory the store
+/// needs tight, cannot be made ready (webfetch.md §6.4): it starts anyway, with no store, so that
+/// a daemon that started yesterday does not refuse to start today over a file the user never opted
+/// into. `error` is the failing step's own — an `io::Error` from preparing the directory, or a
+/// `PinStoreError` from opening the store, whose text for a directory refused for its mode already
+/// ends with the `chmod 700` fix. Split from the `eprintln!` call sites as a pure message builder,
+/// the same split [`mcp_config_ignored_warning`] makes.
+fn webfetch_pins_unavailable_warning(error: &dyn std::fmt::Display) -> String {
+    format!("webfetch approvals cannot be remembered: {error}; every fetch will ask")
 }
 
 /// Bound on any single message this process prints to stderr before a `--listen` value has
@@ -1814,6 +1918,24 @@ fn ensure_daemons_dir_exists(log_path: &Path) -> std::io::Result<()> {
 /// exactly that, honestly, rather than this function inventing a second, duplicate diagnosis of
 /// the same fact — `mcp_pins.rs`'s own module doc names this exact duplication trade-off for
 /// its own four checks and makes the same call).
+///
+/// **It runs for every server, not only an MCP one (webfetch-plan.md Task 12, webfetch.md §6.4).**
+/// The pin file now also holds the web hosts a human approved (`webfetch:<scope>` keys), kept by
+/// the same `PinStore`, and that store opens on every daemon start whether or not a `.mcp.json`
+/// is configured — so `server_for` calls this for every server it builds. Without it a loose
+/// `$HEPH_STATE_DIR` would make `PinStore::open` refuse, and no host could ever be remembered.
+/// With MCP configured a failure here is still `server_for`'s hard stop; without MCP the daemon
+/// starts anyway and prints [`webfetch_pins_unavailable_warning`]'s one line.
+///
+/// **state-dir has already run in every caller, so this tightens a root it created loose.**
+/// `state::ensure_project_dir` runs first in `run_serve_stdio`, `run_serve_ws`, `run_repl` and
+/// `run_tui`, and `server_for` runs after it (webfetch.md §6.4's reconciliation). state-dir.md §4
+/// keeps "loose root, tight subdirectories": it creates `$HEPH_STATE_DIR` with a plain
+/// `create_dir_all` and guards only `projects/` and `daemons/`, refused rather than repaired. The
+/// two compose: state-dir creates the root and `projects/<key>/`, then this tightens the root to
+/// `0700`. That is strictly tighter than state-dir's shape and changes no subdirectory, and it is
+/// needed rather than tidy: the pin file sits directly in the root and `PinStore::open` refuses a
+/// loose parent.
 fn ensure_pins_dir_is_owner_only(pin_path: &Path) -> std::io::Result<()> {
     let Some(dir) = pin_path.parent() else {
         return Ok(());
@@ -4390,6 +4512,55 @@ mod tests {
         assert!(warning.contains("/tmp/custom.mcp.json"), "{warning}");
         assert!(warning.contains("--mcp-config"), "{warning}");
         assert!(warning.contains("already-running"), "{warning}");
+    }
+
+    // ---- webfetch-plan.md Task 12: the pin store opens on every daemon start (webfetch.md
+    // §6.4) -----------------------------------------------------------------------------------
+
+    /// §6.4's one line, worded exactly: what a daemon with no `.mcp.json` prints, once, when the
+    /// store (or its directory) cannot open and it runs with no store.
+    #[test]
+    fn webfetch_pins_unavailable_warning_is_the_one_line_the_spec_words() {
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        assert_eq!(
+            webfetch_pins_unavailable_warning(&error),
+            "webfetch approvals cannot be remembered: permission denied; every fetch will ask"
+        );
+    }
+
+    /// The builder takes `&dyn Display`, so the pin store's own error goes in as it is: its text
+    /// lands between the two fixed halves, and the whole stays one line.
+    #[test]
+    fn webfetch_pins_unavailable_warning_carries_a_pin_store_error_whole() {
+        let error = hephaestus_server::PinStoreError::Corrupt {
+            path: PathBuf::from("/state/mcp-approvals.json"),
+        };
+        let warning = webfetch_pins_unavailable_warning(&error);
+        assert!(
+            warning.starts_with("webfetch approvals cannot be remembered: "),
+            "{warning}"
+        );
+        assert!(warning.ends_with("; every fetch will ask"), "{warning}");
+        assert!(
+            warning.contains(&error.to_string()),
+            "the error's own text must appear whole: {warning}"
+        );
+        assert!(!warning.contains('\n'), "one line: {warning}");
+    }
+
+    /// The branch choice, MCP arm: a configured `.mcp.json` means the MCP bundle's store IS the
+    /// daemon's one store (`with_mcp`, hard errors unchanged). This file's tests cannot set
+    /// environment variables, so the choice is a pure function of one bool.
+    #[test]
+    fn pin_store_plan_with_mcp_configured_is_the_mcp_bundle() {
+        assert_eq!(pin_store_plan(true), PinStorePlan::McpBundle);
+    }
+
+    /// The branch choice, host-pin arm: no `.mcp.json` means `with_pin_store`, whose failure
+    /// degrades to "no store" and the one warning line.
+    #[test]
+    fn pin_store_plan_without_mcp_is_the_host_pin_store() {
+        assert_eq!(pin_store_plan(false), PinStorePlan::HostPinsOnly);
     }
 
     // ---- Global Constraint 5: `cli` never names the mcp crate ------------------------------

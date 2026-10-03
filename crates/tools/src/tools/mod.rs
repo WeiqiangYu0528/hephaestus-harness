@@ -17,12 +17,11 @@
 //! `Preamble` only through [`crate::catalog::catalog_with`], which appends them after the last
 //! built-in when `CatalogFeatures.mcp` is set (mcp.md §2.5's revised note).
 //!
-//! `webfetch` (docs/design/webfetch.md §3, webfetch-plan.md Task 9) lands like `todo` and
-//! `memory` did: struct and `Tool` impl complete, but deliberately **not yet** in
-//! [`crate::catalog::catalog`] — webfetch-plan.md Task 13 is the one that appends it there
-//! (Global Constraint 10: `AllowlistPolicy` allows every tool it does not name, so the tool may
-//! not be advertised before the policy, the guard, the neutralization and the production wiring
-//! all exist), so the catalog snapshot test does not move until that task runs.
+//! `webfetch` (docs/design/webfetch.md §3, webfetch-plan.md Task 9) landed like `todo` and
+//! `memory` did: struct and `Tool` impl complete first, appended to [`crate::catalog::catalog`]
+//! last, by webfetch-plan.md Task 13 (Global Constraint 10: `AllowlistPolicy` allows every tool
+//! it does not name, so the tool could not be advertised before the policy, the guard, the
+//! neutralization and the production wiring all existed).
 
 pub mod bash;
 pub mod edit;
@@ -42,17 +41,8 @@ pub use glob::Glob;
 pub use grep::Grep;
 pub use mcp_call::McpCall;
 pub use mcp_search::McpSearch;
-// `#[allow(unused_imports)]`: nothing constructs `Memory` yet — memory-plan.md Task 7 is the
-// one that adds it to `catalog()`, the call site this re-export exists for.
-#[allow(unused_imports)]
 pub use memory::Memory;
 pub use read::Read;
-// `#[allow(unused_imports)]`: nothing constructs `Todo` yet — todo-plan.md Task 3 is the one
-// that adds it to `catalog()`, the call site this re-export exists for.
-#[allow(unused_imports)]
 pub use todo::Todo;
-// `#[allow(unused_imports)]`: nothing constructs `Webfetch` yet — webfetch-plan.md Task 13 is the
-// one that adds it to `catalog()`, the call site this re-export exists for.
-#[allow(unused_imports)]
 pub use webfetch::Webfetch;
 pub use write::Write;

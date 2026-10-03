@@ -18,14 +18,20 @@
 //!
 //! No non-deterministic hash-keyed map (CLAUDE.md, Determinism; hooks-plan.md Global
 //! Constraint 2): both lists are
-//! `&'static [...]` slices, walked linearly. Six and five entries respectively — a linear scan
+//! `&'static [...]` slices, walked linearly. Seven and five entries respectively — a linear scan
 //! over either is not a hot path worth a map for.
 
 /// Hephaestus's own tool name, and the claude-code spelling it wears on the wire, for every
 /// built-in with a claude-code counterpart (hooks.md §5.4's table). Declaration order is
-/// `crates/tools::catalog()`'s own order (`read`, `write`, `edit`, `bash`, `grep`, `glob`) —
-/// not load-bearing (this list is searched, not iterated for output), but kept for a reader
-/// comparing the two side by side.
+/// `crates/tools::catalog()`'s own order (`read`, `write`, `edit`, `bash`, `grep`, `glob`, then
+/// `webfetch`, which landed last) — not load-bearing (this list is searched, not iterated for
+/// output), but kept for a reader comparing the two side by side.
+///
+/// `webfetch` wears claude-code's `WebFetch` (webfetch.md §9.1, webfetch-plan.md Task 13):
+/// claude-code has a real counterpart, so its spelling is the honest one. The arguments travel
+/// verbatim, so a claude-code hook that reads `tool_input.url` works unchanged. This entry and
+/// the tool's place in `catalog()` land in one commit, because `crates/server`'s partition test
+/// fails if either lands without the other.
 pub const MAPPED: &[(&str, &str)] = &[
     ("read", "Read"),
     ("write", "Write"),
@@ -33,6 +39,7 @@ pub const MAPPED: &[(&str, &str)] = &[
     ("bash", "Bash"),
     ("grep", "Grep"),
     ("glob", "Glob"),
+    ("webfetch", "WebFetch"),
 ];
 
 /// Every tool with **no** claude-code counterpart — passed through under its own name, verbatim,
@@ -72,6 +79,13 @@ mod tests {
     #[test]
     fn mcp_call_passes_through_unchanged() {
         assert_eq!(wire_tool_name("mcp_call"), "mcp_call");
+    }
+
+    // ---- webfetch translates to WebFetch (webfetch.md §9.1, webfetch-plan.md Task 13) ----
+
+    #[test]
+    fn webfetch_translates_to_claude_codes_webfetch() {
+        assert_eq!(wire_tool_name("webfetch"), "WebFetch");
     }
 
     #[test]

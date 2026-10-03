@@ -127,13 +127,14 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
-| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md), plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
+| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md), reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto) | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
 | `hooks` | Hook runner: one child process per invocation, claude-code's contract adopted unchanged (`hooks.json`, JSON on stdin, exit code + optional structured stdout back); spawn/stdin/bounded-wait/kill-and-reap plus the detached-observer reaper, the config loader, the payload builders and the §5.4 tool-name table — no runtime, no regex crate (docs/design/hooks.md §1.1) | events |
+| `fetch` | webfetch's HTTP client: the one URL parser, the address guard (refuses loopback, private, link-local and metadata addresses, pinning the resolved IP), one hop at a time over `ureq` with redirects handed back to the model, the HTML-to-markdown converter, and the HTTP(S) proxy route (docs/design/webfetch.md) | — |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
-| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp, hooks |
+| `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp, hooks, fetch |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
 | `gateway` | The network edge: blocking WebSocket listener, Host/Origin fence + per-boot secret, per-project daemon registry, embedded web bundle — it *drives* `server::transport::serve`, it does not live inside `server` | server, protocol, events |
 | `cli` | `hephaestus` binary: REPL + TUI clients, and both halves of the daemon (start one, attach to one) | server, protocol, events, tui, gateway |
