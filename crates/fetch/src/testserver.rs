@@ -36,6 +36,22 @@
 //! first and writes a script of byte pieces with pauses, for what an HTTP script cannot say, such
 //! as a TLS handshake that trickles in (the deadline tests in `http.rs`).
 //!
+//! **What a raw server heard, and a recorded TLS server flight** (R1 fix, 2026-10-02). A raw
+//! connection keeps the bytes the client sent first ([`Connection::first_flight`]): for an `https`
+//! hop, its `ClientHello`, which [`client_hello_server_name`] reads the SNI out of. That is the
+//! one check that the name rustls puts on the wire is the URL's host and not the address the hop
+//! connected to, on a direct hop and inside a `CONNECT` tunnel ([`TestProxy::start_raw`]). And
+//! the raw script can be [`tls12_server_flight`], a recorded TLS 1.2 server flight: rustls checks
+//! the certificate chain and the name before anything that depends on the client's random, so a
+//! replay is enough to prove that a hop refuses an untrusted certificate and a certificate for
+//! another name, without a TLS server in the tests. Until the R1 review no test could say so: the
+//! scripts answered the hello with plaintext or an alert, which fails the same way whether
+//! certificates are checked or not.
+//!
+//! **Shutdown cannot hang** (R1 fix, 2026-10-02). The accept loop polls a stop flag on a
+//! non-blocking listener, so dropping a server makes no connection that could fail; see
+//! [`ACCEPT_POLL`].
+//!
 //! The private pieces below (`Shared`, `RequestHead::parse`, `read_head`, `send_bytes`) are shared
 //! by both servers.
 
@@ -84,6 +100,15 @@ const SETTLE_WAIT: Duration = Duration::from_secs(15);
 /// up on the peer. Dropping the server ends the wait at once, so this bounds only a test that
 /// leaked its proxy; it is above any deadline a test sets and below the nextest slow-test period.
 const SILENT_WAIT: Duration = Duration::from_secs(60);
+
+/// How long the accept loop sleeps when no connection is waiting. The listener is non-blocking and
+/// the loop polls a stop flag, so that dropping a server needs no connection to wake it: the drop
+/// used to knock on the listener once, unchecked, and join the loop, and a knock that failed left
+/// the loop in `accept` for good and the drop waiting for it forever (R1 review finding 4,
+/// reproduced with 20 concurrent copies of the suite). The drop ends the sleep at once, so this
+/// bounds only how late a connection is accepted. Test-only: above scheduling noise and far below
+/// the smallest budget a test measures (`BUDGET`, 800 ms, in `http.rs`).
+const ACCEPT_POLL: Duration = Duration::from_millis(2);
 
 /// The answer to a `CONNECT` that opens the tunnel, byte for byte. A test that counts what a proxy
 /// wrote adds this to the length of the script that followed it.
@@ -336,6 +361,11 @@ pub(crate) struct Connection {
     pub(crate) cut_short: bool,
     /// The handler has finished, so this record will not change again.
     pub(crate) settled: bool,
+    /// What a raw server ([`TestServer::start_raw`]), or the tunnel of a raw proxy
+    /// ([`TestProxy::start_raw`]), read first from the client, before it wrote its script: for an
+    /// `https` hop the TLS `ClientHello`, which [`client_hello_server_name`] reads. Empty for an
+    /// HTTP script, and for a client that sent nothing.
+    pub(crate) first_flight: Vec<u8>,
 }
 
 /// What every handler thread and the test share.
@@ -391,11 +421,19 @@ impl Shared {
             bytes_written: 0,
             cut_short: false,
             settled: false,
+            first_flight: Vec::new(),
         });
         let index = state.connections.len() - 1;
         drop(state);
         self.changed.notify_all();
         index
+    }
+
+    /// Keeps what a raw connection read first, before its script is written, so that a record a
+    /// client's reply has been read against is always already here.
+    fn record_first_flight(&self, index: usize, bytes: &[u8]) {
+        self.lock().connections[index].first_flight = bytes.to_vec();
+        self.changed.notify_all();
     }
 
     fn record_request(&self, index: usize, head: RequestHead) {
@@ -484,6 +522,10 @@ impl TestServer {
     ) -> TestServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
         let addr = listener.local_addr().expect("the bound address");
+        // Polled, never blocked in: see `ACCEPT_POLL`.
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
         let shared = Arc::new(Shared {
             routes: routes(addr),
             raw,
@@ -606,8 +648,10 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         self.shared.lock().stopping = true;
         self.shared.changed.notify_all();
-        // The accept loop is blocked in `accept`: one connection wakes it, and it sees the flag.
-        let _ = TcpStream::connect(self.addr);
+        // The accept loop polls the flag (`ACCEPT_POLL`) and its sleep ends on the notification
+        // above, so it returns without anything having to connect to it. A knock at `self.addr`,
+        // unchecked, was the old way to wake a loop blocked in `accept`, and when it failed this
+        // join never returned.
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
@@ -785,18 +829,31 @@ fn visible(state: &State) -> Vec<Connection> {
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     loop {
-        let accepted = listener.accept();
         if shared.lock().stopping {
             return;
         }
-        let Ok((stream, peer)) = accepted else {
-            // An aborted handshake, or no descriptors left: do not spin on it.
-            thread::sleep(Duration::from_millis(1));
-            continue;
-        };
-        let index = shared.register(peer);
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || serve_connection(stream, index, &shared));
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                // macOS and the BSDs give an accepted socket its listener's `O_NONBLOCK`, and
+                // every handler reads and writes under a timeout, which needs a blocking socket.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let index = shared.register(peer);
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || serve_connection(stream, index, &shared));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // Nothing waiting. The sleep ends at once when the server is dropped.
+                if !shared.pause(ACCEPT_POLL) {
+                    return;
+                }
+            }
+            Err(_) => {
+                // An aborted handshake, or no descriptors left: do not spin on it.
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 
@@ -843,10 +900,15 @@ fn serve_requests(stream: &mut TcpStream, carry: &mut Vec<u8>, index: usize, sha
 /// for the peer to close (or for [`IDLE_READ`]), so that the connection stays open the way a
 /// server that has more to say would keep it.
 fn serve_raw(stream: &mut TcpStream, pieces: &[Piece], index: usize, shared: &Shared) {
+    // One read: a TLS `ClientHello` is a few hundred bytes (233 for `ureq`'s rustls, measured
+    // 2026-10-02) and goes out in one write, which loopback delivers whole. It is kept before the
+    // script is written, so a client that has read the script has a record to read against.
     let mut first_flight = [0u8; 4096];
-    if !matches!(stream.read(&mut first_flight), Ok(read) if read > 0) {
-        return;
-    }
+    let heard = match stream.read(&mut first_flight) {
+        Ok(read) if read > 0 => read,
+        _ => return,
+    };
+    shared.record_first_flight(index, &first_flight[..heard]);
     for piece in pieces {
         if !piece.pause_before.is_zero() && !pause_or_cut(shared, index, piece.pause_before) {
             return;
@@ -981,6 +1043,236 @@ fn send_bytes(stream: &mut TcpStream, mut bytes: &[u8], index: usize, shared: &S
     }
     true
 }
+
+// ---- reading a TLS `ClientHello` ---------------------------------------------------------------
+
+/// A forward-only reader over a slice, whose every read says what it was reading when the bytes
+/// ran out. Total: nothing here indexes past the end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], String> {
+        if self.bytes.len() < count {
+            return Err(format!(
+                "truncated: {what} needs {count} bytes and {} are left",
+                self.bytes.len()
+            ));
+        }
+        let (taken, rest) = self.bytes.split_at(count);
+        self.bytes = rest;
+        Ok(taken)
+    }
+
+    fn u8(&mut self, what: &str) -> Result<u8, String> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u16(&mut self, what: &str) -> Result<usize, String> {
+        let bytes = self.take(2, what)?;
+        Ok(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+    }
+
+    fn u24(&mut self, what: &str) -> Result<usize, String> {
+        let bytes = self.take(3, what)?;
+        Ok((usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]))
+    }
+
+    /// The next `count` bytes as a reader of their own.
+    fn sub(&mut self, count: usize, what: &str) -> Result<Reader<'a>, String> {
+        Ok(Reader {
+            bytes: self.take(count, what)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// The host name a TLS `ClientHello` asks for in its `server_name` extension (RFC 6066 §3), read
+/// off the bytes a raw server kept ([`Connection::first_flight`]). `Ok(Some(name))` when it names
+/// one, `Ok(None)` when it has no `server_name` (a client connecting to an IP literal sends none,
+/// RFC 6066 §3), and `Err`, saying what was wrong, when the bytes are not one whole `ClientHello`
+/// record: a test that reads a hello must not take a truncated one for "no SNI".
+pub(crate) fn client_hello_server_name(flight: &[u8]) -> Result<Option<String>, String> {
+    let mut bytes = Reader { bytes: flight };
+    if bytes.u8("the record type")? != 0x16 {
+        return Err("not a handshake record".to_string());
+    }
+    if bytes.take(2, "the record version")?[0] != 0x03 {
+        return Err("not a TLS record version".to_string());
+    }
+    let record_len = bytes.u16("the record length")?;
+    let mut record = bytes.sub(record_len, "the record")?;
+    if record.u8("the handshake type")? != 0x01 {
+        return Err("not a ClientHello".to_string());
+    }
+    let hello_len = record.u24("the handshake length")?;
+    let mut hello = record.sub(hello_len, "the ClientHello")?;
+    hello.take(2, "the client version")?;
+    hello.take(32, "the random")?;
+    let session_id = usize::from(hello.u8("the session id length")?);
+    hello.take(session_id, "the session id")?;
+    let suites = hello.u16("the cipher suites length")?;
+    hello.take(suites, "the cipher suites")?;
+    let compression = usize::from(hello.u8("the compression methods length")?);
+    hello.take(compression, "the compression methods")?;
+    if hello.is_empty() {
+        return Ok(None);
+    }
+    let extensions_len = hello.u16("the extensions length")?;
+    let mut extensions = hello.sub(extensions_len, "the extensions")?;
+    while !extensions.is_empty() {
+        let kind = extensions.u16("an extension type")?;
+        let len = extensions.u16("an extension length")?;
+        let mut extension = extensions.sub(len, "an extension")?;
+        if kind != 0 {
+            continue;
+        }
+        let list_len = extension.u16("the server name list length")?;
+        let mut list = extension.sub(list_len, "the server name list")?;
+        while !list.is_empty() {
+            let name_type = list.u8("a name type")?;
+            let name_len = list.u16("a name length")?;
+            let name = list.take(name_len, "a name")?;
+            if name_type == 0 {
+                return String::from_utf8(name.to_vec())
+                    .map(Some)
+                    .map_err(|_| "the host name is not UTF-8".to_string());
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+// ---- a recorded TLS 1.2 server flight -----------------------------------------------------------
+
+/// A TLS 1.2 server flight, recorded 2026-10-02 for the R1 fix of webfetch.md §3.3 and §11: what
+/// `openssl s_server -tls1_2` answered to the `ClientHello` of this crate's TLS client, for a
+/// certificate naming `a.test` and signed by the CA of [`TLS12_TEST_CA_PEM`]. Four records, in the
+/// order the server sent them, 667 bytes: ServerHello (`TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`),
+/// Certificate (the one leaf), ServerKeyExchange (a signed X25519 key) and ServerHelloDone. Scripted
+/// as a raw server's piece ([`TestServer::start_raw`], [`TestProxy::start_raw`]) it is what a live
+/// server for `a.test` says first.
+///
+/// **What a replay proves, and why it is enough.** When rustls has the whole flight, at
+/// ServerHelloDone, it checks the certificate chain, then the name, and only then the signature over
+/// the key exchange, which is the first thing that depends on the client's random. So a client sent
+/// this flight verbatim, with a fresh random of its own every time, refuses it for its certificate
+/// or its name exactly as it would a live server's. Only a client that accepts the certificate gets
+/// as far as the signature, which no replay can satisfy, and fails there. A test can therefore tell
+/// "the certificate was checked" (the error names the issuer or the name) from "nothing was
+/// checked" (the handshake goes on, or fails somewhere else).
+///
+/// **How it was made, so that it can be made again** (OpenSSL 3.6.3). Neither key is committed,
+/// and neither is needed: a replay signs nothing. The validity is a hundred years from 2020 on
+/// purpose, because a fixture that expires turns every test that uses it into an expiry test on the
+/// day it does.
+///
+/// ```text
+/// openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+/// openssl req -x509 -new -key ca.key -out ca.pem -sha256 -subj "/CN=hephaestus-fetch test CA" \
+///     -not_before 20200101000000Z -not_after 21200101000000Z \
+///     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign
+/// openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
+/// openssl req -new -key leaf.key -out leaf.csr -subj /CN=a.test
+/// printf 'subjectAltName=DNS:a.test\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' > leaf.ext
+/// openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out leaf.pem -sha256 \
+///     -not_before 20200101000000Z -not_after 21200101000000Z -extfile leaf.ext
+/// openssl s_server -accept 127.0.0.1:PORT -cert leaf.pem -key leaf.key -tls1_2 -www -quiet
+/// ```
+///
+/// and the bytes `s_server` wrote back to `ureq`'s default rustls client, whose `ClientHello` a
+/// tap on loopback relayed to it, were saved.
+pub(crate) fn tls12_server_flight() -> Vec<u8> {
+    [
+        TLS12_SERVER_HELLO,
+        TLS12_CERTIFICATE,
+        TLS12_SERVER_KEY_EXCHANGE,
+        TLS12_SERVER_HELLO_DONE,
+    ]
+    .concat()
+}
+
+/// The CA that signed [`tls12_server_flight`]'s leaf, as PEM: what a test that wants the
+/// certificate accepted trusts instead of the web roots. Valid 2020-01-01 to 2120-01-01.
+pub(crate) const TLS12_TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVOgAwIBAgIUVYwbZyBL9+YQz/jHBoPjeUlSLKQwCgYIKoZIzj0EAwIw
+IzEhMB8GA1UEAwwYaGVwaGFlc3R1cy1mZXRjaCB0ZXN0IENBMCAXDTIwMDEwMTAw
+MDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAjMSEwHwYDVQQDDBhoZXBoYWVzdHVzLWZl
+dGNoIHRlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAT5PQJXN+oaG3vE
+I5VfzNYu5DTzZIus3ubi7Ra9F7w3pWofLQ2NvxlMyKBO/MGGjhoGCxx4XgfwCU4h
+TKU/qTe6o2MwYTAdBgNVHQ4EFgQUQYMJiKRVIgStn0n5WPj2n0StQ4YwHwYDVR0j
+BBgwFoAUQYMJiKRVIgStn0n5WPj2n0StQ4YwDwYDVR0TAQH/BAUwAwEB/zAOBgNV
+HQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSQAwRgIhAJo+A6TgZ2QdGkQgPzES60Tk
+BPsffIDaf2H1Xb5iuA6bAiEA1Jeu7yBXz2P96QINpEzdlxKGKJVN/1LpBU0r1R4X
+wkI=
+-----END CERTIFICATE-----
+";
+
+/// ServerHello: record 1 of [`tls12_server_flight`], 68 bytes.
+const TLS12_SERVER_HELLO: &[u8] = &[
+    0x16, 0x03, 0x03, 0x00, 0x3f, 0x02, 0x00, 0x00, 0x3b, 0x03, 0x03, 0x86, 0xb5, 0x7a, 0xf0, 0x72,
+    0x92, 0x00, 0x67, 0x40, 0xba, 0xa7, 0x3e, 0x2f, 0x04, 0xdc, 0x9f, 0x8c, 0x2f, 0x04, 0x00, 0xe0,
+    0x49, 0xce, 0x38, 0x79, 0x31, 0x6b, 0xa4, 0xf2, 0xe2, 0x92, 0x03, 0x00, 0xc0, 0x2c, 0x00, 0x00,
+    0x13, 0xff, 0x01, 0x00, 0x01, 0x00, 0x00, 0x0b, 0x00, 0x02, 0x01, 0x00, 0x00, 0x23, 0x00, 0x00,
+    0x00, 0x17, 0x00, 0x00,
+];
+
+/// Certificate: record 2, 470 bytes. One certificate: `CN=a.test`, `subjectAltName`
+/// `DNS:a.test`, ECDSA P-256, issued by [`TLS12_TEST_CA_PEM`].
+const TLS12_CERTIFICATE: &[u8] = &[
+    0x16, 0x03, 0x03, 0x01, 0xd1, 0x0b, 0x00, 0x01, 0xcd, 0x00, 0x01, 0xca, 0x00, 0x01, 0xc7, 0x30,
+    0x82, 0x01, 0xc3, 0x30, 0x82, 0x01, 0x68, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x5d, 0x80,
+    0x25, 0x32, 0x18, 0x1e, 0x41, 0xb3, 0xf0, 0x04, 0xe3, 0xab, 0xe0, 0x03, 0x4e, 0xe0, 0xca, 0x21,
+    0x6f, 0x20, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x23,
+    0x31, 0x21, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x18, 0x68, 0x65, 0x70, 0x68, 0x61,
+    0x65, 0x73, 0x74, 0x75, 0x73, 0x2d, 0x66, 0x65, 0x74, 0x63, 0x68, 0x20, 0x74, 0x65, 0x73, 0x74,
+    0x20, 0x43, 0x41, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+    0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+    0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x11, 0x31, 0x0f, 0x30, 0x0d, 0x06, 0x03, 0x55, 0x04, 0x03,
+    0x0c, 0x06, 0x61, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+    0x42, 0x00, 0x04, 0xe4, 0x13, 0x5d, 0x93, 0x90, 0xa1, 0x15, 0xd2, 0xf1, 0x76, 0xa0, 0xf9, 0x2f,
+    0xcb, 0xd2, 0xbb, 0xbc, 0x00, 0xed, 0xeb, 0x5c, 0x5d, 0xe5, 0xd4, 0x36, 0xe1, 0xe1, 0xae, 0x63,
+    0x87, 0xa2, 0x68, 0x91, 0x26, 0x3f, 0x6b, 0x40, 0xa8, 0x2a, 0x57, 0xc0, 0x7e, 0xfe, 0x3d, 0xee,
+    0x73, 0x84, 0x09, 0x4a, 0x90, 0x67, 0x51, 0xf8, 0xc4, 0x1f, 0x4b, 0xbc, 0xa9, 0x45, 0x63, 0x66,
+    0x8c, 0xed, 0xf8, 0xa3, 0x81, 0x89, 0x30, 0x81, 0x86, 0x30, 0x11, 0x06, 0x03, 0x55, 0x1d, 0x11,
+    0x04, 0x0a, 0x30, 0x08, 0x82, 0x06, 0x61, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x0c, 0x06, 0x03,
+    0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d,
+    0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80, 0x30, 0x13, 0x06, 0x03, 0x55, 0x1d,
+    0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x30,
+    0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x91, 0xde, 0x19, 0x5e, 0x46, 0xbd,
+    0xba, 0x10, 0x48, 0xd4, 0xa2, 0x74, 0xe5, 0xde, 0x0a, 0xd3, 0xfa, 0xbf, 0x7c, 0x30, 0x30, 0x1f,
+    0x06, 0x03, 0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x41, 0x83, 0x09, 0x88, 0xa4,
+    0x55, 0x22, 0x04, 0xad, 0x9f, 0x49, 0xf9, 0x58, 0xf8, 0xf6, 0x9f, 0x44, 0xad, 0x43, 0x86, 0x30,
+    0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00, 0x30, 0x46,
+    0x02, 0x21, 0x00, 0xa3, 0xd5, 0x00, 0x0a, 0x40, 0x83, 0xc8, 0xcf, 0x21, 0xaa, 0x8d, 0xa5, 0x57,
+    0x98, 0xd4, 0x84, 0xb9, 0xb6, 0xaa, 0xd6, 0x10, 0x55, 0x81, 0x68, 0xbf, 0xdb, 0xd1, 0xec, 0x39,
+    0x01, 0xc8, 0xaf, 0x02, 0x21, 0x00, 0xeb, 0xfc, 0xea, 0xed, 0x9f, 0xf9, 0x19, 0x29, 0xb3, 0xb3,
+    0xb9, 0x75, 0x2c, 0xd5, 0x65, 0xd7, 0x8e, 0x85, 0x66, 0xc7, 0x91, 0x30, 0xfe, 0x7e, 0x5f, 0xf2,
+    0xd9, 0x3b, 0xef, 0x40, 0x29, 0x89,
+];
+
+/// ServerKeyExchange: record 3, 120 bytes. An X25519 key and a signature over it that
+/// only the client it was made for can verify, which is why a replay fails here and nowhere earlier.
+const TLS12_SERVER_KEY_EXCHANGE: &[u8] = &[
+    0x16, 0x03, 0x03, 0x00, 0x73, 0x0c, 0x00, 0x00, 0x6f, 0x03, 0x00, 0x1d, 0x20, 0x58, 0x2d, 0x1a,
+    0x13, 0x44, 0xc8, 0xa0, 0x4b, 0x0b, 0xaf, 0x92, 0x57, 0x50, 0x44, 0x9b, 0xc3, 0x65, 0x1e, 0xd5,
+    0x24, 0x67, 0x70, 0xb7, 0x6c, 0x9c, 0xbc, 0x25, 0x7f, 0x22, 0x6a, 0xd4, 0x7d, 0x05, 0x03, 0x00,
+    0x47, 0x30, 0x45, 0x02, 0x20, 0x55, 0x22, 0xb0, 0x52, 0x8b, 0xfe, 0xe0, 0xcd, 0x20, 0xa8, 0xef,
+    0x22, 0xc0, 0xd3, 0x28, 0xe6, 0x90, 0x67, 0x02, 0xb1, 0x3f, 0xec, 0xad, 0x80, 0x86, 0x82, 0x14,
+    0x5f, 0x93, 0x63, 0x04, 0x26, 0x02, 0x21, 0x00, 0xaa, 0xad, 0x06, 0xbe, 0xbe, 0x76, 0x69, 0xbd,
+    0x13, 0x0a, 0x78, 0x96, 0xbc, 0xda, 0x74, 0xd5, 0xf3, 0x65, 0xf4, 0x92, 0x01, 0x20, 0x27, 0xb9,
+    0x11, 0x8f, 0xde, 0x38, 0x31, 0x3f, 0xe2, 0xcf,
+];
+
+/// ServerHelloDone: record 4, 9 bytes.
+const TLS12_SERVER_HELLO_DONE: &[u8] = &[0x16, 0x03, 0x03, 0x00, 0x04, 0x0e, 0x00, 0x00, 0x00];
 
 #[cfg(test)]
 mod tests {
@@ -1674,5 +1966,242 @@ mod tests {
         assert!(proxy.connections().is_empty());
         assert!(proxy.connects().is_empty());
         assert!(proxy.requests().is_empty());
+    }
+
+    // ---- what a raw server heard (R1 fix, 2026-10-02) ----------------------------------------
+
+    #[test]
+    fn a_raw_server_keeps_the_first_flight_the_client_sent() {
+        let server = TestServer::start_raw(vec![(Duration::ZERO, b"reply".to_vec())]);
+
+        let mut client = TcpStream::connect(server.addr()).expect("connect");
+        client.write_all(b"the first flight").expect("send it");
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).expect("the script");
+        drop(client);
+
+        let connections = server.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].first_flight, b"the first flight");
+        assert!(
+            connections[0].requests.is_empty(),
+            "a raw server reads no HTTP"
+        );
+    }
+
+    /// Inside a raw tunnel the first flight is what the client says after the `200`, not the
+    /// `CONNECT` the tunnel was opened with, which is a request head of its own.
+    #[test]
+    fn a_raw_tunnel_keeps_the_first_flight_sent_after_the_200_and_not_the_connect() {
+        let proxy = TestProxy::start_raw(vec![(Duration::ZERO, b"ok".to_vec())]);
+
+        let mut client = TcpStream::connect(proxy.addr()).expect("connect");
+        send_connect(&mut client, "a.test:443");
+        read_response_head(&mut client);
+        client
+            .write_all(b"\x16\x03\x01 inside the tunnel")
+            .expect("send the first flight");
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).expect("the script");
+        drop(client);
+
+        let connections = proxy.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert_eq!(
+            connections[0].first_flight,
+            b"\x16\x03\x01 inside the tunnel"
+        );
+        assert_eq!(connections[0].requests[0].target, "a.test:443");
+    }
+
+    #[test]
+    fn an_http_script_server_keeps_no_first_flight() {
+        let server = TestServer::start(vec![("/x", Reply::new(204))]);
+
+        raw_get(server.addr(), "/x");
+
+        let connections = server.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert!(connections[0].first_flight.is_empty());
+    }
+
+    // ---- reading a ClientHello ---------------------------------------------------------------
+
+    /// A `ClientHello` record laid out as RFC 8446 §4.1.2 has it, with these extensions (type, body)
+    /// in this order, or none of the extension block at all for `None`.
+    fn client_hello(extensions: Option<&[(u16, Vec<u8>)]>) -> Vec<u8> {
+        let mut hello = vec![0x03, 0x03];
+        hello.extend([0x11; 32]);
+        hello.push(32);
+        hello.extend([0x22; 32]);
+        hello.extend([0x00, 0x04, 0x13, 0x01, 0x13, 0x02]);
+        hello.extend([0x01, 0x00]);
+        if let Some(extensions) = extensions {
+            let mut block = Vec::new();
+            for (kind, body) in extensions {
+                block.extend(kind.to_be_bytes());
+                block.extend(
+                    u16::try_from(body.len())
+                        .expect("a short body")
+                        .to_be_bytes(),
+                );
+                block.extend(body);
+            }
+            hello.extend(
+                u16::try_from(block.len())
+                    .expect("a short block")
+                    .to_be_bytes(),
+            );
+            hello.extend(block);
+        }
+        let mut handshake = vec![0x01];
+        handshake.extend(
+            &u32::try_from(hello.len())
+                .expect("a short hello")
+                .to_be_bytes()[1..],
+        );
+        handshake.extend(hello);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend(
+            u16::try_from(handshake.len())
+                .expect("a short record")
+                .to_be_bytes(),
+        );
+        record.extend(handshake);
+        record
+    }
+
+    /// The `server_name` extension (RFC 6066 §3) naming one host.
+    fn server_name(host: &str) -> (u16, Vec<u8>) {
+        let mut entry = vec![0x00];
+        entry.extend(
+            u16::try_from(host.len())
+                .expect("a short name")
+                .to_be_bytes(),
+        );
+        entry.extend(host.as_bytes());
+        let mut body = u16::try_from(entry.len())
+            .expect("a short entry")
+            .to_be_bytes()
+            .to_vec();
+        body.extend(entry);
+        (0, body)
+    }
+
+    #[test]
+    fn a_client_hello_names_its_host_wherever_the_extension_sits() {
+        let groups = (10, vec![0x00, 0x02, 0x00, 0x1d]);
+        let alpn = (16, vec![0x00, 0x03, 0x02, b'h', b'2']);
+        for extensions in [
+            vec![server_name("www.example.test")],
+            vec![groups.clone(), server_name("www.example.test")],
+            vec![
+                groups.clone(),
+                server_name("www.example.test"),
+                alpn.clone(),
+            ],
+        ] {
+            assert_eq!(
+                client_hello_server_name(&client_hello(Some(&extensions))),
+                Ok(Some("www.example.test".to_string())),
+                "{extensions:?}"
+            );
+        }
+    }
+
+    /// No SNI is an answer, not an error: a client connecting to an IP literal sends none.
+    #[test]
+    fn a_client_hello_without_a_server_name_has_none_and_that_is_not_an_error() {
+        let groups = (10, vec![0x00, 0x02, 0x00, 0x1d]);
+        assert_eq!(client_hello_server_name(&client_hello(None)), Ok(None));
+        assert_eq!(client_hello_server_name(&client_hello(Some(&[]))), Ok(None));
+        assert_eq!(
+            client_hello_server_name(&client_hello(Some(&[groups]))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_one_whole_client_hello_are_an_error_and_never_no_sni() {
+        let whole = client_hello(Some(&[server_name("www.example.test")]));
+        for end in 0..whole.len() {
+            assert!(
+                client_hello_server_name(&whole[..end]).is_err(),
+                "{end} of {} bytes read as a hello",
+                whole.len()
+            );
+        }
+        for (what, bytes) in [
+            ("empty", Vec::new()),
+            ("plain HTTP", b"GET / HTTP/1.1\r\n\r\n".to_vec()),
+            ("an alert", vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]),
+            ("a ServerHello", TLS12_SERVER_HELLO.to_vec()),
+        ] {
+            assert!(client_hello_server_name(&bytes).is_err(), "{what}");
+        }
+        // A length that lies inside a record that is whole: the name list claims more than the
+        // extension holds.
+        let mut lying = whole.clone();
+        let list_length_at = lying.len() - (3 + "www.example.test".len()) - 2;
+        lying[list_length_at] = 0xff;
+        assert!(client_hello_server_name(&lying).is_err(), "a lying length");
+        // A name that is not UTF-8.
+        let mut not_utf8 = client_hello(Some(&[server_name("abcd")]));
+        let last = not_utf8.len() - 1;
+        not_utf8[last] = 0xff;
+        assert!(client_hello_server_name(&not_utf8).is_err(), "not UTF-8");
+    }
+
+    // ---- the recorded TLS flight -------------------------------------------------------------
+
+    #[test]
+    fn the_recorded_flight_is_a_server_hello_a_certificate_a_key_exchange_and_a_hello_done() {
+        let flight = tls12_server_flight();
+        let mut handshake_types = Vec::new();
+        let mut rest = &flight[..];
+        while !rest.is_empty() {
+            assert_eq!(&rest[..3], [0x16, 0x03, 0x03], "a TLS 1.2 handshake record");
+            let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            handshake_types.push(rest[5]);
+            rest = &rest[5 + length..];
+        }
+        // ServerHello, Certificate, ServerKeyExchange, ServerHelloDone (RFC 5246 §7.4), and the
+        // records add up to every byte: nothing is cut off or left over.
+        assert_eq!(handshake_types, [2, 11, 12, 14]);
+        assert_eq!(flight.len(), 667);
+    }
+
+    #[test]
+    fn the_test_ca_is_one_pem_certificate() {
+        assert!(TLS12_TEST_CA_PEM.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(TLS12_TEST_CA_PEM.ends_with("-----END CERTIFICATE-----\n"));
+        assert_eq!(TLS12_TEST_CA_PEM.matches("BEGIN CERTIFICATE").count(), 1);
+    }
+
+    // ---- shutdown (R1 review finding 4) ------------------------------------------------------
+
+    /// `drop` used to knock on the listener once, unchecked, to wake an accept loop blocked in
+    /// `accept`, and then joined it: a knock that failed (no ephemeral port, no descriptor) left
+    /// the join waiting forever, which 20 concurrent copies of the suite reproduced. The server's
+    /// own address is what that drop knocked on, so this points it at a port nothing listens on, and
+    /// the knock could only fail. The drop must return anyway. It runs on a thread so that a drop
+    /// that hangs fails the test, not the suite.
+    #[test]
+    fn dropping_a_server_returns_even_when_no_connection_to_it_can_be_made() {
+        let mut server = TestServer::start(vec![]);
+        server.addr = {
+            let closed = TcpListener::bind(("127.0.0.1", 0)).expect("bind a loopback port");
+            closed.local_addr().expect("an address")
+        };
+        let (finished, dropped) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(server);
+            let _ = finished.send(());
+        });
+
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "dropping the server never returned"
+        );
     }
 }

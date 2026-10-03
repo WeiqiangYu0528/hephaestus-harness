@@ -40,11 +40,20 @@
 //!    target. A followed hop counts against `MAX_REDIRECTS`.
 //! 6. **Anything else is the answer**, and the content gate (§3.4) runs on it from the headers
 //!    **before the body is read**: a binary type is [`Fetched::Binary`], a declared length over
-//!    `MAX_BODY_BYTES` is [`Fetched::TooLarge`], and a charset other than UTF-8 or Windows-1252
-//!    is [`Fetched::UnsupportedCharset`]. Only then is the body read, through `read_capped`,
-//!    which counts **decoded** bytes. A NUL in the first `BINARY_SNIFF_BYTES` bytes makes it
-//!    binary whatever its header said; the rest is decoded, converted (HTML) or cleaned (text)
-//!    and cut to the caller's `max_text_bytes`.
+//!    `MAX_BODY_BYTES` is [`Fetched::TooLarge`] (for a body `ureq` does not decompress: it hides
+//!    the declared length of one that it does, §3.3, R1 fix 2026-10-02), and a charset other than
+//!    UTF-8 or Windows-1252 is [`Fetched::UnsupportedCharset`]. Only then is the body read,
+//!    through `read_capped`, which counts **decoded** bytes and, since R1 fix C (2026-10-02), the
+//!    bytes on the **wire** as well, each against `MAX_BODY_BYTES`: a gzip stream of empty blocks
+//!    decodes to nothing however long it is, and the second count is what stops it. Under both
+//!    stands the **raw hop budget** (R1 fix D, 2026-10-02): the transport counts every byte the
+//!    connection delivers, framing and trailers included, against `MAX_HOP_RAW_BYTES`, because
+//!    neither payload count sees a flood of trailer lines or of chunk lines. Any of the three
+//!    passing its limit ends the read, and what was decoded is the page, flagged as cut (§3.5): in
+//!    the body, or in the trailers after it, where the body is whole and kept. Only before a head
+//!    is complete is the budget a failure ([`Fetched::Protocol`]). A
+//!    NUL in the first `BINARY_SNIFF_BYTES` bytes makes it binary whatever its header said; the
+//!    rest is decoded, converted (HTML) or cleaned (text) and cut to the caller's `max_text_bytes`.
 //!
 //! **Where the charset check sits, a deliberate reordering** of the plan's sentence, which lists
 //! it after the NUL sniff. The charset is a header, so it is refused before the body is read,
@@ -108,8 +117,10 @@ pub enum Fetched {
         received_bytes: u64,
         /// The page text, at most `max_text_bytes` bytes, with control characters removed.
         text: String,
-        /// Whether `text` is less than the whole page: the body was cut at `MAX_BODY_BYTES`, or
-        /// the text at `max_text_bytes`.
+        /// Whether `text` is less than the whole page: the body was cut at `MAX_BODY_BYTES`,
+        /// counted decoded or, since R1 fix C (2026-10-02), on the wire, or its connection was cut
+        /// at `MAX_HOP_RAW_BYTES` (R1 fix D, 2026-10-02: a cut in the trailers after a whole body
+        /// flags the page too), or the text was cut at `max_text_bytes`.
         truncated: bool,
     },
     /// Any other final status, after the followed redirects (§3.3): the status and the text of
@@ -179,7 +190,10 @@ pub enum Fetched {
         /// its body turned out binary, RFC 9110 §8.3's default for a missing type.
         content_type: String,
     },
-    /// A declared `Content-Length` over `MAX_BODY_BYTES`: refused before the body is read.
+    /// A declared `Content-Length` over `MAX_BODY_BYTES`: refused before the body is read. Never
+    /// produced for a compressed response, whose declared length `ureq` hides: that one is read
+    /// to the decoded cap, or to the wire cap if that comes first, and returned cut (webfetch.md
+    /// §3.3, §3.5).
     TooLarge {
         /// The declared length, in bytes.
         declared: u64,
@@ -243,7 +257,9 @@ pub enum Fetched {
         /// The proxy, when the hop went through one.
         via: Option<String>,
     },
-    /// A malformed or broken response, or one that stopped partway through its body.
+    /// A malformed or broken response, or one that stopped partway through its body, or one that
+    /// delivered more than `MAX_HOP_RAW_BYTES` before its head was complete (R1 fix D,
+    /// 2026-10-02).
     Protocol {
         /// What was wrong.
         detail: String,
@@ -494,6 +510,14 @@ impl Fetcher {
                 content_type: declared.essence,
             };
         };
+        // A declared length over the cap is refused unread. `content_length()` is the whole of what
+        // this can read, and it is `None` for a body `ureq` decompresses: `ureq` removes
+        // `Content-Length` and `Content-Encoding` from the head of such a response too
+        // (`ureq-3.4.0/src/run.rs:112-119`, pinned by `http.rs`'s
+        // `ureq_removes_the_length_and_encoding_of_a_gzip_response_...`), so there is no header to
+        // read instead. A compressed response is judged on its decoded bytes, and its wire bytes,
+        // by the cap below, whatever length it declared: webfetch.md §3.3's narrowed row (R1 fix,
+        // 2026-10-02) and §3.5's wire cap (R1 fix C, 2026-10-02).
         if let Some(length) = response.body().content_length()
             && length > MAX_BODY_BYTES as u64
         {
@@ -504,7 +528,8 @@ impl Fetcher {
             Err(label) => return Fetched::UnsupportedCharset { charset: label },
         };
 
-        // The body, counted in decoded bytes and cut at the cap.
+        // The body, counted in decoded bytes and in wire bytes, and cut at the cap by whichever
+        // count passes it first: `more` is true for either, and `bytes` is what was decoded.
         let (bytes, more) = match read_capped(response.body_mut(), MAX_BODY_BYTES) {
             Ok(read) => read,
             Err(error) => return hop_failure(error, &url, self.timeout, via),
@@ -1006,7 +1031,9 @@ fn link_target(base: &FetchUrl, href: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::proxy::{ProxyEndpoint, SchemeProxy};
-    use crate::testserver::{ConnectReply, Framing, Reply, TestProxy, TestServer};
+    use crate::testserver::{
+        ConnectReply, Framing, Reply, TestProxy, TestServer, tls12_server_flight,
+    };
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::{Mutex, PoisonError};
 
@@ -2203,6 +2230,228 @@ mod tests {
         assert_eq!(text, &"a".repeat(5_000));
     }
 
+    /// A gzip stream of `blocks` stored (uncompressed) deflate blocks of 65,535 `a`s, cut off
+    /// before its last block, its CRC and its length: a reader that stops at a cap never gets that
+    /// far. Stored, so that its wire size is a little over its decoded size: 10 bytes of header and
+    /// five of framing a block. That is what lets a body pass the wire cap before it passes the
+    /// decoded one (`a_gzip_body_that_passes_the_cap_on_the_wire_first_is_cut_there_and_flagged`).
+    fn stored_gzip(blocks: usize) -> Vec<u8> {
+        let mut wire = vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+        for _ in 0..blocks {
+            wire.push(0x00); // not the final block, stored
+            wire.extend(0xffff_u16.to_le_bytes()); // LEN
+            wire.extend(0x0000_u16.to_le_bytes()); // NLEN, the one's complement of LEN
+            wire.extend(std::iter::repeat_n(b'a', 0xffff));
+        }
+        wire
+    }
+
+    /// A gzip stream that decodes to no bytes, in two parts: a header and `blocks` empty stored
+    /// deflate blocks (RFC 1951 §3.2.4: not final, LEN 0, NLEN 0xffff, five bytes each), then the
+    /// empty final block with the CRC-32 and the length of nothing. The first part is
+    /// `10 + 5 * blocks` bytes however many of them are read.
+    fn gzip_of_empty_blocks(blocks: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut first = vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
+        for _ in 0..blocks {
+            first.extend([0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        let mut last = vec![0x01, 0x00, 0x00, 0xff, 0xff];
+        last.extend([0u8; 8]);
+        (first, last)
+    }
+
+    /// webfetch.md §3.3's `Content-Length` row, as narrowed by the R1 fix (2026-10-02): a compressed
+    /// response is judged on its decoded bytes, whatever length it declares. This one declares
+    /// 6,029,690 bytes (the `Content-Length` the test server computes from the body) over the
+    /// 5,000,000 cap, and is not refused unread: `ureq` hides the declared length of a response it
+    /// decompresses (`http.rs`'s `ureq_removes_the_length_and_encoding_of_a_gzip_response_...`), so
+    /// it is read to the decoded cap and returned cut, with the flag. An uncompressed body that
+    /// declares the same is refused unread (`a_declared_length_over_the_cap_is_refused_...`).
+    ///
+    /// R1 fix C, 2026-10-02: the body is 1,001 members of 5,000 `a`s each, which pass the decoded
+    /// cap within 41,041 bytes of the wire, and zeros up to the declared length, which are never read.
+    /// It used to be `stored_gzip(92)`, whose wire passes the cap first now that the wire is capped
+    /// too, so the decoded cap would no longer be what ends this read.
+    #[test]
+    fn a_gzip_body_declaring_more_than_the_cap_is_read_to_the_decoded_cap_and_not_refused() {
+        let mut wire = GZIP_5000_A.repeat(1_001);
+        let members = wire.len();
+        wire.resize(6_029_690, 0);
+        assert!(
+            members < MAX_BODY_BYTES && 1_001 * 5_000 > MAX_BODY_BYTES,
+            "the premise: the members are small on the wire and past the cap decoded"
+        );
+        assert!(
+            wire.len() > MAX_BODY_BYTES,
+            "the premise: it declares more than the cap"
+        );
+        let (server, fetcher) = one_route(
+            Reply::new(200)
+                .header("Content-Type", "text/plain")
+                .header("Content-Encoding", "gzip")
+                .piece(wire),
+        );
+
+        // A text budget over the cap, so that only the body cap can cut the text.
+        let outcome = fetcher.fetch(&server.url("a.test", "/p"), 10_000_000);
+
+        let Fetched::Page {
+            received_bytes,
+            text,
+            truncated,
+            ..
+        } = &outcome
+        else {
+            panic!("a compressed body is not refused for its declared length: {outcome:?}");
+        };
+        assert_eq!(*received_bytes, MAX_BODY_BYTES as u64, "the decoded cap");
+        assert_eq!(text.len(), MAX_BODY_BYTES);
+        assert!(*truncated, "there was more, and the page says so");
+    }
+
+    /// The wire cap's other face (R1 fix C, 2026-10-02, webfetch.md §3.5): a body whose wire bytes
+    /// pass the cap *before* its decoded bytes do. Stored blocks carry 10 bytes of header and five
+    /// of framing each, so the first 5,000,001 bytes of this body's wire hold about 5,000,000 minus
+    /// 394 decoded bytes, not 5,000,001. The read ends on the wire cap, and the outcome is the one
+    /// the decoded cap gives: a page of what was decoded, with the flag. A wire cap hit is never a
+    /// failure and never a refusal, so an incompressible body within a few hundred bytes of the cap
+    /// loses those bytes and says so.
+    #[test]
+    fn a_gzip_body_that_passes_the_cap_on_the_wire_first_is_cut_there_and_flagged() {
+        let wire = stored_gzip(92);
+        let (server, fetcher) = one_route(
+            Reply::new(200)
+                .header("Content-Type", "text/plain")
+                .header("Content-Encoding", "gzip")
+                .piece(wire),
+        );
+
+        // A text budget over the cap, so that only a body cap can cut the text.
+        let outcome = fetcher.fetch(&server.url("a.test", "/p"), 10_000_000);
+
+        let Fetched::Page {
+            received_bytes,
+            text,
+            truncated,
+            ..
+        } = &outcome
+        else {
+            panic!("a wire cap hit is a cut page, not a failure or a refusal: {outcome:?}");
+        };
+        assert!(
+            (MAX_BODY_BYTES as u64 - 1_000..MAX_BODY_BYTES as u64).contains(received_bytes),
+            "the wire cap ends the read a few hundred bytes of framing before the decoded cap: {received_bytes}"
+        );
+        assert_eq!(text.len() as u64, *received_bytes);
+        assert!(*truncated, "there was more, and the page says so");
+    }
+
+    /// The wire cap, end to end (R1 fix C, 2026-10-02, webfetch.md §3.5). A gzip stream of empty
+    /// stored blocks decodes to no bytes however long it runs, so the decoded cap never stopped it:
+    /// measured before the fix, one fetch read 100 MB of it until the budget ended. Here the server
+    /// sends 20 MB of it and then goes quiet for 30 seconds, which the call must never wait for.
+    /// The read ends at `MAX_BODY_BYTES + 1` bytes on the wire, long before the budget, and the
+    /// outcome is the one a body over the decoded cap gives: a page of what was decoded by then,
+    /// which is nothing, with the flag. The server's write is cut short: the client closed on it.
+    #[test]
+    fn a_gzip_body_of_empty_blocks_is_cut_at_the_wire_cap_long_before_the_budget() {
+        let (first, last) = gzip_of_empty_blocks(4_000_000);
+        assert!(
+            first.len() > 3 * MAX_BODY_BYTES,
+            "the premise: far more than the cap, and more than the socket buffers can hold past it"
+        );
+        let total = (first.len() + last.len()) as u64;
+        let server = TestServer::start(vec![(
+            "/p",
+            Reply::new(200)
+                .header("Content-Type", "text/plain")
+                .header("Content-Encoding", "gzip")
+                .piece(first)
+                .pause(Duration::from_secs(30))
+                .piece(last),
+        )]);
+        let budget = Duration::from_secs(10);
+        let fetcher = fetcher_within(&server, &["a.test"], budget);
+        let started = Instant::now();
+
+        let outcome = fetcher.fetch(&server.url("a.test", "/p"), TEXT);
+
+        let elapsed = started.elapsed();
+        let Fetched::Page {
+            received_bytes,
+            text,
+            truncated,
+            ..
+        } = &outcome
+        else {
+            panic!("a wire cap hit is a cut page, not the budget running out: {outcome:?}");
+        };
+        assert_eq!(*received_bytes, 0, "the stream decodes to nothing");
+        assert!(text.is_empty());
+        assert!(
+            *truncated,
+            "the body went past the cap, and the page says so"
+        );
+        assert!(
+            elapsed < budget / 2,
+            "stopped by the wire cap, not by the budget: {elapsed:?} of {budget:?}"
+        );
+        let connections = server.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert!(connections[0].settled);
+        assert!(
+            connections[0].cut_short,
+            "the client closed while the server was still writing"
+        );
+        assert!(connections[0].bytes_written < total);
+    }
+
+    /// The raw hop budget, end to end (R1 fix D, 2026-10-02, webfetch.md §3.5). A chunked response
+    /// whose body is whole (`hello`) and whose trailers never end: 20 MB of trailer lines, and no
+    /// blank line after them. Neither body cap counts a trailer (`ureq` takes the chunk framing
+    /// off first), so before the budget the call read every byte of them, and the page it made
+    /// said nothing about that: unflagged, once the test server's own idle limit (5 seconds)
+    /// closed the connection, and against a server that never closes, a `Timeout` for a page it
+    /// already had. Now the read is cut at the budget: the page is the body, flagged as cut, in
+    /// well under the idle limit, and the server's write is cut short.
+    #[test]
+    fn a_trailer_flood_after_a_whole_body_is_a_flagged_page_and_not_a_timeout() {
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut script = head.to_vec();
+        script.extend_from_slice(b"5\r\nhello\r\n0\r\n");
+        let trailers = b"x: y\r\n".repeat(20_000_000 / 6);
+        let total = (script.len() + trailers.len()) as u64;
+        let server =
+            TestServer::start_raw(vec![(Duration::ZERO, script), (Duration::ZERO, trailers)]);
+        let budget = Duration::from_secs(10);
+        let fetcher = fetcher_within(&server, &["a.test"], budget);
+        let asked = url(&format!("http://a.test:{}/", server.addr().port()));
+
+        let outcome = fetcher.fetch(&asked, TEXT);
+
+        let Fetched::Page {
+            received_bytes,
+            text,
+            truncated,
+            ..
+        } = &outcome
+        else {
+            panic!("the budget's cut is a flagged page, not the clock running out: {outcome:?}");
+        };
+        assert_eq!(text, "hello");
+        assert_eq!(*received_bytes, 5);
+        assert!(*truncated, "the connection was cut, and the page says so");
+        let connections = server.connections_settled();
+        assert_eq!(connections.len(), 1);
+        assert!(connections[0].settled);
+        assert!(
+            connections[0].cut_short,
+            "the client closed while the server was still writing"
+        );
+        assert!(connections[0].bytes_written < total);
+    }
+
     #[test]
     fn links_print_only_when_they_resolve_to_a_short_http_url() {
         let long = format!("/{}", "x".repeat(400));
@@ -2275,6 +2524,27 @@ mod tests {
             matches!(&outcome, Fetched::Tls { detail, via: None } if !detail.is_empty()),
             "{outcome:?}"
         );
+    }
+
+    /// The R1 fix's end-to-end half (2026-10-02): `testserver::tls12_server_flight` names `a.test`
+    /// and is signed by a CA no web root holds, replayed as a raw server's whole script. Through the
+    /// whole public path, the production config refuses it, and the model gets a TLS failure that
+    /// names the issuer: not a page, not a connect failure, not a timeout. Verification disabled,
+    /// or a connector that does not verify, would fail some other way, or not at all.
+    #[test]
+    fn an_untrusted_certificate_is_a_tls_failure_naming_the_issuer_on_a_direct_hop() {
+        let server = TestServer::start_raw(vec![(Duration::ZERO, tls12_server_flight())]);
+        let fetcher = fetcher(&server, &["a.test"]);
+        let asked = url(&format!("https://a.test:{}/", server.addr().port()));
+
+        let outcome = fetcher.fetch(&asked, TEXT);
+
+        match &outcome {
+            Fetched::Tls { detail, via: None } => {
+                assert!(detail.contains("UnknownIssuer"), "{detail}");
+            }
+            other => panic!("expected a TLS failure, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3493,6 +3763,29 @@ mod tests {
                     Some(shown(&proxy, "HTTPS_PROXY").as_str()),
                     "the https target used HTTPS_PROXY"
                 );
+            }
+            other => panic!("expected a TLS failure naming the proxy, got {other:?}"),
+        }
+        let connects = proxy.connects();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].target, "a.test:443");
+        assert!(witness.connections().is_empty());
+    }
+
+    /// The same refusal through a tunnel (R1 fix, 2026-10-02): the flight is what the raw proxy says
+    /// after the `200`, and the outcome names the issuer and the proxy it travelled through.
+    #[test]
+    fn an_untrusted_certificate_inside_a_tunnel_is_a_tls_failure_naming_the_issuer_and_the_proxy() {
+        let proxy = TestProxy::start_raw(vec![(Duration::ZERO, tls12_server_flight())]);
+        let witness = TestServer::start(vec![]);
+        let (fetcher, _) = behind(answers("a.test", &[NOT_LOCAL]), &witness, through(&proxy));
+
+        let outcome = fetcher.fetch(&url("https://a.test/p"), TEXT);
+
+        match &outcome {
+            Fetched::Tls { detail, via } => {
+                assert!(detail.contains("UnknownIssuer"), "{detail}");
+                assert_eq!(via.as_deref(), Some(shown(&proxy, "HTTPS_PROXY").as_str()));
             }
             other => panic!("expected a TLS failure naming the proxy, got {other:?}"),
         }

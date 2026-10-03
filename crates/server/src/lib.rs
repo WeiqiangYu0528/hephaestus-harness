@@ -46,6 +46,10 @@ pub mod transport;
 // only clippy's bookkeeping about the field's *declared* visibility changed.
 mod turnsink;
 mod vcs_map;
+// webfetch-plan.md Task 11 (webfetch.md §7.5): `pub`, like `mcp_ops` above — `WebAdapter` is how
+// a daemon's `LiveIngredients` reaches the network, and Task 14's end-to-end proof builds the
+// production adapter itself, so it has to be nameable from `crates/server/tests/`.
+pub mod web_ops;
 
 pub use blob::*;
 pub use controls::{APPROVAL_TIMEOUT, ControlInbox, Inbound};
@@ -66,6 +70,13 @@ pub use hephaestus_mcp::config::{
 // `cli` never names `hephaestus_hooks` directly — the identical reason the `mcp` re-export just
 // above exists, one subsystem earlier.
 pub use hephaestus_hooks::config::{HookConfig, load as load_hooks_config};
+// webfetch-plan.md Task 11 (webfetch.md §7.5): `server` re-exports `fetch`'s four proxy names so
+// that `cli` implements `ProxySource` (Task 12b's `DaemonProxy`) without a `fetch` edge of its own
+// — the `AgentConfig` precedent above, one subsystem later: `cli` cannot name `core`, and
+// `ALLOWED["cli"]` does not hold `fetch` either (webfetch-plan.md Global Constraint 19: `server`
+// and `crates/fetch` receive the proxy only through `ProxySource`, and only `cli` reads the
+// environment or runs `scutil`).
+pub use hephaestus_fetch::{ProxyEndpoint, ProxySettings, ProxySource, SchemeProxy};
 pub use mcp_ops::McpAdapter;
 pub use mcp_pins::{
     DirectoryReason as McpPinDirectoryReason, PinRecord, PinStore, PinStoreError, PinningPolicy,
@@ -75,3 +86,6 @@ pub use schema::*;
 pub use store::*;
 pub use subscriptions::*;
 pub use transport::*;
+// webfetch-plan.md Task 11: `McpAdapter`'s precedent (above) — the production `WebOperations`
+// implementation, named at the crate root so Task 14 can build one over a `Fetcher`.
+pub use web_ops::WebAdapter;

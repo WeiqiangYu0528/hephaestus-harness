@@ -584,6 +584,8 @@ pub(crate) fn send(url: &FetchUrl, addrs: Vec<SocketAddr>, deadline: Instant)
     -> Result<http::Response<ureq::Body>, HopError>;
 
 /// Reads at most `cap + 1` decoded bytes; reports whether more remained.
+/// (Amended, R1 fix C, 2026-10-02: out of at most `cap + 1` bytes on the wire too; either count
+/// passing the cap ends the read with what was decoded and `more` set, webfetch.md §3.5.)
 pub(crate) fn read_capped(body: &mut ureq::Body, cap: usize) -> Result<(Vec<u8>, bool), HopError>;
 ```
 
@@ -619,7 +621,8 @@ second repeating (coordinator ruling R4, 2026-10-02); every canonical form of Ta
 `302` comes back as a response, not followed; the request head carries the user agent and
 `Accept`, no `Cookie`, no `Authorization`;
 `read_capped` stops at the cap on a body larger than it, and on a gzip body it counts **decoded**
-bytes; a server that stalls after the head runs into the deadline.
+bytes (and, R1 fix C, 2026-10-02, **wire** bytes: a gzip body of empty blocks stops at `cap + 1` on
+the wire); a server that stalls after the head runs into the deadline.
 
 **Gate:** `cargo nextest run -p hephaestus-fetch`; `python3 scripts/check_boundaries.py`;
 `grep -c tokio` over `cargo tree -p hephaestus-fetch -e normal` is 0.
@@ -686,7 +689,10 @@ another host or a port the approval does not cover, → `Redirected`, with no re
 *(Amended 2026-10-02, coordinator ruling R4: the test was `same_host`, which followed a pinned
 host to any port.)* Then the content gate of §3.4, **from the
 headers, before reading the body**: binary types → `Binary`; a declared `Content-Length` over
-`MAX_BODY_BYTES` → `TooLarge`; then `read_capped(MAX_BODY_BYTES)`; the NUL sniff over
+`MAX_BODY_BYTES` → `TooLarge`; then `read_capped(MAX_BODY_BYTES)` *(the cap counts **decoded**
+bytes, and the **wire**, still compressed, is capped at the same number too: amended R1 fix C,
+2026-10-02, because a gzip stream of empty blocks decodes to nothing however long it runs; a hit of
+either cap is a cut, flagged page, never a refusal, webfetch.md §3.5)*; the NUL sniff over
 `BINARY_SNIFF_BYTES`; the charset rules (UTF-8 lossy; a Windows-1252 table for the four
 Latin-1/1252 labels; anything else `UnsupportedCharset`); BOM and control-character removal; HTML
 through `html::to_markdown` with a link closure built on `join` and `MAX_LINK_URL_BYTES`; other text

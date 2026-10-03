@@ -52,6 +52,16 @@ use crate::subscriptions::Subscriptions;
 /// [`TurnDelegate::parent_mode`]'s own doc for why a live read would break turn-scoped
 /// immutability through the one door §7.1 does not watch.
 ///
+/// **webfetch-plan.md Task 11 (webfetch.md §6.5) changes one clause of that, and only one:** a
+/// child's pin store is still absent for MCP (the child-MCP finding is filed, not fixed here), but
+/// `LiveIngredients::build` now returns `AllowlistPolicy::v1()` carrying the READ-ONLY host
+/// approvals whenever a pin store is open, so a child's `webfetch` of an approved host is `Allow`
+/// and any other is an `Ask` that this `NoAsk` turns into a `Deny` carrying the summary verbatim
+/// — approved hosts only, never a prompt. No `PinningPolicy` is needed for that and none is
+/// added: `NoAsk` never reaches an approver, so no `AllowAlways` can happen in a child, and
+/// `NoAsk::remember` is a no-op, so nothing a child does can pin a host. A `Plan`-mode parent's
+/// child gets §6.5's Plan text through `ModePolicy` exactly as a top-level turn does.
+///
 /// The plan's own Task 7 text names only `TurnDelegate` — written before concurrent-turns-plan.md
 /// Task 3 added `ChannelTurnDelegate` as a second, independent delegate for a threaded turn's
 /// blocking child. Both types build a child's policy stack today, so both call this one function
@@ -473,6 +483,17 @@ impl Delegate for TurnDelegate<'_, '_> {
         // here through the identical `AgentIngredients::mcp()` call.
         let mcp_handle = self.ingredients.mcp();
 
+        // webfetch-plan.md Task 11 (webfetch.md §6.5): the child's web access is the parent's
+        // too — the SAME adapter `Server::turn_seam_inputs` hands the parent's own `Agent`, read
+        // fresh through the identical `AgentIngredients::web()` call, and bound here, beside
+        // `mcp_handle`, so that it outlives the child `Agent` that borrows it. Without it the
+        // child's `ToolContext` would carry `NoWeb` and every `webfetch` it made would report
+        // "not available in this build". What the child may FETCH is not decided here: its
+        // policy is `build()`'s, which carries the host approvals whenever a pin store is open
+        // (`LiveIngredients::build`), wrapped in `NoAsk` above — approved hosts only, never a
+        // prompt, and nothing the child does can pin a host.
+        let web_handle = self.ingredients.web();
+
         let mut sink = StoreSink::new(
             Rc::clone(&self.store),
             Rc::clone(&self.subs),
@@ -543,6 +564,9 @@ impl Delegate for TurnDelegate<'_, '_> {
         agent.set_controls(&mut *controls);
         if let Some((ops, _)) = &mcp_handle {
             agent.set_mcp(&**ops);
+        }
+        if let Some(web) = &web_handle {
+            agent.set_web(&**web);
         }
         agent.set_compaction_hooks(&mut compaction_hooks);
         let turn_result = agent.run_turn(TurnId(0), TurnTrigger::UserInput, Vec::new(), brief);
@@ -657,6 +681,15 @@ pub(crate) fn final_assistant_text(context: &ModelContext) -> String {
 /// the one that must either wire all four or collapse this type into `TurnDelegate` outright.
 /// A child's own `Approver` stays `DenyingApprover`, wrapped in `NoAsk` — UNCHANGED from
 /// `TurnDelegate::run`, since a child could never ask a human either way (subagents.md §5.3).
+///
+/// **The web seam is not one of the gaps** (webfetch-plan.md Task 11, webfetch.md §6.5):
+/// `run` reads `AgentIngredients::web()` itself and wires the child's `Agent` with it, exactly as
+/// `TurnDelegate::run` does, because it needs nothing a `TurnSeamInputs` would carry — the
+/// adapter is one `Arc` per daemon, and the child's policy (`build()`'s, behind `NoAsk`) already
+/// holds the host approvals. The grep-shaped test named above also pins that the call is there,
+/// and a sibling, `turn_delegate_run_wires_the_web_seam_task_11`, pins it in
+/// `TurnDelegate::run`, so a child can never silently lose the network the way the threaded
+/// parent once lost its hooks.
 ///
 /// **Carries no `home_dir` field, unlike its constructor's parameter list might suggest a
 /// sibling of `TurnDelegate` would.** concurrent-turns-plan.md Task 3c (a clippy `-D warnings`
@@ -976,6 +1009,14 @@ impl Delegate for ChannelTurnDelegate {
         let policy: Box<dyn hephaestus_core::Policy> =
             wrap_child_mode_policy(self.parent_mode, policy);
 
+        // webfetch-plan.md Task 11 (webfetch.md §6.5): the child's web seam, read here through
+        // the identical `AgentIngredients::web()` call `TurnDelegate::run` makes and bound before
+        // the child's `Agent` so it outlives the borrow. This is the one seam of the four that a
+        // child DOES get on this path (MCP, compaction hooks and tool hooks are the named gaps
+        // below): a child's policy is `build()`'s, which carries the host approvals, behind
+        // `NoAsk` — approved hosts only, never a prompt.
+        let web_handle = self.ingredients.web();
+
         let mut sink = crate::turnsink::TurnSink::new(self.ops.clone(), child.clone());
         let clock_ref: &dyn hephaestus_core::Clock = self.clock.as_ref();
         // concurrent-turns-plan.md Task 4: the child's own `RoutedDelegatedControls`, over a
@@ -1013,8 +1054,14 @@ impl Delegate for ChannelTurnDelegate {
             };
         }
         agent.set_controls(&mut controls);
+        // The web seam is wired (webfetch-plan.md Task 11): the child reaches the network
+        // through the daemon's one adapter, exactly as `TurnDelegate::run`'s child does.
+        if let Some(web) = &web_handle {
+            agent.set_web(&**web);
+        }
         // No `set_mcp`/`set_compaction_hooks`/`set_tool_hooks` — see this type's own doc for
-        // why each is still a named gap, not an oversight (`set_controls` is wired now).
+        // why each is still a named gap, not an oversight (`set_controls` and the web seam are
+        // wired now).
         let turn_result = agent.run_turn(TurnId(0), TurnTrigger::UserInput, Vec::new(), brief);
 
         let reason = match turn_result {
@@ -1907,6 +1954,19 @@ mod tests {
              run (RoutedDelegatedControls) — if this fails, that call was removed and this \
              test's own history should be consulted before assuming it is safe to leave out"
         );
+        // webfetch-plan.md Task 11: the web seam IS wired in a blocking child on the threaded
+        // path, asserted present INSIDE `run` (the text after its `fn run(`), not merely
+        // somewhere in the impl — a child whose `ToolContext` carries `NoWeb` reports every
+        // `webfetch` as "not available in this build", which is the failure this guards.
+        let run_body = impl_body
+            .split("fn run(")
+            .nth(1)
+            .expect("ChannelTurnDelegate::run must exist in production code");
+        assert!(
+            run_body.contains("agent.set_web("),
+            "webfetch-plan.md Task 11 wires agent.set_web in ChannelTurnDelegate::run — if this \
+             fails, a threaded parent's blocking child has lost the network"
+        );
         for missing_call in [
             "agent.set_mcp(",
             "agent.set_compaction_hooks(",
@@ -1919,6 +1979,41 @@ mod tests {
                  than deleting it"
             );
         }
+    }
+
+    /// webfetch-plan.md Task 11, the sibling of the test above for the OTHER delegate: a blocking
+    /// child spawned by an inline turn gets the web seam too. Grep-shaped, the same idiom, and
+    /// scoped with the care the plan asks for: `impl Delegate for ChannelTurnDelegate` comes LATER
+    /// in this file than `impl Delegate for TurnDelegate`, so an unbounded slice from the first
+    /// impl would also contain the channel delegate's own `agent.set_web(` and the test would pass
+    /// on that call alone, whatever `TurnDelegate::run` did. The scan therefore ends where the
+    /// channel delegate's impl begins — and the last assertion pins that the slice really does not
+    /// reach it, so this cannot silently regress into the unbounded form.
+    #[test]
+    fn turn_delegate_run_wires_the_web_seam_task_11() {
+        let src = include_str!("delegate.rs");
+        let production = src.split("\nmod tests").next().unwrap_or(src);
+        let after_turn_impl = production
+            .split("impl Delegate for TurnDelegate")
+            .nth(1)
+            .expect("TurnDelegate's Delegate impl must exist in production code");
+        let turn_impl = after_turn_impl
+            .split("impl Delegate for ChannelTurnDelegate")
+            .next()
+            .unwrap_or(after_turn_impl);
+        assert!(
+            !turn_impl.contains("impl Delegate for ChannelTurnDelegate"),
+            "the scan must end where ChannelTurnDelegate's impl begins"
+        );
+        let run_body = turn_impl
+            .split("fn run(")
+            .nth(1)
+            .expect("TurnDelegate::run must exist in production code");
+        assert!(
+            run_body.contains("agent.set_web("),
+            "webfetch-plan.md Task 11 wires agent.set_web in TurnDelegate::run — if this fails, \
+             an inline parent's blocking child has lost the network"
+        );
     }
 
     // ---- permission-modes-plan.md Task 7: mode inheritance ----

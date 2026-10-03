@@ -236,6 +236,36 @@ pub trait AgentIngredients: Send + Sync {
         None
     }
 
+    /// The live web seam for this build (webfetch-plan.md Task 11, webfetch.md §7.5): the
+    /// [`WebAdapter`](crate::web_ops::WebAdapter) that `core::Agent::set_web` hands every
+    /// `webfetch` call's `ToolContext`. Default: `None` — every ingredients type in this file's
+    /// own tests, and every production type but [`LiveIngredients`], keeps it, so a session built
+    /// from one reaches `NoWeb` (every fetch reports `NotConfigured`) exactly as it did before this
+    /// method existed, the [`mcp`](AgentIngredients::mcp) precedent one seam later.
+    ///
+    /// Read once per turn by `Server::turn_seam_inputs` and installed by `install_turn_seams` on
+    /// BOTH submit paths, and read again by each child delegate (`delegate.rs`) so a child's
+    /// `ToolContext` reaches the network too. The adapter is one `Arc` per daemon: every clone this
+    /// method hands out is the same adapter, never a second one.
+    fn web(&self) -> Option<Arc<dyn hephaestus_core::WebOperations>> {
+        None
+    }
+
+    /// The pin store this build's approvals are read from and written to (webfetch-plan.md Task
+    /// 11, webfetch.md §6.4) — the one on-disk file that holds both the MCP pins and the web hosts
+    /// a human approved with "Allow always". Default: `None` — no store, so a `webfetch` call asks
+    /// "no web approvals store is wired for this session" and nothing is remembered; every
+    /// ingredients type in this file's own tests keeps it.
+    ///
+    /// **One pin store per daemon per file** (webfetch-plan.md Global Constraint 18): with MCP
+    /// configured, `LiveIngredients` answers the SAME `Arc` as [`mcp`](AgentIngredients::mcp)'s
+    /// store (`Arc::ptr_eq`, tested); without it, the store [`LiveIngredients::with_pin_store`]
+    /// opened. `Server::turn_seam_inputs` reads this once per turn and `wrap_pin_policy` builds the
+    /// turn's policy stack over it.
+    fn pins(&self) -> Option<Arc<crate::mcp_pins::PinStore>> {
+        None
+    }
+
     /// The subagent limits this build enforces (subagents.md §6.3, subagents-plan.md Task 8):
     /// `[subagents]`'s `enabled`/`max_depth`/`max_children_per_turn`, read straight off the
     /// `AgentConfig` this build wraps. `Copy` (`hephaestus_core::ingredients::SubagentConfig`
@@ -378,6 +408,21 @@ pub struct RediscoveringNoProviders {
     /// `cwd.join(".hephaestus-evicted")` default in force. `rediscover` copies this `Some` onto
     /// each freshly-built `LiveIngredients`, beside the MCP bundle above.
     eviction_dir: Option<PathBuf>,
+    /// The daemon's ONE pin store (webfetch-plan.md Task 11, Global Constraint 18): the store of
+    /// the MCP bundle above, set by [`RediscoveringNoProviders::with_mcp`], or the host-pin-only
+    /// store [`RediscoveringNoProviders::with_pin_store`] opened — never both, and never reopened.
+    /// `None` from [`RediscoveringNoProviders::new`]. `rediscover` clones this `Some` onto every
+    /// freshly-built `LiveIngredients`, as it clones the MCP bundle and the eviction directory: a
+    /// second `PinStore::open` over the same file would be a second `Mutex` and lost updates (the
+    /// single-writer argument on `PinStore`), and a `LiveIngredients` built without it would
+    /// answer no `pins()`, which drops every approval from `wrap_pin_policy`'s stack — the MCP
+    /// ones included.
+    pins: Option<Arc<crate::mcp_pins::PinStore>>,
+    /// The daemon's ONE web adapter (webfetch-plan.md Task 11): built here, over `Fetcher::new()`
+    /// (no IO), replaced by [`RediscoveringNoProviders::with_web_proxy`], and cloned onto every
+    /// `LiveIngredients` `rediscover` builds, so the proxy source `cli` supplied at startup is the
+    /// one a daemon that discovered its provider later still fetches through.
+    web: Arc<crate::web_ops::WebAdapter>,
 }
 
 impl RediscoveringNoProviders {
@@ -393,6 +438,10 @@ impl RediscoveringNoProviders {
             home: None,
             mcp: None,
             eviction_dir: None,
+            pins: None,
+            web: Arc::new(crate::web_ops::WebAdapter::new(
+                hephaestus_fetch::Fetcher::new(),
+            )),
         }
     }
 
@@ -412,13 +461,57 @@ impl RediscoveringNoProviders {
     /// `$HEPH_STATE_DIR/mcp-approvals.json` [`LiveIngredients::with_mcp`] takes. Fallible for the
     /// same reason that one is: [`PinStore::open`](crate::mcp_pins::PinStore::open) does real
     /// file IO.
+    ///
+    /// **Also sets `pins` to the bundle's store**, as [`LiveIngredients::with_mcp`] does
+    /// (webfetch-plan.md Task 11, added by the design review of 2026-10-02): `rediscover` writes
+    /// the bundle into `live.mcp` directly, bypassing `LiveIngredients::with_mcp`, so without this
+    /// a daemon that starts provider-less with `.mcp.json` would rediscover a `LiveIngredients`
+    /// that has MCP and no `pins()`, and `wrap_pin_policy` — keyed on the store — would silently
+    /// drop the MCP approvals the stack wires today. The two are one store, by `Arc` identity
+    /// (Global Constraint 18). Calling this after
+    /// [`with_pin_store`](RediscoveringNoProviders::with_pin_store) **panics**, as that does
+    /// after this (`refuse_mcp_after_a_host_pin_store`'s own doc has the argument).
     pub fn with_mcp(
         mut self,
         mcp_config: hephaestus_mcp::config::Config,
         pin_path: PathBuf,
     ) -> Result<Self, crate::mcp_pins::PinStoreError> {
-        self.mcp = Some(McpBundle::open(mcp_config, pin_path)?);
+        refuse_mcp_after_a_host_pin_store(self.pins.as_ref(), self.mcp.as_ref());
+        let bundle = McpBundle::open(mcp_config, pin_path)?;
+        self.pins = Some(Arc::clone(&bundle.pins));
+        self.mcp = Some(bundle);
         Ok(self)
+    }
+
+    /// Opens the daemon's host-pin store for a daemon with **no** `.mcp.json` — the
+    /// [`LiveIngredients::with_pin_store`] twin (webfetch-plan.md Task 11, webfetch.md §6.4) —
+    /// and carries it onto every `LiveIngredients` [`rediscover`](AgentIngredients::rediscover)
+    /// builds, opened once here and never again. `path` is the same resolved
+    /// `$HEPH_STATE_DIR/mcp-approvals.json`. Fallible for the same reason: it does real file IO,
+    /// before the `Server` exists (webfetch-plan.md Global Constraint 22).
+    ///
+    /// **Mutually exclusive with [`with_mcp`](RediscoveringNoProviders::with_mcp)** (Global
+    /// Constraint 18): with MCP configured the bundle's store IS the daemon's one store, and a
+    /// second one over the same file would be two `Mutex`es and lost updates. Calling this after
+    /// `with_mcp`, or twice, is a programming error and **panics**, loudly at startup, rather than
+    /// letting two stores exist.
+    pub fn with_pin_store(mut self, path: PathBuf) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        self.pins = Some(open_host_pin_store(self.pins.as_ref(), path)?);
+        Ok(self)
+    }
+
+    /// Builds the daemon's one web adapter over a `Fetcher` that asks `source` for its proxy
+    /// configuration once per fetch (webfetch-plan.md Task 11, webfetch.md §5.8) — the
+    /// [`LiveIngredients::with_web_proxy`] twin. Infallible and IO-free, like
+    /// [`with_eviction_dir`](RediscoveringNoProviders::with_eviction_dir): `cli::server_for` passes
+    /// the same `source` to both, and `rediscover` clones the resulting adapter onto every
+    /// `LiveIngredients` it builds, so a daemon that discovered its provider after startup still
+    /// fetches through the proxy `cli` read at startup.
+    pub fn with_web_proxy(mut self, source: Arc<dyn hephaestus_fetch::ProxySource>) -> Self {
+        self.web = Arc::new(crate::web_ops::WebAdapter::new(
+            hephaestus_fetch::Fetcher::new().with_proxy_source(source),
+        ));
+        self
     }
 
     /// Injects the eviction directory `rediscover` should pass on to any `LiveIngredients` it
@@ -453,6 +546,10 @@ impl RediscoveringNoProviders {
             home: None,
             mcp: None,
             eviction_dir: None,
+            pins: None,
+            web: Arc::new(crate::web_ops::WebAdapter::new(
+                hephaestus_fetch::Fetcher::new(),
+            )),
         }
     }
 }
@@ -513,6 +610,14 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// forgot it would write every later session's side-cars back into the project folder,
     /// because a bare `LiveIngredients::build` falls back to `core`'s
     /// `cwd.join(".hephaestus-evicted")`.
+    ///
+    /// It also carries `self.pins` and `self.web` forward (webfetch-plan.md Task 11): **one pin
+    /// store and one web adapter per daemon, cloned never reopened**. A `LiveIngredients` built
+    /// without the store would answer no `pins()`, so `wrap_pin_policy` would drop every approval
+    /// from the turn's policy stack — every `webfetch` call would ask "no web approvals store is
+    /// wired", and an MCP daemon's `mcp_search` approvals would vanish too; one built without the
+    /// adapter would fetch with no proxy source, bypassing the proxy `cli` read at startup. Both
+    /// are the same failure class as the dropped MCP bundle and eviction directory above.
     fn rediscover(&self) -> Option<Box<dyn AgentIngredients>> {
         let (cfg, _warnings) = discover_config(self.env.as_ref(), self.transport.as_ref());
         cfg.map(|cfg| {
@@ -520,6 +625,10 @@ impl AgentIngredients for RediscoveringNoProviders {
             if let Some(bundle) = &self.mcp {
                 live.mcp = Some(bundle.clone());
             }
+            if let Some(pins) = &self.pins {
+                live.pins = Some(Arc::clone(pins));
+            }
+            live.web = Arc::clone(&self.web);
             if let Some(dir) = &self.eviction_dir {
                 live.eviction_dir = Some(dir.clone());
             }
@@ -1117,9 +1226,13 @@ impl SkillSource for LiveSkillSource {
 /// (boundary-restricted, `scripts/check_boundaries.py`) — can build a config and construct one
 /// without ever naming a `core` type of its own.
 ///
-/// Two things are layered over `build_agent_parts`' answer rather than delegated to it: the MCP
-/// proxy tail ([`with_mcp`](LiveIngredients::with_mcp)) and, since state-dir.md §7.2, the
-/// injected eviction directory ([`with_eviction_dir`](LiveIngredients::with_eviction_dir)).
+/// Three things are layered over `build_agent_parts`' answer rather than delegated to it: the MCP
+/// proxy tail ([`with_mcp`](LiveIngredients::with_mcp)), since state-dir.md §7.2 the injected
+/// eviction directory ([`with_eviction_dir`](LiveIngredients::with_eviction_dir)) and, since
+/// webfetch-plan.md Task 11, the host approvals a child's policy carries (the open pin store,
+/// [`with_pin_store`](LiveIngredients::with_pin_store)). The web adapter itself
+/// ([`with_web_proxy`](LiveIngredients::with_web_proxy)) is not layered over `build`'s answer at
+/// all: it reaches an `Agent` through [`AgentIngredients::web`] and `Agent::set_web`.
 pub struct LiveIngredients {
     config: AgentConfig,
     skill_source: LiveSkillSource,
@@ -1132,6 +1245,18 @@ pub struct LiveIngredients {
     /// — the same "off path is untouched" shape `mcp` above uses, and what every build that
     /// never calls the setter keeps seeing.
     eviction_dir: Option<PathBuf>,
+    /// The daemon's ONE web adapter (webfetch-plan.md Task 11): built in [`LiveIngredients::new`]
+    /// over `Fetcher::new()` — no IO, it connects to nothing — and replaced by
+    /// [`LiveIngredients::with_web_proxy`]. Every `AgentIngredients::web` answer is a clone of
+    /// this one `Arc`, and `RediscoveringNoProviders::rediscover` copies it onto the ingredients
+    /// it builds, so the adapter is shared by every turn, every child and every rediscovery.
+    web: Arc<crate::web_ops::WebAdapter>,
+    /// The daemon's ONE pin store (webfetch-plan.md Task 11, Global Constraint 18). `None` until
+    /// [`LiveIngredients::with_mcp`] sets it to the MCP bundle's own store, or
+    /// [`LiveIngredients::with_pin_store`] opens a host-pin-only one — the two are mutually
+    /// exclusive. While `None`, `build` leaves its policy alone, and a `webfetch` call asks "no web
+    /// approvals store is wired for this session".
+    pins: Option<Arc<crate::mcp_pins::PinStore>>,
 }
 
 /// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
@@ -1167,6 +1292,50 @@ impl McpBundle {
     }
 }
 
+/// The one place a host-pin-only [`PinStore`](crate::mcp_pins::PinStore) is opened for a daemon
+/// with no `.mcp.json` (webfetch-plan.md Task 11, webfetch.md §6.4) — shared by
+/// [`LiveIngredients::with_pin_store`] and [`RediscoveringNoProviders::with_pin_store`], so the
+/// refusal below is one refusal, not two copies that could drift.
+///
+/// `already_open` is the store the caller holds, if any. **One pin store per daemon per file**
+/// (webfetch-plan.md Global Constraint 18): `with_mcp` opens the store a daemon with MCP uses, and
+/// a second `PinStore` over the same file would be a second `Mutex` — two writers that each save
+/// the whole file, so the later write silently drops the earlier one's pins. That is a data-loss
+/// bug, not a recoverable condition, and it can only come from a caller that asks for both, so it
+/// **panics** — at daemon startup, where `cli::server_for`'s branch choice (MCP configured, or
+/// not) makes it unreachable in a correct build — instead of returning a `PinStoreError`, none of
+/// whose variants describes it (`mcp_pins.rs` is a different task's file).
+fn open_host_pin_store(
+    already_open: Option<&Arc<crate::mcp_pins::PinStore>>,
+    path: PathBuf,
+) -> Result<Arc<crate::mcp_pins::PinStore>, crate::mcp_pins::PinStoreError> {
+    assert!(
+        already_open.is_none(),
+        "with_pin_store called when a pin store is already open (an earlier with_mcp or \
+         with_pin_store): with_mcp and with_pin_store are mutually exclusive — one pin store per \
+         daemon per file (webfetch-plan.md Global Constraint 18)"
+    );
+    crate::mcp_pins::PinStore::open_without_mcp(path).map(Arc::new)
+}
+
+/// `with_mcp`'s half of the same refusal (webfetch-plan.md Global Constraint 18), shared by
+/// [`LiveIngredients::with_mcp`] and [`RediscoveringNoProviders::with_mcp`]: a host-pin-only store
+/// that `with_pin_store` opened is already the daemon's one store, and `with_mcp` would open a
+/// second `PinStore` — the bundle's — over the same file. `pins` holds a store but `mcp` holds no
+/// bundle exactly when that store is a host-pin-only one. A second `with_mcp` is not refused: it
+/// has always replaced the first bundle, and with it the store `pins` pointed at, so exactly one
+/// store is still open. Panics for the reason `open_host_pin_store` does.
+fn refuse_mcp_after_a_host_pin_store(
+    pins: Option<&Arc<crate::mcp_pins::PinStore>>,
+    mcp: Option<&McpBundle>,
+) {
+    assert!(
+        pins.is_none() || mcp.is_some(),
+        "with_mcp called after with_pin_store: with_mcp and with_pin_store are mutually \
+         exclusive — one pin store per daemon per file (webfetch-plan.md Global Constraint 18)"
+    );
+}
+
 impl LiveIngredients {
     /// Wraps `config` and `home` (memory-plan Task 4: `cli` passes the same `$HOME`-derived
     /// value it also hands to `Server::with_home_dir`, so the preamble's project-instruction
@@ -1175,12 +1344,22 @@ impl LiveIngredients {
     /// network until a real turn calls `Provider::stream`, and nothing touches the filesystem
     /// until a `skill/list` or a skill-bearing `turn/submit` actually calls into
     /// [`LiveSkillSource`].
+    ///
+    /// The web adapter is built here too (webfetch-plan.md Task 11), over `Fetcher::new()`: a
+    /// `Fetcher` holds no connection and `new` does no IO — nothing is looked up or connected to
+    /// until a `webfetch` call runs inside a `Tool::execute` on a turn thread (Global Constraint
+    /// 22). A build that never calls [`with_web_proxy`](LiveIngredients::with_web_proxy) fetches
+    /// directly, exactly as a `Fetcher` with no `ProxySource` does.
     pub fn new(config: AgentConfig, home: Option<PathBuf>) -> Self {
         LiveIngredients {
             config,
             skill_source: LiveSkillSource::new(Box::new(hephaestus_core::LocalFsOperations), home),
             mcp: None,
             eviction_dir: None,
+            web: Arc::new(crate::web_ops::WebAdapter::new(
+                hephaestus_fetch::Fetcher::new(),
+            )),
+            pins: None,
         }
     }
 
@@ -1195,13 +1374,58 @@ impl LiveIngredients {
     /// pin store (mcp.md §5.1) — never two. Fallible: [`PinStore::open`](crate::mcp_pins::PinStore::open)
     /// does real file I/O (mode/ownership verification, `create_new`), so this cannot be the
     /// infallible `-> Self` shape `with_home_dir`/`with_mcp_approvals` use.
+    ///
+    /// **Also sets [`pins`](AgentIngredients::pins) to the bundle's own store** (webfetch-plan.md
+    /// Task 11, Global Constraint 18): one pin store per daemon per file, so with MCP configured
+    /// `pins()` and `mcp()`'s store are the same `Arc` (`Arc::ptr_eq`, tested), and the host
+    /// approvals live in the file the MCP approvals already do. Mutually exclusive with
+    /// [`with_pin_store`](LiveIngredients::with_pin_store): calling this after it **panics**
+    /// (`refuse_mcp_after_a_host_pin_store`'s own doc has the argument), as that does after this.
     pub fn with_mcp(
         mut self,
         mcp_config: hephaestus_mcp::config::Config,
         pin_path: PathBuf,
     ) -> Result<Self, crate::mcp_pins::PinStoreError> {
-        self.mcp = Some(McpBundle::open(mcp_config, pin_path)?);
+        refuse_mcp_after_a_host_pin_store(self.pins.as_ref(), self.mcp.as_ref());
+        let bundle = McpBundle::open(mcp_config, pin_path)?;
+        self.pins = Some(Arc::clone(&bundle.pins));
+        self.mcp = Some(bundle);
         Ok(self)
+    }
+
+    /// Opens the pin store for a daemon with **no** `.mcp.json`, so that it still remembers the
+    /// web hosts a human approved with "Allow always" (webfetch-plan.md Task 11, webfetch.md
+    /// §6.4): [`PinStore::open_without_mcp`](crate::mcp_pins::PinStore::open_without_mcp) over
+    /// `path`, the resolved `$HEPH_STATE_DIR/mcp-approvals.json`. Fallible for the same reason
+    /// [`with_mcp`](LiveIngredients::with_mcp) is: it does real file IO (mode and ownership
+    /// verification, `create_new`), here, before the `Server` exists — Global Constraint 22: no
+    /// dispatch-thread IO.
+    ///
+    /// **One pin store per daemon per file** (Global Constraint 18). `with_mcp` and `with_pin_store`
+    /// are mutually exclusive: with MCP configured the bundle's store IS the store, and a second
+    /// `PinStore` over the same file is a second `Mutex` — two writers that each save the whole
+    /// file, so the later silently drops the earlier one's pins. Calling this after `with_mcp`, or
+    /// twice, is a programming error and **panics** (`open_host_pin_store`'s own doc has the
+    /// argument): `cli::server_for` picks exactly one by whether `.mcp.json` is configured.
+    pub fn with_pin_store(mut self, path: PathBuf) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        self.pins = Some(open_host_pin_store(self.pins.as_ref(), path)?);
+        Ok(self)
+    }
+
+    /// Rebuilds the daemon's web adapter over a `Fetcher` that asks `source` for its proxy
+    /// configuration once per fetch (webfetch-plan.md Task 11, webfetch.md §5.8):
+    /// `WebAdapter::new(Fetcher::new().with_proxy_source(source))`, replacing the direct-only one
+    /// [`new`](LiveIngredients::new) built. Infallible and IO-free — the source is asked when a
+    /// fetch runs, never here. `cli::server_for` passes the one `DaemonProxy` it builds from the
+    /// environment, and the same value to
+    /// [`RediscoveringNoProviders::with_web_proxy`] in the provider-less branch, so one source
+    /// serves the daemon (webfetch-plan.md Global Constraint 19: `server` receives the proxy only
+    /// through `ProxySource`).
+    pub fn with_web_proxy(mut self, source: Arc<dyn hephaestus_fetch::ProxySource>) -> Self {
+        self.web = Arc::new(crate::web_ops::WebAdapter::new(
+            hephaestus_fetch::Fetcher::new().with_proxy_source(source),
+        ));
+        self
     }
 
     /// Injects the directory every session built through this value writes its oversized tool
@@ -1267,6 +1491,26 @@ impl AgentIngredients for LiveIngredients {
         if let Some(dir) = &self.eviction_dir {
             cfg.eviction_dir = dir.clone();
         }
+        // webfetch-plan.md Task 11 (webfetch.md §6.5): the third step, after the MCP tail and the
+        // eviction directory — they compose, none replaces another. With a pin store open the
+        // returned policy is `AllowlistPolicy::v1()` carrying it as its `WebApprovals`, so a
+        // CHILD's policy — `build()`'s, wrapped by `wrap_child_mode_policy` in both delegates and
+        // never given a `PinningPolicy` — answers `Allow` for a host a human approved and `Ask`
+        // for any other, which `NoAsk` turns into a `Deny` carrying the summary: a child fetches
+        // approved hosts only and is never prompted. `build_agent_parts`' own policy is
+        // `AllowlistPolicy::v1()` with nothing wired, so this replaces it with the same policy
+        // plus one approval source. A top-level turn's stack is rebuilt over the same store by
+        // `wrap_pin_policy`; MCP in children is not touched here (webfetch.md §14 Q12, F2).
+        let policy: Box<dyn Policy> = match &self.pins {
+            Some(pins) => {
+                // The unsizing cast `mcp_pins.rs`'s own `web_policy` helper uses for the same
+                // store: `PinStore` is both an `McpApprovals` and a `WebApprovals`, so the target
+                // trait is named here, once, by type.
+                let web_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::WebApprovals>;
+                Box::new(AllowlistPolicy::v1().with_web_approvals(web_approvals))
+            }
+            None => policy,
+        };
         Ok((providers, tools, policy, approver, cfg))
     }
 
@@ -1343,6 +1587,22 @@ impl AgentIngredients for LiveIngredients {
         self.mcp
             .as_ref()
             .map(|bundle| (Arc::clone(&bundle.ops), Arc::clone(&bundle.pins)))
+    }
+
+    /// Always `Some` (webfetch-plan.md Task 11): the daemon's one [`WebAdapter`](
+    /// crate::web_ops::WebAdapter), whether or not a proxy source or a pin store was ever wired —
+    /// an adapter with no approvals behind it is still the only way a session reaches the network
+    /// at all, and what the policy lets it fetch is `pins`' business, not this method's. Every
+    /// call returns a clone of the same `Arc`.
+    fn web(&self) -> Option<Arc<dyn hephaestus_core::WebOperations>> {
+        Some(Arc::clone(&self.web) as Arc<dyn hephaestus_core::WebOperations>)
+    }
+
+    /// `Some` exactly when [`LiveIngredients::with_mcp`] or [`LiveIngredients::with_pin_store`]
+    /// opened a store (webfetch-plan.md Task 11, Global Constraint 18): the SAME `Arc` as
+    /// `mcp()`'s store when MCP is configured, never a second one over the file.
+    fn pins(&self) -> Option<Arc<crate::mcp_pins::PinStore>> {
+        self.pins.clone()
     }
 
     /// The one override in this file: a direct lookup via
@@ -4790,13 +5050,15 @@ impl Server {
         // previous turn's head — diffs.md §4.5's named trap: a user's own edits between turns
         // must never be attributed to the turn that follows them.
         //
-        // mcp-plan.md Tasks 11/14/16: the pin stack. Through [`wrap_mcp_policy`] since Task 4c —
-        // the SAME call `Server::spawn_turn_thread`'s closure makes, rather than a second copy
-        // of the match (that helper's own doc has the full ordering argument, and the reason the
-        // duplication had to end).
-        let policy: Box<dyn Policy> = wrap_mcp_policy(&seams, observing_mcp.as_ref(), policy);
+        // mcp-plan.md Tasks 11/14/16: the pin stack. Through [`wrap_pin_policy`] since Task 4c
+        // (it was `wrap_mcp_policy` until webfetch-plan.md Task 11, which keyed it on the pin
+        // store, so the web host approvals ride the same stack) — the SAME call
+        // `Server::spawn_turn_thread`'s closure makes, rather than a second copy of the match
+        // (that helper's own doc has the full ordering argument, and the reason the duplication
+        // had to end).
+        let policy: Box<dyn Policy> = wrap_pin_policy(&seams, observing_mcp.as_ref(), policy);
         // permission-modes-plan.md Task 6 item 4 (Ruling P5, spec §4.3, Global Constraint 16):
-        // `ModePolicy` wraps OUTSIDE `wrap_mcp_policy` in every branch, including its `None` one
+        // `ModePolicy` wraps OUTSIDE `wrap_pin_policy` in every branch, including its `None` one
         // — `wrap_mode_policy`'s own doc has the full ordering argument and names the SAME call
         // this function's threaded sibling makes, so the two stacks cannot drift apart.
         //
@@ -5014,10 +5276,12 @@ impl Server {
                     // go in through [`install_turn_seams`] — the SAME call
                     // `Server::spawn_turn_thread`'s own closure makes, so the SET of seams a
                     // turn's `Agent` gets cannot differ between the two paths (which is exactly
-                    // what it silently did between Task 3c's selector flip and this task).
+                    // what it silently did between Task 3c's selector flip and this task). The
+                    // web adapter goes in through it too (webfetch-plan.md Task 11).
                     install_turn_seams(
                         &mut agent,
                         observing_mcp.as_ref(),
+                        seams.web.as_deref(),
                         &mut compaction_hooks,
                         &mut tool_hooks,
                     );
@@ -5192,16 +5456,36 @@ impl Server {
     /// `self.ingredients.mcp()` is the only call here that is more than a field clone, and it is
     /// exactly as lazy as it was when the inline path made it alone (`McpAdapter::new`/
     /// `PinStore::open` contact nothing — mcp.md §5.1); this function performs no IO.
+    ///
+    /// **webfetch-plan.md Task 11 adds two more reads, `web()` and `pins()`, each an `Arc` clone**
+    /// — the web adapter `install_turn_seams` hands the `Agent`, and the pin store
+    /// `wrap_pin_policy` builds the policy stack over — so the web seam is read here, once, for
+    /// both paths, like every seam before it.
+    ///
+    /// `pins` is the ingredients' own `pins()`, **else the MCP bundle's store** from the `mcp()`
+    /// read just above it. `LiveIngredients` answers both consistently (`Arc::ptr_eq`, tested), so
+    /// for it the fallback never fires; it is for an `AgentIngredients` that overrides `mcp()` and
+    /// has never heard of `pins()` — every MCP test double in this workspace — whose `build()`
+    /// returns a bare `AllowlistPolicy::v1()` and relies on this stack to wire its MCP approvals,
+    /// exactly as `wrap_mcp_policy` did when it was keyed on the bundle. Without the fallback,
+    /// keying the stack on `pins` alone would silently drop those approvals.
     fn turn_seam_inputs(
         &self,
         cwd: String,
         catalog: Option<String>,
         at: Timestamp,
     ) -> TurnSeamInputs {
+        let mcp = self.ingredients.mcp();
+        let pins = self
+            .ingredients
+            .pins()
+            .or_else(|| mcp.as_ref().map(|(_, store)| Arc::clone(store)));
         TurnSeamInputs {
             hooks: Arc::clone(&self.hooks),
             reaper: Arc::clone(&self.hook_reaper),
-            mcp: self.ingredients.mcp(),
+            mcp,
+            web: self.ingredients.web(),
+            pins,
             catalog,
             cwd,
             at,
@@ -5527,7 +5811,7 @@ impl Server {
                     // permission-modes-plan.md Task 6 item 4: the SAME `wrap_session_policy`
                     // call `dispatch_submit_turn_inline` makes after its own mcp-pin match —
                     // and since concurrent-turns-plan.md Task 4c there IS such a match here
-                    // too, through the same `wrap_mcp_policy` helper, so the two stacks are
+                    // too, through the same `wrap_pin_policy` helper, so the two stacks are
                     // now identical rather than merely similar.
                     //
                     // concurrent-turns-plan.md Task 9 (bug fix): `is_child`, captured on the
@@ -5539,12 +5823,14 @@ impl Server {
                     //
                     // concurrent-turns-plan.md Task 4c: the mcp-pin wrap the inline path has
                     // always applied is applied HERE too now, through the SAME
-                    // [`wrap_mcp_policy`] helper — this is the difference between
+                    // [`wrap_pin_policy`] helper — this is the difference between
                     // `AllowlistPolicy::decide_mcp_search` answering "no MCP approvals store is
                     // wired for this session" (what a real daemon did until this task) and
                     // `PinStore::describe`'s own server definition (what mcp.md §6.2 specifies).
+                    // Since webfetch-plan.md Task 11 the same helper wires the web host
+                    // approvals, so a detached child — which comes through here — gets them too.
                     let observing_mcp = seams.observing_mcp();
-                    let policy = wrap_mcp_policy(&seams, observing_mcp.as_ref(), policy);
+                    let policy = wrap_pin_policy(&seams, observing_mcp.as_ref(), policy);
                     let policy = wrap_session_policy(mode, is_child, policy);
                     let mut sink = crate::turnsink::TurnSink::new(ops.clone(), session.clone());
                     let clock_ref: &dyn CoreClock = clock.as_ref();
@@ -5608,10 +5894,13 @@ impl Server {
                             }
                             agent.set_controls(&mut controls);
                             // The SAME install call `dispatch_submit_turn_inline` makes, so the
-                            // SET of seams cannot drift between the two paths.
+                            // SET of seams cannot drift between the two paths — the web adapter
+                            // (webfetch-plan.md Task 11) included, borrowed off `seams` for the
+                            // turn's whole life like `observing_mcp` is.
                             install_turn_seams(
                                 &mut agent,
                                 observing_mcp.as_ref(),
+                                seams.web.as_deref(),
                                 &mut compaction_hooks,
                                 &mut tool_hooks,
                             );
@@ -7530,6 +7819,14 @@ impl CompactionLogReader {
 /// `SessionId`, `String`, `Arc<Mutex<DetachedReaper>>`, every one of them `Send`, with that
 /// struct's own doc already arguing the point). Only `ServerCompactionHooks` was genuinely
 /// `!Send`, and [`CompactionLogReader`] above is what unpicks it.
+///
+/// **A fourth seam joined them with webfetch-plan.md Task 11: the web adapter**
+/// ([`web`](TurnSeamInputs::web)), read here and installed by [`install_turn_seams`] like the
+/// other three, because the same lesson applies to it and was learned at that price — a seam
+/// wired at one site and not the other works on one path and silently not on the other, and a
+/// selector flip makes the second path the only one a real daemon takes. With it came the pin
+/// store the policy stack is built over ([`pins`](TurnSeamInputs::pins)), which is not a seam of
+/// the `Agent` but the other half of the same decision: what `webfetch` may fetch unasked.
 pub(crate) struct TurnSeamInputs {
     /// The daemon's loaded `hooks.json` (`Server::hooks`), shared not copied — `Server::set_hooks`
     /// replaces the `Arc`, so a turn that started before a reload keeps the config it started
@@ -7544,6 +7841,17 @@ pub(crate) struct TurnSeamInputs {
         Arc<dyn hephaestus_core::McpOperations>,
         Arc<crate::mcp_pins::PinStore>,
     )>,
+    /// `AgentIngredients::web()`'s answer (webfetch-plan.md Task 11) — the daemon's one
+    /// `WebOperations` adapter — read ONCE here for both paths. `None` for every test double that
+    /// keeps the trait default, which then reaches `NoWeb`, exactly as before. Installed by
+    /// [`install_turn_seams`]; `Option<&dyn WebOperations>` borrowed off this `Arc` for the turn's
+    /// whole life, the way `mcp`'s adapter is.
+    web: Option<Arc<dyn hephaestus_core::WebOperations>>,
+    /// The pin store [`wrap_pin_policy`] builds the policy stack over (webfetch-plan.md Task 11):
+    /// `AgentIngredients::pins()`, else the MCP bundle's store (`turn_seam_inputs`' doc has the
+    /// argument). `None` when no store is open, and then the policy is left exactly as
+    /// `AgentIngredients::build` returned it.
+    pins: Option<Arc<crate::mcp_pins::PinStore>>,
     /// The session's FROZEN skills catalog (skills-plan.md Task 10, Ruling S9), read before the
     /// turn ran — never re-rendered later.
     catalog: Option<String>,
@@ -7596,8 +7904,8 @@ impl TurnSeamInputs {
     }
 }
 
-/// Wraps `policy` with the MCP pin stack (mcp-plan.md Tasks 11/14/16) when servers are
-/// configured, and returns it untouched when they are not — **the SAME call from BOTH
+/// Wraps `policy` with the pin stack (mcp-plan.md Tasks 11/14/16; webfetch-plan.md Task 11) when a
+/// pin store is open, and returns it untouched when none is — **the SAME call from BOTH
 /// `dispatch_submit_turn_inline` and `Server::spawn_turn_thread`'s turn-thread closure**
 /// (concurrent-turns-plan.md Task 4c), for the identical reason [`wrap_mode_policy`] below is
 /// shared: two copies of this match is exactly how the threaded path came to run every
@@ -7605,48 +7913,68 @@ impl TurnSeamInputs {
 /// wired for this session" where the inline path answered `PinStore::describe`'s own server
 /// definition.
 ///
-/// The ordering is mcp-plan.md Task 16's: `PinningPolicy` OUTSIDE an `AllowlistPolicy::v1()` that
-/// carries [`crate::mcp_pins::TurnScopedApprovals`] over `observing`'s own entries map, so an
-/// `mcp_call` for a server this turn's `mcp_search` already rostered is answered with zero
-/// additional connection. `AllowlistPolicy::v1()` is stateless, so building a second one here
-/// changes no bash-allowlist decision any existing test pins.
-fn wrap_mcp_policy(
+/// *This was `wrap_mcp_policy`, keyed on the MCP bundle.* It is keyed on `seams.pins` since
+/// webfetch-plan.md Task 11, because the store now also holds the web hosts a human approved with
+/// "Allow always", and a daemon with no `.mcp.json` still has one. The stack is
+/// [`PinningPolicy`](crate::mcp_pins::PinningPolicy) OUTSIDE an `AllowlistPolicy::v1()` that
+/// carries the store as its `WebApprovals` (webfetch.md §6.2) and, **when MCP is configured**
+/// (`seams.mcp`, unchanged logic), [`crate::mcp_pins::TurnScopedApprovals`] over `observing`'s
+/// own entries map as its `McpApprovals` — mcp-plan.md Task 16's ordering, so an `mcp_call` for a
+/// server this turn's `mcp_search` already rostered is answered with zero additional connection.
+/// The policy the caller passed is discarded when a store is open: it is `build()`'s, and for
+/// every production `AgentIngredients` that is a bare `AllowlistPolicy::v1()`, of which this
+/// function builds a second, because the approval sources are builder state that cannot be added
+/// to a `Box<dyn Policy>`. `AllowlistPolicy::v1()` is stateless, so doing so changes no
+/// bash-allowlist decision any existing test pins.
+///
+/// The same stack serves a DETACHED child's first turn: it starts through the ordinary submit
+/// path, so it gets this one, and `wrap_session_policy` then puts `NoAsk` outside it —
+/// `NoAsk::remember` is a no-op, so nothing a child does can pin a host (webfetch.md §6.5).
+fn wrap_pin_policy(
     seams: &TurnSeamInputs,
     observing: Option<&crate::mcp_ops::ObservingMcp<'_>>,
     policy: Box<dyn Policy>,
 ) -> Box<dyn Policy> {
-    match seams.mcp.as_ref().zip(observing) {
-        Some(((_, pins), observing)) => {
-            let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> =
-                Arc::new(crate::mcp_pins::TurnScopedApprovals::new(
-                    Arc::clone(pins),
-                    observing.entries_handle(),
-                ));
-            Box::new(crate::mcp_pins::PinningPolicy::new(
-                AllowlistPolicy::v1().with_mcp_approvals(turn_approvals),
-                Arc::clone(pins),
-                seams.at,
-            ))
-        }
-        None => policy,
+    let Some(pins) = &seams.pins else {
+        return policy;
+    };
+    let web_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::WebApprovals>;
+    let mut inner = AllowlistPolicy::v1().with_web_approvals(web_approvals);
+    if let Some((_, observing)) = seams.mcp.as_ref().zip(observing) {
+        let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> = Arc::new(
+            crate::mcp_pins::TurnScopedApprovals::new(Arc::clone(pins), observing.entries_handle()),
+        );
+        inner = inner.with_mcp_approvals(turn_approvals);
     }
+    Box::new(crate::mcp_pins::PinningPolicy::new(
+        inner,
+        Arc::clone(pins),
+        seams.at,
+    ))
 }
 
-/// **The one install site for the three seams** (concurrent-turns-plan.md Task 4c): called by
-/// `dispatch_submit_turn_inline` and by `Server::spawn_turn_thread`'s turn-thread closure,
-/// immediately after each path's own `agent.set_controls(..)`, so the SET a turn's `Agent` gets
-/// cannot drift between them — which is the defect this function exists to make unrepeatable.
-/// `set_controls`/`set_delegate` stay at their own call sites: both are genuinely
-/// path-shaped (`LiveControls` vs `ThreadedControls`, `TurnDelegate` vs `ChannelTurnDelegate`),
-/// and pretending otherwise would need a trait object per path for no gain.
+/// **The one install site for the four seams** (concurrent-turns-plan.md Task 4c; the web seam
+/// joined it in webfetch-plan.md Task 11): called by `dispatch_submit_turn_inline` and by
+/// `Server::spawn_turn_thread`'s turn-thread closure, immediately after each path's own
+/// `agent.set_controls(..)`, so the SET a turn's `Agent` gets cannot drift between them — which is
+/// the defect this function exists to make unrepeatable. `set_controls`/`set_delegate` stay at
+/// their own call sites: both are genuinely path-shaped (`LiveControls` vs `ThreadedControls`,
+/// `TurnDelegate` vs `ChannelTurnDelegate`), and pretending otherwise would need a trait object
+/// per path for no gain.
 ///
-/// `inline_and_threaded_turns_install_the_same_three_seams` (this module's tests) pins that both
-/// call sites exist, grep-shaped, in the same idiom `delegate.rs`'s own
+/// `inline_and_threaded_turns_install_the_same_seams` (this module's tests) pins that both call
+/// sites exist, grep-shaped, in the same idiom `delegate.rs`'s own
 /// `channel_turn_delegate_run_does_not_wire_controls_mcp_compaction_or_tool_hooks_task_4_8_gap`
 /// already uses.
+///
+/// `web` is `seams.web.as_deref()` at both call sites — `None` for every ingredients type that
+/// keeps `AgentIngredients::web`'s default, which then leaves the `Agent` on `NoWeb`. A child
+/// does not come through here: both delegates (`delegate.rs`) read `AgentIngredients::web()`
+/// themselves and call `set_web` on the child's own `Agent`.
 fn install_turn_seams<'a>(
     agent: &mut Agent<'a>,
     mcp: Option<&'a crate::mcp_ops::ObservingMcp<'a>>,
+    web: Option<&'a dyn hephaestus_core::WebOperations>,
     compaction_hooks: &'a mut ServerCompactionHooks,
     tool_hooks: &'a mut crate::hooks::ServerToolHooks,
 ) {
@@ -7655,6 +7983,12 @@ fn install_turn_seams<'a>(
     // ([`collect_mcp_observations`] below).
     if let Some(observing) = mcp {
         agent.set_mcp(observing);
+    }
+    // webfetch-plan.md Task 11: beside `set_mcp`, the identical shape. The adapter is the
+    // daemon's own, so every `webfetch` call this turn makes reaches the same `Fetcher` (and the
+    // same proxy source) as every other turn's and every child's.
+    if let Some(web) = web {
+        agent.set_web(web);
     }
     agent.set_compaction_hooks(compaction_hooks);
     // hooks-plan.md Task 10 (hooks.md §4.2): beside `set_compaction_hooks`, the identical shape.
@@ -7697,7 +8031,7 @@ fn collect_mcp_observations(
 /// `ModePolicy` sits OUTSIDE `PinningPolicy`/`AllowlistPolicy` in every branch, including a
 /// `None`/unwrapped one. The SAME call from BOTH `dispatch_submit_turn_inline` and
 /// `Server::spawn_turn_thread`'s own turn-thread closure, each immediately after its own
-/// [`wrap_mcp_policy`] call (concurrent-turns-plan.md Task 4c made that second wrap shared too;
+/// [`wrap_pin_policy`] call (concurrent-turns-plan.md Task 4c made that second wrap shared too;
 /// before it, the threaded path had no mcp-pin wrap at all) — one helper, so the two paths'
 /// policy stacks cannot
 /// drift apart (Global Constraint 16;
@@ -12722,6 +13056,872 @@ mod tests {
             cwd.join(".hephaestus-evicted"),
             "a rediscovered daemon must not fall back to writing side-cars into the project"
         );
+    }
+
+    // ---- webfetch-plan.md Task 11: the web adapter, the pin store, the turn seam, the children.
+    // Every test below is hermetic: a `webfetch` that would reach the network is steered to an
+    // UNUSABLE proxy route first (`RecordingProxySource`), which `Fetcher::fetch` reports as
+    // `BadProxy` before any lookup, connection or byte. ----
+
+    /// A `webfetch` call carrying `url`, as the model would send it.
+    fn webfetch_call(url: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new("web-call"),
+            slot: 0,
+            name: hephaestus_core::WEBFETCH_TOOL_NAME.to_string(),
+            args: serde_json::json!({ "url": url }),
+        }
+    }
+
+    /// `text` through the one parser — the only way to hold the `FetchUrl` that
+    /// `PinStore::pin_web` takes.
+    fn parsed_url(text: &str) -> hephaestus_fetch::FetchUrl {
+        hephaestus_fetch::parse(text)
+            .unwrap_or_else(|refusal| panic!("{text:?} must parse: {refusal}"))
+    }
+
+    /// A policy that denies everything with a recognisable reason: what `wrap_pin_policy` is
+    /// handed, to prove it returns the policy untouched when no store is open and replaces it
+    /// when one is.
+    struct SentinelPolicy;
+
+    impl Policy for SentinelPolicy {
+        fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+            PolicyDecision::Deny {
+                reason: "sentinel".to_string(),
+            }
+        }
+    }
+
+    /// A `ProxySource` double: it records how often it is asked, and answers an UNUSABLE route
+    /// for both schemes, so a fetch through it ends as `BadProxy` with nothing sent — no lookup,
+    /// no socket, no network at all — while still proving the adapter's `Fetcher` carries this
+    /// very source. It names its types through the crate root (`crate::ProxySource`,
+    /// `crate::ProxySettings`, `crate::SchemeProxy`), which is how `cli` will, so the re-exports
+    /// of webfetch.md §7.5 are exercised rather than assumed.
+    struct RecordingProxySource {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingProxySource {
+        fn new() -> Arc<Self> {
+            Arc::new(RecordingProxySource {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn times_asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::ProxySource for RecordingProxySource {
+        fn settings(&self, _deadline: std::time::Instant) -> crate::ProxySettings {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let unusable = crate::SchemeProxy::Unusable {
+                source: "TEST_PROXY".to_string(),
+                reason: "the test source refuses every route, so nothing is sent".to_string(),
+            };
+            crate::ProxySettings {
+                https: unusable.clone(),
+                http: unusable,
+                bypass: Vec::new(),
+                bypass_simple_hostnames: false,
+            }
+        }
+    }
+
+    /// What a fetch of any URL through [`RecordingProxySource`] reports.
+    fn refused_by_the_test_proxy() -> hephaestus_core::WebOutcome {
+        hephaestus_core::WebOutcome::Refused(hephaestus_core::WebRefusal::BadProxy {
+            source: "TEST_PROXY".to_string(),
+            reason: "the test source refuses every route, so nothing is sent".to_string(),
+        })
+    }
+
+    /// A `LiveIngredients` with a host-pin-only store in `dir` (webfetch-plan.md Task 11): what
+    /// `cli::server_for` builds for a daemon with no `.mcp.json`.
+    fn live_ingredients_with_pin_store(dir: &McpPinsTempDir) -> LiveIngredients {
+        LiveIngredients::new(openai_agent_config(), None)
+            .with_pin_store(dir.path.join("mcp-approvals.json"))
+            .expect("PinStore::open_without_mcp must succeed on a fresh temp directory")
+    }
+
+    /// A `Server` over `ingredients` and an in-memory store, for the tests that read what
+    /// `Server::turn_seam_inputs` carries. `Server::with_ingredients` does no IO.
+    fn server_over(ingredients: Box<dyn AgentIngredients>) -> Server {
+        Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            ingredients,
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        )
+    }
+
+    /// A `Server` over a provider-less daemon's `ingredients`, after a local source has started
+    /// answering and `models/list` has made dispatch swap `self.ingredients` for the
+    /// `LiveIngredients` that `rediscover` builds — the repro the rediscovery tests above spell
+    /// out each time, spelled once here for the webfetch tests below.
+    fn server_after_rediscovery(
+        ingredients: RediscoveringNoProviders,
+        transport: &ScriptedDiscoveryTransport,
+    ) -> Server {
+        let mut server = server_over(Box::new(ingredients));
+        server.handle(initialize(1));
+        transport.set(
+            "http://127.0.0.1:11434/v1/models",
+            r#"{"data":[{"id":"qwen3:8b"}]}"#,
+        );
+        let now_live = server.handle(msg(2, Request::ListModels {}));
+        match expect_result(&now_live) {
+            Response::Models { models } => {
+                assert!(!models.is_empty(), "must now be discovered")
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
+        server
+    }
+
+    /// The two new `AgentIngredients` methods default to `None`, so every test double in this
+    /// workspace compiles and behaves unchanged — and `RediscoveringNoProviders`, which holds a
+    /// pin store and an adapter of its own to carry onto the ingredients it builds, does not
+    /// answer them itself: a provider-less daemon has no session whose `Agent` could use either.
+    #[test]
+    fn ingredients_that_keep_the_trait_defaults_answer_no_web_and_no_pins() {
+        assert!(NoProvidersConfigured.web().is_none());
+        assert!(NoProvidersConfigured.pins().is_none());
+        assert!(EchoIngredients.web().is_none());
+        assert!(EchoIngredients.pins().is_none());
+        let rediscovering = RediscoveringNoProviders::default();
+        assert!(rediscovering.web().is_none());
+        assert!(rediscovering.pins().is_none());
+    }
+
+    /// A `LiveIngredients` always answers its web adapter — with no proxy source and no pin
+    /// store wired — and answers no pin store until one is opened; and every `web()` answer is
+    /// the SAME adapter, one `Arc` per daemon.
+    #[test]
+    fn live_ingredients_always_answer_one_web_adapter_and_no_pins_until_a_store_is_opened() {
+        let ingredients = LiveIngredients::new(openai_agent_config(), None);
+        let first = ingredients
+            .web()
+            .expect("a LiveIngredients always answers its adapter");
+        let second = ingredients.web().expect("and answers it every time");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "every web() answer must be a clone of the daemon's one adapter"
+        );
+        assert!(
+            ingredients.pins().is_none(),
+            "no with_mcp and no with_pin_store: no store is open"
+        );
+    }
+
+    /// webfetch-plan.md Task 11, Global Constraint 18: with MCP configured, `pins()` and
+    /// `mcp()`'s store are the SAME `Arc` — one pin store per daemon per file, never a second
+    /// `PinStore` over the file the MCP bundle already opened.
+    #[test]
+    fn with_mcp_makes_pins_the_mcp_bundles_own_store_by_arc_identity() {
+        let dir = McpPinsTempDir::new("pins-are-the-mcp-store");
+        let ingredients = live_ingredients_with_empty_mcp_config(&dir);
+
+        let (_ops, mcp_store) = ingredients.mcp().expect("MCP is configured");
+        let pins = ingredients.pins().expect("with_mcp must also set pins");
+        assert!(
+            Arc::ptr_eq(&pins, &mcp_store),
+            "pins() and mcp()'s store must be one Arc: a second store over the file would be a \
+             second Mutex and lost updates"
+        );
+    }
+
+    /// `with_pin_store` opens the host-pin-only store (`open_without_mcp`) and makes `pins()`
+    /// `Some`, with no MCP bundle behind it.
+    #[test]
+    fn with_pin_store_makes_pins_some_and_leaves_mcp_none() {
+        let dir = McpPinsTempDir::new("with-pin-store");
+        let ingredients = live_ingredients_with_pin_store(&dir);
+
+        assert!(ingredients.pins().is_some());
+        assert!(
+            ingredients.mcp().is_none(),
+            "a host-pin store is not an MCP bundle"
+        );
+        assert!(
+            dir.path.join("mcp-approvals.json").is_file(),
+            "the store opens, and creates, the one pin file"
+        );
+    }
+
+    /// Global Constraint 18: `with_mcp` and `with_pin_store` are mutually exclusive. Asking for
+    /// the second after the first is a programming error that must fail loudly at startup, not
+    /// open two stores over one file.
+    #[test]
+    #[should_panic(expected = "one pin store per daemon per file")]
+    fn with_pin_store_after_with_mcp_is_refused_one_store_per_daemon_per_file() {
+        let dir = McpPinsTempDir::new("pin-store-after-mcp");
+        let with_mcp = live_ingredients_with_empty_mcp_config(&dir);
+        let _ = with_mcp.with_pin_store(dir.path.join("second-store.json"));
+    }
+
+    /// The same refusal for a second `with_pin_store`: two host-pin stores over one file are the
+    /// same two writers.
+    #[test]
+    #[should_panic(expected = "one pin store per daemon per file")]
+    fn with_pin_store_twice_is_refused_one_store_per_daemon_per_file() {
+        let dir = McpPinsTempDir::new("pin-store-twice");
+        let first = live_ingredients_with_pin_store(&dir);
+        let _ = first.with_pin_store(dir.path.join("second-store.json"));
+    }
+
+    /// The other order of the same refusal: `with_pin_store` first and `with_mcp` second would
+    /// open the MCP bundle's `PinStore` over the file the host-pin store already holds.
+    #[test]
+    #[should_panic(expected = "one pin store per daemon per file")]
+    fn with_mcp_after_with_pin_store_is_refused_one_store_per_daemon_per_file() {
+        let dir = McpPinsTempDir::new("mcp-after-pin-store");
+        let with_pin_store = live_ingredients_with_pin_store(&dir);
+        let _ = with_pin_store.with_mcp(
+            hephaestus_mcp::config::Config {
+                servers: BTreeMap::new(),
+            },
+            dir.path.join("second-store.json"),
+        );
+    }
+
+    /// What the refusal above must NOT take away: a second `with_mcp` still replaces the first
+    /// bundle, as it always has, and `pins()` follows the bundle that is left — still exactly one
+    /// store, still `Arc::ptr_eq` to `mcp()`'s.
+    #[test]
+    fn with_mcp_twice_still_replaces_the_bundle_and_pins_follows_it() {
+        let first_dir = McpPinsTempDir::new("mcp-twice-first");
+        let second_dir = McpPinsTempDir::new("mcp-twice-second");
+        let ingredients = live_ingredients_with_empty_mcp_config(&first_dir)
+            .with_mcp(
+                hephaestus_mcp::config::Config {
+                    servers: BTreeMap::new(),
+                },
+                second_dir.path.join("mcp-approvals.json"),
+            )
+            .expect("PinStore::open must succeed on a fresh temp directory");
+
+        let (_ops, mcp_store) = ingredients.mcp().expect("MCP is configured");
+        let pins = ingredients.pins().expect("with_mcp must set pins");
+        assert!(
+            Arc::ptr_eq(&pins, &mcp_store),
+            "pins() must follow the replacement bundle's store"
+        );
+    }
+
+    /// webfetch-plan.md Task 11: `build()`'s policy — which a CHILD's policy is made from — answers
+    /// `Allow` for a pinned host and `Ask` for any other, once a store is open. The pin covers
+    /// both default ports of its host and nothing else (coordinator ruling R4).
+    #[test]
+    fn build_policy_allows_a_pinned_host_and_asks_for_another() {
+        let dir = McpPinsTempDir::new("build-policy-web-approvals");
+        let ingredients = live_ingredients_with_pin_store(&dir);
+        ingredients
+            .pins()
+            .expect("with_pin_store opened the store")
+            .pin_web(&parsed_url("https://pinned.example/"), Timestamp(1))
+            .expect("pinning writes the file");
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, policy, _approver, _session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        assert_eq!(
+            policy.decide(&webfetch_call("https://pinned.example/docs?q=1"), &cwd),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.decide(&webfetch_call("http://pinned.example/other"), &cwd),
+            PolicyDecision::Allow,
+            "a default-port pin covers the host on both default ports"
+        );
+        match policy.decide(&webfetch_call("https://other.example/"), &cwd) {
+            PolicyDecision::Ask { summary } => assert!(
+                summary.contains("other.example is not an approved webfetch host"),
+                "{summary}"
+            ),
+            other => panic!("an unpinned host must ask, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                policy.decide(&webfetch_call("https://pinned.example:8443/"), &cwd),
+                PolicyDecision::Ask { .. }
+            ),
+            "a default-port pin must not cover another port"
+        );
+    }
+
+    /// With no store open, `build()` leaves its policy alone: no web approvals are wired, and a
+    /// `webfetch` call asks with core's own fail-closed reason.
+    #[test]
+    fn build_policy_has_no_web_approvals_wired_without_a_pin_store() {
+        let ingredients = LiveIngredients::new(openai_agent_config(), None);
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, policy, _approver, _session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        match policy.decide(&webfetch_call("https://example.com/"), &cwd) {
+            PolicyDecision::Ask { summary } => {
+                assert_eq!(summary, "no web approvals store is wired for this session")
+            }
+            other => panic!("expected the fail-closed Ask, got {other:?}"),
+        }
+    }
+
+    /// state-dir's own composition test, extended: `build()` still applies the injected eviction
+    /// directory when a pin store is open — the third step composes with the second, it does not
+    /// replace it — and the policy it returns is the one carrying the host approvals.
+    #[test]
+    fn build_still_applies_the_injected_eviction_dir_beside_the_web_approvals() {
+        let dir = McpPinsTempDir::new("build-composes-eviction");
+        let injected = PathBuf::from("/state/projects/some-key/evicted");
+        let ingredients = LiveIngredients::new(openai_agent_config(), None)
+            .with_eviction_dir(injected.clone())
+            .with_pin_store(dir.path.join("mcp-approvals.json"))
+            .expect("PinStore::open_without_mcp must succeed on a fresh temp directory");
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, policy, _approver, session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        assert_eq!(session.eviction_dir, injected);
+        assert_ne!(
+            session.eviction_dir,
+            cwd.join(".hephaestus-evicted"),
+            "the injected directory must still replace core's in-project default"
+        );
+        assert!(
+            matches!(
+                policy.decide(&webfetch_call("https://unpinned.example/"), &cwd),
+                PolicyDecision::Ask { summary }
+                    if summary.contains("unpinned.example is not an approved webfetch host")
+            ),
+            "the policy must carry the host approvals, not the bare one"
+        );
+    }
+
+    /// All three layers over `build_agent_parts`' answer at once: the MCP tail, the eviction
+    /// directory and the web approvals — and the approvals are the MCP bundle's OWN store, so a
+    /// host pinned through `mcp()`'s handle is seen by the policy `build()` returned earlier.
+    #[test]
+    fn build_composes_the_mcp_tail_the_eviction_dir_and_the_web_approvals() {
+        let dir = McpPinsTempDir::new("build-composes-all-three");
+        let injected = PathBuf::from("/state/projects/some-key/evicted");
+        let ingredients =
+            live_ingredients_with_empty_mcp_config(&dir).with_eviction_dir(injected.clone());
+        let cwd = std::env::temp_dir();
+        let (_providers, tools, policy, _approver, session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        let names = tool_names(&tools);
+        assert!(
+            names.iter().any(|n| n == "mcp_search") && names.iter().any(|n| n == "mcp_call"),
+            "the MCP tail must survive the third step, got {names:?}"
+        );
+        assert_eq!(session.eviction_dir, injected);
+
+        let (_ops, mcp_store) = ingredients.mcp().expect("MCP is configured");
+        mcp_store
+            .pin_web(&parsed_url("https://shared.example/"), Timestamp(2))
+            .expect("pinning writes the file");
+        assert_eq!(
+            policy.decide(&webfetch_call("https://shared.example/x"), &cwd),
+            PolicyDecision::Allow,
+            "the policy's approvals must be the MCP bundle's own store"
+        );
+    }
+
+    /// webfetch-plan.md Task 11: `with_web_proxy` reaches the adapter. The source is asked
+    /// exactly once per fetch (`Fetcher::fetch`'s one proxy snapshot) and never at build time,
+    /// and a fetch through it ends as the source's own unusable route says — nothing sent.
+    #[test]
+    fn with_web_proxy_reaches_the_adapter_and_the_source_is_asked_once_per_fetch() {
+        let source = RecordingProxySource::new();
+        let ingredients = LiveIngredients::new(openai_agent_config(), None)
+            .with_web_proxy(Arc::clone(&source) as Arc<dyn crate::ProxySource>);
+        let web = ingredients
+            .web()
+            .expect("a LiveIngredients always answers its adapter");
+        assert_eq!(
+            source.times_asked(),
+            0,
+            "building the adapter must ask nothing: the source is asked when a fetch runs"
+        );
+
+        assert_eq!(
+            web.fetch("https://example.com/page", 1_000),
+            refused_by_the_test_proxy()
+        );
+        assert_eq!(source.times_asked(), 1, "once for the first fetch");
+        assert_eq!(
+            web.fetch("http://example.com/other", 1_000),
+            refused_by_the_test_proxy()
+        );
+        assert_eq!(source.times_asked(), 2, "and once more for the second");
+    }
+
+    /// `Server::turn_seam_inputs` is the one read site, and it reads the web adapter and the pin
+    /// store off the ingredients: the SAME `Arc`s `AgentIngredients::web()`/`pins()` answer, not
+    /// copies, so the turn's policy and tool context see the daemon's one store and one adapter.
+    #[test]
+    fn turn_seam_inputs_carry_the_ingredients_web_adapter_and_pin_store() {
+        let dir = McpPinsTempDir::new("seam-inputs-live");
+        let server = server_over(Box::new(live_ingredients_with_pin_store(&dir)));
+
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(7));
+
+        let web = seams
+            .web
+            .as_ref()
+            .expect("a LiveIngredients answers its adapter");
+        let ingredients_web = server.ingredients.web().expect("and so does the server's");
+        assert!(Arc::ptr_eq(web, &ingredients_web));
+        let pins = seams.pins.as_ref().expect("with_pin_store opened a store");
+        let ingredients_pins = server.ingredients.pins().expect("and so does the server's");
+        assert!(Arc::ptr_eq(pins, &ingredients_pins));
+        assert!(seams.mcp.is_none(), "no .mcp.json is configured");
+    }
+
+    /// Ingredients that keep every default — `NoProvidersConfigured` here — carry no adapter and
+    /// no store into a turn, so the `Agent` reaches `NoWeb` and the policy is left alone, exactly
+    /// as before this task.
+    #[test]
+    fn turn_seam_inputs_carry_neither_for_ingredients_that_keep_the_defaults() {
+        let server = test_server();
+
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(0));
+
+        assert!(seams.web.is_none());
+        assert!(seams.pins.is_none());
+        assert!(seams.mcp.is_none());
+    }
+
+    /// The fallback `turn_seam_inputs`' doc argues for: an ingredients type that overrides
+    /// `mcp()` and has never heard of `pins()` — `McpTestIngredients`, like every MCP double in
+    /// this workspace — still gets the stack's pin store, the MCP bundle's own. Keying the stack
+    /// on `pins()` alone would silently drop those doubles' MCP approvals.
+    #[test]
+    fn turn_seam_inputs_fall_back_to_the_mcp_bundles_store_for_ingredients_overriding_mcp_alone() {
+        let dir = McpPinsTempDir::new("seam-inputs-fallback");
+        let (ops, pins) = mcp_bundle(BTreeMap::new(), dir.path.join("mcp-approvals.json"));
+        let bundle_store = Arc::clone(&pins);
+        let server = server_over(Box::new(McpTestIngredients {
+            current: Arc::new(Mutex::new((ops, pins))),
+            next_call_id: std::sync::atomic::AtomicU64::new(0),
+        }));
+        assert!(
+            server.ingredients.pins().is_none(),
+            "the double overrides mcp() and keeps pins()'s default"
+        );
+
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(0));
+
+        let carried = seams
+            .pins
+            .as_ref()
+            .expect("the MCP bundle's store must stand in for pins()");
+        assert!(Arc::ptr_eq(carried, &bundle_store));
+        assert!(seams.web.is_none(), "the double keeps web()'s default too");
+    }
+
+    /// With no store open, `wrap_pin_policy` hands back the very policy it was given.
+    #[test]
+    fn wrap_pin_policy_without_a_store_returns_the_policy_it_was_given() {
+        let server = test_server();
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(0));
+        assert!(seams.pins.is_none() && seams.mcp.is_none());
+
+        let policy = wrap_pin_policy(&seams, None, Box::new(SentinelPolicy));
+
+        assert_eq!(
+            policy.decide(&webfetch_call("https://example.com/"), Path::new("/repo")),
+            PolicyDecision::Deny {
+                reason: "sentinel".to_string()
+            },
+            "no store, no stack: the caller's policy must come back untouched"
+        );
+    }
+
+    /// With a store and no MCP, `wrap_pin_policy` builds the stack over the store — and drops the
+    /// policy it was given: a pinned host is `Allow`, another `Ask`s with §6.5's summary, and
+    /// `remember` (what `orchestrator::gate` calls after "Allow always") pins the scope that
+    /// summary named, on disk, so the next fetch of the host is unasked.
+    #[test]
+    fn wrap_pin_policy_over_a_store_asks_then_remembers_an_allow_always() {
+        let dir = McpPinsTempDir::new("wrap-pin-policy-web");
+        let server = server_over(Box::new(live_ingredients_with_pin_store(&dir)));
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(42));
+        let policy = wrap_pin_policy(&seams, None, Box::new(SentinelPolicy));
+        let cwd = Path::new("/repo");
+
+        let call = webfetch_call("https://docs.example/guide");
+        match policy.decide(&call, cwd) {
+            PolicyDecision::Ask { summary } => assert!(
+                summary.contains("docs.example is not an approved webfetch host"),
+                "{summary}"
+            ),
+            other => panic!(
+                "the stack is built over the store, so the sentinel must be gone and an \
+                 unpinned host must ask, got {other:?}"
+            ),
+        }
+
+        policy.remember(&call, cwd);
+
+        assert_eq!(
+            policy.decide(&webfetch_call("https://docs.example/other"), cwd),
+            PolicyDecision::Allow,
+            "the pinned scope covers every path of the host"
+        );
+        assert_eq!(
+            policy.decide(&webfetch_call("http://docs.example/"), cwd),
+            PolicyDecision::Allow,
+            "and both default ports"
+        );
+        assert!(
+            matches!(
+                policy.decide(&webfetch_call("https://docs.example:8443/"), cwd),
+                PolicyDecision::Ask { .. }
+            ),
+            "but no other port"
+        );
+        let on_disk = std::fs::read_to_string(dir.path.join("mcp-approvals.json"))
+            .expect("the pin file exists");
+        assert!(on_disk.contains("\"webfetch:docs.example\""), "{on_disk}");
+    }
+
+    /// With MCP configured too, the SAME stack keeps the MCP approvals wired beside the web ones:
+    /// an unscoped `mcp_search` asks with its own reason (it could only say that with approvals
+    /// wired — unwired it says "no MCP approvals store is wired"), and `webfetch` asks about its
+    /// host. This is what the old `wrap_mcp_policy` did for MCP, preserved.
+    #[test]
+    fn wrap_pin_policy_keeps_the_mcp_approvals_wired_beside_the_web_ones() {
+        let dir = McpPinsTempDir::new("wrap-pin-policy-mcp");
+        let server = server_over(Box::new(live_ingredients_with_empty_mcp_config(&dir)));
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(1));
+        let observing = seams.observing_mcp().expect("MCP is configured");
+        let policy = wrap_pin_policy(&seams, Some(&observing), Box::new(SentinelPolicy));
+        let cwd = Path::new("/repo");
+
+        let search = ToolCallRef {
+            id: ToolCallId::new("mcp-call"),
+            slot: 0,
+            name: "mcp_search".to_string(),
+            args: serde_json::json!({"query": ""}),
+        };
+        match policy.decide(&search, cwd) {
+            PolicyDecision::Ask { summary } => assert!(
+                summary.contains("searches every configured server"),
+                "MCP approvals must be wired, got {summary}"
+            ),
+            other => panic!("expected an Ask, got {other:?}"),
+        }
+        match policy.decide(&webfetch_call("https://docs.example/"), cwd) {
+            PolicyDecision::Ask { summary } => assert!(
+                summary.contains("docs.example is not an approved webfetch host"),
+                "{summary}"
+            ),
+            other => panic!("expected an Ask, got {other:?}"),
+        }
+    }
+
+    /// webfetch.md §6.5, "Child (`NoAsk`)": a blocking child's stack is `wrap_child_mode_policy`
+    /// over `build()`'s policy — exactly what both delegates build — and it is `Allow` for an
+    /// approved host and a `Deny` carrying the summary VERBATIM for any other: approved hosts
+    /// only, never a prompt.
+    #[test]
+    fn a_blocking_childs_stack_allows_a_pinned_host_and_denies_any_other_with_the_summary() {
+        let dir = McpPinsTempDir::new("child-stack");
+        let ingredients = live_ingredients_with_pin_store(&dir);
+        ingredients
+            .pins()
+            .expect("with_pin_store opened the store")
+            .pin_web(&parsed_url("https://pinned.example/"), Timestamp(1))
+            .expect("pinning writes the file");
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, built, _approver, _session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        let unpinned = webfetch_call("https://other.example/x");
+        let summary = match built.decide(&unpinned, &cwd) {
+            PolicyDecision::Ask { summary } => summary,
+            other => panic!("build()'s policy must ask for an unpinned host, got {other:?}"),
+        };
+
+        let child = crate::delegate::wrap_child_mode_policy(PermissionMode::Ask, built);
+
+        assert_eq!(
+            child.decide(&webfetch_call("https://pinned.example/p"), &cwd),
+            PolicyDecision::Allow
+        );
+        match child.decide(&unpinned, &cwd) {
+            PolicyDecision::Deny { reason } => assert!(
+                reason.contains(&summary),
+                "NoAsk must carry the summary verbatim: {reason}"
+            ),
+            other => panic!("a child must be denied, never asked, got {other:?}"),
+        }
+    }
+
+    /// A `Plan`-mode parent's child gets §6.5's Plan text through `ModePolicy`, exactly as a
+    /// top-level turn does, and an approved host still works in Plan.
+    #[test]
+    fn a_plan_mode_childs_unpinned_fetch_gets_the_plan_text_and_a_pinned_one_still_works() {
+        let dir = McpPinsTempDir::new("child-stack-plan");
+        let ingredients = live_ingredients_with_pin_store(&dir);
+        ingredients
+            .pins()
+            .expect("with_pin_store opened the store")
+            .pin_web(&parsed_url("https://pinned.example/"), Timestamp(1))
+            .expect("pinning writes the file");
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, built, _approver, _session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        let unpinned = webfetch_call("https://other.example/x");
+        let summary = match built.decide(&unpinned, &cwd) {
+            PolicyDecision::Ask { summary } => summary,
+            other => panic!("build()'s policy must ask for an unpinned host, got {other:?}"),
+        };
+
+        let child = crate::delegate::wrap_child_mode_policy(PermissionMode::Plan, built);
+
+        assert_eq!(
+            child.decide(&unpinned, &cwd),
+            PolicyDecision::Deny {
+                reason: hephaestus_core::plan_fetch_denial(&summary)
+            }
+        );
+        assert_eq!(
+            child.decide(&webfetch_call("https://pinned.example/p"), &cwd),
+            PolicyDecision::Allow
+        );
+    }
+
+    /// A DETACHED child starts through the ordinary submit path, so it gets the parent-shaped
+    /// stack (`wrap_pin_policy`) with `NoAsk` outside it (`wrap_session_policy`, `is_child`):
+    /// an unpinned host is a `Deny` carrying the summary, and even an `AllowAlways` reaching
+    /// `remember` cannot pin anything, because `NoAsk::remember` is a no-op.
+    #[test]
+    fn a_detached_childs_stack_denies_an_unpinned_host_and_allow_always_pins_nothing() {
+        let dir = McpPinsTempDir::new("detached-child-stack");
+        let server = server_over(Box::new(live_ingredients_with_pin_store(&dir)));
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(5));
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, built, _approver, _session) = server
+            .ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+
+        let stack = wrap_session_policy(
+            PermissionMode::Ask,
+            true,
+            wrap_pin_policy(&seams, None, built),
+        );
+
+        let call = webfetch_call("https://child.example/x");
+        match stack.decide(&call, &cwd) {
+            PolicyDecision::Deny { reason } => assert!(
+                reason.contains("child.example is not an approved webfetch host"),
+                "{reason}"
+            ),
+            other => panic!("a detached child must be denied, never asked, got {other:?}"),
+        }
+
+        stack.remember(&call, &cwd);
+
+        let store = server.ingredients.pins().expect("the store is open");
+        assert!(
+            matches!(
+                hephaestus_core::WebApprovals::status(&*store, "https://child.example/x"),
+                hephaestus_core::WebApproval::Unpinned { .. }
+            ),
+            "nothing a child does can pin a host"
+        );
+    }
+
+    /// webfetch-plan.md Task 11, the design review's rediscovery finding: a `rediscover()`-built
+    /// `LiveIngredients` carries the SAME pin store `Arc`, the SAME adapter `Arc` and the same
+    /// eviction directory the provider-less daemon was built with — one store and one adapter per
+    /// daemon, never reopened or rebuilt — and `eviction_dir` still composes beside them.
+    #[test]
+    fn rediscovered_ingredients_carry_the_same_pin_store_web_adapter_and_eviction_dir() {
+        let dir = McpPinsTempDir::new("rediscover-carries-pins-and-web");
+        let injected = PathBuf::from("/state/projects/some-key/evicted");
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_eviction_dir(injected.clone())
+        .with_pin_store(dir.path.join("mcp-approvals.json"))
+        .expect("PinStore::open_without_mcp must succeed on a fresh temp directory");
+        let original_pins = Arc::clone(
+            ingredients
+                .pins
+                .as_ref()
+                .expect("with_pin_store must set pins"),
+        );
+        let original_web = Arc::clone(&ingredients.web) as Arc<dyn hephaestus_core::WebOperations>;
+
+        let server = server_after_rediscovery(ingredients, &transport);
+
+        let rebuilt_pins = server
+            .ingredients
+            .pins()
+            .expect("the rediscovered LiveIngredients must answer pins()");
+        assert!(
+            Arc::ptr_eq(&rebuilt_pins, &original_pins),
+            "rediscovery must carry the daemon's one pin store, not open a second"
+        );
+        let rebuilt_web = server
+            .ingredients
+            .web()
+            .expect("the rediscovered LiveIngredients must answer web()");
+        assert!(
+            Arc::ptr_eq(&rebuilt_web, &original_web),
+            "rediscovery must carry the daemon's one web adapter, not build a second"
+        );
+        let (_providers, _tools, _policy, _approver, session) = server
+            .ingredients
+            .build(Path::new("/repo"), "qwen3:8b")
+            .expect("the rebuilt ingredients must build real per-turn parts now");
+        assert_eq!(
+            session.eviction_dir, injected,
+            "the eviction directory must ride along with the pin store and the adapter"
+        );
+    }
+
+    /// The design review's finding, tested at the seam it names: `RediscoveringNoProviders::
+    /// with_mcp` never set `pins`, so a daemon that started provider-less with `.mcp.json`
+    /// rediscovered a `LiveIngredients` with MCP and no `pins()`, and the stack keyed on the store
+    /// silently dropped the MCP approvals. Now `with_mcp` sets `pins` to the bundle's store, and
+    /// the rediscovered ingredients' `pins()` is `Arc::ptr_eq` to its `mcp()` store.
+    #[test]
+    fn a_provider_less_daemon_with_mcp_alone_rediscovers_with_pins_identical_to_its_mcp_store() {
+        let dir = McpPinsTempDir::new("rediscover-mcp-pins");
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_mcp(
+            hephaestus_mcp::config::Config {
+                servers: BTreeMap::new(),
+            },
+            dir.path.join("mcp-approvals.json"),
+        )
+        .expect("PinStore::open must succeed on a fresh temp directory");
+        let bundle_store = Arc::clone(
+            &ingredients
+                .mcp
+                .as_ref()
+                .expect("with_mcp must set the bundle")
+                .pins,
+        );
+        assert!(
+            Arc::ptr_eq(
+                ingredients
+                    .pins
+                    .as_ref()
+                    .expect("with_mcp must also set pins, before any rediscovery"),
+                &bundle_store
+            ),
+            "pins is the bundle's store itself, not a second one"
+        );
+
+        let server = server_after_rediscovery(ingredients, &transport);
+
+        let (_ops, mcp_store) = server
+            .ingredients
+            .mcp()
+            .expect("the MCP bundle must survive rediscovery");
+        let pins = server
+            .ingredients
+            .pins()
+            .expect("pins() must survive rediscovery too: the stack is keyed on it");
+        assert!(
+            Arc::ptr_eq(&pins, &mcp_store),
+            "pins() and mcp()'s store must be one Arc after rediscovery as before it"
+        );
+        assert!(Arc::ptr_eq(&pins, &bundle_store));
+    }
+
+    /// Global Constraint 18 holds on the provider-less path too: `with_pin_store` after `with_mcp`
+    /// is refused, loudly, rather than opening a second store over the file.
+    #[test]
+    #[should_panic(expected = "one pin store per daemon per file")]
+    fn rediscovering_with_pin_store_after_with_mcp_is_refused_one_store_per_daemon_per_file() {
+        let dir = McpPinsTempDir::new("rediscover-pin-store-after-mcp");
+        let with_mcp = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(ScriptedDiscoveryTransport::new()),
+        )
+        .with_mcp(
+            hephaestus_mcp::config::Config {
+                servers: BTreeMap::new(),
+            },
+            dir.path.join("mcp-approvals.json"),
+        )
+        .expect("PinStore::open must succeed on a fresh temp directory");
+        let _ = with_mcp.with_pin_store(dir.path.join("second-store.json"));
+    }
+
+    /// And the other order, on the provider-less path too.
+    #[test]
+    #[should_panic(expected = "one pin store per daemon per file")]
+    fn rediscovering_with_mcp_after_with_pin_store_is_refused_one_store_per_daemon_per_file() {
+        let dir = McpPinsTempDir::new("rediscover-mcp-after-pin-store");
+        let with_pin_store = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(ScriptedDiscoveryTransport::new()),
+        )
+        .with_pin_store(dir.path.join("mcp-approvals.json"))
+        .expect("PinStore::open_without_mcp must succeed on a fresh temp directory");
+        let _ = with_pin_store.with_mcp(
+            hephaestus_mcp::config::Config {
+                servers: BTreeMap::new(),
+            },
+            dir.path.join("second-store.json"),
+        );
+    }
+
+    /// The proxy source `cli` hands a provider-less daemon at startup is the one a rediscovered
+    /// daemon fetches through: `RediscoveringNoProviders::with_web_proxy`'s adapter is carried onto
+    /// the `LiveIngredients` `rediscover` builds, so that adapter asks the source — once per fetch,
+    /// nothing sent. Without the carry the rebuilt ingredients would fetch with no source at all,
+    /// straight past the proxy the user configured.
+    #[test]
+    fn rediscovered_ingredients_fetch_through_the_proxy_source_given_at_startup() {
+        let source = RecordingProxySource::new();
+        let transport = ScriptedDiscoveryTransport::new();
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_web_proxy(Arc::clone(&source) as Arc<dyn crate::ProxySource>);
+
+        let server = server_after_rediscovery(ingredients, &transport);
+
+        let web = server
+            .ingredients
+            .web()
+            .expect("the rediscovered LiveIngredients must answer web()");
+        assert_eq!(
+            source.times_asked(),
+            0,
+            "nothing is asked until a fetch runs"
+        );
+        assert_eq!(
+            web.fetch("https://example.com/", 1_000),
+            refused_by_the_test_proxy(),
+            "the rebuilt adapter must be the one built over the startup source"
+        );
+        assert_eq!(source.times_asked(), 1);
     }
 
     /// Task 9 test 6: the default `[provider]` profile is first (named by its own model tag,
@@ -22466,18 +23666,22 @@ mod tests {
     /// already uses: scans the PRODUCTION half of this file (everything before `mod tests`, so
     /// this test's own string literals can never self-match) for each function's body and
     /// asserts (a) both call [`install_turn_seams`], and (b) NEITHER calls `agent.set_mcp(`,
-    /// `agent.set_compaction_hooks(` or `agent.set_tool_hooks(` directly — because a direct call
-    /// added to one path and not the other is exactly the drift that produced this task: the
-    /// threaded path ran with none of the three from Task 3c's selector flip (which made it the
-    /// only path a real daemon takes) until 2026-09-21, and `web/tests/e2e/hooks.spec.ts` and
-    /// `mcp.spec.ts` are what measured it.
+    /// `agent.set_web(`, `agent.set_compaction_hooks(` or `agent.set_tool_hooks(` directly —
+    /// because a direct call added to one path and not the other is exactly the drift that
+    /// produced this task: the threaded path ran with none of the three from Task 3c's selector
+    /// flip (which made it the only path a real daemon takes) until 2026-09-21, and
+    /// `web/tests/e2e/hooks.spec.ts` and `mcp.spec.ts` are what measured it.
+    ///
+    /// **Renamed from `…_install_the_same_three_seams` by webfetch-plan.md Task 11**, which added
+    /// the web seam as a fourth: `agent.set_web(` joined the forbidden direct calls, and the name
+    /// no longer carries a count that the next seam would falsify.
     ///
     /// A behavioural companion, not a substitute: `hooks_fire_on_a_threaded_turn`,
     /// `a_threaded_turn_observes_its_mcp_servers_like_an_inline_one` and
     /// `a_threaded_turns_compaction_pass_runs_the_server_compaction_hook`
     /// (`crates/server/tests/`) each prove one seam actually fires through a real turn thread.
     #[test]
-    fn inline_and_threaded_turns_install_the_same_three_seams() {
+    fn inline_and_threaded_turns_install_the_same_seams() {
         let src = include_str!("dispatch.rs");
         let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
         for (name, marker) in [
@@ -22500,6 +23704,7 @@ mod tests {
             );
             for direct in [
                 "agent.set_mcp(",
+                "agent.set_web(",
                 "agent.set_compaction_hooks(",
                 "agent.set_tool_hooks(",
             ] {
