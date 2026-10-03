@@ -46,12 +46,12 @@ use crate::proxy::{self, Endpoint, Route};
 use crate::resolve::HopError;
 use crate::url::{FetchUrl, Host, Scheme};
 
-/// What stands in for the key wherever the key would have been shown. The websearch spec's own
-/// word: "Any provider error text shown anywhere has the key replaced by `[redacted]` first."
+/// What stands in for the key wherever the key would have been shown. docs/design/websearch.md's
+/// own word: "Any provider error text shown anywhere has the key replaced by `[redacted]` first."
 const REDACTED: &str = "[redacted]";
 
 /// What both JSON headers say: the request is JSON (`Content-Type`) and the answer is wanted as
-/// JSON (`Accept`). The websearch spec's own words for Tavily's request.
+/// JSON (`Accept`). docs/design/websearch.md's own words for Tavily's request.
 const JSON: &str = "application/json";
 
 /// What one [`Fetcher::post_json`] call produced: plain owned data, the key nowhere in it.

@@ -266,7 +266,7 @@ pub enum Capability {
     Approvals,
     /// `turn/compact`.
     Compaction,
-    /// `models/list` (spec §4.2/§5.2), and `websearch/key` (the websearch spec — daemon-level
+    /// `models/list` (spec §4.2/§5.2), and `websearch/key` (docs/design/websearch.md — daemon-level
     /// provider configuration, session-less like the roster, so it joins this arm rather than
     /// minting one the spec does not name). Its own capability rather than
     /// `Request::capability() -> None`: `None` is reserved for `initialize`, the one method

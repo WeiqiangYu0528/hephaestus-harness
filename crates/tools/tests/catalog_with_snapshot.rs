@@ -70,7 +70,7 @@ fn catalog_with_mcp_is_exactly_catalog_plus_two_appended_last() {
     );
 }
 
-// ---- every feature on (the websearch spec, user rulings 2026-10-03) ------------------------------
+// ---- every feature on (docs/design/websearch.md, user rulings 2026-10-03) ------------------------
 //
 // `catalog_with.snapshot.txt` above pins the MCP-only catalog, and it has to stay that: `crates/
 // server/tests/mcp.rs` compares a three-MCP-server session's `Preamble` against it byte for byte,

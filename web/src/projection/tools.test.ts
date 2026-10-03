@@ -58,6 +58,36 @@ describe("argsSummary", () => {
     expect(argsSummary("webfetch", { url })).toBe(`${url.slice(0, SUMMARY_MAX_CHARS)}…`);
   });
 
+  // docs/design/websearch.md: the query is the thing a person scans a `websearch` card for, so the
+  // card shows it, not `{"query":"..."}`. `webfetch`'s shape and the same ~60-char budget; the
+  // approval card, not this summary, is where the whole query is shown. Mirrors the `"websearch"`
+  // arm added to `args_summary` in `crates/tui/src/chat.rs`.
+  it("picks websearch's query, verbatim", () => {
+    expect(argsSummary("websearch", { query: "rust ownership rules" })).toBe("rust ownership rules");
+    expect(argsSummary("websearch", { query: '"exact phrase" site:docs.rs', max_results: 3 })).toBe('"exact phrase" site:docs.rs');
+  });
+
+  it("flattens a multi-line websearch query to one line and truncates a long one like any other summary", () => {
+    expect(argsSummary("websearch", { query: "two\nlines" })).toBe("two ⏎ lines");
+    const query = "q".repeat(SUMMARY_MAX_CHARS + 20);
+    expect(argsSummary("websearch", { query })).toBe(`${query.slice(0, SUMMARY_MAX_CHARS)}…`);
+  });
+
+  it("falls back to compact JSON for a websearch call whose query is missing or not a string", () => {
+    expect(argsSummary("websearch", { max_results: 3 })).toBe('{"max_results":3}');
+    expect(argsSummary("websearch", { query: 42 })).toBe('{"query":42}');
+    expect(argsSummary("websearch", { query: null })).toBe('{"query":null}');
+    expect(argsSummary("websearch", { query: ["rust"] })).toBe('{"query":["rust"]}');
+    expect(argsSummary("websearch", {})).toBe("");
+    expect(argsSummary("websearch", null)).toBe("");
+  });
+
+  it("only websearch takes the query arm: any other tool's query argument is just JSON", () => {
+    expect(argsSummary("webfetch", { query: "rust" })).toBe('{"query":"rust"}');
+    expect(argsSummary("grep", { query: "rust" })).toBe('{"query":"rust"}');
+    expect(argsSummary("bash", { query: "rust" })).toBe('{"query":"rust"}');
+  });
+
   it("falls back to compact JSON for an unknown tool name", () => {
     expect(argsSummary("grep", { pattern: "x" })).toBe('{"pattern":"x"}');
   });

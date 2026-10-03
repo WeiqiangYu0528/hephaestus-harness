@@ -202,17 +202,20 @@ const ARGUMENT_INDENT: usize = 4;
 ///
 /// Per-tool, because the argument that matters differs by tool and burying it in pretty JSON
 /// is its own kind of hiding: `bash` is its whole `command`, the file tools are their `path`,
-/// `webfetch` is its `url` (webfetch.md §9.3), and anything else — including a call whose
-/// expected argument is missing or not a string — falls back to pretty-printed JSON, which is
-/// honest for a tool this client has never heard of. Nothing here truncates; overlong text
-/// WRAPS (server-crate.md §6.4.5a). The URL is shown verbatim and never parsed: which host and
-/// port "Allow always" would approve is the approval summary's job (webfetch.md §6.5), which
-/// `draw` wraps beneath it.
+/// `webfetch` is its `url` (webfetch.md §9.3), `websearch` is its `query`
+/// (docs/design/websearch.md), and anything else — including a call whose expected argument is
+/// missing or not a string — falls back to pretty-printed JSON, which is honest for a tool this
+/// client has never heard of. Nothing here truncates; overlong text WRAPS (server-crate.md
+/// §6.4.5a). The URL is shown verbatim and never parsed: which host and port "Allow always" would
+/// approve is the approval summary's job (webfetch.md §6.5), which `draw` wraps beneath it. The
+/// query is shown verbatim too, because it is the text about to be sent to a third party; which
+/// provider that is, and what "Allow always" pins, is again the server's summary beneath it.
 fn argument_lines(name: &str, args: &serde_json::Value, width: usize) -> Vec<String> {
     let single = match name {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
         "webfetch" => args.get("url").and_then(|v| v.as_str()),
+        "websearch" => args.get("query").and_then(|v| v.as_str()),
         _ => None,
     };
     let text = match single {
@@ -815,6 +818,131 @@ mod tests {
             !screen.contains("max_bytes"),
             "an argument that only lowers the cap is not what a human approves: {screen}"
         );
+    }
+
+    // --- `websearch` (docs/design/websearch.md) ---------------------------------------------
+
+    /// The approval summary `server`'s `WebApprovals` writes for an unpinned `websearch` call
+    /// (docs/design/websearch.md's "Approval card summary"), byte for byte: this client can only
+    /// show it, because the provider is the server's to name.
+    const SUMMARY_WEBSEARCH: &str = r#"Web search sends your query to Tavily (api.tavily.com). "Allow always" approves every later Tavily search."#;
+
+    /// `websearch`'s one argument line is its `query`, the way `bash`'s is its `command` — not
+    /// pretty JSON, and not `max_results`, which changes how much comes back and not what
+    /// leaves. The query is shown verbatim: what a human approves is the text that is about to be
+    /// sent to a third party.
+    #[test]
+    fn argument_lines_returns_the_query_of_a_websearch_call() {
+        let query = "rust borrow checker lifetimes";
+        assert_eq!(
+            argument_lines("websearch", &json!({ "query": query }), 80),
+            vec![query.to_string()]
+        );
+        assert_eq!(
+            argument_lines(
+                "websearch",
+                &json!({ "query": query, "max_results": 3 }),
+                80
+            ),
+            vec![query.to_string()]
+        );
+        // A query near the 400-character cap wraps and loses nothing: its words come back whole.
+        let long = vec!["alpha"; 66].join(" ");
+        assert!(long.chars().count() <= 400);
+        let rows = argument_lines("websearch", &json!({ "query": long.clone() }), 40);
+        assert!(rows.len() > 8, "wrapped over many rows: {}", rows.len());
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+        assert_eq!(rows.join(" "), long);
+    }
+
+    /// A `websearch` call whose `query` is missing, or not a string, must not render an empty
+    /// WHAT: it degrades to pretty-printed JSON, which still names everything present (the
+    /// `webfetch` precedent above).
+    #[test]
+    fn argument_lines_websearch_without_a_string_query_falls_back_to_pretty_json() {
+        assert_eq!(
+            argument_lines("websearch", &json!({ "max_results": 3 }), 80),
+            vec!["{", r#""max_results": 3"#, "}"]
+        );
+        assert_eq!(
+            argument_lines("websearch", &json!({ "query": 7 }), 80),
+            vec!["{", r#""query": 7"#, "}"]
+        );
+    }
+
+    /// Only `websearch` takes the query arm: another tool's `query` argument is pretty JSON.
+    #[test]
+    fn argument_lines_only_websearch_takes_the_query_arm() {
+        assert_eq!(
+            argument_lines("webfetch", &json!({ "query": "rust" }), 80),
+            vec!["{", r#""query": "rust""#, "}"]
+        );
+    }
+
+    /// The modal's WHAT for a `websearch` call is the query itself, verbatim, on one row of its
+    /// own under the tool's name — never `{ "query": ... }` JSON, which is what an arm-less
+    /// `argument_lines` shows (and what the web card's `singleArgumentText` is a port of).
+    #[test]
+    fn a_websearch_call_shows_its_query_in_the_modal_not_json() {
+        let query = "rust borrow checker lifetimes";
+        let mut app = app_mid_turn();
+        app.update(approval_request_for(
+            0,
+            "call_ws",
+            "websearch",
+            json!({ "query": query, "max_results": 3 }),
+            SUMMARY_WEBSEARCH,
+        ));
+        let lines = snapshot(&mut app, 62, 24);
+        let rows: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
+        assert!(
+            rows.contains(&"websearch"),
+            "the tool is named on its own row: {rows:?}"
+        );
+        assert!(
+            rows.contains(&query),
+            "the query is one verbatim row: {rows:?}"
+        );
+        let screen = lines.join("\n");
+        assert!(
+            !screen.contains("\"query\""),
+            "the query arm, not the pretty-JSON fallback: {screen}"
+        );
+        assert!(
+            !screen.contains("max_results"),
+            "an argument that only changes how much comes back is not what a human approves: \
+             {screen}"
+        );
+    }
+
+    /// The approval summary names the provider the query goes to and what "Allow always" pins.
+    /// It is the server's own sentence and it wraps, never clamps: shown whole at every width
+    /// from a cramped terminal to a wide one.
+    #[test]
+    fn the_modal_shows_the_websearch_summary_whole_wrapped_never_cut() {
+        for width in [40u16, 62, 100, 160] {
+            let mut app = app_mid_turn();
+            app.update(approval_request_for(
+                0,
+                "call_ws",
+                "websearch",
+                json!({ "query": "rust borrow checker lifetimes" }),
+                SUMMARY_WEBSEARCH,
+            ));
+            let lines = snapshot(&mut app, width, 30);
+            let reassembled = lines
+                .iter()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                reassembled.contains(SUMMARY_WEBSEARCH),
+                "width {width}: the rows must reassemble into the summary verbatim: {reassembled}"
+            );
+        }
     }
 
     /// webfetch.md §6.5, coordinator ruling R4 (2026-10-02): the approval summary names exactly

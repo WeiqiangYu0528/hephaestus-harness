@@ -46,6 +46,24 @@
 //!   `chmod 700 <path>` (coordinator ruling R8; see `shell_word` and [`PinStoreError`]'s
 //!   `Display`).
 //!
+//! # Search-provider pins (docs/design/websearch.md, brief S5)
+//!
+//! The same file, lock and writer also hold the one consent a web SEARCH needs. Every search sends
+//! the model's query to the provider, so it asks first, once per provider: "Allow always" pins the
+//! provider and covers every later search, whatever the query says. The key is
+//! `websearch:` + the provider id (`websearch:tavily`, [`crate::web_ops::SEARCH_PROVIDER_ID`]) and
+//! the value is `{"pinned_at": ..}`. The three key spaces cannot collide: an MCP key is hex, a host
+//! key starts `webfetch:`, a provider key `websearch:` — and `f` sorts before `s`, so the saved
+//! object lists hex keys, then `webfetch:` keys, then `websearch:` keys.
+//!
+//! * **A search pin and a host pin do not approve each other.** Approving every page of
+//!   `api.tavily.com` for `webfetch` is not consent to send queries to the search provider, and
+//!   approving the provider is not consent to fetch its host.
+//! * **Load and save follow the host pins' rules**: a `websearch:` key decodes as a provider pin
+//!   (its id must not be empty, its value must hold `pinned_at`), else [`PinStoreError::Corrupt`];
+//!   save serializes each record from its own struct. An older binary refuses a file that holds a
+//!   provider pin, as it refuses one that holds a host pin (pre-1.0: no downgrade promise).
+//!
 //! # Duplicated directory/file checks — a recorded debt, not an oversight
 //!
 //! [`PinStore::open`]'s symlink/non-directory/permission-bits/owner checks on the containing
@@ -162,6 +180,23 @@ impl HostPin {
             Some(port) => format!("{}:{port}", self.host),
         }
     }
+}
+
+/// The pin file's key namespace for search-provider pins: `websearch:` + the provider id. Disjoint
+/// from a hex digest and from [`HOST_KEY_PREFIX`], so a loader tells the three kinds of entry apart
+/// by key alone.
+///
+/// PROVENANCE: docs/design/websearch.md, "Names": the pin key is `websearch:tavily` in the existing
+/// pin store; the prefix is that key without its provider id, so a second provider is a new key and
+/// not a new format.
+const SEARCH_KEY_PREFIX: &str = "websearch:";
+
+/// One approved search provider: the value stored under `websearch:` + its id. The timestamp is
+/// caller-supplied, like [`PinRecord`]'s.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+struct ProviderPin {
+    /// When the operator's `AllowAlways` produced this pin.
+    pinned_at: Timestamp,
 }
 
 /// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
@@ -432,6 +467,9 @@ struct Records {
     /// Host pins by SCOPE (`example.com`, `example.com:8443`): the file's key without
     /// [`HOST_KEY_PREFIX`].
     hosts: BTreeMap<String, HostPin>,
+    /// Search-provider pins by provider id (`tavily`): the file's key without
+    /// [`SEARCH_KEY_PREFIX`].
+    searches: BTreeMap<String, ProviderPin>,
 }
 
 /// One value of the saved object: a borrowed MCP pin or a borrowed host pin. `untagged`, so each
@@ -444,11 +482,13 @@ enum Entry<'a> {
     Mcp(&'a PinRecord),
     /// A host pin, under `webfetch:` + its scope.
     Host(&'a HostPin),
+    /// A search-provider pin, under `websearch:` + its provider id.
+    Search(&'a ProviderPin),
 }
 
 /// The whole store as the bytes [`PinStore::persist`] writes: one object, sorted by key (a hex
-/// fingerprint sorts ahead of every `webfetch:` key), so the file's bytes are a function of its
-/// content (mcp.md §6.4's property, kept).
+/// fingerprint sorts ahead of every `webfetch:` key, and those ahead of every `websearch:` key), so
+/// the file's bytes are a function of its content (mcp.md §6.4's property, kept).
 ///
 /// **Never through `serde_json::Value`** (webfetch.md §6.4, amended by the design review of
 /// 2026-10-02): this workspace's runtime build of `serde_json` does not enable `preserve_order`
@@ -464,14 +504,19 @@ fn encode_records(records: &Records) -> Vec<u8> {
     for (scope, host) in &records.hosts {
         entries.insert(format!("{HOST_KEY_PREFIX}{scope}"), Entry::Host(host));
     }
-    serde_json::to_vec(&entries).expect("a BTreeMap of PinRecord and HostPin always serializes")
+    for (provider, pin) in &records.searches {
+        entries.insert(format!("{SEARCH_KEY_PREFIX}{provider}"), Entry::Search(pin));
+    }
+    serde_json::to_vec(&entries)
+        .expect("a BTreeMap of PinRecord, HostPin and ProviderPin always serializes")
 }
 
 /// The inverse of [`encode_records`], for [`open_or_create_records`]; `None` is
 /// [`PinStoreError::Corrupt`]. The file is read as `BTreeMap<String, serde_json::Value>` (loading
 /// may use a `Value`: nothing reads its key order), then each entry decodes by its KEY: a
-/// `webfetch:` key is a [`HostPin`] whose own `host` and `port` must spell exactly that key, any
-/// other key is a [`PinRecord`], as before. A file with no `webfetch:` key is today's format.
+/// `webfetch:` key is a [`HostPin`] whose own `host` and `port` must spell exactly that key, a
+/// `websearch:` key is a [`ProviderPin`] under a non-empty provider id, any other key is a
+/// [`PinRecord`], as before. A file with neither prefix is today's format.
 fn decode_records(raw: &[u8]) -> Option<Records> {
     let entries: BTreeMap<String, serde_json::Value> = serde_json::from_slice(raw).ok()?;
     let mut records = Records::default();
@@ -482,6 +527,12 @@ fn decode_records(raw: &[u8]) -> Option<Records> {
                 return None;
             }
             records.hosts.insert(scope.to_owned(), pin);
+        } else if let Some(provider) = key.strip_prefix(SEARCH_KEY_PREFIX) {
+            if provider.is_empty() {
+                return None;
+            }
+            let pin: ProviderPin = serde_json::from_value(value).ok()?;
+            records.searches.insert(provider.to_owned(), pin);
         } else {
             let record: PinRecord = serde_json::from_value(value).ok()?;
             records.mcp.insert(McpFingerprint::new(key), record);
@@ -577,10 +628,12 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// correctly; nothing here changes with this task's `Arc`-ing of `Server.ingredients`/`clock`.
 ///
 /// **Amended by webfetch-plan.md Task 10; the argument is unchanged and now covers two entry
-/// points.** [`PinStore::pin`] and [`PinStore::pin_web`] each lock `self.records`, insert, and
-/// call the one private `persist`, which serializes the WHOLE store (MCP pins and host pins
-/// together) and writes `self.path` — still before the guard drops, so there is still exactly one
-/// write site in the module and a second writer's file is still a strict superset of the first's.
+/// points** (three since docs/design/websearch.md, [`PinStore::pin_search`], on the same terms).
+/// [`PinStore::pin`] and [`PinStore::pin_web`] each lock `self.records`, insert, and
+/// call the one private `persist`, which serializes the WHOLE store (MCP pins, host pins and
+/// provider pins together) and writes `self.path` — still before the guard drops, so there is
+/// still exactly one write site in the module and a second writer's file is still a strict
+/// superset of the first's.
 /// What keeps the FILE single-writer is webfetch-plan.md Global Constraint 18: one `PinStore` per
 /// daemon per file (`open_without_mcp` is for a daemon with no MCP bundle; with MCP configured
 /// the bundle's store IS the store).
@@ -931,7 +984,21 @@ impl PinStore {
         self.persist(&records)
     }
 
-    /// Writes the WHOLE store — MCP pins and host pins together — to `self.path`, mode preserved.
+    /// Pins the search provider `provider` (`tavily`) and persists the whole store, exactly as
+    /// [`Self::pin`] and [`Self::pin_web`] do; called by [`PinningPolicy::remember`], strictly after
+    /// an operator's own `AllowAlways` for a `websearch` call. The pin covers every later search to
+    /// that provider, whatever the query says. Re-pinning replaces the record, as `pin_web` does:
+    /// the in-memory map is authoritative while the daemon runs, even when the write fails.
+    pub fn pin_search(&self, provider: &str, at: Timestamp) -> Result<(), PinStoreError> {
+        let mut records = self.records.lock().expect("pin store mutex poisoned");
+        records
+            .searches
+            .insert(provider.to_owned(), ProviderPin { pinned_at: at });
+        self.persist(&records)
+    }
+
+    /// Writes the WHOLE store — MCP pins, host pins and provider pins together — to `self.path`,
+    /// mode preserved.
     /// The one write site in this module; callers hold `self.records`' guard across it (the
     /// argument on [`PinStore`]), which is why it takes the already-locked [`Records`] and never
     /// locks.
@@ -977,6 +1044,28 @@ impl hephaestus_core::WebApprovals for PinStore {
         let scope = parsed.pin_scope();
         let summary = unpinned_summary(&parsed, &scope);
         WebApproval::Unpinned { scope, summary }
+    }
+
+    /// What the store says about the search provider (docs/design/websearch.md): `Pinned` when the
+    /// file holds `websearch:tavily`, else `Unpinned` naming the provider as the scope "Allow
+    /// always" would pin, with the spec's card text (`core`'s constant, the one copy). A lookup
+    /// under the one lock: it connects to nothing and writes nothing. No URL is involved, so
+    /// `Malformed` cannot be the answer.
+    fn search_status(&self) -> WebApproval {
+        let pinned = self
+            .records
+            .lock()
+            .expect("pin store mutex poisoned")
+            .searches
+            .contains_key(crate::web_ops::SEARCH_PROVIDER_ID);
+        if pinned {
+            WebApproval::Pinned
+        } else {
+            WebApproval::Unpinned {
+                scope: crate::web_ops::SEARCH_PROVIDER_ID.to_string(),
+                summary: hephaestus_core::WEBSEARCH_APPROVAL_SUMMARY.to_string(),
+            }
+        }
     }
 }
 
@@ -1128,6 +1217,10 @@ impl McpApprovals for TurnScopedApprovals {
 /// `hephaestus_fetch::parse` and, on `Ok`, pins that URL's scope through [`PinStore::pin_web`]
 /// (a scope, not a fingerprint — there is no definition to hash and nothing to connect to); on
 /// anything else, a malformed URL included, it pins nothing.
+///
+/// **`websearch` (docs/design/websearch.md)** is recognized by `core::policy::WEBSEARCH_TOOL_NAME`
+/// and pins the one provider through [`PinStore::pin_search`], whatever the call's arguments: the
+/// approval was about where the query goes, not about what it says.
 pub struct PinningPolicy {
     inner: AllowlistPolicy,
     pins: Arc<PinStore>,
@@ -1200,6 +1293,15 @@ impl Policy for PinningPolicy {
             if let Some(Ok(url)) = parsed {
                 let _ = self.pins.pin_web(&url, self.now);
             }
+            return;
+        }
+        // `websearch`: the provider is what the card named, and what "Allow always" pins. Not an
+        // MCP tool either, so the arm returns, as `webfetch`'s does. A write error is dropped, as
+        // the others' are.
+        if call.name == hephaestus_core::policy::WEBSEARCH_TOOL_NAME {
+            let _ = self
+                .pins
+                .pin_search(crate::web_ops::SEARCH_PROVIDER_ID, self.now);
             return;
         }
         let Some((server, tool)) = Self::pin_target(call) else {
@@ -2554,6 +2656,193 @@ mod tests {
         assert!(store.records.lock().unwrap().mcp.is_empty());
         assert_eq!(file_text(&pin_file(&dir)), "{}", "nothing was written");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- search-provider pins: `websearch:tavily` (docs/design/websearch.md, brief S5) -------
+
+    /// The approval card's text for an unpinned search, character for character from the spec.
+    /// Typed out here rather than read from `core`'s constant, so the two cannot drift together.
+    const SEARCH_CARD: &str = "Web search sends your query to Tavily (api.tavily.com). \
+         \"Allow always\" approves every later Tavily search.";
+
+    /// A `websearch` call carrying `args`, as the model would send it.
+    fn websearch_call(args: serde_json::Value) -> ToolCallRef {
+        ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("search-1"),
+            slot: 0,
+            name: hephaestus_core::policy::WEBSEARCH_TOOL_NAME.to_string(),
+            args,
+        }
+    }
+
+    /// What the store says about the search provider, through the `WebApprovals` seam
+    /// `AllowlistPolicy` reads for every `websearch` call.
+    fn search_status(store: &PinStore) -> WebApproval {
+        hephaestus_core::WebApprovals::search_status(store)
+    }
+
+    fn unpinned_search() -> WebApproval {
+        WebApproval::Unpinned {
+            scope: "tavily".to_string(),
+            summary: SEARCH_CARD.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unpinned_search_provider_is_unpinned_with_its_scope_and_the_specs_card_text() {
+        let dir = temp_dir("search-unpinned");
+        let store = web_store(&dir);
+        assert_eq!(search_status(&store), unpinned_search());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinning_policy_remember_pins_the_search_provider_of_an_allow_always_websearch_call() {
+        let dir = temp_dir("policy-websearch");
+        let store = Arc::new(web_store(&dir));
+        let policy = web_policy(&store, 42);
+        let cwd = Path::new("/tmp");
+        let search = |query: &str| websearch_call(serde_json::json!({ "query": query }));
+
+        // Unpinned: the decision is the card's `Ask`, carrying the spec's text untouched.
+        let first = search("rust lifetimes");
+        let before = policy.decide(&first, cwd);
+        assert_eq!(
+            ask_summary(&before),
+            Some(SEARCH_CARD),
+            "an unpinned provider asks: {before:?}"
+        );
+        // `orchestrator::gate` calls `remember` after an `AllowAlways`. The provider is then
+        // approved for every later search, whatever the query says.
+        policy.remember(&first, cwd);
+        assert_eq!(search_status(&store), WebApproval::Pinned);
+        assert_eq!(policy.decide(&first, cwd), PolicyDecision::Allow);
+        assert_eq!(
+            policy.decide(&search("something else entirely"), cwd),
+            PolicyDecision::Allow
+        );
+
+        // The record carries the policy's own clock read, under the spec's key; no host pin and
+        // no MCP pin was written.
+        assert_eq!(
+            file_text(&pin_file(&dir)),
+            r#"{"websearch:tavily":{"pinned_at":42}}"#
+        );
+        assert!(store.records.lock().unwrap().hosts.is_empty());
+        assert!(store.records.lock().unwrap().mcp.is_empty());
+
+        // And it is on disk: a store reopened over the file still says `Pinned`.
+        drop(policy);
+        drop(store);
+        let reopened = web_store(&dir);
+        assert_eq!(search_status(&reopened), WebApproval::Pinned);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `decide` asks for every `websearch` call whatever its arguments, so an `AllowAlways` can
+    /// reach `remember` for a call the tool will then refuse as `invalid_args`: the approval was
+    /// about the provider, and the provider is what is pinned.
+    #[test]
+    fn remember_on_a_websearch_call_with_no_query_still_pins_the_provider() {
+        let dir = temp_dir("policy-websearch-no-query");
+        let store = Arc::new(web_store(&dir));
+        let policy = web_policy(&store, 7);
+
+        policy.remember(&websearch_call(serde_json::json!({})), Path::new("/tmp"));
+        assert_eq!(search_status(&store), WebApproval::Pinned);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The two consents are separate: approving every page on `api.tavily.com` for `webfetch`
+    /// does not approve sending queries to the search provider, and approving the provider does
+    /// not approve fetching its host.
+    #[test]
+    fn a_search_pin_and_a_host_pin_do_not_approve_each_other() {
+        let dir = temp_dir("search-vs-host");
+        let store = web_store(&dir);
+
+        store
+            .pin_web(&url("https://api.tavily.com/"), Timestamp(1))
+            .expect("pin_web must succeed");
+        assert_eq!(
+            web_status(&store, "https://api.tavily.com/search"),
+            WebApproval::Pinned
+        );
+        assert_eq!(
+            search_status(&store),
+            unpinned_search(),
+            "a pinned host is not a pinned search"
+        );
+
+        let other = temp_dir("search-vs-host-other");
+        let other_store = web_store(&other);
+        other_store
+            .pin_search("tavily", Timestamp(2))
+            .expect("pin_search must succeed");
+        assert_eq!(search_status(&other_store), WebApproval::Pinned);
+        let approval = web_status(&other_store, "https://api.tavily.com/search");
+        assert_eq!(
+            unpinned_scope(&approval),
+            Some("api.tavily.com"),
+            "a pinned search is not a pinned host: {approval:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_file_with_a_search_pin_round_trips_byte_identically_and_sorts_after_the_other_keys() {
+        // Hex fingerprints, then `webfetch:` keys, then `websearch:` keys: `f` < `s`.
+        let expected = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""webfetch:example.com":{"host":"example.com","pinned_at":30},"#,
+            r#""websearch:tavily":{"pinned_at":40}}"#,
+        ));
+        let dir = temp_dir("search-pin-bytes");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        // Built in the order furthest from sorted: search, MCP, host.
+        store
+            .pin_search("tavily", Timestamp(40))
+            .expect("pin_search must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(30))
+            .expect("pin_web must succeed");
+        assert_eq!(file_text(&path), expected);
+        drop(store);
+
+        // The file as written loads, and saving every record again, unchanged, rewrites the same
+        // bytes.
+        let reopened = web_store(&dir);
+        assert_eq!(search_status(&reopened), WebApproval::Pinned);
+        reopened
+            .pin_search("tavily", Timestamp(40))
+            .expect("pin_search must succeed");
+        assert_eq!(file_text(&path), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_record_that_does_not_decode_is_corrupt_and_left_as_it_was() {
+        for (name, contents) in [
+            (
+                "search-key-names-no-provider",
+                r#"{"websearch:":{"pinned_at":1}}"#,
+            ),
+            (
+                "search-record-without-pinned-at",
+                r#"{"websearch:tavily":{}}"#,
+            ),
+            (
+                "search-record-is-not-an-object",
+                r#"{"websearch:tavily":true}"#,
+            ),
+        ] {
+            assert_corrupt(name, contents);
+        }
     }
 
     // ---- open_without_mcp, and the directory's refusal (coordinator ruling R8) ----

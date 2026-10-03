@@ -212,6 +212,26 @@ describe("workLabel -- one verb phrase per kind of work, in order of first appea
     expect(label("webfetch", "webfetch", "webfetch")).toBe("Fetched pages");
   });
 
+  // docs/design/websearch.md: `websearch` has its OWN bucket, not `webfetch`'s -- a run that
+  // searched and then fetched says both, and a search is not "a page".
+  it("websearch: 'Searched the web' for one call, 'Ran web searches' for several", () => {
+    expect(label("websearch")).toBe("Searched the web");
+    expect(label("websearch", "websearch")).toBe("Ran web searches");
+    expect(label("websearch", "websearch", "websearch")).toBe("Ran web searches");
+  });
+
+  it("websearch is its own bucket: beside webfetch (either order) both phrases show, and neither counts the other", () => {
+    expect(label("websearch", "webfetch")).toBe("Searched the web, Fetched a page");
+    expect(label("webfetch", "websearch")).toBe("Fetched a page, Searched the web");
+    expect(label("websearch", "webfetch", "websearch", "webfetch")).toBe("Ran web searches, Fetched pages");
+    expect(label("webfetch", "webfetch", "websearch")).toBe("Fetched pages, Searched the web");
+  });
+
+  it("websearch is not 'Searched' either: grep and glob keep their own bucket", () => {
+    expect(label("websearch", "grep")).toBe("Searched the web, Searched");
+    expect(label("grep", "websearch", "glob")).toBe("Searched, Searched the web");
+  });
+
   it("any other tool is 'Used <name>' for one call and 'Used tools' once there are several", () => {
     expect(label("frobnicate")).toBe("Used frobnicate");
     expect(label("frobnicate", "frobnicate")).toBe("Used tools");
@@ -296,6 +316,18 @@ describe("workLabel -- present participle while the group runs", () => {
     expect(present("webfetch", "webfetch", "webfetch")).toBe("Fetching pages");
   });
 
+  it("websearch: 'Searching the web' for one call, 'Running web searches' for several", () => {
+    expect(present("websearch")).toBe("Searching the web");
+    expect(present("websearch", "websearch")).toBe("Running web searches");
+    expect(present("websearch", "websearch", "websearch")).toBe("Running web searches");
+  });
+
+  it("websearch beside webfetch keeps first-appearance order in the present participle too", () => {
+    expect(present("websearch", "webfetch")).toBe("Searching the web, Fetching a page");
+    expect(present("webfetch", "websearch")).toBe("Fetching a page, Searching the web");
+    expect(present("webfetch", "websearch", "webfetch", "websearch")).toBe("Fetching pages, Running web searches");
+  });
+
   it("any other tool is 'Using <name>' for one call and 'Using tools' once there are several", () => {
     expect(present("frobnicate")).toBe("Using frobnicate");
     expect(present("frobnicate", "frobnicate")).toBe("Using tools");
@@ -321,7 +353,7 @@ describe("workLabel -- present participle while the group runs", () => {
   });
 
   it("every phrase differs from its past form -- no bucket is left in the old tense by accident", () => {
-    for (const name of ["read", "write", "edit", "bash", "grep", "glob", "todo", "memory", "mcp_search", "mcp_call", "webfetch", "frobnicate"]) {
+    for (const name of ["read", "write", "edit", "bash", "grep", "glob", "todo", "memory", "mcp_search", "mcp_call", "webfetch", "websearch", "frobnicate"]) {
       expect(present(name), name).not.toBe(past(name));
       expect(present(name, name), name).not.toBe(past(name, name));
     }

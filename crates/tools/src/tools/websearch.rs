@@ -52,17 +52,17 @@ pub struct Websearch;
 /// The most characters in `query`. Counted in characters, not bytes, so a query in any script gets
 /// the same room.
 ///
-/// PROVENANCE: the websearch spec (user rulings, 2026-10-03): `query` is 1-400 characters. It is
-/// also Tavily's own guidance — openclaw's Tavily skill tells the model to keep a query under 400
-/// characters and to write a search query, not a prompt
+/// PROVENANCE: docs/design/websearch.md (user rulings, 2026-10-03): `query` is 1-400 characters. It
+/// is also Tavily's own guidance — openclaw's Tavily skill tells the model to keep a query under
+/// 400 characters and to write a search query, not a prompt
 /// (`extensions/tavily/skills/tavily/SKILL.md:34` and `:52`).
 pub const WEBSEARCH_MAX_QUERY_CHARS: usize = 400;
 
 /// How many results one search asks for when `max_results` is absent.
 ///
 /// PROVENANCE: openclaw `DEFAULT_SEARCH_COUNT = 5`
-/// (`src/agents/tools/web-search-provider-common.ts:54`), and the websearch spec: `max_results`
-/// defaults to 5.
+/// (`src/agents/tools/web-search-provider-common.ts:54`), and docs/design/websearch.md:
+/// `max_results` defaults to 5.
 pub const WEBSEARCH_DEFAULT_RESULTS: usize = 5;
 
 /// The most results one search asks for; a larger `max_results` is treated as this, and a smaller
@@ -70,7 +70,7 @@ pub const WEBSEARCH_DEFAULT_RESULTS: usize = 5;
 ///
 /// PROVENANCE: openclaw `MAX_SEARCH_COUNT = 10`
 /// (`src/agents/tools/web-search-provider-common.ts:55`), whose `max(1, min(MAX_SEARCH_COUNT, …))`
-/// clamp (`:68`) this tool's count rule ports; and the websearch spec: `max_results` is 1-10.
+/// clamp (`:68`) this tool's count rule ports; and docs/design/websearch.md: `max_results` is 1-10.
 pub const WEBSEARCH_MAX_RESULTS: usize = 10;
 
 /// The cut every hit's title gets, after the rewrite and never through a replacement.
@@ -119,8 +119,8 @@ const NOTICE_HEAD: &str =
 /// Where the human adds or replaces the key, worded once for the two messages that send them
 /// there.
 ///
-/// PROVENANCE: the websearch spec (user rulings, 2026-10-03): the key is typed by the human, in
-/// the app's Settings (write-only) or with `hephaestus configure web-search` in a terminal. The
+/// PROVENANCE: docs/design/websearch.md (user rulings, 2026-10-03): the key is typed by the human,
+/// in the app's Settings (write-only) or with `hephaestus configure web-search` in a terminal. The
 /// model never sees, sets or reads it.
 const KEY_PLACES: &str =
     "in Settings \u{2192} Web search, or with `hephaestus configure web-search` in a terminal";
@@ -381,9 +381,9 @@ fn frame(provider: &str, entries: &[String], omitted: usize) -> String {
 /// nothing the provider said is repeated in them; any other status carries the provider's detail,
 /// neutralized and cut like any other runtime string.
 ///
-/// 401 is the key being rejected. 429, 432 and 433 are the provider's rate and plan limits (the
-/// websearch spec); one sentence covers the three, because the model's next move is the same: do
-/// not retry now.
+/// 401 is the key being rejected. 429, 432 and 433 are the provider's rate and plan limits
+/// (docs/design/websearch.md); one sentence covers the three, because the model's next move is the
+/// same: do not retry now.
 fn status_text(provider: &str, status: u16, detail: &str) -> String {
     let provider = provider_name(provider);
     match status {

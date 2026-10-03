@@ -38,6 +38,7 @@ import {
   sessionStatusFor,
   sessionTurnState,
   turnIsRunning,
+  webSearchKeyBusy,
 } from "../runtime/store";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { BlobHash } from "../wire/generated/BlobHash";
@@ -684,6 +685,19 @@ export function App({ store }: AppProps): ReactElement {
     saveTheme(choice);
   }
 
+  /** Opens one of the overlay panels. Opening Settings also asks the daemon about the web-search key
+   * (`websearch/key`, `status`), so the sheet's status line shows the real state as soon as the
+   * reply lands. Dispatched HERE, from the click, and not from an effect inside the sheet: a mount
+   * effect runs twice under React's StrictMode in development (`main.tsx` uses it), and the second
+   * request would be refused as one already in flight. Refused the same way when the ordinary slot
+   * is busy -- the sheet then shows the refusal rather than a status. */
+  function openPanel(panel: Panel): void {
+    setActivePanel(panel);
+    if (panel === "settings") {
+      store.dispatch({ type: "websearch_key", action: { action: "status" } });
+    }
+  }
+
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
   // concurrent-turns-plan.md Task 11's roster: the reduced any-session status every OTHER
@@ -969,7 +983,7 @@ export function App({ store }: AppProps): ReactElement {
       rowStatusFor={rowStatusFor}
       hiddenShown={state.sessionListFilter !== "exclude"}
       onToggleSidebar={toggleSidebar}
-      onOpenSettings={() => setActivePanel("settings")}
+      onOpenSettings={() => openPanel("settings")}
       onOpenShortcuts={() => setActivePanel("help")}
       turnSinceFor={turnSinceFor}
       dialectFor={dialectFor}
@@ -1013,14 +1027,29 @@ export function App({ store }: AppProps): ReactElement {
             onToggleBench={toggleBench}
             view={view}
             onSelectView={setView}
-            onOpenPanel={setActivePanel}
+            onOpenPanel={openPanel}
           />
           <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
           <BuildStampBanner stale={state.buildStampStale} />
           {activePanel === "status" ? <StatusPopover connected={state.connected} onClose={() => setActivePanel(null)} /> : null}
           {activePanel === "help" ? <ShortcutSheet onClose={() => setActivePanel(null)} /> : null}
           {activePanel === "settings" ? (
-            <SettingsSheet theme={theme} onThemeChange={handleThemeChange} onClose={() => setActivePanel(null)} />
+            <SettingsSheet
+              theme={theme}
+              onThemeChange={handleThemeChange}
+              // The "Web search" row: the daemon's last answer about the key, the sheet's own
+              // failure notice, and the reducer's own "would a request be refused right now"
+              // predicate (so Save is greyed exactly then). The key a person types is handed to
+              // `onSave` once and is in no state this shell holds -- `ui/WebSearchKey.tsx`.
+              webSearch={{
+                status: state.webSearchKey.status,
+                notice: state.webSearchKey.notice,
+                busy: webSearchKeyBusy(state),
+                onSave: (key) => store.dispatch({ type: "websearch_key", action: { action: "set", key } }),
+                onRemove: () => store.dispatch({ type: "websearch_key", action: { action: "clear" } }),
+              }}
+              onClose={() => setActivePanel(null)}
+            />
           ) : null}
           {entryNotice !== null ? (
             // Maintainer ruling (2026-08-30), superseding the prior "EmptyState INSTEAD of the

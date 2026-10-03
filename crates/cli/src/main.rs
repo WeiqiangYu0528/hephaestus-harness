@@ -90,8 +90,8 @@ enum Invocation {
     /// or starts* one and then exits.
     Gui,
     /// `configure` — save, report or remove a provider's API key (`configure web-search`,
-    /// websearch SPEC.md brief S4). Starts no server and no daemon and opens no project: it only
-    /// reads and writes `<state dir>/credentials.json`.
+    /// docs/design/websearch.md, brief S4). Starts no server and no daemon and opens no project: it
+    /// only reads and writes `<state dir>/credentials.json`.
     Configure,
     /// `--help` / `-h`.
     Help,
@@ -725,12 +725,12 @@ fn print_ready_line(addr: SocketAddr) -> std::io::Result<()> {
     out.flush()
 }
 
-/// `hephaestus configure web-search [--clear | --status]` (websearch SPEC.md, brief S4): save,
-/// report or remove the Tavily key in `<state dir>/credentials.json`. `args` is everything after
-/// the verb. The state directory is the one every other subcommand resolves (`HEPH_STATE_DIR`,
-/// else `~/.hephaestus`); stdin and stdout are touched here and nowhere else in this crate, so
-/// they are handed to [`configure`] rather than opened by it. Opens no project, builds no
-/// `Server`, starts no daemon: a typo'd flag must never create one.
+/// `hephaestus configure web-search [--clear | --status]` (docs/design/websearch.md, brief S4):
+/// save, report or remove the Tavily key in `<state dir>/credentials.json`. `args` is everything
+/// after the verb. The state directory is the one every other subcommand resolves
+/// (`HEPH_STATE_DIR`, else `~/.hephaestus`); stdin and stdout are touched here and nowhere else in
+/// this crate, so they are handed to [`configure`] rather than opened by it. Opens no project,
+/// builds no `Server`, starts no daemon: a typo'd flag must never create one.
 fn run_configure(args: &[String]) -> ExitCode {
     let action = match configure::parse(args) {
         Ok(action) => action,
@@ -1075,6 +1075,12 @@ fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConf
 /// [`ProxyEnv::read`] over `std::env::var`, and one [`DaemonProxy`] — the daemon's `ProxySource` —
 /// goes to `with_web_proxy` on both branches. The signature, and so the four callers, are
 /// unchanged by both tasks.
+///
+/// docs/design/websearch.md (brief S5): ONE [`credential_store_for`] store — the state directory
+/// that holds `mcp_pin_path`, and the real environment, read once — goes to `with_credentials` on
+/// both branches, so a daemon with no provider yet already serves `websearch/key` and `rediscover`
+/// carries the same store. No new parameter: the key store lives beside the pin file, and neither
+/// is ever in the project folder.
 // Eight parameters: state-dir-plan.md T3 added `eviction_dir` to the seven that were already here.
 // Each is a distinct fact this one construction site needs, not an accretion to trim.
 #[allow(clippy::too_many_arguments)]
@@ -1150,12 +1156,17 @@ fn server_for(
     // builders consume `self`, and `with_pin_store` drops it when it fails, so "continue with no
     // store" rebuilds the ingredients (the `AgentConfig` is cloned for that one chance; both
     // constructors are IO-free).
+    let credentials = credential_store_for(&mcp_pin_path);
     let ingredients: Box<dyn hephaestus_server::AgentIngredients> = match cfg {
         Some(cfg) => {
             let build_live = |cfg: AgentConfig| {
-                LiveIngredients::new(cfg, home.clone())
+                let live = LiveIngredients::new(cfg, home.clone())
                     .with_eviction_dir(eviction_dir.clone())
-                    .with_web_proxy(Arc::clone(&proxy))
+                    .with_web_proxy(Arc::clone(&proxy));
+                match &credentials {
+                    Some(store) => live.with_credentials(Arc::clone(store)),
+                    None => live,
+                }
             };
             match plan {
                 PinStorePlan::McpBundle => Box::new(
@@ -1181,6 +1192,10 @@ fn server_for(
                 let rediscovering = RediscoveringNoProviders::new()
                     .with_eviction_dir(eviction_dir.clone())
                     .with_web_proxy(Arc::clone(&proxy));
+                let rediscovering = match &credentials {
+                    Some(store) => rediscovering.with_credentials(Arc::clone(store)),
+                    None => rediscovering,
+                };
                 match home.clone() {
                     Some(dir) => rediscovering.with_home_dir(dir),
                     None => rediscovering,
@@ -1224,6 +1239,28 @@ fn server_for(
     // this function, the same ordering `mcp_config` already has).
     server.set_hooks(hooks_config);
     Ok(server)
+}
+
+/// The web-search key store for a daemon whose pin file is `pin_path` (docs/design/websearch.md):
+/// over the directory that holds it — `$HEPH_STATE_DIR` itself, since every caller passes
+/// `state_dir.join("mcp-approvals.json")` — with the real environment, read once, as the store's
+/// seam asks. `credentials.json` then sits beside `mcp-approvals.json`.
+///
+/// `None` when that directory is not absolute: a store over a relative one would put the key file
+/// wherever the process was started from — the project folder, where it could be committed — and
+/// the spec's rule is that a key is never stored there. With no store the daemon answers
+/// `websearch/key` that keys are unavailable and never offers `websearch`. No caller of
+/// `server_for` can reach this today (`resolve_state_dir` refuses a relative state directory); it
+/// is the guard, not a branch anyone takes.
+fn credential_store_for(
+    pin_path: &Path,
+) -> Option<Arc<hephaestus_server::credentials::CredentialStore>> {
+    let state_dir = pin_path.parent().filter(|dir| dir.is_absolute())?;
+    Some(Arc::new(
+        hephaestus_server::credentials::CredentialStore::new(state_dir, &|name| {
+            std::env::var(name).ok()
+        }),
+    ))
 }
 
 /// How `server_for` gives a daemon its ONE pin store (webfetch-plan.md Task 12, webfetch.md §6.4;
@@ -4650,6 +4687,34 @@ mod tests {
     #[test]
     fn pin_store_plan_without_mcp_is_the_host_pin_store() {
         assert_eq!(pin_store_plan(false), PinStorePlan::HostPinsOnly);
+    }
+
+    // ---- the web-search key store (docs/design/websearch.md, brief S5) ------------------------
+
+    /// `server_for` builds the credential store over the state root — the directory that holds
+    /// `mcp-approvals.json`, which every caller derives as `state_dir.join("mcp-approvals.json")`
+    /// — so `credentials.json` sits beside it. The store's `Debug` names its directory and says
+    /// only whether an environment key was seen.
+    #[test]
+    fn the_credential_store_sits_in_the_state_directory_beside_the_pin_file() {
+        let store = credential_store_for(Path::new("/state/root/mcp-approvals.json"))
+            .expect("an absolute pin path has a state directory");
+        let shown = format!("{store:?}");
+        assert!(shown.contains("/state/root"), "{shown}");
+        assert!(!shown.contains("mcp-approvals"), "{shown}");
+    }
+
+    /// A pin path with no absolute parent would put `credentials.json` wherever the process was
+    /// started from, which is the project folder: the key is never stored there, so no store is
+    /// built and `websearch/key` answers that keys are unavailable.
+    #[test]
+    fn a_pin_path_with_no_absolute_state_directory_gets_no_credential_store() {
+        for path in ["mcp-approvals.json", "rel/mcp-approvals.json", ""] {
+            assert!(
+                credential_store_for(Path::new(path)).is_none(),
+                "{path:?} must not become a credentials directory"
+            );
+        }
     }
 
     // ---- Global Constraint 5: `cli` never names the mcp crate ------------------------------

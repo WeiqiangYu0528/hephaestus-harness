@@ -37,6 +37,13 @@ import type { Outcome, RequestBody } from "./slot";
 import { resolveModel } from "./commands";
 import { diffKey, shouldIssueDiffFetch } from "./diffs";
 import type { DiffFetchState } from "./diffs";
+import {
+  INITIAL_WEB_SEARCH_KEY,
+  WEB_SEARCH_KEY_BUSY,
+  WEB_SEARCH_KEY_NOT_CONNECTED,
+  webSearchKeyAfterReply,
+} from "./webSearchKey";
+import type { WebSearchKeyState } from "./webSearchKey";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
@@ -59,6 +66,7 @@ import type { SkillView } from "../wire/generated/SkillView";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
+import type { WebsearchKeyAction } from "../wire/generated/WebsearchKeyAction";
 
 /** PROVENANCE: `crates/server/src/blob.rs:49`'s `MAX_BLOB_BYTES` (12 MiB), mirrored client-side
  * so a paste far over the limit is refused before this client ever base64-encodes it or puts a
@@ -226,6 +234,15 @@ export type PendingIntent =
    * `skill/list` takes no such correlating argument beyond the session already implied by
    * `entry.kind === "ready"`). */
   | { readonly kind: "awaiting_skills" }
+  /** The Settings sheet's "Web search" key row's own in-flight step (docs/design/websearch.md): a
+   * `websearch/key` sent from the `websearch_key` case occupies the SAME ordinary slot every
+   * other `PendingIntent` does -- no new bypass (Global Constraint 7: `runtime/methods.ts` buckets
+   * `websearch/key` `SLOT_BOUND`, not `CONTROL`, since the daemon answers `status`/`set`/`clear`
+   * synchronously and nothing on the server blocks waiting for a client). No fields, and
+   * deliberately none that could hold a key: the reply (`Response::WebsearchKey`) names everything
+   * this reducer needs, and a `set`'s key lives in the request alone -- see
+   * `runtime/webSearchKey.ts`'s own header. */
+  | { readonly kind: "awaiting_websearch_key" }
   /** The `Session log ⤓` export loop's own in-flight step (observability.md §4.7,
    * observability-plan.md Task 5): a `log/events` sent from the `export_session_log` case, or
    * from this SAME case advancing itself one page at a time, occupies the SAME ordinary slot
@@ -582,6 +599,13 @@ export interface AppState {
    * retries it, or a session switch/transport loss makes retrying it meaningless
    * ({@link installSessionForSwitch}, `applyTransportLoss`). `null` when nothing is deferred. */
   readonly queuedSkillSubmit: { readonly name: string; readonly arguments: string | null } | null;
+  /** The Settings sheet's "Web search" key row (docs/design/websearch.md, user rulings 2026-10-03):
+   * what the daemon last said about the search provider's key, and the sentence for a request it
+   * could not answer -- see {@link WebSearchKeyState}. Daemon-level, not session-scoped (the key
+   * belongs to the daemon's credentials file), so unlike {@link skills} nothing about a session
+   * switch resets it. THE KEY ITSELF IS NEVER HERE: a typed key rides one `websearch_key` event
+   * into one `websearch/key` request and is not kept by this state, this reducer or any other. */
+  readonly webSearchKey: WebSearchKeyState;
 }
 
 /** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
@@ -839,7 +863,21 @@ export type AppEvent =
    * page and none before (this task's own "Tests first" list). Carries no argument: there is
    * nothing for a human to type, mirroring `compact`'s own shape ("the harness decides"; here,
    * "the whole log, from the start" is the only export this affordance offers). */
-  | { readonly type: "export_session_log" };
+  | { readonly type: "export_session_log" }
+  /** One request about the search provider's API key (docs/design/websearch.md): the Settings sheet
+   * dispatches `{ action: "status" }` when it opens, `{ action: "set", key }` from its Save button
+   * and `{ action: "clear" }` from its Remove button -- the wire's own `WebsearchKeyAction`,
+   * passed through as the request's `params` so the event cannot name a verb the protocol does not
+   * have. Issued on the ordinary slot and REFUSED, never queued, when it is busy or there is no
+   * connection (the refusal is the sheet's own notice, not a transcript row -- see
+   * {@link webSearchKeyRefusal}).
+   *
+   * THE `set` EVENT CARRIES THE TYPED KEY, and this reducer is where it stops: it is copied into
+   * the one `send_request` effect and into nothing else -- not `webSearchKey`, not `pendingIntent`,
+   * not the chat, not a retry slot (a refused `set` is dropped, and the person types it again). The
+   * test that pins this walks every string reachable from the state
+   * (`runtime/webSearchKey.test.ts`'s `reaches`). */
+  | { readonly type: "websearch_key"; readonly action: WebsearchKeyAction };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -1074,6 +1112,7 @@ export function initialState(): AppState {
     modePendingTo: null,
     skills: null,
     queuedSkillSubmit: null,
+    webSearchKey: INITIAL_WEB_SEARCH_KEY,
   };
 }
 
@@ -1341,6 +1380,50 @@ export function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent
   return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
 }
 
+/** Why a `websearch/key` request cannot be sent right now, as the sentence the Settings sheet
+ * shows -- or `null` when it can. Two reasons, checked in this order: there is no connection to
+ * send it on (a request would be dropped by `main.tsx` while `pendingIntent` stayed set, wedging
+ * the slot until a reconnect), or the ordinary slot is held ({@link isOrdinarySlotBusy}). NOT
+ * `entry.kind === "ready"`: the key belongs to the daemon, not to a session, so it can be set
+ * before a session exists and with no model provider configured. */
+function webSearchKeyRefusal(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): string | null {
+  if (state.connection.type !== "connected") {
+    return WEB_SEARCH_KEY_NOT_CONNECTED;
+  }
+  if (isOrdinarySlotBusy(state)) {
+    return WEB_SEARCH_KEY_BUSY;
+  }
+  return null;
+}
+
+/** Whether a `websearch/key` request would be refused right now -- the Settings sheet disables its
+ * Save and Remove buttons on exactly this, so a person is never offered a button the reducer will
+ * decline, and the key they typed is not spent on a refusal. The same function the `websearch_key`
+ * case decides with, so the two cannot drift. */
+export function webSearchKeyBusy(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): boolean {
+  return webSearchKeyRefusal(state) !== null;
+}
+
+/** The wire half of the `websearch_key` event: the one `websearch/key` request, `action` as its
+ * params, or the refusal as the sheet's notice and nothing sent. `applied` is the caller's own
+ * already-`appliedCount`-bumped state. Sending clears the previous notice at once, so a stale
+ * failure is never shown beside a request that is already answering it. The key in a `set` action
+ * is read from `action` into the effect and from nowhere else into anything. */
+function sendWebSearchKey(applied: AppState, action: WebsearchKeyAction): [AppState, Effect[]] {
+  const refusal = webSearchKeyRefusal(applied);
+  if (refusal !== null) {
+    return [{ ...applied, webSearchKey: { ...applied.webSearchKey, notice: refusal } }, []];
+  }
+  return [
+    {
+      ...applied,
+      pendingIntent: { kind: "awaiting_websearch_key" },
+      webSearchKey: { ...applied.webSearchKey, notice: null },
+    },
+    requestEffects([{ method: "websearch/key", params: action }]),
+  ];
+}
+
 /** The mode chip's fixed cycle (auto-mode-plan.md Task 9): `ask -> auto -> plan -> ask`, ratified
  * as this exact order, not "the only possible total mapping" the way a two-arm toggle's own
  * opposite-of-the-current-value was -- a three-arm cycle has other total mappings, and this one
@@ -1548,6 +1631,15 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   // `pendingIntent` and stops.
   if (intent.kind === "awaiting_blob_put") {
     return advanceBlobPut(state, intent, outcome);
+  }
+  // `awaiting_websearch_key` is pulled out the same way, for the same reason as `awaiting_turn_diff`
+  // above: its failure path is not the generic "push an error row into the transcript and abandon"
+  // below. A refused key request is about the Settings sheet the person is looking at, so the
+  // failure becomes that sheet's notice ({@link webSearchKeyAfterReply}) and the transcript is left
+  // alone -- a failed `set` must not leave a row in the chat history of whatever session is on
+  // screen, which is also where a key a daemon had echoed would otherwise persist.
+  if (intent.kind === "awaiting_websearch_key") {
+    return [{ ...state, pendingIntent: null, webSearchKey: webSearchKeyAfterReply(state.webSearchKey, outcome) }, []];
   }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
@@ -3441,6 +3533,17 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         },
         effects,
       ];
+    }
+
+    // The Settings sheet's "Web search" key row (docs/design/websearch.md): `websearch/key` on the
+    // ordinary slot -- `status` when the sheet opens, `set`/`clear` from its two buttons -- refused
+    // (never queued) when the slot is busy or the connection is down, the same stance
+    // `compact`/`set_mode`/`open_skill_menu` above take, since `websearch/key` is bucketed
+    // `SLOT_BOUND` too (`runtime/methods.ts`). Unlike them it needs no session and says nothing
+    // in the transcript: its refusal and its failure are the sheet's own notice.
+    case "websearch_key": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return sendWebSearchKey(applied, event.action);
     }
 
     default:

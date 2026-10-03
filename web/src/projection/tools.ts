@@ -50,8 +50,9 @@ export function truncateSummary(text: string): string {
 }
 
 /** The per-tool args digest a card shows (`chat.rs:630-647`'s `args_summary`): `bash` -> its
- * `command`, `read`/`write`/`edit` -> their `path`, `webfetch` -> its `url`, anything else ->
- * compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME, exactly as the
+ * `command`, `read`/`write`/`edit` -> their `path`, `webfetch` -> its `url`, `websearch` -> its
+ * `query`, anything else -> compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the
+ * tool NAME, exactly as the
  * Rust source does, because the args are opaque JSON -- an unknown name falls to the JSON arm,
  * never throws.
  *
@@ -59,7 +60,11 @@ export function truncateSummary(text: string): string {
  * `args_summary` in `crates/tui/src/chat.rs` (`args.get("url")`): a port that gains an arm its
  * source lacks has drifted (webfetch.md §9.3), so the two land together. The URL is shown as the
  * model wrote it and never parsed (webfetch.md §9.2) -- a summary line is not where a host gets
- * decided; the approval card is, and it shows the server's own summary of the scope. */
+ * decided; the approval card is, and it shows the server's own summary of the scope.
+ *
+ * The `websearch` arm is the port of the `"websearch"` arm `args_summary` gains in
+ * `crates/tui/src/chat.rs` (`args.get("query")`), landed together for the same drift reason: the
+ * query is shown as the model wrote it, flattened to one line and cut to the same budget. */
 export function argsSummary(name: string, args: unknown): string {
   let picked: string | undefined;
   if (name === "bash" && isRecord(args) && typeof args.command === "string") {
@@ -72,6 +77,8 @@ export function argsSummary(name: string, args: unknown): string {
     picked = args.path;
   } else if (name === "webfetch" && isRecord(args) && typeof args.url === "string") {
     picked = args.url;
+  } else if (name === "websearch" && isRecord(args) && typeof args.query === "string") {
+    picked = args.query;
   }
   if (picked !== undefined) {
     return truncateSummary(picked);

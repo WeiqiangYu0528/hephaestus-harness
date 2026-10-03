@@ -1,12 +1,15 @@
 // `SettingsSheet`'s markup is rendered with `react-dom/server`'s `renderToStaticMarkup` -- a real
 // renderer that needs no DOM (Global Constraint 13 bans jsdom; `ui/Composer.test.ts` and
 // `ui/App.test.ts` already use this pattern) -- and `createElement`, never JSX (this file is
-// `.ts`). The sheet holds no hooks, so a static render is the whole component.
+// `.ts`). The sheet's own markup holds no hooks; its "Web search" row owns one piece of state (the
+// typed key, `ui/WebSearchKey.tsx`), which a static render shows at its initial, empty value --
+// the row's own behaviour is pinned in `ui/WebSearchKey.test.ts`.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { SettingsSheet, THEME_CAPTION, THEME_LABEL, THEME_SEGMENTS } from "./SettingsSheet";
+import type { SettingsSheetProps } from "./SettingsSheet";
 import { applyTheme, datasetThemeFor, loadTheme, parseStoredTheme, saveTheme, THEME_CHOICES } from "./theme";
 import type { ThemeChoice, ThemeStorage, ThemeTarget } from "./theme";
 
@@ -63,8 +66,15 @@ describe("THEME_SEGMENTS -- the control reads System / Light / Dark", () => {
   });
 });
 
-function renderSheet(theme: ThemeChoice = "system"): string {
-  return renderToStaticMarkup(createElement(SettingsSheet, { theme, onThemeChange: () => undefined, onClose: () => undefined }));
+function renderSheet(theme: ThemeChoice = "system", webSearch: Partial<SettingsSheetProps["webSearch"]> = {}): string {
+  return renderToStaticMarkup(
+    createElement(SettingsSheet, {
+      theme,
+      onThemeChange: () => undefined,
+      webSearch: { status: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...webSearch },
+      onClose: () => undefined,
+    }),
+  );
 }
 
 /** Every `<button …>` opening tag in `markup`, in document order. */
@@ -142,6 +152,52 @@ describe("SettingsSheet markup -- the popover shell and the three-segment contro
     expect(markup).not.toContain("tracking-");
     expect(markup).not.toContain("font-label");
     expect(markup).not.toContain("font-mono");
+  });
+});
+
+describe("SettingsSheet markup -- the Web search group, a second group below Theme (the websearch spec)", () => {
+  it("is a second section, titled 'Web search', after the Theme section and before nothing else", () => {
+    const markup = renderSheet();
+    const sections = [...markup.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
+    expect(sections).toEqual(["theme settings", "web search settings"]);
+    const titles = [...markup.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map((m) => m[1]);
+    expect(titles).toEqual(["Theme", "Web search"]);
+  });
+
+  it("keeps the Theme group exactly as it was: the radiogroup is still inside the first section", () => {
+    const markup = renderSheet("dark");
+    const theme = markup.slice(markup.indexOf('aria-label="theme settings"'), markup.indexOf('aria-label="web search settings"'));
+    expect(theme).toContain('role="radiogroup"');
+    expect(theme).toContain('data-testid="theme-option-dark"');
+    expect(theme).not.toContain('type="password"');
+  });
+
+  it("holds the Tavily line, the status line, a password input and a Save button", () => {
+    const markup = renderSheet("system", { status: { configured: false, source: null } });
+    const group = markup.slice(markup.indexOf('aria-label="web search settings"'));
+    expect(group).toContain(">Tavily</p>");
+    expect(group).toContain("Not set. Get a free key at tavily.com.");
+    expect(group).toContain('type="password"');
+    expect(group).toContain('aria-label="tavily api key"');
+    expect(group).toMatch(/<button[^>]*>Save<\/button>/);
+  });
+
+  it("offers Remove only when the daemon says the key is in the file", () => {
+    expect(renderSheet("system", { status: { configured: true, source: "file" } })).toMatch(/<button[^>]*>Remove<\/button>/);
+    expect(renderSheet("system", { status: { configured: true, source: "env" } })).not.toContain(">Remove<");
+    expect(renderSheet("system", { status: null })).not.toContain(">Remove<");
+  });
+
+  it("shows the daemon's failure sentence in the group", () => {
+    expect(renderSheet("system", { notice: "Another request is still in flight. Try again in a moment." })).toContain(
+      "Another request is still in flight. Try again in a moment.",
+    );
+  });
+
+  it("the theme controls are unaffected by the second group: still three radios, one checked", () => {
+    const radios = buttonTags(renderSheet("light", { status: { configured: true, source: "file" } })).filter((tag) => tag.includes('role="radio"'));
+    expect(radios).toHaveLength(3);
+    expect(radios.filter((tag) => tag.includes('aria-checked="true"'))).toHaveLength(1);
   });
 });
 

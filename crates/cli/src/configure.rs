@@ -1,5 +1,5 @@
 //! `hephaestus configure web-search`: the terminal way to give the `websearch` tool its Tavily
-//! API key (websearch SPEC.md, brief S4). The app's Settings card is the other way.
+//! API key (docs/design/websearch.md, brief S4). The app's Settings card is the other way.
 //!
 //! The key goes in at a hidden prompt, or on stdin (`pbpaste | hephaestus configure web-search`),
 //! and `hephaestus_server::credentials::CredentialStore` saves it in `<state dir>/credentials.json`

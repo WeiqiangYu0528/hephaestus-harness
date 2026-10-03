@@ -13,8 +13,8 @@
 /// The approval card's text for a web search whose provider is not pinned, and what a fail-closed
 /// answer carries: the human sees where the query goes, and what "Allow always" covers.
 ///
-/// PROVENANCE: the websearch spec (user rulings, 2026-10-03), verbatim — every search sends the
-/// query to the provider, so it asks first, once per provider, and "Allow always" remembers the
+/// PROVENANCE: docs/design/websearch.md (user rulings, 2026-10-03), verbatim — every search sends
+/// the query to the provider, so it asks first, once per provider, and "Allow always" remembers the
 /// provider. `server`'s pin store writes the same text for the `websearch:tavily` pin
 /// (`crates/server/src/mcp_pins.rs`); this copy is the default for a store that does not.
 pub const WEBSEARCH_APPROVAL_SUMMARY: &str = "Web search sends your query to Tavily \
@@ -41,8 +41,8 @@ pub trait WebApprovals: Send + Sync {
     fn status(&self, url: &str) -> WebApproval;
 
     /// What the store says about the web SEARCH provider — one pin per provider, covering every
-    /// later search (the websearch spec: pin key `websearch:tavily`). No argument: the answer is
-    /// about the provider the query goes to, never about what the query says. Called by
+    /// later search (docs/design/websearch.md: pin key `websearch:tavily`). No argument: the answer
+    /// is about the provider the query goes to, never about what the query says. Called by
     /// `AllowlistPolicy::decide` for every `websearch` call, whatever its arguments, and at most
     /// once per decision.
     ///
@@ -117,7 +117,7 @@ mod tests {
         let _ = format!("{pinned:?}{unpinned:?}{malformed:?}");
     }
 
-    // ---- the search provider's pin (the websearch spec, user rulings 2026-10-03) ----
+    // ---- the search provider's pin (docs/design/websearch.md, user rulings 2026-10-03) ----
 
     /// The approval card's text, character for character from the spec: it names the provider
     /// and the host the query goes to, and says what "Allow always" covers.

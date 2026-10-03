@@ -12,7 +12,7 @@
  * Transparent on the wire (a plain JSON string, `string` in the generated TypeScript): the
  * client types a key once and the daemon reads it once, so redaction is a property of `Debug`,
  * not of the encoding. It is only ever a REQUEST member — `Response` has no member a secret
- * could ride in — and, per the websearch spec's key rules, a key is never put in an event,
+ * could ride in — and, per docs/design/websearch.md's key rules, a key is never put in an event,
  * never passed on a command line and never sent to the model.
  */
 export type SecretString = string;

@@ -386,6 +386,53 @@ describe("singleArgumentText -- a webfetch call shows its url, verbatim (webfetc
   });
 });
 
+// docs/design/websearch.md: a `websearch` approval shows its QUERY as the card's one argument line,
+// VERBATIM, the way `webfetch` shows its url. What a person approves is the text the model is about
+// to send to a third party (the search provider), so the card must show those exact characters --
+// not trimmed, not collapsed, not re-quoted -- and `max_results`, which changes how much comes
+// back and not what leaves, is not what is being approved. Mirrors the `"websearch"` arm added to
+// `argument_lines` in `crates/tui/src/screens/approval.rs`: a port that gains an arm its source
+// lacks has drifted (webfetch.md §9.3).
+describe("singleArgumentText -- a websearch call shows its query, verbatim (the websearch spec)", () => {
+  it("returns the query exactly as the model wrote it: quotes, operators, blanks, newlines, non-ASCII", () => {
+    for (const query of [
+      "rust ownership rules",
+      '"exact phrase" site:docs.rs -tokio',
+      "  padded with blanks  ",
+      "two\nlines",
+      "tab\tseparated",
+      "検索 クエリ ünïcode",
+    ]) {
+      expect(singleArgumentText("websearch", { query }), JSON.stringify(query)).toBe(query);
+    }
+  });
+
+  it("max_results is not what a human approves: the card shows the query alone", () => {
+    expect(singleArgumentText("websearch", { query: "rust ownership", max_results: 10 })).toBe("rust ownership");
+  });
+
+  it("a query at the 400-character cap is returned whole: nothing here truncates (CSS wraps it, the block scrolls it)", () => {
+    const query = "q".repeat(400);
+    expect(singleArgumentText("websearch", { query })).toBe(query);
+  });
+
+  it("a websearch call whose query is missing or not a string degrades to pretty JSON, never to an empty box", () => {
+    expect(singleArgumentText("websearch", {})).toBe("{}");
+    expect(singleArgumentText("websearch", { max_results: 3 })).toBe('{\n  "max_results": 3\n}');
+    expect(singleArgumentText("websearch", { query: 42 })).toBe('{\n  "query": 42\n}');
+    expect(singleArgumentText("websearch", { query: null })).toBe('{\n  "query": null\n}');
+    expect(singleArgumentText("websearch", { query: ["rust"] })).toBe('{\n  "query": [\n    "rust"\n  ]\n}');
+    expect(singleArgumentText("websearch", null)).toBe("null");
+    expect(singleArgumentText("websearch", "rust")).toBe('"rust"');
+  });
+
+  it("only websearch takes the query arm: another tool's query argument is just pretty JSON", () => {
+    expect(singleArgumentText("webfetch", { query: "rust" })).toBe('{\n  "query": "rust"\n}');
+    expect(singleArgumentText("bash", { query: "rust" })).toBe('{\n  "query": "rust"\n}');
+    expect(singleArgumentText("some_future_tool", { query: "rust" })).toBe('{\n  "query": "rust"\n}');
+  });
+});
+
 describe("ARGUMENT_BLOCK_STYLE (the CSS ruling, asserted against the style object itself)", () => {
   it("wraps and never ellipsises or clamps -- the two unconditionally-forbidden properties", () => {
     expect(ARGUMENT_BLOCK_STYLE.whiteSpace).toBe("pre-wrap");
@@ -459,5 +506,10 @@ describe("the render path's exact preservation (F4: singleArgumentText -> saniti
     // show the marker instead (webfetch.md §9.2: the client never parses the url).
     const url = "https://example.com/\u202Egpj.exe";
     expect(renderedArgumentText("webfetch", { url })).toBe("https://example.com/⟨U+202E⟩gpj.exe");
+  });
+
+  it("a bidi override inside a websearch query is escaped to a visible marker too: a query is model-written text bound for a third party, and what the card shows must be what is sent", () => {
+    const query = "invoice \u202Egpj.exe";
+    expect(renderedArgumentText("websearch", { query })).toBe("invoice ⟨U+202E⟩gpj.exe");
   });
 });

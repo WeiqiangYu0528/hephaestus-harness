@@ -36,6 +36,7 @@ export {
   turnIsRunning,
   turnIsRunningFor,
   turnNoteText,
+  webSearchKeyBusy,
 } from "./reducer";
 // Task 15's own commands domain: `ui/App.tsx` (the composer's own `/`-command interception) and
 // `ui/Composer.tsx` (its `/` menu's built-in verb list) need `runtime/commands.ts`'s pure
@@ -75,6 +76,11 @@ export type { EscapeIntent } from "./steering";
 // legal path a `runtime/` value has into `ui/`).
 export type { DiffFetchState, TurnDiffResult } from "./diffs";
 export { diffKey } from "./diffs";
+// docs/design/websearch.md's Settings key row: `ui/WebSearchKey.tsx` draws the daemon's last answer
+// about the key (a TYPE -- the state holds an answer, never a key) and `ui/App.tsx` hands it the
+// reducer's own "would a request be refused right now" predicate (`webSearchKeyBusy`, re-exported
+// above), the same Constraint-14 reason as every other `runtime/` re-export on this page.
+export type { WebSearchKeyState, WebSearchKeyStatus } from "./webSearchKey";
 // todo-plan.md Task 7 (docs/design/todo.md §6.2): `ui/TodoPanel.tsx` needs the liveness
 // predicate (Global Constraint 19's TypeScript twin of `hephaestus_events::todo_list_is_live`)
 // and the progress counter as VALUES -- re-exported here for the same Constraint-14 reason as

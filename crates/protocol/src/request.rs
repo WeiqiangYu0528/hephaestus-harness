@@ -256,7 +256,7 @@ pub enum Request {
     },
 
     /// Manages the web-search provider's API key — the one method of the websearch feature
-    /// that carries a secret (the websearch spec, user rulings 2026-10-03). Its three actions
+    /// that carries a secret (docs/design/websearch.md, user rulings 2026-10-03). Its three actions
     /// ask whether a key is configured, store one, or remove it, and every one answers
     /// `Response::WebsearchKey`, which says WHETHER and FROM WHERE a key is configured and
     /// never carries one: a key goes in and never comes back out.
@@ -310,7 +310,7 @@ pub struct SkillInvocation {
     pub arguments: Option<String>,
 }
 
-/// The params of `websearch/key` (the websearch spec): an internally tagged enum, `action`
+/// The params of `websearch/key` (docs/design/websearch.md): an internally tagged enum, `action`
 /// naming the verb. Landed here, beside `Request`, because it is a *request* parameter, not
 /// part of anything the server hands back.
 ///
@@ -343,7 +343,7 @@ pub enum WebsearchKeyAction {
 /// Transparent on the wire (a plain JSON string, `string` in the generated TypeScript): the
 /// client types a key once and the daemon reads it once, so redaction is a property of `Debug`,
 /// not of the encoding. It is only ever a REQUEST member — `Response` has no member a secret
-/// could ride in — and, per the websearch spec's key rules, a key is never put in an event,
+/// could ride in — and, per docs/design/websearch.md's key rules, a key is never put in an event,
 /// never passed on a command line and never sent to the model.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(transparent)]
@@ -400,7 +400,7 @@ impl Request {
             }
             // `websearch/key` is daemon-level provider configuration asked with no session —
             // the standing `models/list` already has — so it joins `Models` instead of adding
-            // a capability arm the websearch spec does not name.
+            // a capability arm docs/design/websearch.md does not name.
             Request::ListModels {} | Request::WebsearchKey(_) => Some(Capability::Models),
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
@@ -835,7 +835,7 @@ mod tests {
         );
         // `websearch/key` is daemon-level provider configuration, asked with no session —
         // the same standing as `models/list`, so it joins `Models` rather than minting a new
-        // capability arm (the websearch spec names none) or squatting on `Sessions`.
+        // capability arm (docs/design/websearch.md names none) or squatting on `Sessions`.
         for action in [
             WebsearchKeyAction::Status,
             WebsearchKeyAction::Set {
@@ -950,7 +950,7 @@ mod tests {
         );
     }
 
-    /// The websearch spec's `websearch/key` params, pinned literally for all three actions:
+    /// docs/design/websearch.md's `websearch/key` params, pinned literally for all three actions:
     /// `{"action":"status"}`, `{"action":"set","key":"…"}`, `{"action":"clear"}` under
     /// `"method":"websearch/key"`. A round trip alone would accept any self-consistent
     /// encoding, so the exact JSON is the assertion, in both directions.
@@ -1042,8 +1042,8 @@ mod tests {
         }
     }
 
-    /// The key-handling rule (websearch spec): a key is never put in a Debug string. The wire
-    /// type holds it in `SecretString`, whose `Debug` prints `[redacted]`, so every container
+    /// The key-handling rule (docs/design/websearch.md): a key is never put in a Debug string. The
+    /// wire type holds it in `SecretString`, whose `Debug` prints `[redacted]`, so every container
     /// that derives `Debug` over it is safe by construction — the params enum, `Request`,
     /// `ClientMessage`, a `Vec`/`Option` of either, in plain and pretty (`{:#?}`) form. Each
     /// rendering is checked on its own, because a one-off check on `Request` alone would not

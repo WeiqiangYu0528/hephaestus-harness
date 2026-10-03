@@ -289,7 +289,7 @@ pub enum Response {
         /// lying about it, which is the whole reason this field exists and is not `()`.
         pending: bool,
     },
-    /// Answers `websearch/key` — all three actions, with the same shape (the websearch spec).
+    /// Answers `websearch/key` — all three actions, with the same shape (docs/design/websearch.md).
     /// **Never carries a key, by construction:** its members say WHETHER a key is available
     /// and WHERE it comes from, so there is no member a key could ride in, and a request that
     /// stored one is answered exactly like a status query that found it. A key goes in and
@@ -306,7 +306,7 @@ pub enum Response {
     },
 }
 
-/// Where the web-search key the daemon would use comes from (the websearch spec), carried by
+/// Where the web-search key the daemon would use comes from (docs/design/websearch.md), carried by
 /// `Response::WebsearchKey::source`. A fieldless enum, so a plain snake_case string is enough
 /// — no tag needed, the same shape `HiddenFilter` uses. The environment wins over the file
 /// when both exist, so `Env` means the key in use is one `websearch/key`'s `clear` cannot
@@ -401,8 +401,8 @@ impl Response {
     /// Ruling P9 — a delta, never a literal, per Global Constraint 11): `ModeSet` is the only
     /// addition, answering `session/setMode`.
     ///
-    /// 22 -> 23 (the websearch spec, 2026-10-03 — a delta, never a literal): `WebsearchKey` is
-    /// the only addition, answering `websearch/key`.
+    /// 22 -> 23 (docs/design/websearch.md, 2026-10-03 — a delta, never a literal): `WebsearchKey`
+    /// is the only addition, answering `websearch/key`.
     pub const VARIANTS: usize = 23;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
@@ -1198,7 +1198,7 @@ mod tests {
         assert_eq!(round_tripped, response);
     }
 
-    /// The websearch spec's `websearch/key` result, pinned literally in all three honest
+    /// docs/design/websearch.md's `websearch/key` result, pinned literally in all three honest
     /// states: a key from the daemon's environment, a key from the credentials file, and no
     /// key at all (`source` is an explicit `null`, never an omitted member — the spec writes
     /// `"source":"env"|"file"|null`).
@@ -1250,9 +1250,9 @@ mod tests {
         }
     }
 
-    /// `websearch/key` "never echoes a key" (websearch spec): whatever the state, the answer's
-    /// members are exactly the tag plus `provider`, `configured` and `source` — there is no
-    /// member a key could ride in, so no later server code can put one there without first
+    /// `websearch/key` "never echoes a key" (docs/design/websearch.md): whatever the state, the
+    /// answer's members are exactly the tag plus `provider`, `configured` and `source` — there is
+    /// no member a key could ride in, so no later server code can put one there without first
     /// changing this wire shape (and failing this test).
     #[test]
     fn websearch_key_response_has_no_member_a_key_could_ride_in() {

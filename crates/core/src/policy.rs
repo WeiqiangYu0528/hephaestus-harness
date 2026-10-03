@@ -85,9 +85,9 @@ pub const MCP_CALL_TOOL_NAME: &str = "mcp_call";
 /// constant is what makes `webfetch` ask about an unapproved host at all.
 pub const WEBFETCH_TOOL_NAME: &str = "webfetch";
 
-/// `websearch`'s tool name (the websearch spec, user rulings 2026-10-03). A `pub const` beside
-/// [`WEBFETCH_TOOL_NAME`] for the same reason: `server`'s `PinningPolicy` matches the very same
-/// constant rather than its own copy of the string, and `AllowlistPolicy` allows every tool it
+/// `websearch`'s tool name (docs/design/websearch.md, user rulings 2026-10-03). A `pub const`
+/// beside [`WEBFETCH_TOOL_NAME`] for the same reason: `server`'s `PinningPolicy` matches the very
+/// same constant rather than its own copy of the string, and `AllowlistPolicy` allows every tool it
 /// does not name, so this constant is what makes `websearch` ask about an unapproved provider at
 /// all.
 pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
@@ -1581,7 +1581,7 @@ mod tests {
     /// `MUTATING_TOOLS` member (`write`), `bash` (rule c applies), an ordinary read-only
     /// tool untouched by either special rule (`read`), and `webfetch` and `websearch`, the two
     /// tools whose Plan `Ask` cell has a denial text of its own (webfetch.md §6.5,
-    /// webfetch-plan.md Task 7; the websearch spec, user rulings 2026-10-03).
+    /// webfetch-plan.md Task 7; docs/design/websearch.md, user rulings 2026-10-03).
     /// Asserts, for every cell: `Ask` is the
     /// identity function (compared directly against the inner policy's own answer); `Plan`
     /// never produces `Ask` (spec §3.2, "Plan denies, never asks"); and no cell anywhere
@@ -3218,9 +3218,9 @@ mod tests {
         );
     }
 
-    // ---- WebApprovals::search_status and the `websearch` arm (the websearch spec, user rulings
-    // 2026-10-03). Every test calls `decide` (or a decorator over it) only: no network, no key,
-    // and no query is ever looked at — the decision is about the PROVIDER. ----
+    // ---- WebApprovals::search_status and the `websearch` arm (docs/design/websearch.md, user
+    // rulings 2026-10-03). Every test calls `decide` (or a decorator over it) only: no network, no
+    // key, and no query is ever looked at — the decision is about the PROVIDER. ----
 
     /// The approval card's text, verbatim from the spec: what `server`'s store writes, what the
     /// fail-closed default carries, and what `NoAsk` and Plan splice into their own sentences.

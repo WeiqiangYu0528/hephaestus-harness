@@ -4,9 +4,11 @@
 // (`ui/Menu.tsx`'s "Settings" row) and wired through `ui/App.tsx` exactly like the status/help
 // panels (one panel open at a time, Escape closes).
 //
-// Scoped to one setting today ("Theme"), but structured as a list of GROUPS rather than a
-// single hand-built section, so a later settings row (the maintainer's own likely next ask) is
-// a new entry in a `SettingsGroup`-shaped list, not a rework of this file's layout.
+// Two groups today -- "Theme", then "Web search" (docs/design/websearch.md, 2026-10-03: the search
+// provider's API key, typed here and never shown again, `ui/WebSearchKey.tsx`) -- structured as a
+// list of GROUPS rather than hand-built sections, so each further settings row is a new entry in a
+// `SettingsGroup`-shaped list, not a rework of this file's layout (the Web search group is that
+// claim paid out: one entry, no layout change).
 //
 // Look (docs/plans/ui-mac-native-plan.md, T7): the popover family -- `bg-surface-page`, a `--rule`
 // border, a 12px radius, the soft popover shadow, a 13px semibold title and a 24px round close
@@ -17,6 +19,8 @@ import type { ReactElement } from "react";
 
 import { ICON_STROKE, IconClose } from "./icons";
 import type { ThemeChoice } from "./theme";
+import { WebSearchKey } from "./WebSearchKey";
+import type { WebSearchKeyProps } from "./WebSearchKey";
 
 /** The label/caption pair for each theme choice, as total records (this codebase's own closed-
  * set convention): a dropped or extra `ThemeChoice` is a compile error here, not a silently
@@ -54,6 +58,10 @@ export const THEME_SEGMENTS: readonly ThemeChoice[] = ["system", "light", "dark"
 export interface SettingsSheetProps {
   readonly theme: ThemeChoice;
   readonly onThemeChange: (choice: ThemeChoice) => void;
+  /** The "Web search" group's own props -- the daemon's last answer about the key, the sheet's
+   * failure notice, whether a request can be sent, and the two actions. `ui/App.tsx` builds it from
+   * the store; the sheet never touches the store itself. */
+  readonly webSearch: WebSearchKeyProps;
   readonly onClose: () => void;
 }
 
@@ -80,9 +88,9 @@ function ThemeSegment({ choice, selected, onSelect }: { readonly choice: ThemeCh
   );
 }
 
-/** One named group of settings -- today only "Theme," but the shape a second group (e.g. a
- * future notification or accessibility group) slots into without touching `SettingsSheet`'s own
- * layout: a small muted sentence-case heading over a `content` block. */
+/** One named group of settings -- "Theme" and "Web search" today, and the shape a further group
+ * (e.g. a future notification or accessibility group) slots into without touching
+ * `SettingsSheet`'s own layout: a small muted sentence-case heading over a `content` block. */
 interface SettingsGroup {
   readonly title: string;
   readonly content: ReactElement;
@@ -104,8 +112,14 @@ function themeGroup(theme: ThemeChoice, onThemeChange: (choice: ThemeChoice) => 
   };
 }
 
-export function SettingsSheet({ theme, onThemeChange, onClose }: SettingsSheetProps): ReactElement {
-  const groups: readonly SettingsGroup[] = [themeGroup(theme, onThemeChange)];
+/** The "Web search" group: the Tavily key row. A component of its own (it owns the typed key), so
+ * this is just its entry in the list. */
+function webSearchGroup(props: WebSearchKeyProps): SettingsGroup {
+  return { title: "Web search", content: <WebSearchKey {...props} /> };
+}
+
+export function SettingsSheet({ theme, onThemeChange, webSearch, onClose }: SettingsSheetProps): ReactElement {
+  const groups: readonly SettingsGroup[] = [themeGroup(theme, onThemeChange), webSearchGroup(webSearch)];
   return (
     <div
       role="dialog"
@@ -115,8 +129,8 @@ export function SettingsSheet({ theme, onThemeChange, onClose }: SettingsSheetPr
       // (`ui/README.md`'s floating-panel convention -- the page surface reads as the more neutral
       // base for a panel floating over the transcript), lifted by the soft popover shadow, hung
       // under the 44px header at the same corner the other two use (they are mutually exclusive,
-      // so the position is never contested). Auto height: one setting does not earn a full-height
-      // sheet, and `max-h` plus the scroll keeps a future long list inside the window.
+      // so the position is never contested). Auto height: two settings do not earn a full-height
+      // sheet, and `max-h` plus the scroll keeps a longer list inside the window.
       className="slim-scroll fixed top-14 right-4 z-20 max-h-[calc(100vh-4.5rem)] w-80 overflow-y-auto rounded-[12px] border border-rule bg-surface-page p-4 shadow-popover"
     >
       <div className="mb-3 flex items-center justify-between">

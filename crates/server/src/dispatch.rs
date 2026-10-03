@@ -30,6 +30,20 @@
 //! the trait's default `skills` (a no-op, `None`), so every existing `handle` test in this
 //! module stays exactly as pure as this doc's first paragraph claims. Only [`LiveSkillSource`],
 //! via [`LiveIngredients`], overrides it.
+//!
+//! **A third exception, 2026-10-03 (docs/design/websearch.md, brief S5; entry 4 of CLAUDE.md's
+//! list):** the web-search key store (`crate::credentials::CredentialStore`) is read and written on
+//! dispatch, in two places, each one small file operation on `<state dir>/credentials.json` —
+//! `session/create` (and a child's `Preamble`) asks it whether a key is configured, to decide
+//! whether the `Preamble` offers `websearch` (`AgentIngredients::catalog`), and `websearch/key`
+//! reads, saves or removes the key. Both are reached only through
+//! `AgentIngredients::credentials`/`catalog`, so every ingredients type in this file's own tests
+//! keeps the trait's defaults (no store, the base catalog) and every existing `handle` test stays
+//! exactly as pure as the first paragraph claims. Only [`LiveIngredients`] and
+//! [`RediscoveringNoProviders`], `cli`'s production ingredients, wire a store. A search itself,
+//! which reads the key per call, runs on a turn thread inside `Tool::execute`, never here; so does
+//! `LiveIngredients::build`'s own read of the same flag (it keeps the `Agent`'s tool list in step
+//! with the `Preamble`), except on the test-only inline turn path.
 
 // concurrent-turns-plan.md Task 2: `Ref`/`RefMut` join `RefCell` — `SinkCell::{read,write}`'s
 // `Shared` arm names them directly (`StoreSink`'s own doc explains the enum they back).
@@ -61,7 +75,7 @@ use hephaestus_protocol::{
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
     Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
     ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
-    VersionKind,
+    VersionKind, WebsearchKeyAction, WebsearchKeySource,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -97,6 +111,7 @@ use crate::controls::{
     ChannelApprover, ControlInbox, Inbound, LiveControls, PendingApproval, PendingApprovalRouting,
     RoutedControl, RoutedInbox, ThreadedApprover, ThreadedControls, TurnShares,
 };
+use crate::credentials::{CredentialError, CredentialStore, KeySource};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
 // concurrent-turns-plan.md Task 2: the append-server vocabulary — `Server::handle_store_op`
@@ -266,6 +281,19 @@ pub trait AgentIngredients: Send + Sync {
         None
     }
 
+    /// The web-search key store this build reads and writes (docs/design/websearch.md, brief S5):
+    /// what `websearch/key` answers from, what [`catalog`](AgentIngredients::catalog) asks whether
+    /// a key is configured, and what the search itself reads the key from (through
+    /// [`web`](AgentIngredients::web)'s adapter, which holds the very same `Arc`). Default: `None`
+    /// — every ingredients type in this file's own tests keeps it, so `websearch/key` answers that
+    /// keys are unavailable and the catalog never offers `websearch`, exactly as before this method
+    /// existed. Overridden by [`LiveIngredients`] and [`RediscoveringNoProviders`] (the latter so a
+    /// daemon with no provider yet already serves the method: the key is the user's to set whether
+    /// or not a model is configured).
+    fn credentials(&self) -> Option<Arc<CredentialStore>> {
+        None
+    }
+
     /// The subagent limits this build enforces (subagents.md §6.3, subagents-plan.md Task 8):
     /// `[subagents]`'s `enabled`/`max_depth`/`max_children_per_turn`, read straight off the
     /// `AgentConfig` this build wraps. `Copy` (`hephaestus_core::ingredients::SubagentConfig`
@@ -421,7 +449,9 @@ pub struct RediscoveringNoProviders {
     /// The daemon's ONE web adapter (webfetch-plan.md Task 11): built here, over `Fetcher::new()`
     /// (no IO), replaced by [`RediscoveringNoProviders::with_web_proxy`], and cloned onto every
     /// `LiveIngredients` `rediscover` builds, so the proxy source `cli` supplied at startup is the
-    /// one a daemon that discovered its provider later still fetches through.
+    /// one a daemon that discovered its provider later still fetches through. **It also holds the
+    /// daemon's one web-search key store** ([`RediscoveringNoProviders::with_credentials`]), so the
+    /// same clone carries the store, and the one `credentials()` answers from.
     web: Arc<crate::web_ops::WebAdapter>,
 }
 
@@ -508,9 +538,23 @@ impl RediscoveringNoProviders {
     /// `LiveIngredients` it builds, so a daemon that discovered its provider after startup still
     /// fetches through the proxy `cli` read at startup.
     pub fn with_web_proxy(mut self, source: Arc<dyn hephaestus_fetch::ProxySource>) -> Self {
-        self.web = Arc::new(crate::web_ops::WebAdapter::new(
-            hephaestus_fetch::Fetcher::new().with_proxy_source(source),
-        ));
+        self.web = Arc::new(
+            self.web
+                .with_fetcher(hephaestus_fetch::Fetcher::new().with_proxy_source(source)),
+        );
+        self
+    }
+
+    /// Wires the daemon's ONE web-search key store (docs/design/websearch.md, brief S5) — the
+    /// [`LiveIngredients::with_credentials`] twin. Infallible and IO-free: the store is first asked
+    /// when a client sends `websearch/key`, which a daemon with no provider yet already serves
+    /// ([`credentials`](AgentIngredients::credentials)), and `rediscover` carries it — inside the
+    /// web adapter it clones onto every `LiveIngredients` it builds — so a daemon that discovered
+    /// its provider later searches with, and answers `websearch/key` from, the same store, never a
+    /// second one. May be called before or after
+    /// [`with_web_proxy`](RediscoveringNoProviders::with_web_proxy): each keeps what the other set.
+    pub fn with_credentials(mut self, store: Arc<CredentialStore>) -> Self {
+        self.web = Arc::new(self.web.with_credentials(store));
         self
     }
 
@@ -587,6 +631,12 @@ impl AgentIngredients for RediscoveringNoProviders {
         vec![]
     }
 
+    /// The key store [`with_credentials`](RediscoveringNoProviders::with_credentials) wired, so a
+    /// daemon with no provider yet already answers `websearch/key`.
+    fn credentials(&self) -> Option<Arc<CredentialStore>> {
+        self.web.credentials().cloned()
+    }
+
     /// Runs the SAME ladder `cli`'s startup `load_config` runs (`hephaestus_core::discover_config`,
     /// provider-wiring.md §3.9), over this instance's own env/transport. Warnings (a keyed
     /// source whose listing failed) are dropped here rather than surfaced: this is a quiet
@@ -612,7 +662,8 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// `cwd.join(".hephaestus-evicted")`.
     ///
     /// It also carries `self.pins` and `self.web` forward (webfetch-plan.md Task 11): **one pin
-    /// store and one web adapter per daemon, cloned never reopened**. A `LiveIngredients` built
+    /// store and one web adapter per daemon, cloned never reopened** — and the web-search key
+    /// store with them, which the adapter holds (`with_credentials`). A `LiveIngredients` built
     /// without the store would answer no `pins()`, so `wrap_pin_policy` would drop every approval
     /// from the turn's policy stack — every `webfetch` call would ask "no web approvals store is
     /// wired", and an MCP daemon's `mcp_search` approvals would vanish too; one built without the
@@ -1250,6 +1301,9 @@ pub struct LiveIngredients {
     /// [`LiveIngredients::with_web_proxy`]. Every `AgentIngredients::web` answer is a clone of
     /// this one `Arc`, and `RediscoveringNoProviders::rediscover` copies it onto the ingredients
     /// it builds, so the adapter is shared by every turn, every child and every rediscovery.
+    /// **It also holds the daemon's one web-search key store**
+    /// ([`LiveIngredients::with_credentials`]): the catalog flag, `websearch/key` and the search
+    /// itself all read the store through it, so there is no second copy to drift.
     web: Arc<crate::web_ops::WebAdapter>,
     /// The daemon's ONE pin store (webfetch-plan.md Task 11, Global Constraint 18). `None` until
     /// [`LiveIngredients::with_mcp`] sets it to the MCP bundle's own store, or
@@ -1257,6 +1311,15 @@ pub struct LiveIngredients {
     /// exclusive. While `None`, `build` leaves its policy alone, and a `webfetch` call asks "no web
     /// approvals store is wired for this session".
     pins: Option<Arc<crate::mcp_pins::PinStore>>,
+}
+
+/// Whether `store` reports a usable web-search key right now: the catalog flag's one question. No
+/// store is no key, and so is an error reading the file — a loose mode, a symlink, another owner,
+/// a malformed document, a key that breaks a rule (`CredentialStore::status` fails exactly when
+/// `tavily_key` does) — which must never fail a `session/create`: the session is created without
+/// `websearch`, and `websearch/key`'s `status` is where the reason is shown.
+fn search_key_configured(store: Option<&Arc<CredentialStore>>) -> bool {
+    store.is_some_and(|store| store.status().is_ok_and(|status| status.configured))
 }
 
 /// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
@@ -1422,10 +1485,39 @@ impl LiveIngredients {
     /// serves the daemon (webfetch-plan.md Global Constraint 19: `server` receives the proxy only
     /// through `ProxySource`).
     pub fn with_web_proxy(mut self, source: Arc<dyn hephaestus_fetch::ProxySource>) -> Self {
-        self.web = Arc::new(crate::web_ops::WebAdapter::new(
-            hephaestus_fetch::Fetcher::new().with_proxy_source(source),
-        ));
+        self.web = Arc::new(
+            self.web
+                .with_fetcher(hephaestus_fetch::Fetcher::new().with_proxy_source(source)),
+        );
         self
+    }
+
+    /// Wires the daemon's ONE web-search key store (docs/design/websearch.md, brief S5):
+    /// `cli::server_for` builds one [`CredentialStore`] from the state directory and the real
+    /// environment and passes it here, and to [`RediscoveringNoProviders::with_credentials`] in the
+    /// provider-less branch. Infallible and IO-free — the store does no IO until it is asked, which
+    /// is when a session is created ([`catalog`](AgentIngredients::catalog)), a client sends
+    /// `websearch/key` ([`credentials`](AgentIngredients::credentials)) or a search runs. The store
+    /// lives in the web adapter, so [`rediscover`](AgentIngredients::rediscover) carries it with
+    /// the adapter. May be called before or after
+    /// [`with_web_proxy`](LiveIngredients::with_web_proxy): each keeps what the other set.
+    pub fn with_credentials(mut self, store: Arc<CredentialStore>) -> Self {
+        self.web = Arc::new(self.web.with_credentials(store));
+        self
+    }
+
+    /// The config-gated tool groups this build offers RIGHT NOW: the one place both flags are
+    /// computed, read by [`build`](AgentIngredients::build) and [`catalog`](AgentIngredients::catalog)
+    /// alike, so the `Preamble`'s tool list and the tools an `Agent` is built with come from one
+    /// `CatalogFeatures` and cannot drift (Global Constraint 24). `mcp` is a fact about the daemon
+    /// (a `.mcp.json` was configured at startup); `websearch` is a fact about the key store, read
+    /// now: a session created after a key is saved is offered the tool, one created after it is
+    /// cleared is not, and a session already open keeps the `Preamble` it has.
+    fn catalog_features(&self) -> hephaestus_core::CatalogFeatures {
+        hephaestus_core::CatalogFeatures {
+            mcp: self.mcp.is_some(),
+            websearch: search_key_configured(self.web.credentials()),
+        }
     }
 
     /// Injects the directory every session built through this value writes its oversized tool
@@ -1477,13 +1569,16 @@ impl AgentIngredients for LiveIngredients {
         // cheap (every tool struct is a zero-field unit type, `catalog.rs`'s own doc) — called
         // here purely to find where the tail starts, never to rebuild the list this function
         // already has.
-        if self.mcp.is_some() {
-            let mut with_mcp = hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
-                mcp: true,
-                websearch: false,
-            });
-            let mcp_tail = with_mcp.split_off(hephaestus_core::catalog().len());
-            tools.extend(mcp_tail);
+        //
+        // docs/design/websearch.md (brief S5): the tail is now
+        // `[websearch?, mcp_search?, mcp_call?]`, and which of the three exist is
+        // `catalog_features()`'s answer — the SAME function `catalog()` reads — so the two tool
+        // lists are built from one `CatalogFeatures`.
+        let features = self.catalog_features();
+        if features.mcp || features.websearch {
+            let mut with_features = hephaestus_core::catalog_with(features);
+            let tail = with_features.split_off(hephaestus_core::catalog().len());
+            tools.extend(tail);
         }
         // state-dir.md §7.2: the production override of `build_agent_parts`' in-project
         // `cwd.join(".hephaestus-evicted")` default. It lives HERE, in `server`, never in `core`
@@ -1556,11 +1651,13 @@ impl AgentIngredients for LiveIngredients {
     /// read sites byte-for-byte, tool-for-tool, ORDER-for-order identical, which is the whole
     /// point of Constraint 18's test.
     fn catalog(&self) -> Vec<Box<dyn Tool>> {
-        let mut tools = if self.mcp.is_some() {
-            hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
-                mcp: true,
-                websearch: false,
-            })
+        // docs/design/websearch.md (brief S5): the flags come from `catalog_features()`, which
+        // `build()` reads too. `websearch` lands right after the built-ins and before the MCP pair,
+        // so the `task` insertion below (at the same cut point `build()` uses) still goes before
+        // both.
+        let features = self.catalog_features();
+        let mut tools = if features.mcp || features.websearch {
+            hephaestus_core::catalog_with(features)
         } else {
             hephaestus_core::catalog()
         };
@@ -1608,6 +1705,13 @@ impl AgentIngredients for LiveIngredients {
     /// `mcp()`'s store when MCP is configured, never a second one over the file.
     fn pins(&self) -> Option<Arc<crate::mcp_pins::PinStore>> {
         self.pins.clone()
+    }
+
+    /// `Some` exactly when [`LiveIngredients::with_credentials`] wired a store
+    /// (docs/design/websearch.md): the SAME `Arc` the web adapter searches with, never a second
+    /// one.
+    fn credentials(&self) -> Option<Arc<CredentialStore>> {
+        self.web.credentials().cloned()
     }
 
     /// The one override in this file: a direct lookup via
@@ -4008,19 +4112,62 @@ impl Server {
             // wiring, not a forced compile line of this one.
             Request::SetMode { session, mode } => self.dispatch_set_mode(id, session, mode, emit),
 
-            // The websearch spec: `websearch/key` is daemon-level (no session, no store, no
-            // event log) and joins `Capability::Models`. Until the credential store is wired
-            // in, every action gets the same typed refusal: the method is real and routed,
-            // this build just cannot honor it yet — `BadFrame`'s documented meaning (see
-            // `image_blocks_refusal`), never `-32601`. The params are deliberately not
-            // looked at, let alone echoed: a `set` carries a key.
-            Request::WebsearchKey(_) => emit(error_data(
+            // docs/design/websearch.md: `websearch/key` is daemon-level (no session, no event log)
+            // and joins `Capability::Models`. The action carries a key on `set`, so nothing here
+            // formats, logs or echoes it — `dispatch_websearch_key` hands it to the store and
+            // answers with a status, which cannot carry a key by construction.
+            Request::WebsearchKey(action) => self.dispatch_websearch_key(id, action, emit),
+        }
+    }
+
+    /// `websearch/key` (docs/design/websearch.md, brief S5): `status` asks the daemon's key store
+    /// whether a key is configured and from where, `set` saves the key the user typed and then
+    /// asks, `clear` removes the file's key and then asks. All three answer
+    /// `Response::WebsearchKey` — whether and from where, never the key, which no member of it
+    /// could carry — so a key goes in and never comes back out.
+    ///
+    /// **Daemon-level and logged nowhere**: no session, no store handle, no event log; the call
+    /// and its params are not logged, and `SecretString`'s `Debug` would print `[redacted]` if
+    /// something did. It is the one dispatch handler that does file IO of its own (this module's
+    /// "third exception"): one read, and for `set`/`clear` one atomic write, of
+    /// `<state dir>/credentials.json`.
+    ///
+    /// **Errors carry the store's own sentence** (which never contains a key, by the store's
+    /// construction), so Settings can show the user what to fix — `websearch_key_error` maps them.
+    /// With no store wired (`AgentIngredients::credentials` is `None`) the answer is `BadFrame`,
+    /// the stub's documented meaning ("this build cannot honor it"), saying keys are unavailable.
+    fn dispatch_websearch_key(
+        &mut self,
+        id: RequestId,
+        action: WebsearchKeyAction,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let Some(store) = self.ingredients.credentials() else {
+            return emit(error_data(
                 Some(id),
                 ErrorData::BadFrame {
-                    detail: "websearch/key is not wired yet".to_string(),
+                    detail: WEBSEARCH_KEY_UNAVAILABLE.to_string(),
                 },
-            )),
-        }
+            ));
+        };
+        let outcome = match &action {
+            WebsearchKeyAction::Status => store.status(),
+            WebsearchKeyAction::Set { key } => store
+                .set_tavily_key(key.expose())
+                .and_then(|()| store.status()),
+            WebsearchKeyAction::Clear => store.clear_tavily_key().and_then(|()| store.status()),
+        };
+        emit(match outcome {
+            Ok(status) => ok(
+                Some(id),
+                Response::WebsearchKey {
+                    provider: crate::web_ops::SEARCH_PROVIDER_ID.to_string(),
+                    configured: status.configured,
+                    source: status.source.map(key_source_view),
+                },
+            ),
+            Err(error) => error_frame(Some(id), websearch_key_error(&error)),
+        });
     }
 
     /// `log/append`: on success, a watched session's new events are pushed as `stream/event`
@@ -8569,6 +8716,48 @@ fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
         id,
         outcome: Outcome::Error(err),
     })
+}
+
+/// What `websearch/key` answers when no `CredentialStore` is wired (`AgentIngredients::
+/// credentials` is `None`): a daemon built by `cli` always has one, so this is an embedder's or a
+/// test double's answer.
+// PROVENANCE: brief S5, item 3: "With no `CredentialStore` wired, answer an error saying web
+// search keys are unavailable."
+const WEBSEARCH_KEY_UNAVAILABLE: &str =
+    "web search keys are unavailable: this server has no credential store";
+
+/// A key's source on the wire. Exhaustive, no `_` arm: a third source is a compile error here.
+fn key_source_view(source: KeySource) -> WebsearchKeySource {
+    match source {
+        KeySource::Env => WebsearchKeySource::Env,
+        KeySource::File => WebsearchKeySource::File,
+    }
+}
+
+/// The wire error for a store failure, carrying the store's own sentence — which names the file
+/// and the fix (`chmod 600 …`) and, by the store's construction, never holds a key. The key the
+/// user just typed breaking the store's rule is `invalid_params` (the VALUE is not acceptable);
+/// every other failure is a fact about the daemon's own files or environment, which is
+/// `internal_error` here: no `ErrorData` carries it and none is added (+0,
+/// docs/design/websearch.md's version accounting). Exhaustive, no `_` arm: a new `CredentialError`
+/// must be classified.
+fn websearch_key_error(error: &CredentialError) -> RpcError {
+    let message = error.to_string();
+    match error {
+        CredentialError::InvalidKey { .. } => RpcError::invalid_params(message),
+        CredentialError::InvalidEnvKey { .. }
+        | CredentialError::InvalidStoredKey { .. }
+        | CredentialError::StateDirectory { .. }
+        | CredentialError::NotARegularFile { .. }
+        | CredentialError::LoosePermissions { .. }
+        | CredentialError::WrongOwner { .. }
+        | CredentialError::Malformed { .. }
+        | CredentialError::Io { .. } => RpcError {
+            code: hephaestus_protocol::codes::INTERNAL_ERROR,
+            message,
+            data: None,
+        },
+    }
 }
 
 /// Builds a pushed `stream/event`-shaped `ServerMessage::Notification`. No `id` — nothing
@@ -22554,60 +22743,646 @@ mod tests {
         }
     }
 
-    /// The websearch spec: `websearch/key` is a real, routed method whose server half is a
-    /// stub until the credential store is wired in. Every action gets the same typed
-    /// `BadFrame` refusal — never `-32601 MethodNotFound` (the method exists), never a panic —
-    /// and the refusal never echoes the params, so a `set` cannot reflect its key. The method
-    /// is daemon-level: a session open beside it gains no event. A later task replaces the
-    /// refusal with the real handler, and this test with the real ones.
-    #[test]
-    fn websearch_key_is_routed_and_refused_until_the_server_half_lands() {
-        const KEY: &str = "tvly-MUST-NOT-BE-ECHOED";
-        let event_count = |server: &Server, session: &SessionId| {
-            server
-                .store
-                .as_ref()
-                .expect("no turn in progress")
-                .log(session)
-                .expect("session is loaded")
-                .events()
-                .len()
-        };
+    // =====================================================================================
+    // docs/design/websearch.md, brief S5: the `websearch/key` method, the catalog flag, the
+    // credential store carried through the ingredients, and the provider pin through the
+    // policy stack. Nothing here reaches a network: a search is only ever driven up to a proxy
+    // source that refuses every route.
+    // =====================================================================================
 
-        let mut server = test_server();
+    use hephaestus_protocol::SecretString;
+
+    /// A key-shaped string every leak assertion below looks for.
+    const SEARCH_KEY: &str = "tvly-MUST-NOT-BE-ECHOED";
+
+    /// The approval card's text for an unpinned search, character for character from the spec.
+    /// Typed out here, not read from `core`'s constant, so the two cannot drift together.
+    const SEARCH_CARD: &str = "Web search sends your query to Tavily (api.tavily.com). \
+         \"Allow always\" approves every later Tavily search.";
+
+    /// A credential store over `dir` — not created: the first save makes it `0700` — whose
+    /// environment holds `env_key` as `TAVILY_API_KEY`, or nothing.
+    fn credential_store(dir: &McpPinsTempDir, env_key: Option<&str>) -> Arc<CredentialStore> {
+        let env_key = env_key.map(str::to_owned);
+        Arc::new(CredentialStore::new(&dir.path, &move |name| {
+            if name == crate::credentials::TAVILY_API_KEY_ENV {
+                env_key.clone()
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// A `LiveIngredients` carrying `store`: what `cli::server_for` builds.
+    fn live_ingredients_with_credentials(store: &Arc<CredentialStore>) -> LiveIngredients {
+        LiveIngredients::new(openai_agent_config(), None).with_credentials(Arc::clone(store))
+    }
+
+    fn event_count(server: &Server, session: &SessionId) -> usize {
+        server
+            .store
+            .as_ref()
+            .expect("no turn in progress")
+            .log(session)
+            .expect("session is loaded")
+            .events()
+            .len()
+    }
+
+    fn websearch_key(
+        server: &mut Server,
+        id: u64,
+        action: WebsearchKeyAction,
+    ) -> Vec<ServerMessage> {
+        server.handle(msg(id, Request::WebsearchKey(action)))
+    }
+
+    fn set_key(key: &str) -> WebsearchKeyAction {
+        WebsearchKeyAction::Set {
+            key: SecretString::new(key),
+        }
+    }
+
+    /// What an answered `websearch/key` says, after checking it names the provider.
+    fn key_answer(out: &[ServerMessage]) -> (bool, Option<WebsearchKeySource>) {
+        match expect_result(out) {
+            Response::WebsearchKey {
+                provider,
+                configured,
+                source,
+            } => {
+                assert_eq!(provider, "tavily");
+                (configured, source)
+            }
+            other => panic!("expected WebsearchKey, got {other:?}"),
+        }
+    }
+
+    /// `out` as a client would receive it: the JSON frames.
+    fn wire_text(out: &[ServerMessage]) -> String {
+        serde_json::to_string(out).expect("a frame serializes")
+    }
+
+    /// No rendering of `out` — `Debug` or the wire JSON — holds `secret`.
+    fn assert_no_leak(out: &[ServerMessage], secret: &str) {
+        assert!(
+            !format!("{out:?}").contains(secret),
+            "a Debug rendering printed the key"
+        );
+        assert!(
+            !wire_text(out).contains(secret),
+            "a wire frame carried the key"
+        );
+    }
+
+    fn error_message(out: &[ServerMessage]) -> String {
+        match &only_response(out).outcome {
+            Outcome::Error(error) => error.message.clone(),
+            Outcome::Result(result) => panic!("expected an error, got {result:?}"),
+        }
+    }
+
+    /// The tool names in `session`'s one `Preamble`.
+    fn preamble_tool_names(server: &Server, session: &SessionId) -> Vec<String> {
+        server
+            .store
+            .as_ref()
+            .expect("no turn in progress")
+            .log(session)
+            .expect("session is loaded")
+            .events()
+            .iter()
+            .find_map(|event| match &event.body {
+                EventBody::Surface(SurfaceEvent::Preamble(preamble)) => Some(
+                    preamble
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.clone())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .expect("a created session has a Preamble")
+    }
+
+    /// A state directory holding a `credentials.json` the store must refuse: a valid document
+    /// with the key `stored`, at mode `0644`. Returns the file's path.
+    fn loose_credentials_file(dir: &McpPinsTempDir, stored: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(&dir.path).unwrap();
+        std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path.join(crate::credentials::CREDENTIALS_FILE_NAME);
+        std::fs::write(
+            &file,
+            format!(r#"{{"web_search":{{"tavily_api_key":"{stored}"}}}}"#),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        file
+    }
+
+    /// A `websearch` call for `query`, as the model would send it.
+    fn websearch_call(query: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: ToolCallId::new("search-call"),
+            slot: 0,
+            name: hephaestus_core::WEBSEARCH_TOOL_NAME.to_string(),
+            args: serde_json::json!({ "query": query }),
+        }
+    }
+
+    // ---- `websearch/key` ----
+
+    /// The whole method, through dispatch, against a real store in a temp state directory:
+    /// status → set → status → clear. The file is `0600` in a `0700` directory and holds the key;
+    /// no answer, in `Debug` or on the wire, ever does; and the method is daemon-level — a session
+    /// open beside it gains no event.
+    #[test]
+    fn websearch_key_set_status_and_clear_round_trip_without_echoing_the_key_or_touching_a_log() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let dir = McpPinsTempDir::new("websearch-key-round-trip");
+        let store = credential_store(&dir, None);
+        let mut server = server_over(Box::new(live_ingredients_with_credentials(&store)));
         server.handle(initialize(1));
         let session = expect_session_created(&mut server, 2);
         let events_before = event_count(&server, &session);
+        let file = dir.path.join(crate::credentials::CREDENTIALS_FILE_NAME);
 
-        let actions = [
-            hephaestus_protocol::WebsearchKeyAction::Status,
-            hephaestus_protocol::WebsearchKeyAction::Set {
-                key: hephaestus_protocol::SecretString::new(KEY),
-            },
-            hephaestus_protocol::WebsearchKeyAction::Clear,
-        ];
-        for (n, action) in actions.into_iter().enumerate() {
-            let out = server.handle(msg(10 + n as u64, Request::WebsearchKey(action)));
+        let first_status = websearch_key(&mut server, 10, WebsearchKeyAction::Status);
+        assert_eq!(key_answer(&first_status), (false, None));
+        assert!(!file.exists(), "a status query creates nothing");
+
+        let set = websearch_key(&mut server, 11, set_key(SEARCH_KEY));
+        assert_eq!(
+            key_answer(&set),
+            (true, Some(WebsearchKeySource::File)),
+            "a set is answered exactly like a status that found the key"
+        );
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&dir.path), 0o700);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap().trim_end(),
+            format!(r#"{{"web_search":{{"tavily_api_key":"{SEARCH_KEY}"}}}}"#),
+            "the key lives in the credentials file, in the spec's shape, and nowhere else"
+        );
+
+        let second_status = websearch_key(&mut server, 12, WebsearchKeyAction::Status);
+        assert_eq!(
+            key_answer(&second_status),
+            (true, Some(WebsearchKeySource::File))
+        );
+
+        let clear = websearch_key(&mut server, 13, WebsearchKeyAction::Clear);
+        assert_eq!(key_answer(&clear), (false, None));
+        assert!(!file.exists(), "clearing the only entry removes the file");
+
+        let clear_again = websearch_key(&mut server, 14, WebsearchKeyAction::Clear);
+        assert_eq!(
+            key_answer(&clear_again),
+            (false, None),
+            "clearing nothing is an answer, not an error"
+        );
+
+        for out in [&first_status, &set, &second_status, &clear, &clear_again] {
+            assert_no_leak(out, SEARCH_KEY);
+        }
+        assert_eq!(
+            event_count(&server, &session),
+            events_before,
+            "websearch/key is daemon-level and must append to no session's log"
+        );
+    }
+
+    /// The environment's key wins, so a `clear` — which can only remove the file's entry — still
+    /// answers `configured` from the environment.
+    #[test]
+    fn websearch_key_reports_an_environment_key_and_a_clear_leaves_it_in_force() {
+        let dir = McpPinsTempDir::new("websearch-key-env");
+        let store = credential_store(&dir, Some("tvly-FROM-THE-ENVIRONMENT"));
+        let mut server = server_over(Box::new(live_ingredients_with_credentials(&store)));
+        server.handle(initialize(1));
+        let file = dir.path.join(crate::credentials::CREDENTIALS_FILE_NAME);
+
+        let status = websearch_key(&mut server, 2, WebsearchKeyAction::Status);
+        assert_eq!(key_answer(&status), (true, Some(WebsearchKeySource::Env)));
+
+        let set = websearch_key(&mut server, 3, set_key(SEARCH_KEY));
+        assert_eq!(
+            key_answer(&set),
+            (true, Some(WebsearchKeySource::Env)),
+            "a saved key does not displace the environment's"
+        );
+        assert!(file.exists(), "the file was written all the same");
+
+        let clear = websearch_key(&mut server, 4, WebsearchKeyAction::Clear);
+        assert_eq!(
+            key_answer(&clear),
+            (true, Some(WebsearchKeySource::Env)),
+            "the environment's key is not the protocol's to remove"
+        );
+        assert!(!file.exists());
+
+        for out in [&status, &set, &clear] {
+            assert_no_leak(out, "tvly-FROM-THE-ENVIRONMENT");
+            assert_no_leak(out, SEARCH_KEY);
+        }
+    }
+
+    /// A key the user typed that breaks the store's rule is `invalid_params` in the store's own
+    /// sentence, creates no directory and no file, and is never quoted back.
+    #[test]
+    fn websearch_key_refuses_an_unusable_key_as_invalid_params_and_never_echoes_it() {
+        let dir = McpPinsTempDir::new("websearch-key-invalid");
+        let store = credential_store(&dir, None);
+        let mut server = server_over(Box::new(live_ingredients_with_credentials(&store)));
+        server.handle(initialize(1));
+
+        for (n, (key, sentence)) in [
+            ("", "the key was not saved: it is empty"),
+            (
+                "tvly has whitespace",
+                "the key was not saved: it contains whitespace",
+            ),
+            (
+                "tvly-with-a-\u{7}-bell",
+                "the key was not saved: it contains a control character",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = websearch_key(&mut server, 2 + n as u64, set_key(key));
+            assert_eq!(
+                expect_error_code(&out),
+                hephaestus_protocol::codes::INVALID_PARAMS
+            );
+            assert_eq!(error_message(&out), sentence);
+            if !key.is_empty() {
+                assert_no_leak(&out, key);
+            }
+        }
+        assert!(
+            !dir.path.exists(),
+            "a refused key creates no directory and no file"
+        );
+    }
+
+    /// A credentials file the store refuses (a loose mode here) is not a failed daemon: `status`
+    /// answers an error carrying the store's own message — the one `chmod` that fixes it — so
+    /// Settings can show it, and the key stored in the file is in none of it. A `set` over the
+    /// same file is refused too, and leaves it as it was.
+    #[test]
+    fn websearch_key_with_a_loose_credentials_file_answers_the_stores_fix_not_the_key() {
+        let dir = McpPinsTempDir::new("websearch-key-loose");
+        let stored = "tvly-STORED-SECRET";
+        let file = loose_credentials_file(&dir, stored);
+        let before = std::fs::read(&file).unwrap();
+        let store = credential_store(&dir, None);
+        let mut server = server_over(Box::new(live_ingredients_with_credentials(&store)));
+        server.handle(initialize(1));
+
+        let status = websearch_key(&mut server, 2, WebsearchKeyAction::Status);
+        assert_eq!(
+            expect_error_code(&status),
+            hephaestus_protocol::codes::INTERNAL_ERROR
+        );
+        let message = error_message(&status);
+        assert!(message.contains("chmod 600"), "{message}");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+        assert_no_leak(&status, stored);
+
+        let set = websearch_key(&mut server, 3, set_key("tvly-NEW-KEY"));
+        assert_eq!(
+            expect_error_code(&set),
+            hephaestus_protocol::codes::INTERNAL_ERROR
+        );
+        assert_no_leak(&set, "tvly-NEW-KEY");
+        assert_no_leak(&set, stored);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "a refused file is left exactly as it was"
+        );
+    }
+
+    /// With no `CredentialStore` wired — `test_server()`'s bare ingredients, or any embedder that
+    /// never called `with_credentials` — every action answers one error that says so, and echoes
+    /// nothing.
+    #[test]
+    fn websearch_key_without_a_credential_store_says_keys_are_unavailable() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        for (n, action) in [
+            WebsearchKeyAction::Status,
+            set_key(SEARCH_KEY),
+            WebsearchKeyAction::Clear,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = websearch_key(&mut server, 2 + n as u64, action);
             assert_eq!(
                 expect_error_code(&out),
                 hephaestus_protocol::codes::INVALID_REQUEST
             );
             match expect_error(&out) {
-                ErrorData::BadFrame { detail } => {
-                    assert_eq!(detail, "websearch/key is not wired yet")
-                }
+                ErrorData::BadFrame { detail } => assert_eq!(
+                    detail,
+                    "web search keys are unavailable: this server has no credential store"
+                ),
                 other => panic!("expected BadFrame, got {other:?}"),
             }
-            assert!(
-                !format!("{out:?}").contains(KEY),
-                "the refusal must not echo the params"
-            );
+            assert_no_leak(&out, SEARCH_KEY);
+        }
+    }
+
+    // ---- the catalog flag ----
+
+    /// `session/create` asks the store: a session created with no key is never offered
+    /// `websearch`; one created after a key is saved is, right after the built-ins; one created
+    /// after the key is cleared is not. A session already open keeps the `Preamble` it was
+    /// created with.
+    #[test]
+    fn a_session_advertises_websearch_exactly_when_a_key_is_configured_at_its_creation() {
+        let dir = McpPinsTempDir::new("websearch-catalog-sessions");
+        let store = credential_store(&dir, None);
+        let mut server = server_over(Box::new(live_ingredients_with_credentials(&store)));
+        server.handle(initialize(1));
+        let base = tool_names(&hephaestus_core::catalog());
+
+        let without = expect_session_created(&mut server, 2);
+        assert_eq!(
+            preamble_tool_names(&server, &without),
+            base,
+            "no key: the model is never offered the tool"
+        );
+
+        let set = websearch_key(&mut server, 3, set_key(SEARCH_KEY));
+        assert_eq!(key_answer(&set), (true, Some(WebsearchKeySource::File)));
+        let with = expect_session_created(&mut server, 4);
+        let mut expected = base.clone();
+        expected.push("websearch".to_string());
+        assert_eq!(
+            preamble_tool_names(&server, &with),
+            expected,
+            "a key: websearch, right after the built-ins"
+        );
+        assert_eq!(
+            preamble_tool_names(&server, &without),
+            base,
+            "an open session's Preamble is frozen"
+        );
+
+        let clear = websearch_key(&mut server, 5, WebsearchKeyAction::Clear);
+        assert_eq!(key_answer(&clear), (false, None));
+        let after_clear = expect_session_created(&mut server, 6);
+        assert_eq!(preamble_tool_names(&server, &after_clear), base);
+    }
+
+    /// An error reading the credentials file counts as no key — never a failed session — and
+    /// `build()` agrees with the `Preamble`: no `websearch` in either.
+    #[test]
+    fn an_unreadable_credentials_file_means_no_websearch_and_not_a_failed_session() {
+        let dir = McpPinsTempDir::new("websearch-catalog-loose");
+        loose_credentials_file(&dir, "tvly-STORED-SECRET");
+        let store = credential_store(&dir, None);
+        let ingredients = live_ingredients_with_credentials(&store);
+        let base = tool_names(&hephaestus_core::catalog());
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&std::env::temp_dir(), "none")
+            .expect("openai dialect constructs cleanly");
+        assert_eq!(tool_names(&ingredients.catalog()), base);
+        assert_eq!(tool_names(&built_tools), base);
+
+        let mut server = server_over(Box::new(ingredients));
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        assert_eq!(preamble_tool_names(&server, &session), base);
+    }
+
+    /// Constraint 24 with a key: the `Preamble`'s tool snapshot (`catalog()`) names exactly the
+    /// tools the `Agent` is built with (`build()`), and `websearch` is the one extra, last.
+    #[test]
+    fn preamble_tools_equal_agent_tools_with_a_search_key_configured() {
+        let dir = McpPinsTempDir::new("websearch-agreement");
+        let store = credential_store(&dir, None);
+        store
+            .set_tavily_key("tvly-agreement-key")
+            .expect("a valid key saves");
+        let ingredients = live_ingredients_with_credentials(&store);
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&std::env::temp_dir(), "none")
+            .expect("openai dialect constructs cleanly");
+
+        let catalog_names = tool_names(&ingredients.catalog());
+        assert_eq!(
+            catalog_names,
+            tool_names(&built_tools),
+            "catalog() and build() must agree once a key is configured"
+        );
+        let base = tool_names(&hephaestus_core::catalog());
+        assert_eq!(&catalog_names[..base.len()], &base[..]);
+        assert_eq!(&catalog_names[base.len()..], &["websearch"]);
+    }
+
+    /// The composition test: with a key, MCP servers AND subagents on, `catalog()` and `build()`
+    /// still agree exactly, in the order the spec fixes — the built-ins, `task`, `websearch`,
+    /// then the MCP pair as the tail. One state directory holds both files, as in production.
+    #[test]
+    fn catalog_and_build_agree_with_websearch_mcp_and_subagents_all_on() {
+        let dir = McpPinsTempDir::new("websearch-agreement-all");
+        let store = credential_store(&dir, None);
+        store
+            .set_tavily_key("tvly-agreement-key")
+            .expect("a valid key saves");
+        let ingredients = LiveIngredients::new(openai_agent_config_with_subagents(), None)
+            .with_credentials(Arc::clone(&store))
+            .with_mcp(
+                hephaestus_mcp::config::Config {
+                    servers: BTreeMap::new(),
+                },
+                dir.path.join("mcp-approvals.json"),
+            )
+            .expect("PinStore::open must accept the directory the credential store made");
+        let (_, built_tools, _, _, _) = ingredients
+            .build(&std::env::temp_dir(), "none")
+            .expect("openai dialect constructs cleanly");
+
+        let catalog_names = tool_names(&ingredients.catalog());
+        assert_eq!(
+            catalog_names,
+            tool_names(&built_tools),
+            "catalog() and build() must agree with a key, MCP and subagents all on"
+        );
+        let base_len = hephaestus_core::catalog().len();
+        assert_eq!(catalog_names.len(), base_len + 4);
+        assert_eq!(catalog_names[base_len], "task");
+        assert_eq!(
+            &catalog_names[base_len + 1..],
+            &["websearch", "mcp_search", "mcp_call"]
+        );
+    }
+
+    // ---- the store carried through the ingredients ----
+
+    /// `with_credentials` and `with_web_proxy` each keep what the other sets: built in either
+    /// order, the daemon's one adapter searches with the store's key AND through the proxy
+    /// source — the source is asked once per search, and the refusal it causes is the outcome.
+    #[test]
+    fn live_ingredients_credentials_and_web_proxy_compose_in_either_order() {
+        let dir = McpPinsTempDir::new("websearch-compose");
+        let store = credential_store(&dir, None);
+        store
+            .set_tavily_key("tvly-compose-key")
+            .expect("a valid key saves");
+        let source = RecordingProxySource::new();
+        let proxy = || Arc::clone(&source) as Arc<dyn crate::ProxySource>;
+        let credentials_first = live_ingredients_with_credentials(&store).with_web_proxy(proxy());
+        let proxy_first = LiveIngredients::new(openai_agent_config(), None)
+            .with_web_proxy(proxy())
+            .with_credentials(Arc::clone(&store));
+        let refused =
+            hephaestus_core::SearchOutcome::Refused(hephaestus_core::WebRefusal::BadProxy {
+                source: "TEST_PROXY".to_string(),
+                reason: "the test source refuses every route, so nothing is sent".to_string(),
+            });
+
+        for (n, ingredients) in [credentials_first, proxy_first].into_iter().enumerate() {
+            let carried = ingredients
+                .credentials()
+                .expect("a LiveIngredients with_credentials answers its store");
+            assert!(Arc::ptr_eq(&carried, &store), "order {n}");
+            let web = ingredients
+                .web()
+                .expect("a LiveIngredients always answers its adapter");
+            assert_eq!(web.search("rust lifetimes", 5), refused, "order {n}");
+            assert_eq!(source.times_asked(), n + 1, "order {n}");
+        }
+    }
+
+    /// A provider-less daemon already serves `websearch/key` — the key is the user's to set
+    /// whether or not a model is configured — and the `LiveIngredients` that `rediscover` builds
+    /// later carries the SAME store `Arc`: one store per daemon, never reopened.
+    #[test]
+    fn a_provider_less_daemon_serves_websearch_key_and_rediscovery_carries_the_store() {
+        let dir = McpPinsTempDir::new("rediscover-carries-credentials");
+        let store = credential_store(&dir, None);
+        let transport = ScriptedDiscoveryTransport::new();
+        let provider_less = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_credentials(Arc::clone(&store));
+        assert!(Arc::ptr_eq(
+            &provider_less
+                .credentials()
+                .expect("a provider-less daemon holds the store"),
+            &store
+        ));
+
+        // Before any provider exists, through dispatch: `websearch/key` is already answered.
+        let mut early = server_over(Box::new(
+            RediscoveringNoProviders::with_env_and_transport(
+                fake_env(&[]),
+                Box::new(transport.clone()),
+            )
+            .with_credentials(Arc::clone(&store)),
+        ));
+        early.handle(initialize(1));
+        let status = websearch_key(&mut early, 2, WebsearchKeyAction::Status);
+        assert_eq!(key_answer(&status), (false, None));
+
+        // After rediscovery: the same store, and a key saved through it reaches a new session.
+        let mut server = server_after_rediscovery(provider_less, &transport);
+        let rebuilt = server
+            .ingredients
+            .credentials()
+            .expect("the rediscovered LiveIngredients must answer credentials()");
+        assert!(
+            Arc::ptr_eq(&rebuilt, &store),
+            "rediscovery must carry the daemon's one store"
+        );
+        let set = websearch_key(&mut server, 3, set_key(SEARCH_KEY));
+        assert_eq!(key_answer(&set), (true, Some(WebsearchKeySource::File)));
+        let session = expect_session_created(&mut server, 4);
+        assert!(
+            preamble_tool_names(&server, &session).contains(&"websearch".to_string()),
+            "a session created after the key was saved is offered websearch"
+        );
+    }
+
+    // ---- the provider pin through the policy stack ----
+
+    /// `wrap_pin_policy` builds the stack over the store: an unpinned search asks with the spec's
+    /// card text, `remember` (what `orchestrator::gate` calls after "Allow always") pins
+    /// `websearch:tavily` on disk, and every later search — any query — is unasked.
+    #[test]
+    fn wrap_pin_policy_asks_then_remembers_an_allow_always_for_a_web_search() {
+        let dir = McpPinsTempDir::new("wrap-pin-policy-search");
+        let server = server_over(Box::new(live_ingredients_with_pin_store(&dir)));
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(42));
+        let policy = wrap_pin_policy(&seams, None, Box::new(SentinelPolicy));
+        let cwd = Path::new("/repo");
+
+        let call = websearch_call("rust lifetimes");
+        match policy.decide(&call, cwd) {
+            PolicyDecision::Ask { summary } => assert_eq!(summary, SEARCH_CARD),
+            other => panic!("an unpinned provider must ask, got {other:?}"),
         }
 
+        policy.remember(&call, cwd);
+
         assert_eq!(
-            event_count(&server, &session),
-            events_before,
-            "websearch/key is daemon-level and must append to no session's log"
+            policy.decide(&websearch_call("a different query"), cwd),
+            PolicyDecision::Allow,
+            "the pin covers every later search"
+        );
+        let store = server.ingredients.pins().expect("the store is open");
+        assert_eq!(
+            hephaestus_core::WebApprovals::search_status(&*store),
+            hephaestus_core::WebApproval::Pinned
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join("mcp-approvals.json"))
+                .expect("the pin file exists"),
+            r#"{"websearch:tavily":{"pinned_at":42}}"#
+        );
+    }
+
+    /// A blocking child's stack is `wrap_child_mode_policy` over `build()`'s policy — the one
+    /// carrying the pin store — so a search is `Deny` carrying the card text verbatim until the
+    /// human approved the provider, and `Allow` after: never a prompt.
+    #[test]
+    fn a_blocking_childs_stack_denies_an_unpinned_search_and_allows_a_pinned_one() {
+        let dir = McpPinsTempDir::new("child-stack-search");
+        let ingredients = live_ingredients_with_pin_store(&dir);
+        let cwd = std::env::temp_dir();
+        let (_providers, _tools, built, _approver, _session) = ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        let child = crate::delegate::wrap_child_mode_policy(PermissionMode::Ask, built);
+        let call = websearch_call("rust lifetimes");
+
+        match child.decide(&call, &cwd) {
+            PolicyDecision::Deny { reason } => assert!(
+                reason.contains(SEARCH_CARD),
+                "NoAsk must carry the card text verbatim: {reason}"
+            ),
+            other => panic!("a child must be denied, never asked, got {other:?}"),
+        }
+
+        ingredients
+            .pins()
+            .expect("with_pin_store opened the store")
+            .pin_search("tavily", Timestamp(1))
+            .expect("pinning writes the file");
+        assert_eq!(
+            child.decide(&call, &cwd),
+            PolicyDecision::Allow,
+            "the policy build() returned reads the same store, so the pin is seen at once"
         );
     }
 

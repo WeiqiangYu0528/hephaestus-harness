@@ -127,12 +127,12 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
-| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md), reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
+| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md) / websearch (docs/design/websearch.md), config-gated: advertised only when a search key is configured, reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto) | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
 | `hooks` | Hook runner: one child process per invocation, claude-code's contract adopted unchanged (`hooks.json`, JSON on stdin, exit code + optional structured stdout back); spawn/stdin/bounded-wait/kill-and-reap plus the detached-observer reaper, the config loader, the payload builders and the §5.4 tool-name table — no runtime, no regex crate (docs/design/hooks.md §1.1) | events |
-| `fetch` | webfetch's HTTP client: the one URL parser, the address guard (refuses loopback, private, link-local and metadata addresses, pinning the resolved IP), one hop at a time over `ureq` with redirects handed back to the model, the HTML-to-markdown converter, and the HTTP(S) proxy route (docs/design/webfetch.md) | — |
+| `fetch` | webfetch's HTTP client: the one URL parser, the address guard (refuses loopback, private, link-local and metadata addresses, pinning the resolved IP), one hop at a time over `ureq` with redirects handed back to the model, the HTML-to-markdown converter, the HTTP(S) proxy route (docs/design/webfetch.md), and one key-bearing JSON POST for search providers (https only, never follows a redirect) | — |
 | `core` | Turn/step loop, steering, orchestrator gate, recovery ladder | events, providers, tools, sandbox |
 | `server` | Owns the SQLite log (single writer), serves the protocol | core, protocol, events, vcs, mcp, hooks, fetch |
 | `tui` | ratatui client: chat-first transcript, session overlay, line editing | protocol, events |
@@ -288,6 +288,19 @@ real daemon takes that path any more.
    task — session lifecycle hooks moving off the dispatch thread is its own separate, deferred
    trigger (`concurrent-turns.md` §3.4, §11 Q2; this file's own "Deferred capabilities" block,
    "Moving session-lifecycle hook/skill IO off the dispatch thread").
+4. `websearch/key` (`status` / `set` / `clear`) and the catalog-flag read on `session/create`
+   (`CredentialStore`, `crates/server/src/credentials.rs`, carried by `WebAdapter`, 2026-10-03) —
+   a read of `<state root>/credentials.json` each time (none when `TAVILY_API_KEY` answers `status`
+   or the flag) and, on `set` / `clear`, one atomic `0600` write (a scratch file, then a rename; a
+   `clear` that leaves the file empty deletes it). The flag read decides whether the `Preamble`
+   offers `websearch` (a child's `Preamble` asks too). **A store error never fails
+   `session/create`**: no readable key means no `websearch` in that session, and `websearch/key`'s
+   `status` is where the reason is shown. Only `LiveIngredients` and `RediscoveringNoProviders`
+   wire a store, so every test double keeps the no-store default and every existing `handle` test
+   stays pure. A search itself reads the key per call on a turn thread, inside `Tool::execute`,
+   never on dispatch. This is a new entry 4: the hooks entry that hooks.md §9 calls "entry 4" has
+   been entry 3 since the strike above. `dispatch.rs`'s module doc carries the same paragraph
+   (there it is that file's third exception); the rest is in docs/design/websearch.md.
 
 **What this list still does not enumerate, named rather than left implicit (concurrent-turns-
 plan.md Task 4, Global Constraint 5): `vcs` capture — twice per turn, `Baseline` at `turn/submit`

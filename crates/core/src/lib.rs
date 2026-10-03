@@ -89,7 +89,7 @@ pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // `WebPage`, `WebStatus`, `WebRefusal`, `WebFailure`) join the same line for the same reason —
 // `server`'s `WebOperations` impl (`crates/server/src/web_ops.rs`, Task 11) must construct and
 // return these exact types, and `server` may not depend on `tools` directly. `SearchOutcome` and
-// `SearchHit` (the websearch spec, user rulings 2026-10-03) are what its `search` returns.
+// `SearchHit` (docs/design/websearch.md, user rulings 2026-10-03) are what its `search` returns.
 pub use hephaestus_tools::{
     CallOutcome, CatalogFeatures, FsOperations, LocalFsOperations, McpOperations, NoMcpServers,
     NoWeb, Roster, SearchHit, SearchOutcome, ServerEntry, Tool, ToolEntry, WebFailure,

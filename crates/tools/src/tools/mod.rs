@@ -23,7 +23,7 @@
 //! it does not name, so the tool could not be advertised before the policy, the guard, the
 //! neutralization and the production wiring all existed).
 //!
-//! `websearch` (the websearch spec, user rulings 2026-10-03) lands the way `mcp_search` and
+//! `websearch` (docs/design/websearch.md, user rulings 2026-10-03) lands the way `mcp_search` and
 //! `mcp_call` do, not the way `webfetch` did: it is never appended to [`crate::catalog::catalog`]
 //! at all. It reaches a `Preamble` only through [`crate::catalog::catalog_with`], which appends it
 //! right after the last built-in, ahead of the MCP pair, when `CatalogFeatures.websearch` is set

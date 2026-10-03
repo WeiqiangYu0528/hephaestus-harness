@@ -34,9 +34,9 @@
 /// the tool's place in `catalog()` land in one commit, because `crates/server`'s partition test
 /// fails if either lands without the other.
 ///
-/// `websearch` wears claude-code's `WebSearch` (the websearch spec, user rulings 2026-10-03), for
-/// the same reason: claude-code has a real counterpart, so its spelling is the honest one, and the
-/// arguments travel verbatim (`tool_input.query` is claude-code's own field name). Its place in
+/// `websearch` wears claude-code's `WebSearch` (docs/design/websearch.md, user rulings 2026-10-03),
+/// for the same reason: claude-code has a real counterpart, so its spelling is the honest one, and
+/// the arguments travel verbatim (`tool_input.query` is claude-code's own field name). Its place in
 /// `catalog_with` and this entry land together under the same partition test, which covers
 /// `catalog_with` with every feature on.
 pub const MAPPED: &[(&str, &str)] = &[
@@ -96,7 +96,7 @@ mod tests {
         assert_eq!(wire_tool_name("webfetch"), "WebFetch");
     }
 
-    // ---- websearch translates to WebSearch (the websearch spec, user rulings 2026-10-03) ----
+    // ---- websearch translates to WebSearch (docs/design/websearch.md, user rulings 2026-10-03)
 
     #[test]
     fn websearch_translates_to_claude_codes_websearch() {

@@ -826,15 +826,17 @@ fn truncate_summary(text: &str) -> String {
 }
 
 /// The per-tool args digest a card shows (spec §5 (v2)): `bash` → its `command`,
-/// `read`/`write`/`edit` → their `path`, `webfetch` → its `url` (webfetch.md §9.3), anything
-/// else → compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME
-/// because the args are opaque JSON — the one place in the crate where a string, not a type,
-/// selects behavior; an unknown name falls to the JSON arm, never to a panic.
+/// `read`/`write`/`edit` → their `path`, `webfetch` → its `url` (webfetch.md §9.3), `websearch` →
+/// its `query` (docs/design/websearch.md), anything else → compact JSON truncated to
+/// [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME because the args are opaque JSON — the one
+/// place in the crate where a string, not a type, selects behavior; an unknown name falls to the
+/// JSON arm, never to a panic.
 pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
     let picked = match name {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
         "webfetch" => args.get("url").and_then(|v| v.as_str()),
+        "websearch" => args.get("query").and_then(|v| v.as_str()),
         _ => None,
     };
     match picked {
@@ -1808,6 +1810,67 @@ mod tests {
         assert_eq!(args_summary("webfetch", &json!({"url": 7})), r#"{"url":7}"#);
         // Empty args carry no summary, as for every other tool.
         assert_eq!(args_summary("webfetch", &json!({})), "");
+    }
+
+    // `websearch` → its `query` (docs/design/websearch.md): the query is the thing a human scans a
+    // card for, so the card shows it, not `{"query":"…"}`. `webfetch`'s shape and the same ~60-char
+    // budget — the approval modal, not the card, is where the whole query is shown
+    // (`screens/approval.rs`). The web client's `argsSummary` carries the identical arm.
+    #[test]
+    fn args_summary_shows_the_query_of_a_websearch_call() {
+        assert_eq!(
+            args_summary("websearch", &json!({"query": "rust ownership rules"})),
+            "rust ownership rules"
+        );
+        // `max_results`, the schema's only other argument, changes how much comes back and not
+        // what leaves: it does not change what the card says.
+        assert_eq!(
+            args_summary(
+                "websearch",
+                &json!({"query": "rust ownership rules", "max_results": 3}),
+            ),
+            "rust ownership rules"
+        );
+        // A multi-line query is flattened to one line, like every other summary.
+        assert_eq!(
+            args_summary("websearch", &json!({"query": "two\nlines"})),
+            "two ⏎ lines"
+        );
+        // Truncation at the ~60-char budget, ellipsis appended.
+        let long = "q".repeat(80);
+        let summary = args_summary("websearch", &json!({ "query": long }));
+        assert_eq!(summary.chars().count(), SUMMARY_MAX_CHARS + 1);
+        assert!(summary.starts_with("qqq"), "{summary}");
+        assert!(summary.ends_with('…'));
+    }
+
+    // A `websearch` call whose `query` is missing, or not a string, falls to the JSON arm — never
+    // a panic, never an invented query (the `webfetch` precedent above).
+    #[test]
+    fn args_summary_websearch_without_a_string_query_falls_back_to_json() {
+        assert_eq!(
+            args_summary("websearch", &json!({"max_results": 3})),
+            r#"{"max_results":3}"#
+        );
+        assert_eq!(
+            args_summary("websearch", &json!({"query": 7})),
+            r#"{"query":7}"#
+        );
+        // Empty args carry no summary, as for every other tool.
+        assert_eq!(args_summary("websearch", &json!({})), "");
+    }
+
+    // Only `websearch` takes the query arm: another tool's `query` argument is just JSON.
+    #[test]
+    fn args_summary_only_websearch_takes_the_query_arm() {
+        assert_eq!(
+            args_summary("webfetch", &json!({"query": "rust"})),
+            r#"{"query":"rust"}"#
+        );
+        assert_eq!(
+            args_summary("grep", &json!({"query": "rust"})),
+            r#"{"query":"rust"}"#
+        );
     }
 
     // --- Streaming (spec §5.6 (v2) + server spec §6.4.2) --------------------------------

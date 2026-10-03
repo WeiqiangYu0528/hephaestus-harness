@@ -1,5 +1,5 @@
-//! The web-search key store (websearch SPEC.md, brief S4): where a Tavily API key lives on disk,
-//! and the one door the daemon reads it through.
+//! The web-search key store (docs/design/websearch.md, brief S4): where a Tavily API key lives on
+//! disk, and the one door the daemon reads it through.
 //!
 //! # The file
 //!
@@ -51,11 +51,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 
 /// The credentials file's name inside the state directory.
-// PROVENANCE: websearch SPEC.md, "Names": `<state root>/credentials.json`.
+// PROVENANCE: docs/design/websearch.md, "Names": `<state root>/credentials.json`.
 pub const CREDENTIALS_FILE_NAME: &str = "credentials.json";
 
 /// The environment variable that overrides the file's Tavily key.
-// PROVENANCE: websearch SPEC.md, "Names": env override `TAVILY_API_KEY`.
+// PROVENANCE: docs/design/websearch.md, "Names": env override `TAVILY_API_KEY`.
 pub const TAVILY_API_KEY_ENV: &str = "TAVILY_API_KEY";
 
 /// The longest key accepted, in bytes, after trimming.
@@ -64,11 +64,11 @@ pub const TAVILY_API_KEY_ENV: &str = "TAVILY_API_KEY";
 const MAX_KEY_BYTES: usize = 256;
 
 /// The top-level field that holds the web-search settings.
-// PROVENANCE: websearch SPEC.md, "Names": `{"web_search":{"tavily_api_key":"tvly-…"}}`.
+// PROVENANCE: docs/design/websearch.md, "Names": `{"web_search":{"tavily_api_key":"tvly-…"}}`.
 const SECTION: &str = "web_search";
 
 /// The field inside [`SECTION`] that holds the Tavily key.
-// PROVENANCE: the same SPEC.md line as [`SECTION`].
+// PROVENANCE: the same line of docs/design/websearch.md as [`SECTION`].
 const TAVILY_FIELD: &str = "tavily_api_key";
 
 /// `credentials.json` is not JSON (a fixed sentence: the file's contents are never quoted).

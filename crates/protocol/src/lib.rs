@@ -238,7 +238,7 @@ pub use view::*;
 /// `Response::VARIANTS` +0. `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both
 /// unchanged too: the title is read, never written — no new column, no new event.
 ///
-/// 23 -> 24 (the websearch spec, user rulings 2026-10-03): one bump covering one protocol
+/// 23 -> 24 (docs/design/websearch.md, user rulings 2026-10-03): one bump covering one protocol
 /// change — `Request::WebsearchKey` (`websearch/key`, params an `action`-tagged enum: `status`,
 /// `set` with a `key`, `clear`), `Response::WebsearchKey` (`provider`, `configured`, `source`),
 /// and the two wire types they need, `WebsearchKeyAction`/`SecretString` and
@@ -395,7 +395,7 @@ mod tests {
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline one axis over.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// *Amended by docs/design/websearch.md (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
     /// has since moved the live count again, so `baseline_request_methods` now carries `+ 2`:
     /// one for each LATER method, `session/setMode` and `websearch/key`.
     #[test]
@@ -453,7 +453,7 @@ mod tests {
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline one axis over.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// *Amended by docs/design/websearch.md (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
     /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts again, so
     /// `baseline_request_methods` and `baseline_response_variants` each now carry `+ 2`: one
     /// for each LATER addition, `session/setMode`/`ModeSet` and `websearch/key`/`WebsearchKey`.
@@ -536,7 +536,7 @@ mod tests {
     /// against, so `baseline_error_data_variants` now carries an explicit `+ 1` for that LATER
     /// task's own delta, the same discipline this file's other census tests use.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// *Amended by docs/design/websearch.md (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
     /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts, so
     /// `baseline_request_methods` and `baseline_response_variants` each now carry `+ 2`: this
     /// task's own `+ 1` plus that LATER task's `+ 1`.
@@ -641,7 +641,7 @@ mod tests {
     /// task landed (auto-mode-plan.md Task 4's own result), so this asserts the DELTA, not an
     /// absolute post-bump number — the same discipline as every test above.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* PROTOCOL_VERSION +1 (23 -> 24) for
+    /// *Amended by docs/design/websearch.md (2026-10-03):* PROTOCOL_VERSION +1 (23 -> 24) for
     /// `websearch/key`, so this can no longer assert against the LIVE `crate::PROTOCOL_
     /// VERSION` — the same fate the tests above recorded for themselves one bump earlier. Kept
     /// as a static historical record of ui-mac-native-plan.md T1's own bump, exactly as that
@@ -665,7 +665,7 @@ mod tests {
     /// values concurrent-turns-plan.md Task 6's own investigation found on HEAD before landing
     /// — a DELTA of zero, not a fresh literal, exactly as Global Constraint 17 requires.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// *Amended by docs/design/websearch.md (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
     /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts this
     /// task's zero-delta claim compares against, so `baseline_request_methods` and
     /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's
@@ -722,7 +722,7 @@ mod tests {
     /// — asserted as a delta over the same baseline, never as an absolute, per this plan's own
     /// Global Constraint 14.
     ///
-    /// *Amended by the websearch spec (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
+    /// *Amended by docs/design/websearch.md (2026-10-03):* `Request::METHODS` +1 (`websearch/key`)
     /// and `Response::VARIANTS` +1 (`WebsearchKey`) have since moved the live counts this
     /// task's zero-delta claim compares against, so `baseline_request_methods` and
     /// `baseline_response_variants` each now carry an explicit `+ 1` for that LATER task's
@@ -769,8 +769,8 @@ mod tests {
         );
     }
 
-    /// The websearch spec (user rulings, 2026-10-03): `PROTOCOL_VERSION` moves by exactly one,
-    /// once, for `websearch/key` — the method (`Request::WebsearchKey`) and its answer
+    /// docs/design/websearch.md (user rulings, 2026-10-03): `PROTOCOL_VERSION` moves by exactly
+    /// one, once, for `websearch/key` — the method (`Request::WebsearchKey`) and its answer
     /// (`Response::WebsearchKey`, `WebsearchKeySource`) are one protocol change, not two. A
     /// client built before this change has no arm for the method and cannot decode its answer.
     /// `before` is the value this constant carried immediately before this change landed
@@ -787,7 +787,7 @@ mod tests {
         );
     }
 
-    /// The websearch spec's own claim, as a test: `Request::METHODS` and `Response::VARIANTS`
+    /// docs/design/websearch.md's own claim, as a test: `Request::METHODS` and `Response::VARIANTS`
     /// each move by exactly `+1` (`websearch/key`, `WebsearchKey`), asserted as deltas over the
     /// values this change's own investigation found on HEAD before landing (the auto-mode /
     /// session-title tree: 23 methods, 22 responses) — never as fresh absolutes. Everything

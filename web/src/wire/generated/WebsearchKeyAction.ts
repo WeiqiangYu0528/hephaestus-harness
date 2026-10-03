@@ -3,7 +3,7 @@
 import type { SecretString } from "./SecretString";
 
 /**
- * The params of `websearch/key` (the websearch spec): an internally tagged enum, `action`
+ * The params of `websearch/key` (docs/design/websearch.md): an internally tagged enum, `action`
  * naming the verb. Landed here, beside `Request`, because it is a *request* parameter, not
  * part of anything the server hands back.
  *

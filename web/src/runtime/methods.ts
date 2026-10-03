@@ -17,11 +17,11 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
  * gui.md §8 item 7, batch G2, again for item 9, diffs-plan.md Task 11, and again for compaction,
- * compaction-plan.md Task 12): the THIRTEEN methods reachable from a client code path that
- * occupy the SINGLE in-flight ordinary slot (Global Constraint 7) -- `initialize` (the
- * connection handshake, `runtime/connection.ts`), `models/list` + `session/list` +
- * `session/create` + `stream/subscribe` (the entry sequence, `runtime/entry.ts`),
- * `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit` (the
+ * compaction-plan.md Task 12, and once more for docs/design/websearch.md's key field): the methods
+ * reachable from a client code path that occupy the SINGLE in-flight ordinary slot (Global
+ * Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`), `models/list`
+ * + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
+ * `runtime/entry.ts`), `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit` (the
  * switch/new/close/submit chains, `runtime/reducer.ts`), `blob/put` (paste-to-attach,
  * `runtime/reducer.ts`'s `paste_image` case: measured client-side, sent on the ordinary slot
  * exactly like every other SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on
@@ -91,7 +91,21 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * (permission-modes-plan.md Task 9) is a later task's own file list, not this one's, but the
  * method itself reaches the wire the moment Task 4/5 land, so it must be bucketed now or the
  * partition below fails the moment it runs. `methods.test.ts`'s layer-1 walk drives it directly,
- * the same way it now drives `session/delete`. */
+ * the same way it now drives `session/delete`.
+ *
+ * `websearch/key` (docs/design/websearch.md, 2026-10-03; `Request::WebsearchKey`, PROTOCOL_VERSION
+ * 23 -> 24): the eighth method to go through the re-bucketing shape, and the second to enter
+ * `NEVER` as a brand-new method and leave it in a later commit (`blob/put`/`blob/get` are the
+ * first). It entered `NEVER` because nothing sent it yet; the Settings sheet's "Web search" key
+ * field is its sender (`runtime/reducer.ts`'s `websearch_key` case: `status` when the sheet opens,
+ * `set` from Save, `clear` from Remove), so it moves here in the same commit. Bucketed here rather
+ * than `CONTROL` for the identical reasoning `turn/diff`/`turn/compact`/`session/setMode` each
+ * already state: the daemon answers all three actions synchronously from its credentials file and
+ * nothing on the server blocks waiting for a client's answer, so there is no deadlock for a bypass
+ * to solve. Its capability is `Capability::Models` (the standing the other session-less,
+ * deployment-scoped method has), already served and already required by `models/list`, so no
+ * capability changes and none is added. `methods.test.ts`'s layer-1 walk drives it directly,
+ * the same way it drives `session/setMode`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -110,6 +124,7 @@ export const SLOT_BOUND = [
   "turn/compact",
   "skill/list",
   "log/events",
+  "websearch/key",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
@@ -156,16 +171,14 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * either argument for them, so they stay exactly where they were, for exactly the reason they
  * always were.
  *
- * `websearch/key` (the websearch spec, 2026-10-03; `Request::WebsearchKey`, PROTOCOL_VERSION
- * 23 -> 24) ENTERS here as a brand-new method, not a re-bucketing: it grows `REQUEST_METHODS`
- * and this bucket by one each, and is decided into `NEVER` only because no web-client code path
- * sends it YET -- the Settings sheet's key field is a later task's own file list. That task
- * moves it to `SLOT_BOUND` (an ordinary request on the in-flight slot: the daemon answers
- * `status`/`set`/`clear` synchronously and nothing on the server blocks waiting for a client,
- * so `CONTROL` would be the wrong bucket) in the same commit as its sender, the exact shape
- * `blob/put`/`blob/get`/`session/delete` each went through. Until then no client can reach it,
- * and the key it carries has no client-side home at all. */
-export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "websearch/key"] as const;
+ * `websearch/key` (docs/design/websearch.md, 2026-10-03) entered here as a brand-new method,
+ * decided into `NEVER` only because no web-client code path sent it yet, and moved OUT of this
+ * bucket with its sender, the Settings sheet's key field -- see `SLOT_BOUND`'s own doc for where it
+ * landed and why. The clause that used to end this paragraph ("until then no client can reach it,
+ * and the key it carries has no client-side home at all") is deleted with it: the key has still
+ * no client-side home, by design -- `runtime/webSearchKey.ts` explains why -- but the method now
+ * has a client path. */
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */

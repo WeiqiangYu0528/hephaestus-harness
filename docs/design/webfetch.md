@@ -2576,7 +2576,8 @@ spelling is the honest one. The arguments travel verbatim, as they do for every 
 because this tool has none. `MAPPED` becomes seven rows and `PASS_THROUGH` is unchanged. The
 two-way partition test in `crates/server/src/hooks.rs` fails until the entry exists, and the
 "names no tool the catalog lacks" half fails if the entry lands first, so the entry lands in the
-same commit as the catalog append.
+same commit as the catalog append. *Note, 2026-10-03: `websearch` later made it eight rows,
+`("websearch", "WebSearch")` ([websearch.md](websearch.md)); `PASS_THROUGH` is still five.*
 
 ### 9.2 The web client
 
@@ -2670,7 +2671,7 @@ private `shell_word` (R8). §3.7's token table stays openclaw's 22 literals and 
 | `tools::catalog()` | **+1** | 8 → 9 | `webfetch`, appended last |
 | `catalog_with(mcp: true)` | **+1** | 10 → 11 | The same entry, in the base prefix |
 | `MUTATING_TOOLS` / read-only partition | **0 / +1** | 5 | §6.2 |
-| hooks `MAPPED` / `PASS_THROUGH` | **+1 / 0** | 6 → 7 / 5 | §9.1 |
+| hooks `MAPPED` / `PASS_THROUGH` | **+1 / 0** | 6 → 7 / 5 | §9.1. *Note, 2026-10-03: websearch made `MAPPED` 8 ([websearch.md](websearch.md))* |
 | `ToolContext` fields | **+1** | 5 → 6 | `web` |
 | `AgentIngredients` methods | **+2**, both defaulted | — | `web()`, `pins()` |
 | Workspace crates | **+1** | 13 → 14 | `hephaestus-fetch` |
@@ -3082,7 +3083,7 @@ Applied by the plan's closure task, listed here so the cost sits beside the acco
    from the deferred per-host allowlist. The egress reaches only the ports a card named (§6.3,
    coordinator ruling R4, 2026-10-02).
 7. **hooks.md §5.4** — the table gains `webfetch` → `WebFetch`; the "six-row name table" sentence
-   becomes seven.
+   becomes seven. *(Note, 2026-10-03: websearch made it eight.)*
 8. **subagents.md §4.3** — a child inherits `webfetch`, fetches pinned hosts only, and cannot pin.
 9. **core-crate.md §6** — `AllowlistPolicy`'s special-cased names gain `webfetch`; `ModePolicy`'s
    one tool-specific Plan cell.

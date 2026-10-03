@@ -243,8 +243,9 @@ export function wrap(text: string, width: number): string[] {
  * sanitizing after would risk splitting an escape marker across two wrapped lines, or pushing a
  * line past its width budget by the marker's own extra characters). Per-tool, because the
  * argument that matters differs by tool and burying it in pretty JSON is its own kind of hiding:
- * `bash` is its whole `command`, the file tools are their `path`, `webfetch` is its `url`, and
- * anything else -- INCLUDING a call whose expected argument is missing or not a string -- falls
+ * `bash` is its whole `command`, the file tools are their `path`, `webfetch` is its `url`,
+ * `websearch` is its `query`, and anything else -- INCLUDING a call whose expected argument is
+ * missing or not a string -- falls
  * back to pretty-printed JSON, which is honest for a tool this client has never heard of (test 9:
  * "a malformed bash call degrades to JSON rather than to nothing").
  *
@@ -259,7 +260,14 @@ export function wrap(text: string, width: number): string[] {
  * it with the one parser, and a client cannot work a port out without parsing the URL. This arm
  * mirrors the `"webfetch"` arm webfetch-plan.md Task 16 adds to `argument_lines` in
  * `crates/tui/src/screens/approval.rs`: a port that gains an arm its source lacks has drifted
- * (webfetch.md §9.3). */
+ * (webfetch.md §9.3).
+ *
+ * THE `websearch` ARM RETURNS THE QUERY VERBATIM, UNTRIMMED (docs/design/websearch.md). The query
+ * is the text the model is about to send to a third party, which is what the person is approving,
+ * so it is shown as written -- `sanitize` (strict) still sees it unrewritten and escapes anything
+ * invisible. `max_results` changes how much comes back, not what leaves, so it is not on the card.
+ * The same "a port that gains an arm its source lacks has drifted" rule: `argument_lines` in
+ * `approval.rs` gains the identical arm. */
 export function singleArgumentText(name: string, args: unknown): string {
   if (name === "bash" && isRecord(args) && typeof args.command === "string") {
     return args.command;
@@ -269,6 +277,9 @@ export function singleArgumentText(name: string, args: unknown): string {
   }
   if (name === "webfetch" && isRecord(args) && typeof args.url === "string") {
     return args.url;
+  }
+  if (name === "websearch" && isRecord(args) && typeof args.query === "string") {
+    return args.query;
   }
   return JSON.stringify(args, null, 2);
 }

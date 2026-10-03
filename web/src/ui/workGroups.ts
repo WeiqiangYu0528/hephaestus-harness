@@ -74,12 +74,14 @@ export function groupWork(items: readonly ChatItem[]): RenderUnit[] {
   return units;
 }
 
-type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "web" | "other";
+type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "web" | "websearch" | "other";
 
 /** Tool name -> the bucket whose phrase names it. A `Map`, not an object: a tool name is
  * model-chosen text, and `"constructor"` must not resolve to `Object`'s own property. `web` holds
- * the one tool, `webfetch` (webfetch.md §9.2): the client keys on the tool's NAME string and
- * nothing else, so this needs no wire type and no other file. */
+ * the one tool, `webfetch` (webfetch.md §9.2), and `websearch` holds the one tool `websearch`
+ * (docs/design/websearch.md) -- its own bucket, because a run that searched and then fetched should
+ * say both: the client keys on the tool's NAME string and nothing else, so this needs no wire type
+ * and no other file. */
 const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["read", "read"],
   ["write", "edit"],
@@ -92,6 +94,7 @@ const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["mcp_search", "mcp"],
   ["mcp_call", "mcp"],
   ["webfetch", "web"],
+  ["websearch", "websearch"],
 ]);
 
 /** The two tenses a group's label is written in: `present` ("Reading files") while any call of the
@@ -108,7 +111,10 @@ type Tense = "present" | "past";
  * 2026-10-01 polish pass's, from the coordinator's screenshot review: a group that is still running
  * should not read as finished. The `web` row (`Fetched a page` / `Fetched pages`, `Fetching a page` /
  * `Fetching pages`) is the same copy in the same two tenses for the same reason, as written in
- * docs/design/webfetch.md §9.2 (2026-10-02, webfetch-plan.md Task 15). */
+ * docs/design/webfetch.md §9.2 (2026-10-02, webfetch-plan.md Task 15). The `websearch` row
+ * (`Searched the web` / `Ran web searches`, `Searching the web` / `Running web searches`) is
+ * docs/design/websearch.md's own copy (2026-10-03), in the same two tenses and for the same reason;
+ * it is deliberately not `Searched`, which is `grep`/`glob`'s phrase for the local tree. */
 const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } } = {
   past: {
     read: ["Read a file", "Read files"],
@@ -119,6 +125,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     memory: ["Updated memory", "Updated memory"],
     mcp: ["Used an MCP tool", "Used MCP tools"],
     web: ["Fetched a page", "Fetched pages"],
+    websearch: ["Searched the web", "Ran web searches"],
   },
   present: {
     read: ["Reading a file", "Reading files"],
@@ -129,6 +136,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     memory: ["Updating memory", "Updating memory"],
     mcp: ["Using an MCP tool", "Using MCP tools"],
     web: ["Fetching a page", "Fetching pages"],
+    websearch: ["Searching the web", "Running web searches"],
   },
 };
 
