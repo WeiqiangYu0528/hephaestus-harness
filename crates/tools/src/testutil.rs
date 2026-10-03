@@ -642,7 +642,7 @@ mod tests {
     #[test]
     fn recording_web_search_answers_the_configured_outcome_and_fetch_is_unchanged() {
         let search = SearchOutcome::Status {
-            provider: "tavily".to_string(),
+            provider: "Tavily".to_string(),
             status: 432,
             detail: "plan limit".to_string(),
         };

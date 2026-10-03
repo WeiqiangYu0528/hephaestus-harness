@@ -32,6 +32,11 @@ IO list gains entry 4.
 ## 2. Names
 
 - Tool `websearch`; provider id `tavily`; display name `Tavily`; hooks name `WebSearch`.
+- **Which spelling goes where.** The id (`tavily`) is a key: the pin file's `websearch:` key and
+  the `websearch/key` answer. The display name (`Tavily`) is a word: it is what
+  `SearchOutcome`'s `provider` carries, so every sentence the tool writes to the model says
+  `Tavily`. Nothing branches on the display name. (A first build put the id there, and a live check
+  read `tavily rejected the API key`.)
 - **Pin key** `websearch:tavily` in the existing pin store (`mcp-approvals.json`). A *pin* is a
   remembered "Allow always".
 - **Credentials file** `<state root>/credentials.json` (state root: `$HEPH_STATE_DIR`, else
@@ -77,6 +82,11 @@ Arguments: `query` (1–400 characters) and `max_results` (1–10, default 5), n
 framed as untrusted web content exactly like `webfetch` (same neutralizing pipeline, same markers):
 numbered hits with `URL:`, `Snippet:` and `Published:` lines, cut at a hit, never inside one.
 Limits: title 300 bytes, snippet 1,000, date 64, whole result 20,000. No type here can carry a key.
+The tool's own words in what it returns are plain ASCII (`Settings > Web search`, no arrows or
+dashes, straight quotes): the web client flags any other character on a tool card, so only text
+from the web can raise that warning. `every_fixed_message_is_plain_ascii` drives every outcome and
+checks it. (The one exception is `render_call`'s `…` on a query over 80 characters, from
+`webfetch`'s shared `shorten`; that card line is not returned to the model.)
 
 **`core`.** `WEBSEARCH_TOOL_NAME`; `WebApprovals::search_status`, whose default answer is "not
 pinned"; `AllowlistPolicy` asks until the provider is pinned and never reads the arguments; a Plan
@@ -151,8 +161,9 @@ The seam — a trait `tools` defines and `server` implements — is
 1. **An adapter** in `crates/server/src/web_ops.rs` beside `tavily_request_body` and
    `tavily_outcome`: one pure function builds the request, one maps `Posted` to `SearchOutcome`.
    `WebAdapter::search` reads only the Tavily key today, so it also needs a rule for choosing.
-2. **A provider id**, a string. `SearchOutcome`, the `websearch/key` answer and `pin_search` already
-   carry it as one, so there is no new wire type.
+2. **A provider id and a display name**, two strings (`SEARCH_PROVIDER_ID` and
+   `SEARCH_PROVIDER_NAME` in `web_ops.rs`). The `websearch/key` answer and `pin_search` already carry
+   the id and `SearchOutcome` the name, so there is no new wire type.
 3. **A pin key**, `websearch:<id>`; the pin file's prefix is generic. `search_status()` and the card
    summary name Tavily today and gain a provider argument.
 4. **A key field**: another field under `web_search` in `credentials.json` (a store keeps fields it

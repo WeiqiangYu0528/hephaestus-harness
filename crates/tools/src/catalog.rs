@@ -1247,7 +1247,7 @@ mod tests {
 
         let outcomes = [
             SearchOutcome::Results {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 hits: vec![SearchHit {
                     title: "t".to_string(),
                     url: "https://example.com/".to_string(),
@@ -1256,7 +1256,7 @@ mod tests {
                 }],
             },
             SearchOutcome::Status {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 status: 401,
                 detail: "x".to_string(),
             },

@@ -50,10 +50,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::credentials::CredentialStore;
 
-/// The one search provider this build speaks to: its id on the wire (`SearchOutcome`'s
-/// `provider`, the protocol's `websearch/key` answer) and in the pin file's `websearch:` key.
+/// The one search provider this build speaks to: its id on the wire (the protocol's
+/// `websearch/key` answer) and in the pin file's `websearch:` key. An id, never a name: no
+/// sentence a person or the model reads says it, which is what [`SEARCH_PROVIDER_NAME`] is for.
 // PROVENANCE: docs/design/websearch.md, "Names": provider id `tavily`.
 pub const SEARCH_PROVIDER_ID: &str = "tavily";
+
+/// The same provider as a person says it: what `SearchOutcome`'s `provider` carries, so every
+/// sentence the `websearch` tool writes ("Tavily rejected the API key") names it this way. Display
+/// only: the tool prints it and nothing branches on it, so the id above stays the one thing a pin
+/// or the wire is keyed by.
+// PROVENANCE: docs/design/websearch.md, "Names": display name `Tavily`. A 2026-10-03 live check
+// found the tool saying the id (`tavily rejected the API key`) because the outcome carried it.
+pub const SEARCH_PROVIDER_NAME: &str = "Tavily";
 
 /// Tavily's search endpoint. `https`, so `Fetcher::post_json` accepts it; a key is never sent over
 /// plain http.
@@ -254,7 +263,7 @@ fn tavily_outcome(posted: Posted, key: &str) -> SearchOutcome {
                 tavily_results(&body, truncated)
             } else {
                 SearchOutcome::Status {
-                    provider: SEARCH_PROVIDER_ID.to_string(),
+                    provider: SEARCH_PROVIDER_NAME.to_string(),
                     status,
                     detail: tavily_status_detail(&body, key),
                 }
@@ -306,7 +315,7 @@ fn tavily_outcome(posted: Posted, key: &str) -> SearchOutcome {
 fn tavily_results(body: &[u8], truncated: bool) -> SearchOutcome {
     match serde_json::from_slice::<TavilyAnswer>(body) {
         Ok(answer) => SearchOutcome::Results {
-            provider: SEARCH_PROVIDER_ID.to_string(),
+            provider: SEARCH_PROVIDER_NAME.to_string(),
             hits: answer.results.into_iter().map(search_hit).collect(),
         },
         Err(_) => SearchOutcome::Failed(WebFailure::Protocol {
@@ -1045,10 +1054,13 @@ mod tests {
         }
     }
 
-    /// The `Status` the tool will word, for `status` and `detail`.
+    /// The `Status` the tool will word, for `status` and `detail`. It names the provider by its
+    /// display name (`Tavily`), spelled out here rather than read from [`SEARCH_PROVIDER_NAME`], so
+    /// the test pins the word and not just the constant: the tool prints it as given, so an adapter
+    /// that answered with the id (`tavily`) would put the lowercase id in front of the model.
     fn status_outcome(status: u16, detail: &str) -> SearchOutcome {
         SearchOutcome::Status {
-            provider: "tavily".to_string(),
+            provider: "Tavily".to_string(),
             status,
             detail: detail.to_string(),
         }
@@ -1119,7 +1131,7 @@ mod tests {
             assert_eq!(
                 tavily_outcome(answer(status, body), KEY),
                 SearchOutcome::Results {
-                    provider: "tavily".to_string(),
+                    provider: "Tavily".to_string(),
                     hits: vec![
                         search_hit(
                             "Rust",
@@ -1147,7 +1159,7 @@ mod tests {
         assert_eq!(
             tavily_outcome(answer(200, r#"{"results":[]}"#), KEY),
             SearchOutcome::Results {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 hits: vec![],
             }
         );
@@ -1160,7 +1172,7 @@ mod tests {
                 KEY
             ),
             SearchOutcome::Results {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 hits: vec![search_hit("", "https://a.test/", "", None)],
             }
         );
@@ -1582,7 +1594,10 @@ mod tests {
             .expect("the endpoint constant must pass the one parser");
         assert_eq!(endpoint.as_string(), "https://api.tavily.com/search");
         assert_eq!(endpoint.scheme(), hephaestus_fetch::Scheme::Https);
+        // Two spellings of one provider, kept apart on purpose: the id keys the pin file and the
+        // `websearch/key` answer and must stay lowercase; the name is what a sentence says.
         assert_eq!(SEARCH_PROVIDER_ID, "tavily");
+        assert_eq!(SEARCH_PROVIDER_NAME, "Tavily");
     }
 
     // ---- the live `search`, up to the network's edge ----

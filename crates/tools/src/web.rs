@@ -111,14 +111,18 @@ pub enum SearchOutcome {
     /// A 2xx answer with its hits, in the provider's order. May be empty: a search that found
     /// nothing is a result, not a failure.
     Results {
-        /// The provider's id, for example `tavily`.
+        /// The provider's display name, for example `Tavily`: the word a sentence to the model or
+        /// the human uses ("Tavily rejected the API key"). **Display only**: nothing may branch on
+        /// it or use it as an id. The id (`tavily`) belongs to the pin key and the `websearch/key`
+        /// answer, and never travels in an outcome.
         provider: String,
         /// The hits, best first.
         hits: Vec<SearchHit>,
     },
     /// The provider answered outside 2xx.
     Status {
-        /// The provider's id, for example `tavily`.
+        /// The provider's display name, for example `Tavily`; display only, as on
+        /// [`SearchOutcome::Results`].
         provider: String,
         /// The HTTP status.
         status: u16,
@@ -402,11 +406,11 @@ mod tests {
         };
         let all = [
             SearchOutcome::Results {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 hits: vec![hit.clone()],
             },
             SearchOutcome::Status {
-                provider: "tavily".to_string(),
+                provider: "Tavily".to_string(),
                 status: 401,
                 detail: "Unauthorized".to_string(),
             },
