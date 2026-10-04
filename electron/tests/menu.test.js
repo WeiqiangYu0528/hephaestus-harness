@@ -1,13 +1,19 @@
 // @ts-check
 // Layer-1 tests for `menu.js` (mac-app-plan.md Task 3, coordinator amendment). Pure functions
-// only — `menuTemplate`, `slashSequence`, `DROPPED_ITEMS` — no Electron import, no window, no
-// network, matching `navigation.test.js`'s own split (`fireSlash`/`fireClickHook`/
-// `readMenuState` are the impure half, exercised only against a real Electron
+// only — `menuTemplate`, `recentProjectItems`, `slashSequence`, `DROPPED_ITEMS` — no Electron
+// import, no window, no network, matching `navigation.test.js`'s own split (`fireSlash`/
+// `fireClickHook`/`readMenuState` are the impure half, exercised only against a real Electron
 // process — this task's own hand-run smoke, not a `node --test` file).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { APPROVAL_DECISION_SELECTORS, DROPPED_ITEMS, menuTemplate, slashSequence } from "../src/menu.js";
+import {
+  APPROVAL_DECISION_SELECTORS,
+  DROPPED_ITEMS,
+  menuTemplate,
+  recentProjectItems,
+  slashSequence,
+} from "../src/menu.js";
 
 /** @param {import("electron").MenuItemConstructorOptions[]} template @param {string} topLabel
  * @returns {import("electron").MenuItemConstructorOptions} */
@@ -31,6 +37,36 @@ function findItem(menu, label) {
   }
   return found;
 }
+
+/** @param {import("electron").MenuItemConstructorOptions} item
+ * @returns {import("electron").MenuItemConstructorOptions[]} */
+function submenuOf(item) {
+  return /** @type {import("electron").MenuItemConstructorOptions[]} */ (item.submenu);
+}
+
+/** Calls a template entry's `click` the way Electron does: with the menu item itself as the first
+ * argument. The item is a fake with the one property these handlers touch, `checked` -- there is no
+ * Electron in a `node --test` process -- and it comes back, so a test can read what the handler left
+ * behind. Electron flips a checkbox's `checked` BEFORE it calls `click`, so a click on a checked row
+ * arrives here as `checked = false`: that is the default.
+ *
+ * @param {import("electron").MenuItemConstructorOptions | undefined} entry
+ * @param {boolean} [checked]
+ * @returns {{ checked: boolean }}
+ */
+function clickAsElectronDoes(entry, checked = false) {
+  const item = { checked };
+  /** @type {(menuItem: { checked: boolean }) => void} */ (entry?.click)(item);
+  return item;
+}
+
+/** What `projectMenuEntries` hands the menu (project.js): the third row is the current project, and
+ * two rows share a folder name, so their labels carry the parent directory. */
+const RECENTS = [
+  { path: "/Users/me/work/app", label: "app \u2014 ~/work", current: false },
+  { path: "/Users/me/play/app", label: "app \u2014 ~/play", current: true },
+  { path: "/Users/me/notes", label: "notes", current: false },
+];
 
 const NO_SESSION = { sessionStatus: "none", approval: "none" };
 const READY_NO_APPROVAL = { sessionStatus: "ready", approval: "none" };
@@ -117,6 +153,118 @@ test("menuTemplate", async (t) => {
     assert.deepEqual(calls, ["open", "switch"]);
   });
 
+  await t.test("File has Open Project…, Open Recent and Switch Project…, in that order", () => {
+    const template = menuTemplate(NO_SESSION);
+    const file = findMenu(template, "File");
+    assert.deepEqual(
+      submenuOf(file).map((item) => item.label),
+      ["Open Project…", "Open Recent", "Switch Project…"],
+    );
+  });
+
+  await t.test("File > Open Project… is Cmd+O and calls onOpenProject, not onSwitchProject or onOpenRecent", () => {
+    /** @type {string[]} */
+    const calls = [];
+    const template = menuTemplate(READY_NO_APPROVAL, {
+      onOpenProject: () => calls.push("open"),
+      onSwitchProject: () => calls.push("switch"),
+      onOpenRecent: (path) => calls.push(`recent:${path}`),
+    });
+    const open = findItem(findMenu(template, "File"), "Open Project…");
+    assert.equal(open.accelerator, "CmdOrCtrl+O");
+    assert.equal(open.enabled, true);
+    /** @type {() => void} */ (open.click)();
+    assert.deepEqual(calls, ["open"]);
+  });
+
+  await t.test("File > Open Recent with no recents (absent or empty) is one disabled \"No Recent Projects\" row", () => {
+    for (const state of [NO_SESSION, { ...NO_SESSION, recentProjects: [] }]) {
+      const items = submenuOf(findItem(findMenu(menuTemplate(state), "File"), "Open Recent"));
+      assert.equal(items.length, 1);
+      assert.equal(items[0]?.label, "No Recent Projects");
+      assert.equal(items[0]?.enabled, false);
+      assert.equal(items[0]?.click, undefined, "a disabled placeholder has nothing to click");
+    }
+  });
+
+  await t.test("File > Open Recent lists state.recentProjects, one row each, in order", () => {
+    const template = menuTemplate({ ...READY_NO_APPROVAL, recentProjects: RECENTS });
+    const items = submenuOf(findItem(findMenu(template, "File"), "Open Recent"));
+    assert.deepEqual(
+      items.map((item) => item.label),
+      ["app \u2014 ~/work", "app \u2014 ~/play", "notes"],
+    );
+    assert.equal(
+      items.some((item) => item.label === "No Recent Projects"),
+      false,
+    );
+  });
+
+  await t.test("File > Open Recent: choosing a row calls onOpenRecent with that row's path, and only that", () => {
+    /** @type {string[]} */
+    const calls = [];
+    const template = menuTemplate(
+      { ...READY_NO_APPROVAL, recentProjects: RECENTS },
+      {
+        onOpenProject: () => calls.push("open"),
+        onSwitchProject: () => calls.push("switch"),
+        onOpenRecent: (path) => calls.push(path),
+      },
+    );
+    const items = submenuOf(findItem(findMenu(template, "File"), "Open Recent"));
+    /** @type {() => void} */ (items[0]?.click)();
+    /** @type {() => void} */ (items[2]?.click)();
+    assert.deepEqual(calls, ["/Users/me/work/app", "/Users/me/notes"]);
+  });
+
+  await t.test("File > Open Recent: the current project is a checked checkbox, and choosing it fires no action", () => {
+    /** @type {string[]} */
+    const calls = [];
+    const template = menuTemplate(
+      { ...READY_NO_APPROVAL, recentProjects: RECENTS },
+      { onOpenProject: () => calls.push("open"), onSwitchProject: () => calls.push("switch"), onOpenRecent: (p) => calls.push(p) },
+    );
+    const items = submenuOf(findItem(findMenu(template, "File"), "Open Recent"));
+    const current = items[1];
+    assert.equal(current?.type, "checkbox");
+    assert.equal(current?.checked, true);
+    assert.doesNotThrow(() => clickAsElectronDoes(current));
+    assert.deepEqual(calls, [], "no action fired");
+
+    // ...and it is the ONLY checked row: the others are plain items.
+    for (const other of [items[0], items[2]]) {
+      assert.equal(other?.type, undefined);
+      assert.equal(other?.checked, undefined);
+    }
+  });
+
+  await t.test("File > Open Recent: choosing the current project leaves its row checked (Electron un-checks a checkbox before click)", () => {
+    const template = menuTemplate({ ...READY_NO_APPROVAL, recentProjects: RECENTS });
+    const current = submenuOf(findItem(findMenu(template, "File"), "Open Recent"))[1];
+    assert.equal(clickAsElectronDoes(current, false).checked, true, "arrived un-checked, left checked");
+  });
+
+  await t.test("File > Open Recent: the rows do not depend on the session or approval state", () => {
+    const rows = [NO_SESSION, READY_NO_APPROVAL, READY_WITH_APPROVAL].map((state) =>
+      submenuOf(findItem(findMenu(menuTemplate({ ...state, recentProjects: RECENTS }), "File"), "Open Recent")).map(
+        (item) => [item.label, item.enabled, item.type, item.checked],
+      ),
+    );
+    assert.deepEqual(rows[1], rows[0]);
+    assert.deepEqual(rows[2], rows[0]);
+    for (const [, enabled] of rows[0] ?? []) {
+      assert.notEqual(enabled, false);
+    }
+  });
+
+  await t.test("File > Open Recent: a click with no onOpenRecent supplied is a safe no-op", () => {
+    const template = menuTemplate({ ...READY_NO_APPROVAL, recentProjects: RECENTS });
+    const items = submenuOf(findItem(findMenu(template, "File"), "Open Recent"));
+    for (const item of items) {
+      assert.doesNotThrow(() => clickAsElectronDoes(item), item.label);
+    }
+  });
+
   await t.test("Edit menu carries the standard undo/redo/cut/copy/paste/selectAll roles, in order, with no hand-rolled click", () => {
     // mac-app-plan.md Task 6 — closes Task 3's own recorded gap: with no Edit menu at all,
     // macOS has nothing to route Cmd+C/Cmd+V/Cmd+A to in the composer.
@@ -160,7 +308,7 @@ test("menuTemplate", async (t) => {
     assert.equal(quit.click, undefined);
   });
 
-  await t.test("accelerators match the coordinator's own four, and nothing else carries one", () => {
+  await t.test("accelerators match the coordinator's own four plus File > Open Project…'s Cmd+O, and nothing else carries one", () => {
     const template = menuTemplate(READY_WITH_APPROVAL);
     const session = findMenu(template, "Session");
     assert.equal(findItem(session, "New Session").accelerator, "CmdOrCtrl+N");
@@ -180,6 +328,13 @@ test("menuTemplate", async (t) => {
     for (const label of ["Allow Once", "Allow Always", "Deny"]) {
       assert.equal(findItem(approve, label).accelerator, undefined, `${label} must carry no accelerator`);
     }
+
+    // 2026-10-04: the fifth. Open Project… is Cmd+O; its alias and the submenu carry none (two
+    // items with one accelerator is a conflict), and neither do the recents rows.
+    const file = findMenu(template, "File");
+    assert.equal(findItem(file, "Open Project…").accelerator, "CmdOrCtrl+O");
+    assert.equal(findItem(file, "Switch Project…").accelerator, undefined);
+    assert.equal(findItem(file, "Open Recent").accelerator, undefined);
   });
 
   await t.test("Help's click calls onSlash, never opens a second window directly", () => {
@@ -270,6 +425,56 @@ test("menuTemplate", async (t) => {
     assert.doesNotThrow(() => /** @type {() => void} */ (findItem(approve, "Allow Once").click)());
     const app = findMenu(template, "Hephaestus");
     assert.doesNotThrow(() => /** @type {() => void} */ (findItem(app, "About Hephaestus").click)());
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// recentProjectItems — pure; shared by File > Open Recent and the in-window project popup
+// ---------------------------------------------------------------------------------------------
+
+test("recentProjectItems", async (t) => {
+  await t.test("no entries -> no items (the placeholder is menuTemplate's, not this function's)", () => {
+    assert.deepEqual(recentProjectItems([], () => assert.fail("nothing to open")), []);
+  });
+
+  await t.test("one item per entry, in order, labelled as the entry says", () => {
+    const items = recentProjectItems(RECENTS, () => {});
+    assert.deepEqual(
+      items.map((item) => item.label),
+      RECENTS.map((entry) => entry.label),
+    );
+  });
+
+  await t.test("a plain item calls onOpen with its entry's path; the current one opens nothing", () => {
+    /** @type {string[]} */
+    const opened = [];
+    const items = recentProjectItems(RECENTS, (path) => opened.push(path));
+    for (const item of items) {
+      clickAsElectronDoes(item);
+    }
+    assert.deepEqual(opened, ["/Users/me/work/app", "/Users/me/notes"]);
+    assert.deepEqual(
+      items.map((item) => [item.type, item.checked]),
+      [
+        [undefined, undefined],
+        ["checkbox", true],
+        [undefined, undefined],
+      ],
+    );
+  });
+
+  await t.test("the current item's click puts its check back, whichever state Electron hands it in", () => {
+    const items = recentProjectItems(RECENTS, () => assert.fail("choosing the project that is open is not an action"));
+    const current = items[1];
+    assert.equal(clickAsElectronDoes(current, false).checked, true, "a click on a checked row arrives un-checked");
+    assert.equal(clickAsElectronDoes(current, true).checked, true, "an already-checked item stays checked");
+  });
+
+  await t.test("a plain item's click does not touch the item it is handed", () => {
+    const items = recentProjectItems(RECENTS, () => {});
+    for (const checked of [false, true]) {
+      assert.equal(clickAsElectronDoes(items[0], checked).checked, checked);
+    }
   });
 });
 

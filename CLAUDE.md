@@ -1014,7 +1014,10 @@ rules in short form.)
   Bench inspector behind a header ⋯ menu, macOS light/dark appearance, and traffic lights inset in
   the sidebar. The binding token table and colour roles live in that plan. The page stays
   host-unaware: Window Controls Overlay CSS env vars only, and `scripts/check_boundaries.py` forbids
-  `windowControlsOverlay` in `web/src/`. **Version cost:** `PROTOCOL_VERSION` 22 → 23,
+  `windowControlsOverlay` in `web/src/`. One narrow exception since 2026-10-04: the Mac app appends
+  `&project-menu=1` to the launch fragment, and the page may then ask for the app's native project
+  menu with `window.open("hephaestus-app:project-menu?x=&y=")`; no path crosses in either direction
+  (electron-shell.md §5.2). **Version cost:** `PROTOCOL_VERSION` 22 → 23,
   `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, no new crate, npm +1 (`lucide-react`) −3 (`@fontsource`).
 
   **The state directory has landed** (2026-10-02) — spec [state-dir.md](docs/design/state-dir.md),

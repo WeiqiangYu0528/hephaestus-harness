@@ -16,6 +16,8 @@
 // resolution to `wire`'s call site, which real Electron is the only caller of.
 import { createRequire } from "node:module";
 
+import { parseProjectMenuRequest } from "./project.js";
+
 /** @returns {Electron.Shell} */
 function getShell() {
   const electronRequire = createRequire(import.meta.url);
@@ -100,7 +102,9 @@ function logDropped(label, url) {
  * 1. **Navigation** (spec §5.3): `setWindowOpenHandler` always denies the new-window action and
  *    hands an openable `http`/`https` target to `shell.openExternal` instead; `will-navigate`
  *    lets an internal navigation through unchanged (reload) and prevents everything else,
- *    routing an openable target the same way.
+ *    routing an openable target the same way. One `window.open` target is recognised BEFORE
+ *    that rule and answered locally: `hephaestus-app:project-menu?x=&y=`, the page's request for
+ *    the native project menu (spec §5.2's amendment of 2026-10-04) -- see `options` below.
  * 2. **Permissions** (spec §5.4): `setPermissionRequestHandler` denies every request;
  *    `setPermissionCheckHandler` returns `false` for every check. v1 needs none.
  * 3. **DevTools** (spec §5.5): gated on `HEPH_ELECTRON_DEVTOOLS=1` in the shell's own
@@ -110,14 +114,36 @@ function logDropped(label, url) {
  *    (the menu item, the accelerator, a programmatic `openDevTools()` call) with one listener,
  *    so "the menu item and the accelerator follow the same gate" holds without a second menu.
  *
+ * `options.onProjectMenu(point)` is called when the page asks for the project menu, with the
+ * requested popup position in CSS pixels (`null` when the request carried none). The callback
+ * receives nothing else, and the page receives nothing back -- the request is a `window.open`
+ * the handler below always denies. It is optional: with no callback the request is still
+ * recognised and swallowed, so it can never fall through to `openExternal` or a navigation.
+ *
  * @param {import("electron").BrowserWindow} win
  * @param {string} daemonOrigin
+ * @param {{ onProjectMenu?: (point: import("./project.js").ProjectMenuPoint | null) => void }} [options]
  * @returns {void}
  */
-export function wire(win, daemonOrigin) {
+export function wire(win, daemonOrigin, options = {}) {
   const shell = getShell();
 
   win.webContents.setWindowOpenHandler(({ url }) => {
+    // The project-menu request first. `hephaestus-app:` is not http(s), so even a request this
+    // check somehow missed could only reach `logDropped` below -- never `openExternal`, never a
+    // navigation. The callback is shielded so a throw inside it cannot turn this handler's
+    // answer into anything but `deny`.
+    const projectMenu = parseProjectMenuRequest(url);
+    if (projectMenu !== null) {
+      try {
+        options.onProjectMenu?.(projectMenu.point);
+      } catch (error) {
+        console.error(
+          `hephaestus: the project menu request failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return { action: "deny" };
+    }
     if (isOpenableExternally(url)) {
       shell.openExternal(url).catch(() => {
         // openExternal's own failure (no registered handler for the scheme, etc.) is the OS's

@@ -21,7 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseGuiOutput, resolveBinary, spawnGui } from "../src/gui.js";
+import { GUI_URL_PATTERN, parseGuiOutput, resolveBinary, spawnGui } from "../src/gui.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "..", "..");
@@ -237,6 +237,27 @@ test("parseGuiOutput", async (t) => {
     });
     assert.equal(new Set(kinds).size, kinds.length, `kinds were not all distinct: ${kinds.join(", ")}`);
   });
+});
+
+test("GUI_URL_PATTERN is exported (2026-10-04) and is exactly spec §2.2's accept pattern", () => {
+  // `project.js`'s `withProjectMenuFlag` reuses this pattern instead of keeping a copy, so the
+  // export must not drift from the independently written `ACCEPT_PATTERN` above. The flags matter
+  // too: a `g` or `y` flag would make `.test()` stateful, and a shared, exported regex would then
+  // answer differently on its second call.
+  assert.equal(GUI_URL_PATTERN.source, ACCEPT_PATTERN.source);
+  assert.equal(GUI_URL_PATTERN.flags, "");
+
+  // It agrees with `parseGuiOutput` about what a daemon URL is, on the same corpus as above.
+  const lines = [
+    `http://127.0.0.1:54321/#k=${FAKE_SECRET}`,
+    `http://127.0.0.1:54321/#k=${"a".repeat(63)}`,
+    `http://127.0.0.1:54321/?k=${FAKE_SECRET}`,
+    `https://127.0.0.1:54321/#k=${FAKE_SECRET}`,
+    "",
+  ];
+  for (const line of lines) {
+    assert.equal(GUI_URL_PATTERN.test(line), parseGuiOutput(line).ok, JSON.stringify(line));
+  }
 });
 
 // ---------------------------------------------------------------------------------------

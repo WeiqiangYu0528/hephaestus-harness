@@ -13,6 +13,10 @@
 // `insertCSS`, no `executeJavaScript`. The chrome is a property of the WINDOW, not a new channel to
 // the page; see `chrome.js`'s own header for why that logic is a separate, independently-tested
 // pure module rather than inlined here.
+//
+// 2026-10-04 (the in-window project switcher): `createWindow` takes optional `bounds`, which go into
+// the same constructor options, so a switched-to window is created where the window it replaces is.
+// Still a property of the WINDOW and nothing the page can see or reach.
 import { BrowserWindow, nativeTheme } from "electron";
 
 import { windowChromeOptions } from "./chrome.js";
@@ -36,14 +40,24 @@ const SESSION_PARTITION = "hephaestus-shell";
  * failure window"). Task 8 spreads `windowChromeOptions` in alongside them — the same call, for
  * every window this function creates, since there is only the one constructor call below.
  *
+ * 2026-10-04: `bounds`, when given, replace the default size and position -- they go into the
+ * constructor options, so the window is created where they say rather than at the default size and
+ * moved afterwards (a window shown by the constructor would appear at the default size first, then
+ * jump). A project switch passes the window it replaces, so the next project opens where the last
+ * one was; startup and the About window pass nothing and get `DEFAULT_WINDOW_WIDTH` x
+ * `DEFAULT_WINDOW_HEIGHT`, centred by Electron. Only the four numbers are read, and the spread sits
+ * before `webPreferences`, so `bounds` has no way to touch the flags below.
+ *
  * @param {string} url
+ * @param {import("electron").Rectangle} [bounds]
  * @returns {import("electron").BrowserWindow}
  */
-export function createWindow(url) {
+export function createWindow(url, bounds) {
   const win = new BrowserWindow({
     width: DEFAULT_WINDOW_WIDTH,
     height: DEFAULT_WINDOW_HEIGHT,
     ...windowChromeOptions(process.platform, nativeTheme.shouldUseDarkColors),
+    ...(bounds === undefined ? {} : { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }),
     webPreferences: {
       // The three flags spec §5.1 calls "unanimous across the corpus" — there is no trade to
       // argue. With `sandbox: true` the renderer is an OS-sandboxed Chromium process with no

@@ -217,6 +217,16 @@ third consequence. Implemented at `web/src/runtime/secret.ts`, with
 `web/src/runtime/secret.test.ts`'s "never writes to localStorage or sessionStorage" pinning it.
 This closes §12.6 and §13 Q7.)*
 
+*(Amended 2026-10-04, for the project button of §6.2. The fragment now has **two** valid shapes,
+`#k=<64 hex>` and `#k=<64 hex>&project-menu=1`. The Mac app appends the suffix to the URL it loads.
+The gateway never emits it, so `hephaestus gui` and a plain browser never carry it. It is a flag,
+not a credential: it holds no secret and no path, and it means one thing — "this window can show a
+native project menu". The parse is as strict as before. Any other shape reads as "no secret" and
+the hash is left alone: `&project-menu=0`, a different order, an extra parameter, upper-case hex, a
+short key. Both valid shapes are stripped whole on the first read. `runtime/secret.ts` exposes the
+flag as `projectMenuOffered()`, and whichever of it and `readSecret()` runs first does the one read
+and the one strip. electron-shell.md §5.2's amendment of the same date is the shell's half.)*
+
 ### 2.4 What replaces the boundary map
 
 `scripts/check_boundaries.py` globs `(root / "crates").glob("*/Cargo.toml")`
@@ -1098,6 +1108,31 @@ The method exists on the wire today (it landed with item 8's protocol half), whi
 §10.4's partition puts it in the `NEVER` bucket by name rather than leaving it unmentioned —
 "absent from the protocol" and "present and deliberately unreachable" are different claims, and
 only the second one is true.
+
+**The project button (2026-10-04).** One row sits between the top strip and the search field: a
+folder icon, the project's folder name, a chevron. It names the project this tab is on —
+`connected.workspace`, the daemon's own cwd from `initialize` — and its tooltip is the full path. A
+daemon serves exactly one project folder, so the button names a project; it does not choose one. It
+draws nothing until the handshake has set `workspace`.
+
+What a click does depends on one bit, the launch flag of §2.3:
+
+- **Flag present (the Mac app).** The click calls
+  `window.open("hephaestus-app:project-menu?x=<X>&y=<Y>", "_blank")`. X and Y are the button's
+  bottom-left corner in CSS pixels from the viewport's top-left, rounded to whole numbers and never
+  negative (`runtime/projectMenu.ts`). The shell answers with its own native menu. The page sends
+  nothing else, gets nothing back, and never sees a path.
+- **Flag absent (a plain browser).** The click toggles a small popover under the button. It shows
+  the full path as selectable text and one line: "To work on another project, run `hephaestus gui`
+  in its folder." Escape, a click outside, Tab, or a second click on the button closes it.
+
+The page still never asks which host it is in. It reads one flag the host may have set, and the flag
+says what the page can offer (a native menu), not which host it is running in. electron-shell.md
+§5.2's amendment of 2026-10-04 has the shell's side. `main.tsx`, the composition root, supplies
+both to `ui/App.tsx` as props: `projectMenuOffered()` (`runtime/secret.ts`) as `projectMenuOffered`,
+and `requestProjectMenu` (`runtime/projectMenu.ts`) as `onRequestProjectMenu`. They are props, not
+imports, because §2.4 lets `ui/` reach `runtime/` only through the store: `ui/` cannot import
+`runtime/secret`, and the module that holds the flag also holds the auth secret.
 
 ### 6.3 The composer and the keys
 

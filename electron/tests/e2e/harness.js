@@ -9,7 +9,12 @@
 // is NOT this process's child (`spawn_daemon`'s own `process_group(0)`, spec §2.2, Global
 // Constraint 6) -- the pid recorded in its own registry entry is the only handle a teardown has,
 // exactly as spec §9.2's own test 4 describes.
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+//
+// 2026-10-04: every launch also gets its own `HEPH_ELECTRON_USER_DATA` -- a fresh temp directory the
+// shell uses as Electron's `userData` (`makeTempUserDataDir`, `main.js`). Without it a launch shares
+// `~/Library/Application Support/hephaestus-electron/` with the packaged app, and every run writes
+// its temp project folders into the recent-projects list the person sees in File > Open Recent.
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +64,19 @@ export function makeTempDir(label) {
   const path = uniqueTempPath(label);
   mkdirSync(path, { recursive: true });
   return realpathSync(path);
+}
+
+/** A fresh, empty directory for ONE launch's `HEPH_ELECTRON_USER_DATA` (2026-10-04): Electron's
+ * `userData`, which is where the shell keeps `recent-projects.json`. Not realpath'd, and it need not
+ * be -- nothing compares it against anything; the shell only has to be given an absolute path.
+ * Callers put it in the launch env under that name and hand it to {@link teardownTempProject}. A
+ * spec that WANTS recents to persist across launches makes one of these and passes it to each of
+ * them; neither spec does today.
+ *
+ * @returns {string}
+ */
+export function makeTempUserDataDir() {
+  return mkdtempSync(join(tmpdir(), "hephaestus-electron-e2e-userdata-"));
 }
 
 /** @param {string} path */
@@ -201,6 +219,7 @@ export function resolveTestBinary() {
  * @typedef {{
  *   projectDir: string,
  *   stateDir: string,
+ *   userDataDir: string,
  *   binary: string,
  *   env: Record<string, string>,
  * }} TempProject
@@ -225,10 +244,14 @@ function definedEnv() {
   return out;
 }
 
-/** A fresh temp project directory and a fresh, unique `HEPH_STATE_DIR` -- never the real
- * `~/.hephaestus` (spec §9.2's own "its own `HEPH_STATE_DIR`"). `env` is what the shell process
- * should be launched with: `$HEPHAESTUS_BIN` pointed at the built binary and `$HEPH_STATE_DIR`
- * pointed at this project's own state directory, layered over the test runner's own environment.
+/** A fresh temp project directory, a fresh, unique `HEPH_STATE_DIR` -- never the real
+ * `~/.hephaestus` (spec §9.2's own "its own `HEPH_STATE_DIR`") -- and a fresh
+ * `HEPH_ELECTRON_USER_DATA` -- never the real `~/Library/Application Support/hephaestus-electron/`,
+ * so the launch's recent-projects list is its own too. `env` is what the shell process should be
+ * launched with: `$HEPHAESTUS_BIN` pointed at the built binary, `$HEPH_STATE_DIR` pointed at this
+ * project's own state directory and `$HEPH_ELECTRON_USER_DATA` at its own user-data directory,
+ * layered over the test runner's own environment (so a variable of that name already exported in the
+ * runner's shell is overridden, not inherited).
  *
  * @returns {TempProject}
  */
@@ -236,8 +259,14 @@ export function createTempProject() {
   const binary = resolveTestBinary();
   const projectDir = makeTempDir("project");
   const stateDir = makeTempDir("state");
-  const env = { ...definedEnv(), HEPHAESTUS_BIN: binary, HEPH_STATE_DIR: stateDir };
-  return { projectDir, stateDir, binary, env };
+  const userDataDir = makeTempUserDataDir();
+  const env = {
+    ...definedEnv(),
+    HEPHAESTUS_BIN: binary,
+    HEPH_STATE_DIR: stateDir,
+    HEPH_ELECTRON_USER_DATA: userDataDir,
+  };
+  return { projectDir, stateDir, userDataDir, binary, env };
 }
 
 /** Reads the daemon's own registry record for `project.projectDir` -- throws if the shell never
@@ -278,13 +307,13 @@ export function listProjectDatabases(stateDir) {
 
 /** Teardown (spec §9.2 test 4): reads the daemon's pid out of the registry record it published
  * (best-effort -- a project whose spawn never got that far has nothing to tear down), signals
- * it, escalates after a bounded deadline, and removes the temp project directory and the temp
- * state directory (which holds the registry entry and, since state-dir.md §1, the database) with
- * failures ignored.
+ * it, escalates after a bounded deadline, and removes the temp project directory, the temp
+ * state directory (which holds the registry entry and, since state-dir.md §1, the database) and the
+ * temp user-data directory (which holds the shell's recent-projects list) with failures ignored.
  *
  * Narrowed the same way {@link readProjectRegistryRecord} is, and for the same reason.
  *
- * @param {Pick<TempProject, "projectDir" | "stateDir">} project
+ * @param {Pick<TempProject, "projectDir" | "stateDir" | "userDataDir">} project
  * @returns {Promise<void>}
  */
 export async function teardownTempProject(project) {
@@ -296,4 +325,5 @@ export async function teardownTempProject(project) {
   }
   removeTree(project.projectDir);
   removeTree(project.stateDir);
+  removeTree(project.userDataDir);
 }

@@ -147,6 +147,15 @@ standards that resolve to an inert fallback in any browser or installed PWA, so 
 not an Electron branch. Nothing was added for the shell to detect; see §5.2's own amendment for
 the mechanism and for the one thing that WOULD count as detection (and is forbidden).
 
+**Amendment (in-window project switcher, 2026-10-04).** Item 3 now has one narrow exception. It is
+about what the page may *learn*, not about which host it is in. The shell appends `&project-menu=1`
+to the launch fragment, so the page reads `#k=<64 hex>&project-menu=1` where it used to read
+`#k=<64 hex>`. The flag means one thing: "a project menu can be requested here." Without it (a plain
+browser tab, or any host that offers no such menu) the page shows no project button. The page still
+has no `window.electron`, no user-agent sniff and no host name to ask for. It learns one capability
+from its own URL, the same way it learns its credential. §5.2's amendment of the same date has the
+mechanism and its limits.
+
 ---
 
 ## 2. Who starts the daemon
@@ -531,6 +540,47 @@ detection — calling the JS API `navigator.windowControlsOverlay` to ask whethe
 granted one — is refused outright, not merely discouraged: `scripts/check_boundaries.py`'s web
 half forbids the identifier anywhere under `web/src/`.
 
+**Amendment (in-window project switcher, 2026-10-04).** The sidebar gets a project button, and the
+list it opens has to be native. A folder picker and the list of other projects exist only in the
+shell. The daemon serves one project, so it cannot list the others (§2.5). This does not reverse
+the ruling above. No preload, no `contextBridge`, no IPC and no `executeJavaScript` were added.
+The page may now learn ONE fact and make ONE request:
+
+- **The fact.** The shell loads the daemon's URL with `&project-menu=1` added to its fragment
+  (`project.js`'s `withProjectMenuFlag`, applied only to a URL that matches `gui.js`'s accept
+  pattern exactly). The flag means "a project menu can be requested here." The page accepts exactly
+  `#k=<64 hex>` and `#k=<64 hex>&project-menu=1`, and strips the fragment on first read, as before.
+  It is told once, at load. It is never told anything after that.
+- **The request.** With the flag, and when the human clicks the project button, the page calls
+  `window.open("hephaestus-app:project-menu?x=<X>&y=<Y>", "_blank")`. X and Y are whole CSS pixels:
+  the button's bottom-left corner, from the viewport's top-left. Nothing else is ever sent.
+- **The answer.** `wire`'s `setWindowOpenHandler` recognises that URL (`parseProjectMenuRequest`)
+  before its `http`/`https` rule and still returns `deny`. The shell pops up its OWN native menu at
+  that point: the recent projects with the current one checked, a separator, and "Open Folder…".
+  The rows come from the shell's own recents list. Choosing a project runs the shell's own switch.
+  "Open Folder…" runs the shell's own folder picker. The page is told nothing back.
+
+What the page can and cannot do with that:
+
+- **No value crosses into the page, and no path leaves it.** The request is two integers. The shell
+  accepts only plain decimal integers from 0 to 100000 and otherwise opens the menu at the mouse
+  cursor. The page never names a project and never learns one.
+- **The page cannot open a project by itself.** It can only ask for the menu, and the human picks
+  from it. The shell ignores the request unless the window has focus, no other project menu is
+  open and no switch is already starting.
+- **A missed intercept is a logged drop, never a navigation.** `hephaestus-app:` is not `http:` or
+  `https:`. A request the handler failed to recognise could only reach `logDropped`, never
+  `openExternal`, and `will-navigate` classifies it `drop` as well. The scheme is not registered with
+  Chromium or the OS (no `registerSchemesAsPrivileged`, no protocol handler). It is a string that
+  means something only to this one handler.
+
+The trigger named above is a capability the page genuinely cannot obtain from the daemon, and a
+native folder picker is one. The answer here is still not a bridge, because nothing has to come
+back to the page. The page asks, the shell shows its own menu, and the result is a different window.
+A request-only channel needs `window.open`, which every page already has. If a later feature needs an
+answer returned to the page, this amendment does not cover it. That is the bridge, and it needs an
+amendment of its own.
+
 ### 5.3 Navigation policy
 
 > **Ruling: the only origin the window may navigate to is the daemon's own. Everything else is
@@ -544,6 +594,10 @@ on("will-navigate", (e, url))   → if origin ≠ the daemon's: e.preventDefault
 opencode's `wireNavigationPolicy` is the same two handlers with the same split
 (`src/main/windows.ts:257-268`), including the comment explaining why `will-navigate` must let the
 app's own URL through: `window.location.reload()` is a navigation.
+
+(2026-10-04: one `window.open` target is recognised before the `http`/`https` rule and answered with
+the shell's own native project menu, `hephaestus-app:project-menu` — see §5.2's amendment. It is
+still denied as a window, and it is never handed to the OS.)
 
 `openExternal` is guarded by scheme: `http:` and `https:` only, everything else dropped with a log
 line. Without the guard, a link the page renders could hand `file:`, `smb:` or a
@@ -576,6 +630,11 @@ grok-bot's `devtools-gate.ts` is the precedent, gated there on `!app.isPackaged`
 (`source/electron-main/main.ts:265-273`). Ours is gated on an env var instead of on packaging,
 because §6 means nothing is packaged, so `isPackaged` would be permanently false and the gate
 permanently open — and DevTools is where §3.2's fragment exposure is largest.
+
+The shell reads one more environment variable, and it has nothing to do with DevTools (2026-10-04):
+`HEPH_ELECTRON_USER_DATA=<absolute dir>` makes Electron's `userData` — where mac-app.md §5.4's
+`recent-projects.json` lives — that directory. It exists so the e2e specs (§9.2) and dev runs do not
+write their temp project folders into the real recents list; unset, empty or relative, it does nothing.
 
 ### 5.6 What the shell inherits, and does not touch
 
@@ -786,7 +845,8 @@ runtime.
 ### 9.2 Layer 2 — one test, the whole seam
 
 `electron/tests/shell.spec.ts`, Playwright's `_electron` launcher, against **the real
-`hephaestus` binary** in a temp project directory with its own `HEPH_STATE_DIR`:
+`hephaestus` binary** in a temp project directory with its own `HEPH_STATE_DIR` and its own
+`HEPH_ELECTRON_USER_DATA` (§5.5):
 
 1. **The seam.** Launch the shell with `cwd` = a fresh temp directory and `$HEPHAESTUS_BIN` = the
    built binary. Assert the window's URL origin is `http://127.0.0.1:<port>` and that `<port>`

@@ -556,7 +556,8 @@ an array of the last N chosen directories, most-recent-first, deduplicated by re
 unmeasured, the same honesty §4.3 applies to the poll interval.** Surfaced as File → Open Recent's
 submenu (§3.2), each item a plain click handler re-running `spawnGui` with that path — no
 `sendInputEvent`, because these are main-process-only actions with no existing keyboard shortcut
-to imitate.
+to imitate. (Added 2026-10-04: `HEPH_ELECTRON_USER_DATA`, set to an absolute path, moves that
+directory — the e2e specs use it so a test run never writes the real list; electron-shell.md §5.5.)
 
 **Switching projects without quitting.** §4.1's "one window, one project, one daemon" ruling is
 **not reopened** — a packaged app still owns exactly one window at a time. "Switch Project…"
@@ -566,6 +567,43 @@ same process, producing a new single window rather than a second one. This is ne
 code in `main.js` (today's `main()` runs once; this adds a re-runnable version of the same
 sequence) but changes no *rule* — at every instant there is still at most one window, and the
 daemon this window's predecessor started is still never signalled.
+
+**Amendment (in-window project switcher, 2026-10-04).** The paragraph above is wrong about the
+order. Switching closed the current window first, so canceling the picker left no window and quit
+the app. Four things changed.
+
+- **Open Recent is built.** The submenu this section and §3.2 specified, and nothing made, is in
+  File now. It lists the recents file described above, minus any folder that no longer exists. Each
+  folder is shown by its name. Two folders with the same name also show their parent, with the home
+  directory written as `~` (`app — ~/work`, `app — ~/play`). The current project is checked, and
+  choosing it does nothing (it stays checked). The list is read when a project opens, not on every
+  poll tick, so a folder deleted since then can still be listed; choosing it is handled in step 2
+  below.
+- **⌘O is Open Project….** "Switch Project…" is kept, with its label, as an alias: both ask for a
+  folder and do the same thing.
+- **The window has a project button.** The sidebar's button pops up a native menu at the button:
+  the same recents, a separator, and "Open Folder…" (shown with ⌘O). How the page asks for that menu,
+  and why it is not a bridge, is in electron-shell.md §5.2's amendment of the same date.
+- **Switching picks and spawns before it closes anything.** The order is:
+  1. Ask for a folder, with the current window still open. Cancel changes nothing.
+  2. If the folder no longer exists (a recent project deleted or moved since it was recorded), say
+     so: an alert "Couldn't open <folder>" with "The folder no longer exists:" and the path. The
+     entry is dropped from the recents file and from File → Open Recent, nothing is started, and the
+     current window and project stay. (`spawnGui` never checks its cwd, so without this the alert
+     would have blamed the binary: "could not spawn …: ENOENT".)
+  3. Start the new project's daemon. If that fails, the current window and project stay, and an
+     alert says "Couldn't open <folder>" with the failure's own message.
+  4. On success, open the new window at the old window's bounds (it is created there, so it never
+     shows at the default size first), install its menu and poll (the old poll is stopped first, so
+     exactly one runs), then close the old window.
+
+  The new window exists before the old one closes, so the window count goes 1, 2, 1 and the
+  `window-all-closed` quit has nothing to misfire on. That needs one qualification of the rule
+  above: for the length of one step (the new window opens, then the old one closes) there are two
+  windows, at the same position, where it said at most one. Nothing else in §4.1 moved. The person
+  ends up with one window for one project, and the old daemon is still never signalled. Choosing the
+  project that is already open just focuses its window. A second request while a switch is starting
+  is ignored.
 
 ### 5.5 Quit semantics
 
@@ -788,7 +826,9 @@ shell grows, the suite grows with it" (§11, S7) anticipates.
   (not once per poll while the end-reason attribute is still present); `connected: false` → no
   badge/notification change, regardless of what the other fields say.
 - Recents list (§5.4): dedupe by realpath, cap at N, most-recent-first, survives an entry whose
-  directory no longer exists (skipped on read, not a crash).
+  directory no longer exists (skipped on read, not a crash), and `removeRecentProject` drops one
+  entry by exact path (2026-10-04). `userDataOverride` accepts a non-empty absolute
+  `HEPH_ELECTRON_USER_DATA` and nothing else.
 - `check_boundaries.py`'s own self-check (mirroring Task 1's original four plants,
   `electron-shell-plan.md` Task 1): planting `contextBridge.exposeInMainWorld` or `ipcRenderer` in
   a scratch file under `electron/src/` fails the check with the new §7 message; revert.
@@ -828,7 +868,10 @@ itself; this new spec exercises the **packaged path specifically**:
    the unprivileged renderer) — proving packaging changed *how the binary and picker are found*,
    not *what the shell does once it has a URL*.
 5. Teardown identical to `harness.js`'s existing discipline (kill the daemon by registry pid,
-   remove the temp tree).
+   remove the temp tree). Since 2026-10-04 each launch also gets its own `HEPH_ELECTRON_USER_DATA`
+   temp directory (electron-shell.md §5.5), removed with the rest, so the spec never writes the real
+   recents list — which needs a `.app` built after that change, since the `.app` carries its own
+   copy of `main.js`.
 
 ### 8.3 Layer 3 — the coordinator's own hand-run smoke, with screenshots
 
@@ -856,7 +899,19 @@ already applies to other work. Steps, each with a screenshot:
    exits on its own — the same property `shell.spec.ts` assertion 4 proves automatically for the
    dev-run form, walked by hand here for the packaged one.
 8. File → Switch Project…, choose a second directory, confirm exactly one window exists throughout
-   and the first daemon is untouched (`ps` again).
+   and the first daemon is untouched (`ps` again). (Since 2026-10-04 two windows overlap at the same
+   position for one step while the old one closes — §5.4's amendment — so look for one window left,
+   not for a moment with one.)
+9. *(2026-10-04)* File → Open Project…, press Cancel: the window and project stay, and the app does
+   not quit. Choose a directory that makes `hephaestus gui` fail (the home directory will do): an
+   alert appears and the current window stays.
+10. *(2026-10-04)* Click the sidebar's project button. Screenshot: the native menu opens at the
+    button's bottom-left corner, the current project checked. Pick another project and confirm the
+    switch. Then File → Open Recent shows the same list.
+11. *(2026-10-04)* Click the current project's row, in File → Open Recent and in the popup: nothing
+    happens and the row stays checked. Switch from project A to project B, delete A's folder in
+    Finder, then choose A in File → Open Recent: an alert says the folder no longer exists, the
+    window stays on B, and A is gone from the menu.
 
 ---
 

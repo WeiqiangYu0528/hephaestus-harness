@@ -141,13 +141,20 @@ export function slashSequence(verb) {
  * @typedef {{
  *   sessionStatus: string,
  *   approval: string,
+ *   recentProjects?: import("./project.js").ProjectMenuEntry[],
  * }} MenuState
+ *
+ * `recentProjects` (2026-10-04) is File > Open Recent's content: `projectMenuEntries`' output,
+ * computed by `main.js` and cached there -- unlike the two page-derived fields above it does not
+ * come from the poll. Absent means none (`[]`), so a caller that knows nothing about recents
+ * still gets a valid menu.
  */
 
 /**
  * @typedef {{
  *   onAbout?: () => void,
  *   onOpenProject?: () => void,
+ *   onOpenRecent?: (path: string) => void,
  *   onSwitchProject?: () => void,
  *   onSlash?: (verb: string) => void,
  *   onClickHook?: (selector: string) => void,
@@ -182,6 +189,35 @@ export const APPROVAL_DECISION_SELECTORS = {
 };
 
 /**
+ * Pure. One menu item per recent project, in the order given -- the rows of File > Open Recent AND
+ * of the in-window project popup (`main.js`), built here once so the two cannot drift. Choosing an
+ * item calls `onOpen(path)`. The CURRENT project is a checked checkbox whose click does nothing
+ * but put its check back: the check is the answer to "which project is this window showing?", and
+ * choosing the project you are already in is not an action (`main.js`'s `switchTo` would only focus
+ * the window anyway). Electron flips a checkbox's `checked` BEFORE it calls `click`, so a handler
+ * that did nothing would leave the row unchecked until the menu was next rebuilt -- File > Open
+ * Recent's on the next poll tick, the popup's the next time it opens -- hence `item.checked = true`.
+ *
+ * @param {import("./project.js").ProjectMenuEntry[]} entries
+ * @param {(path: string) => void} onOpen
+ * @returns {import("electron").MenuItemConstructorOptions[]}
+ */
+export function recentProjectItems(entries, onOpen) {
+  return entries.map((entry) =>
+    entry.current
+      ? {
+          label: entry.label,
+          type: "checkbox",
+          checked: true,
+          click: (item) => {
+            item.checked = true;
+          },
+        }
+      : { label: entry.label, click: () => onOpen(entry.path) },
+  );
+}
+
+/**
  * Pure. Builds Electron's `MenuItemConstructorOptions[]` shape WITHOUT touching any Electron
  * state — every `click` below is a thin closure over one of `actions`' own callbacks, which the
  * caller (`main.js`, running inside real Electron) supplies; this function itself never calls
@@ -204,17 +240,27 @@ export const APPROVAL_DECISION_SELECTORS = {
  * at all, macOS has no `role`-bearing menu item to route Cmd+C/Cmd+V/Cmd+A through to the
  * composer's native text-editing commands.
  *
- * ACCELERATORS — all four PROVENANCE: coordinator's choice, no peer precedent. `shortcuts.md`'s
- * own headline finding is that none of New/Compact/Sessions/Model/Skills/Toggle-Bench/Toggle-
- * Theme has an existing `web/src/` keybinding to copy (Constraint 19's usual source), so these
- * four are NATIVE MENU accelerators the coordinator assigned directly — a different thing from a
- * `sendInputEvent`-simulated web-client shortcut (which Constraint 19 forbids inventing): a
- * native accelerator merely opens this Electron menu's own item, which then drives the page via
- * channel (1) or (2) above exactly as a mouse click on the same menu item would. Approve's three
- * items and Session's Sessions/Model/Skills/Help's Status deliberately carry NO accelerator —
- * the first because a bare, unmodified `"A"`/`"D"` Accelerator is not a real Electron affordance
- * (Accelerators are conventionally chord-only) and would be genuinely surprising as a global
- * hotkey; the rest because the coordinator's brief names exactly four accelerators and no more.
+ * 2026-10-04 (the in-window project switcher, mac-app.md §5.4) completes `File`: `Open Project…`
+ * gains Cmd+O, and the `Open Recent` submenu mac-app.md §3.2 sketched and §5.4 specified, but
+ * nothing built until now, sits between it and `Switch Project…` -- built from
+ * `state.recentProjects` by {@link recentProjectItems}, with one disabled `No Recent Projects`
+ * row when there is nothing to list. `Switch Project…` keeps its label and stays an alias of
+ * `Open Project…`: both ask for the folder picker, and neither closes anything until a folder is
+ * chosen (`main.js`'s `openFromPicker`).
+ *
+ * ACCELERATORS — the first four PROVENANCE: coordinator's choice, no peer precedent.
+ * `shortcuts.md`'s own headline finding is that none of New/Compact/Sessions/Model/Skills/Toggle-
+ * Bench/Toggle-Theme has an existing `web/src/` keybinding to copy (Constraint 19's usual
+ * source), so these four are NATIVE MENU accelerators the coordinator assigned directly — a
+ * different thing from a `sendInputEvent`-simulated web-client shortcut (which Constraint 19
+ * forbids inventing): a native accelerator merely opens this Electron menu's own item, which then
+ * drives the page via channel (1) or (2) above exactly as a mouse click on the same menu item
+ * would. Approve's three items and Session's Sessions/Model/Skills/Help's Status deliberately
+ * carry NO accelerator — the first because a bare, unmodified `"A"`/`"D"` Accelerator is not a
+ * real Electron affordance (Accelerators are conventionally chord-only) and would be genuinely
+ * surprising as a global hotkey; the rest because the coordinator's brief names exactly those
+ * four and no more. The fifth, `Open Project…`'s Cmd+O (2026-10-04), has a precedent: it is
+ * what "Open…" means in every macOS app, and the web client binds nothing to it.
  *
  * @param {MenuState} state
  * @param {MenuActions} [actions]
@@ -227,6 +273,8 @@ export function menuTemplate(state, actions = {}) {
   const onAbout = orNoop(actions.onAbout);
   const onOpenProject = orNoop(actions.onOpenProject);
   const onSwitchProject = orNoop(actions.onSwitchProject);
+  const onOpenRecent = actions.onOpenRecent ?? (() => {});
+  const recentItems = recentProjectItems(state.recentProjects ?? [], onOpenRecent);
   const onSlashRaw = actions.onSlash ?? (() => {});
   const onClickHookRaw = actions.onClickHook ?? (() => {});
 
@@ -246,16 +294,22 @@ export function menuTemplate(state, actions = {}) {
       label: "File",
       submenu: [
         // mac-app-plan.md Task 6: was a permanently-disabled stub (`enabled: false`
-        // unconditionally); now wired to `main.js`'s re-runnable picker -> spawnGui ->
-        // createWindow launch sequence (mac-app.md §5.4). Enabled unconditionally — like
+        // unconditionally); now wired to `main.js`'s folder picker (mac-app.md §5.4), which opens
+        // the chosen project BEFORE closing the current window. Enabled unconditionally — like
         // Approve/View's `data-*` hooks, this is a main-process-only action with no dependency
         // on `state` (it does not need a live session to make sense; if anything it is MOST
-        // useful when there is none).
-        { label: "Open Project…", enabled: true, click: onOpenProject },
-        // mac-app.md §5.4's own name ("Switching projects without quitting"): the SAME
-        // close-current-window-and-rerun-the-launch-sequence action `main.js` implements once —
-        // two menu entries, one handler, so there is exactly one code path for "get a new
-        // project's window" rather than two that could drift apart.
+        // useful when there is none). Cmd+O since 2026-10-04 (see the ACCELERATORS note above).
+        { label: "Open Project…", accelerator: "CmdOrCtrl+O", enabled: true, click: onOpenProject },
+        // 2026-10-04: the recents list, shown at last (mac-app.md §3.2, §5.4). The submenu is
+        // rebuilt with the rest of the menu; its content is `state.recentProjects`, which
+        // `main.js` refreshes after each project opens, not on every poll tick.
+        {
+          label: "Open Recent",
+          submenu: recentItems.length > 0 ? recentItems : [{ label: "No Recent Projects", enabled: false }],
+        },
+        // mac-app.md §5.4's own name ("Switching projects without quitting"), kept as an alias:
+        // the SAME handler as `Open Project…` — two menu entries, one code path for "pick a
+        // folder and switch to it" rather than two that could drift apart.
         { label: "Switch Project…", enabled: true, click: onSwitchProject },
       ],
     },

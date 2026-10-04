@@ -1,6 +1,7 @@
 // The always-visible sidebar (web-client-plan.md Task 15; spec §6.2, gui.md §4.4), restyled as
 // SESSION CARDS (docs/plans/ui-mac-native-plan.md T4 and D9). Top to bottom: a 44px drag strip
-// holding the new-session pill and the sidebar toggle, a search field, the cards in three groups --
+// holding the new-session pill and the sidebar toggle, the project button (which project this tab
+// is on, `ui/ProjectButton.tsx`), a search field, the cards in three groups --
 // LIVE (working, monitoring or waiting on approval), IDLE, and a collapsed "Settled · N" group of
 // closed sessions -- and a footer of icon buttons. What a card says and where it sits is decided in
 // `ui/sessionCard.ts` (pure, and tested without a DOM); this file draws it and owns the local state.
@@ -45,6 +46,8 @@ import {
   IconSidebar,
   IconSpinner,
 } from "./icons";
+import { ProjectButton } from "./ProjectButton";
+import type { ProjectMenuPoint } from "./ProjectButton";
 import type { CardStatus } from "./sessionCard";
 import {
   UNTITLED_SESSION_LABEL,
@@ -70,6 +73,11 @@ import {
 function subscribeToNothing(): () => void {
   return () => {};
 }
+
+/** The project button's `onRequestMenu` when no handler was given. Never called: the menu only counts
+ * as offered WITH a handler (`SidebarProps.projectMenuOffered`), and the popover mode never asks. It
+ * exists so the button's one required callback always has an answer. */
+function ignoreProjectMenuRequest(): void {}
 
 /** `useSyncExternalStore`'s `getSnapshot`: the clock, rounded down to a 15-second bucket
  * (`sessionCard.ts`'s `NOW_BUCKET_MS` has the provenance). It MUST be quantised: React calls
@@ -482,6 +490,22 @@ export interface SidebarProps {
    * card's "N agents" count is the larger of this length and the roster's own count of rows whose
    * `parent` is the active session, because the roster can lag a `task` call mid-turn. */
   readonly activeChildIds?: readonly SessionId[];
+  // The three props below are the project button's (`ui/ProjectButton.tsx`; web-client.md §6.2,
+  // electron-shell.md §5.2 amended 2026-10-04). All OPTIONAL: with no `workspace` the button is
+  // simply not drawn.
+  /** The project folder this tab is on -- `AppState.connected.workspace`, the daemon's canonical cwd
+   * from `initialize` -- or `null` before the handshake. The button names it; `null`, an empty
+   * string and an absent prop all draw no button. */
+  readonly workspace?: string | null | undefined;
+  /** Whether the Mac app offered its native project menu for this launch (the launch fragment's
+   * `&project-menu=1`, `runtime/secret.ts`'s `projectMenuOffered`). It only counts together with
+   * {@link onRequestProjectMenu}: offered but with no handler to ask, a click would do nothing, so
+   * the button falls back to the in-page popover a plain browser gets. */
+  readonly projectMenuOffered?: boolean | undefined;
+  /** Asks the Mac app for its native project menu, anchored at the button's bottom-left corner in
+   * CSS pixels (`runtime/projectMenu.ts`'s `requestProjectMenu`). Called only when the menu is
+   * offered; the page sends nothing else and gets nothing back. */
+  readonly onRequestProjectMenu?: ((point: ProjectMenuPoint) => void) | undefined;
 }
 
 /** The footer's icon buttons: 28px, muted, filling on hover; a toggle that is ON takes the
@@ -511,6 +535,9 @@ export function Sidebar({
   turnSinceFor,
   dialectFor,
   activeChildIds,
+  workspace,
+  projectMenuOffered,
+  onRequestProjectMenu,
 }: SidebarProps): ReactElement {
   const nowMs = useNowMs();
   // subagents.md §10.1 item 4: local to this component -- not `AppState`, not a `runtime/`
@@ -584,8 +611,10 @@ export function Sidebar({
           `index.css`'s base `no-drag` rule). Under Electron's hidden-inset title bar the traffic
           lights sit at this strip's LEFT, so its left padding is the Window Controls Overlay
           variable, `env(titlebar-area-x)` -- `0px` in a browser, where `max(10px, …)` is the plain
-          10px gutter. The page only reads a CSS variable; it never asks which host it is in
-          (electron-shell.md §5.2). */}
+          10px gutter. The strip only reads a CSS variable and never asks which host it is in; the
+          one control in this sidebar that looks at how the page was launched is the project button
+          just below it, and that reads only the launch flag, never the host (electron-shell.md
+          §5.2, amended 2026-10-04). */}
       <div
         className="drag-region flex h-[44px] shrink-0 items-center justify-end gap-2 px-[10px]"
         style={{ paddingLeft: "max(10px, env(titlebar-area-x, 0px))" }}
@@ -601,6 +630,16 @@ export function Sidebar({
           </button>
         ) : null}
       </div>
+      {/* THE PROJECT BUTTON: which project this tab is on. It sits below the strip, so it is not
+          part of the drag region, and outside every list, so it is not a card -- the one-`<li>`-
+          per-card count the e2e suite reads is untouched. Nothing is drawn until there is a
+          `workspace` to name. The native menu counts as offered only with a handler to ask for it
+          (`SidebarProps.projectMenuOffered`); otherwise a click opens the in-page popover. */}
+      <ProjectButton
+        workspace={workspace ?? null}
+        menuOffered={projectMenuOffered === true && onRequestProjectMenu !== undefined}
+        onRequestMenu={onRequestProjectMenu ?? ignoreProjectMenuRequest}
+      />
       {/* SEARCH. A `<label>` so a click on the magnifier focuses the field; the ring is on the
           wrapper (`focus-within`), the input's own outline is off so it does not draw a second
           one inside the rounded field. No autofocus -- the composer owns that. Escape clears a

@@ -22,6 +22,11 @@ HEPHAESTUS_BIN=<repo>/target/debug/hephaestus \
 never `/` or `$HOME` (electron-shell.md §2.5). `HEPHAESTUS_BIN` may be omitted if `hephaestus` is
 already on `PATH`.
 
+`HEPH_ELECTRON_USER_DATA=<absolute dir>` keeps the shell's recent-projects list (Electron's
+`userData`) in that directory instead of `~/Library/Application Support/hephaestus-electron/`; the
+e2e specs give every launch a fresh temp directory this way. Anything but a non-empty absolute path
+is ignored.
+
 ## Packaging (mac-app.md — a double-clickable `.app`, run by the maintainer, not by an agent)
 
 ```bash

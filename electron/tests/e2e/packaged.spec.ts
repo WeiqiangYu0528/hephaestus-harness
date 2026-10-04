@@ -61,6 +61,7 @@ import {
   isProcessAlive,
   listProjectDatabases,
   makeTempDir,
+  makeTempUserDataDir,
   readProjectRegistryRecord,
   REPO_ROOT,
   teardownTempProject,
@@ -108,10 +109,16 @@ test.describe("the packaged .app, end to end", () => {
   test("the seam, first light, an unprivileged renderer, the bundled binary, and the native menu", async () => {
     const projectDir = makeTempDir("packaged-project");
     const stateDir = makeTempDir("packaged-state");
+    // This launch's own Electron `userData` (2026-10-04): the recent-projects list lands here, not in
+    // the real `~/Library/Application Support/hephaestus-electron/` the installed app uses. Only a
+    // build whose `main.js` reads `HEPH_ELECTRON_USER_DATA` honors it, so rebuild the `.app`
+    // (`npm --prefix electron run dist`) after pulling that change, or this spec still writes there.
+    const userDataDir = makeTempUserDataDir();
     // `TempProject`-shaped enough for `teardownTempProject` (it reads only `.projectDir`/
-    // `.stateDir`) without going through `createTempProject`, which would set `$HEPHAESTUS_BIN`
-    // -- this test's whole point is proving the BUNDLED rung wins with no such override present.
-    const project = { projectDir, stateDir };
+    // `.stateDir`/`.userDataDir`) without going through `createTempProject`, which would set
+    // `$HEPHAESTUS_BIN` -- this test's whole point is proving the BUNDLED rung wins with no such
+    // override present.
+    const project = { projectDir, stateDir, userDataDir };
 
     // `env` is `process.env` MINUS `$HEPHAESTUS_BIN` -- deliberately deleted, not just "not set
     // here": this task's own gate command runs `npm --prefix electron run e2e` with
@@ -126,6 +133,7 @@ test.describe("the packaged .app, end to end", () => {
       }
     }
     env.HEPH_STATE_DIR = stateDir;
+    env.HEPH_ELECTRON_USER_DATA = userDataDir;
 
     try {
       const consoleErrors: string[] = [];

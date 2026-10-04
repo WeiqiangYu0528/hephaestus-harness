@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { classifyNavigation, isOpenableExternally } from "../src/navigation.js";
+import { parseProjectMenuRequest } from "../src/project.js";
 
 const DAEMON_ORIGIN = "http://127.0.0.1:54321";
 
@@ -96,5 +97,50 @@ test("isOpenableExternally", async (t) => {
     assert.doesNotThrow(() => {
       assert.equal(isOpenableExternally(""), false);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// The project-menu request (2026-10-04) -- what `wire`'s `setWindowOpenHandler` classifies on.
+// `wire` itself is exercised only against real Electron (it takes a real `BrowserWindow`); what
+// keeps a missed intercept harmless is pure, so it is pinned here.
+// ---------------------------------------------------------------------------------------
+
+test("the project-menu request (hephaestus-app:project-menu)", async (t) => {
+  const REQUEST = "hephaestus-app:project-menu?x=1&y=2";
+
+  await t.test("is not openable externally: a missed intercept can never reach shell.openExternal", () => {
+    assert.equal(isOpenableExternally(REQUEST), false);
+    assert.equal(isOpenableExternally("hephaestus-app:project-menu"), false);
+    assert.equal(isOpenableExternally("hephaestus-app:project-menu?x=-1&y=abc"), false);
+  });
+
+  await t.test("is not a navigation either: will-navigate prevents it and drops it", () => {
+    assert.equal(classifyNavigation(REQUEST, DAEMON_ORIGIN), "drop");
+    assert.equal(classifyNavigation("hephaestus-app:project-menu", DAEMON_ORIGIN), "drop");
+  });
+
+  await t.test("is recognised by the parser `wire` asks first, with its point", () => {
+    assert.deepEqual(parseProjectMenuRequest(REQUEST), { point: { x: 1, y: 2 } });
+  });
+
+  await t.test("no URL that is openable externally is ever taken for the request", () => {
+    // The handler asks the parser BEFORE its http(s)-or-drop rule, so the two must partition:
+    // an ordinary link can never be swallowed as a menu request, and the request can never be
+    // handed to the OS. A path that merely says `project-menu` on an http(s) URL is still a link.
+    const urls = [
+      "http://example.com/",
+      "https://example.com/project-menu?x=1&y=2",
+      "http://127.0.0.1:54321/project-menu?x=1&y=2",
+      "https://example.com/?x=1&y=2#project-menu",
+    ];
+    for (const url of urls) {
+      assert.equal(isOpenableExternally(url), true, url);
+      assert.equal(parseProjectMenuRequest(url), null, url);
+    }
+    for (const url of [REQUEST, "hephaestus-app:project-menu", "hephaestus-app:project-menu?x=1"]) {
+      assert.notEqual(parseProjectMenuRequest(url), null, url);
+      assert.equal(isOpenableExternally(url), false, url);
+    }
   });
 });

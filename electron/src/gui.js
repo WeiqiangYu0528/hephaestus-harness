@@ -21,8 +21,12 @@ import { GUI_SPAWN_TIMEOUT_MS, STDERR_RING_BUFFER_CHARS } from "./constants.js";
 
 /** The accept pattern spec §2.2 states precisely — and nothing looser (spec §2.2's own words):
  * a hypothetical `?token=` regression in `cli` must fail HERE, not silently downgrade
- * gateway-crate.md §5.6's "the secret rides the fragment, never a query string" ruling. */
-const GUI_URL_PATTERN = /^http:\/\/[^/\s]+\/#k=[0-9a-f]{64}$/;
+ * gateway-crate.md §5.6's "the secret rides the fragment, never a query string" ruling.
+ *
+ * Exported (2026-10-04) so `project.js`'s `withProjectMenuFlag` reuses THIS pattern instead of
+ * keeping a second copy of it: the launch flag is appended only to a URL this exact pattern
+ * accepts, so the two can never disagree about what a daemon URL looks like. */
+export const GUI_URL_PATTERN = /^http:\/\/[^/\s]+\/#k=[0-9a-f]{64}$/;
 
 /** Recognizes the secret riding a query string instead of the fragment — spec §2.2's own named
  * regression case. Deliberately looser than {@link GUI_URL_PATTERN}: this is a classifier for

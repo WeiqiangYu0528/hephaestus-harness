@@ -67,6 +67,9 @@ test.describe("the electron shell, end to end", () => {
       let electronApp: import("playwright").ElectronApplication | undefined;
 
       try {
+        // `project.env` (harness.js) carries this launch's own `HEPH_STATE_DIR` AND its own
+        // `HEPH_ELECTRON_USER_DATA`: the shell's recent-projects list is written to a fresh temp
+        // directory, never into the real `~/Library/Application Support/hephaestus-electron/`.
         electronApp = await electron.launch({
           args: [ELECTRON_APP_DIR],
           cwd: project.projectDir,

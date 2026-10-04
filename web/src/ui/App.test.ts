@@ -506,11 +506,15 @@ describe("escapeClosureFor -- what one Escape closes, or null when it is not the
     });
   });
 
-  it("an open popover menu owns Escape: the shell yields (null) over a panel and over a sheet alike, so one key closes one layer", () => {
+  it("an open popover (a role=menu menu, or the sidebar's project popover) owns Escape: the shell yields (null) over a panel and over a sheet alike, so one key closes one layer", () => {
     const menuOpen = { ...UNOWNED, menuIsOpen: true };
     expect(escapeClosureFor({ ...NONE, activePanel: "status" }, menuOpen)).toBeNull();
     expect(escapeClosureFor({ ...NONE, benchIsSheet: true }, menuOpen)).toBeNull();
     expect(escapeClosureFor({ activePanel: "settings", benchIsSheet: true, sidebarIsSheet: true }, menuOpen)).toBeNull();
+    // The narrow sidebar sheet with the project popover open (App's DOM query reads it as `menuIsOpen`):
+    // the first key is the popover's, so the shell yields; with the popover gone the next key closes the sheet.
+    expect(escapeClosureFor({ ...NONE, sidebarIsSheet: true }, menuOpen)).toBeNull();
+    expect(escapeClosureFor({ ...NONE, sidebarIsSheet: true }, UNOWNED)).toEqual({ ...CLOSES_NOTHING, sidebarSheet: true });
   });
 
   it("a filled text field inside the overlay clears itself first: the shell yields, so the sessions sheet's search keeps its Escape cascade", () => {

@@ -11,7 +11,8 @@ import { fetchBlob } from "./runtime/blobs";
 import { ConnectionRuntime, clientIdentity, openSocket, socketUrl, subprotocols } from "./runtime/connection";
 import type { Socket } from "./runtime/connection";
 import { performEffect } from "./runtime/effects";
-import { readSecret } from "./runtime/secret";
+import { requestProjectMenu } from "./runtime/projectMenu";
+import { projectMenuOffered, readSecret } from "./runtime/secret";
 import { isControlMethod } from "./runtime/slot";
 import { createStore } from "./runtime/store";
 import type { ConnectAttempt } from "./runtime/supervisor";
@@ -242,8 +243,14 @@ if (secret === null) {
   });
 }
 
+// The sidebar's project button (web-client.md §6.2) needs two things from `runtime/`: whether the Mac
+// app offered its native project menu (`&project-menu=1` in the launch fragment) and the function
+// that asks for it. They are handed to `App` as props from here, the composition root, because `ui/`
+// may reach only `runtime/store` (`scripts/check_boundaries.py`) and the module holding the fragment
+// also holds the auth secret. `projectMenuOffered()` runs after `readSecret()` above, though either
+// order is safe: `secret.ts` does ONE read and ONE strip for both exports, whichever is called first.
 createRoot(rootElement).render(
   <StrictMode>
-    <App store={store} />
+    <App store={store} projectMenuOffered={projectMenuOffered()} onRequestProjectMenu={requestProjectMenu} />
   </StrictMode>,
 );

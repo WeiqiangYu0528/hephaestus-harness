@@ -58,6 +58,7 @@ import { ICON_SIZE, ICON_STROKE, IconClose } from "./icons";
 import { headerCopyFor } from "./menuModel";
 import type { MenuPanel, TraceView } from "./menuModel";
 import { modelChipHandlers } from "./ModelChip";
+import type { ProjectMenuPoint } from "./ProjectButton";
 import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
@@ -328,8 +329,9 @@ export interface EscapeClosure {
 /** What else may own an Escape that would otherwise close an overlay -- the two DOM facts
  * {@link escapeClosureFor} cannot read for itself. */
 export interface EscapeOwners {
-  /** A popover menu is open anywhere on the page (the header's ⋯ menu, the model picker, the
-   * permission dropdown -- every one is `role="menu"`). */
+  /** A popover that handles its own Escape is open anywhere on the page: the header's ⋯ menu, the
+   * model picker or the permission dropdown (every one is `role="menu"`), or the sidebar's project
+   * popover (a `role="dialog"`, so it is found by its `data-project-popover` attribute instead). */
   readonly menuIsOpen: boolean;
   /** The key was aimed at a text field inside an overlay that has text in it
    * ({@link isFilledFieldInOverlay}). */
@@ -340,7 +342,8 @@ export interface EscapeOwners {
  * listener must leave the event completely alone, so it reaches whoever does own it (the approval
  * takeover, a text field, the composer).
  *
- *   - A POPOVER MENU that is open owns Escape: each closes itself and stops the event in its own
+ *   - An open POPOVER owns Escape -- a `role="menu"` menu, or the sidebar's project popover
+ *     (`[data-project-popover]`): each closes itself and stops the event in its own
  *     capture listener. They would otherwise lose to this one, which runs first (`window` is outside
  *     `document`) and which `stopPropagation` does not hold back from a listener on the same node;
  *     so Escape would close the panel behind the menu and, for the ⋯ menu, the menu as well, or
@@ -522,6 +525,18 @@ export function sessionKeysFor(sessionId: SessionId | null): { readonly transcri
 
 export interface AppProps {
   readonly store: Store;
+  /** Whether the Mac app offered its native project menu for this launch (the launch fragment's
+   * `&project-menu=1`; `runtime/secret.ts`'s `projectMenuOffered`). `main.tsx`, the composition root,
+   * supplies it (`projectMenuOffered={projectMenuOffered()}`) rather than `ui/` reading it, because
+   * `ui/` may reach only the store from `runtime/` (`scripts/check_boundaries.py`'s
+   * `UI_RUNTIME_ALLOWED_MODULES`) and the module that holds the launch fragment also holds the auth
+   * secret. `false` or absent: no native menu, so the project button opens its in-page popover (a
+   * plain browser gets `false`). */
+  readonly projectMenuOffered?: boolean | undefined;
+  /** Asks the Mac app for its native project menu (`runtime/projectMenu.ts`'s `requestProjectMenu`).
+   * `main.tsx` supplies it too (`onRequestProjectMenu={requestProjectMenu}`), for the same reason as
+   * {@link projectMenuOffered}, and it is only called when that is true. */
+  readonly onRequestProjectMenu?: ((point: ProjectMenuPoint) => void) | undefined;
 }
 
 /** Classifies one composer submission and carries out the non-wire halves itself (Task 15,
@@ -567,7 +582,7 @@ function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel:
   }
 }
 
-export function App({ store }: AppProps): ReactElement {
+export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProps): ReactElement {
   const state = useStore(store);
   const entryNotice = entryNoticeFor(state.entry);
   const noComposerNotice = noComposerNoticeFor(state.connected, state.entry);
@@ -640,10 +655,13 @@ export function App({ store }: AppProps): ReactElement {
   // key stops there, and with nothing of ours to close the key is left alone and reaches the
   // takeover (which denies, armed), the composer or the field it was aimed at.
   //
-  // Two things outrank it, and `escapeClosureFor` yields to both. An open POPOVER MENU (the ⋯ menu, the
-  // model picker, the permission dropdown, all `role="menu"`) owns its own Escape, so one key closes
-  // one layer -- the menu -- rather than the menu and the panel behind it. And a FILLED TEXT FIELD
-  // inside the overlay itself (the sidebar search in the sessions sheet) clears first, as it always did.
+  // Two things outrank it, and `escapeClosureFor` yields to both. An open POPOVER (the ⋯ menu, the
+  // model picker, the permission dropdown, all `role="menu"`, and the sidebar's project popover, a
+  // `role="dialog"` found by `[data-project-popover]`) owns its own Escape, so one key closes one
+  // layer -- the popover -- rather than the popover and the panel or sheet behind it: in the narrow
+  // sidebar sheet the first Escape closes only the project popover and the second closes the sheet.
+  // And a FILLED TEXT FIELD inside the overlay itself (the sidebar search in the sessions sheet)
+  // clears first, as it always did.
   useEffect(() => {
     if (activePanel === null && !anySheetOpen) {
       return undefined;
@@ -654,7 +672,10 @@ export function App({ store }: AppProps): ReactElement {
       }
       const closure = escapeClosureFor(
         { activePanel, benchIsSheet, sidebarIsSheet },
-        { menuIsOpen: document.querySelector('[role="menu"]') !== null, filledFieldInOverlay: isFilledFieldInOverlay(event.target) },
+        {
+          menuIsOpen: document.querySelector('[role="menu"], [data-project-popover]') !== null,
+          filledFieldInOverlay: isFilledFieldInOverlay(event.target),
+        },
       );
       if (closure === null) {
         return;
@@ -975,6 +996,10 @@ export function App({ store }: AppProps): ReactElement {
   // icons call, and the three lookups its cards read -- see `SidebarProps` for each one's
   // contract. `activeChildIds` is the transcript's distinct child sessions (`childSessionIdsOf`),
   // the figure the active card's "N agents" takes the larger of against the roster's own count.
+  //
+  // The last three are the project button's (`ui/ProjectButton.tsx`): the project folder this tab is
+  // on -- the daemon's own cwd from `initialize`, `null` until the handshake -- and the two things
+  // the Mac app's native menu needs, which arrive as `App`'s own props (see `AppProps`).
   const sidebar_ = (
     <Sidebar
       sessions={state.sessions}
@@ -988,6 +1013,9 @@ export function App({ store }: AppProps): ReactElement {
       turnSinceFor={turnSinceFor}
       dialectFor={dialectFor}
       activeChildIds={childSessionIdsOf(chatItems)}
+      workspace={state.connected?.workspace ?? null}
+      projectMenuOffered={projectMenuOffered}
+      onRequestProjectMenu={onRequestProjectMenu}
       {...sidebar}
     />
   );
