@@ -6,6 +6,7 @@ import type { Capabilities } from "./Capabilities";
 import type { CompactionOutcome } from "./CompactionOutcome";
 import type { ContextView } from "./ContextView";
 import type { Event } from "./Event";
+import type { McpServerView } from "./McpServerView";
 import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
 import type { PermissionMode } from "./PermissionMode";
@@ -325,4 +326,13 @@ configured: boolean,
  * Where the key the daemon would use comes from; `None` exactly when `configured` is
  * `false`. An explicit `null` on the wire, never an omitted member.
  */
-source: WebsearchKeySource | null, };
+source: WebsearchKeySource | null, } | { "type": "mcp_servers", 
+/**
+ * Absolute path of the user-scope file the `save` and `remove` actions edit
+ * (`$HEPH_STATE_DIR/mcp.json`).
+ */
+path: string, 
+/**
+ * Every configured server, sorted by name then scope (user, project, flag).
+ */
+servers: Array<McpServerView>, };

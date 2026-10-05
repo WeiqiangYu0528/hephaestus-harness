@@ -607,6 +607,7 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `blob/put` | `Blobs` | no — session-less, content-addressed | served |
 | `blob/get` | `Blobs` | no — session-less, content-addressed | served |
 | `skill/list` | `Skills` | no — it reads the session *summary*'s cwd, then the filesystem | served (both splits, skills-plan.md Task 11/12) |
+| `mcp/servers` | `Models` | no — daemon-level; reads the three MCP scope files and, for `save`/`remove`, writes the user-scope `mcp.json` | served (both splits; docs/design/mcp.md §14, 2026-10-05) |
 
 *(Table amended for Task 18: `session/delete`'s residency cell — "no — it loads on demand" —
 is the first cell in this table that is neither a flat yes/no/SQL-only. `hide_session` (Ruling

@@ -9,6 +9,7 @@ import type { DrainMode } from "./DrainMode";
 import type { EventDraft } from "./EventDraft";
 import type { HiddenFilter } from "./HiddenFilter";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
+import type { McpServersAction } from "./McpServersAction";
 import type { ParentLink } from "./ParentLink";
 import type { PermissionMode } from "./PermissionMode";
 import type { RequestId } from "./RequestId";
@@ -235,4 +236,4 @@ session: SessionId,
 /**
  * The mode requested.
  */
-mode: PermissionMode, } } | { "method": "websearch/key", "params": WebsearchKeyAction });
+mode: PermissionMode, } } | { "method": "websearch/key", "params": WebsearchKeyAction } | { "method": "mcp/servers", "params": McpServersAction });

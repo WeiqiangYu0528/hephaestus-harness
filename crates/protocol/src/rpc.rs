@@ -266,9 +266,11 @@ pub enum Capability {
     Approvals,
     /// `turn/compact`.
     Compaction,
-    /// `models/list` (spec §4.2/§5.2), and `websearch/key` (docs/design/websearch.md — daemon-level
+    /// `models/list` (spec §4.2/§5.2), `websearch/key` (docs/design/websearch.md — daemon-level
     /// provider configuration, session-less like the roster, so it joins this arm rather than
-    /// minting one the spec does not name). Its own capability rather than
+    /// minting one the spec does not name) and `mcp/servers` (the MCP-in-Settings spec — daemon-level
+    /// MCP server configuration, session-less in the same way, joining for the same reason).
+    /// Its own capability rather than
     /// `Request::capability() -> None`: `None` is reserved for `initialize`, the one method
     /// that runs before capability negotiation exists — widening that hole to a second method
     /// would make "every method is gated" false.

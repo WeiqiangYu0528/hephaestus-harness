@@ -32,6 +32,7 @@ import {
   echoAttribute,
   entryNoticeFor,
   isOrdinarySlotBusy,
+  mcpServersBusy,
   noComposerNoticeFor,
   resolveSlashLine,
   sessionStatus,
@@ -707,15 +708,19 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   }
 
   /** Opens one of the overlay panels. Opening Settings also asks the daemon about the web-search key
-   * (`websearch/key`, `status`), so the sheet's status line shows the real state as soon as the
-   * reply lands. Dispatched HERE, from the click, and not from an effect inside the sheet: a mount
-   * effect runs twice under React's StrictMode in development (`main.tsx` uses it), and the second
-   * request would be refused as one already in flight. Refused the same way when the ordinary slot
-   * is busy -- the sheet then shows the refusal rather than a status. */
+   * (`websearch/key`, `status`) and for the configured MCP servers (`mcp/servers`, `list`), so the
+   * sheet shows the real state as soon as the replies land. Dispatched HERE, from the click, and not
+   * from an effect inside the sheet: a mount effect runs twice under React's StrictMode in
+   * development (`main.tsx` uses it), and the second request would be refused as one already in
+   * flight. Both requests are refused the same way when the ordinary slot is busy -- the sheet then
+   * shows the refusal rather than the state. The slot holds one request at a time, so the list is
+   * asked for right behind the status and the reducer sends it the moment the status is answered
+   * (`runtime/reducer.ts`'s `sendMcpServers`), rather than refusing it as one already in flight. */
   function openPanel(panel: Panel): void {
     setActivePanel(panel);
     if (panel === "settings") {
       store.dispatch({ type: "websearch_key", action: { action: "status" } });
+      store.dispatch({ type: "mcp_servers", action: { action: "list" } });
     }
   }
 
@@ -1075,6 +1080,18 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
                 busy: webSearchKeyBusy(state),
                 onSave: (key) => store.dispatch({ type: "websearch_key", action: { action: "set", key } }),
                 onRemove: () => store.dispatch({ type: "websearch_key", action: { action: "clear" } }),
+              }}
+              // The "MCP servers" group, built the same way: the daemon's last answer (names, never
+              // values), the sheet's own failure notice, the reducer's own busy predicate, and the two
+              // actions. The env and header values a person types are handed to `onSave` once, inside
+              // the `save` action, and are in no state this shell holds -- `ui/McpServers.tsx`.
+              mcpServers={{
+                servers: state.mcpServers.servers,
+                path: state.mcpServers.path,
+                notice: state.mcpServers.notice,
+                busy: mcpServersBusy(state),
+                onSave: (name, server) => store.dispatch({ type: "mcp_servers", action: { action: "save", name, server } }),
+                onRemove: (name) => store.dispatch({ type: "mcp_servers", action: { action: "remove", name } }),
               }}
               onClose={() => setActivePanel(null)}
             />

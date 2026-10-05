@@ -229,8 +229,9 @@ fn connection_is_dead(status: &McpStatus) -> bool {
 pub struct Pool {
     /// Every server named at any `.mcp.json` scope, resolved once at construction (`config::load`
     /// already did the per-server `Result` split — a load-time failure never becomes a lost
-    /// entry, mcp.md §4.2). Never mutated after construction: `.mcp.json` is read once, live
-    /// config reload is out of scope (mcp.md §4.5).
+    /// entry, mcp.md §4.2). Never mutated after construction: a changed config is a NEW `Pool`
+    /// that `server` builds and swaps in, and this one stops its children when its last holder
+    /// drops it (live reload, mcp.md §14).
     servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
     /// Live connections, lazily populated. A `Mutex` rather than `&mut self` methods: `Pool::
     /// roster`/`Pool::call` are `&self` (mirroring `crates/tools`' `McpOperations::roster`/`call`

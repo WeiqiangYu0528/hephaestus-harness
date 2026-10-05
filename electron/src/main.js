@@ -46,6 +46,13 @@
 // file. And `HEPH_ELECTRON_USER_DATA` (read at the top of `main()`, parsed by `project.js`'s
 // `userDataOverride`) moves Electron's `userData` directory -- where that file lives -- so tests
 // and dev runs can use a scratch one instead of the real profile.
+//
+// 2026-10-05 (mac-app.md §5.1's ruling of that date): an app started from Finder or the Dock has
+// launchd's bare `PATH`, and the daemon -- so the agent's bash tool, its hooks and its stdio MCP
+// servers -- inherits it. `daemonEnv` (below) asks the user's login shell for its `PATH` once, before
+// the first `spawnGui`, and hands `spawnGui` the environment with that one variable replaced. Any
+// failure keeps the launch `PATH` and logs one line. Only a packaged app does this: the dev shell is
+// started from a terminal and keeps the `PATH` it has.
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, resolve as resolvePath } from "node:path";
@@ -67,6 +74,7 @@ import {
   userDataOverride,
   withProjectMenuFlag,
 } from "./project.js";
+import { LOGIN_SHELL_PATH_TIMEOUT_MS, osUserShell, resolveLoginShellPath, runCommand } from "./shellPath.js";
 import { createWindow } from "./window.js";
 
 /** Set by `startLiveWindowPolling` below; called from `window-all-closed` so the ONE poll
@@ -108,6 +116,12 @@ let pickerOpen = false;
 
 /** True while the native project popup is on screen. Cleared by the popup's own close callback. */
 let projectMenuOpen = false;
+
+/** The login shell's `PATH` lookup (`daemonEnv`), started by the first project that needs it and
+ * shared by every later one -- the shell runs once per launch, not once per project. `null` until
+ * then. Holds a promise because that first caller is still waiting on the shell. */
+/** @type {Promise<string | null> | null} */
+let loginShellPath = null;
 
 // Lifecycle ruling 1 (electron-shell.md §4.2): quit when the last window closes, ON EVERY
 // PLATFORM including macOS. The dock-survives-last-window convention exists so a dockless app
@@ -388,10 +402,39 @@ function installMenuAndPoll(win) {
 }
 
 /**
+ * The environment `spawnGui` starts the daemon with (mac-app.md §5.1, ruling of 2026-10-05). Not
+ * packaged, that is `process.env` as it is: the dev shell is started from a terminal and keeps the
+ * `PATH` it has. Packaged, a Finder or Dock launch carries launchd's bare `PATH`, which the daemon
+ * hands on to the agent's bash tool, hooks and stdio MCP servers, so `PATH` is replaced with the
+ * user's login shell's (`shellPath.js`). That lookup runs once per launch (`loginShellPath` holds
+ * it) and nothing else from the shell is taken. If it fails the launch `PATH` stays and one line
+ * says why. Never rejects.
+ *
+ * @returns {Promise<NodeJS.ProcessEnv>}
+ */
+async function daemonEnv() {
+  if (!app.isPackaged) {
+    return process.env;
+  }
+  loginShellPath ??= resolveLoginShellPath({
+    env: process.env,
+    userShell: osUserShell(),
+    run: runCommand,
+    timeoutMs: LOGIN_SHELL_PATH_TIMEOUT_MS,
+    onFailure: (reason) => {
+      console.error(`hephaestus: could not read PATH from the login shell (${reason}); keeping the launch PATH`);
+    },
+  });
+  const path = await loginShellPath;
+  return path === null ? process.env : { ...process.env, PATH: path };
+}
+
+/**
  * The spawn half of opening a project: `spawnGui` against ONE candidate directory, resolving with
- * the daemon's URL or a typed failure. It touches no window, no menu and no state. That is the
- * point of the split (2026-10-04): a project SWITCH starts the new daemon with the old window still
- * on screen and acts on the result only afterwards (`switchTo`).
+ * the daemon's URL or a typed failure. It touches no window, no menu and no window or project state
+ * (`daemonEnv`'s once-per-launch `PATH` lookup aside). That is the point of the split (2026-10-04): a
+ * project SWITCH starts the new daemon with the old window still on screen and acts on the result
+ * only afterwards (`switchTo`).
  *
  * @param {string} cwd
  * @returns {Promise<{ ok: true, url: string } | { ok: false, failure: import("./gui.js").GuiSpawnFailure }>}
@@ -402,9 +445,11 @@ async function spawnProject(cwd) {
   // Electron module; `app.isPackaged`/`process.resourcesPath` are read here, in `main.js`, and
   // passed down the same way `env` already is.
   const packaging = { isPackaged: app.isPackaged, resourcesPath: process.resourcesPath };
+  // Before the `try`, which turns a throw into a `GuiSpawnFailure`: `daemonEnv` never rejects.
+  const env = await daemonEnv();
 
   try {
-    return { ok: true, url: await spawnGui({ cwd, env: process.env, packaging }) };
+    return { ok: true, url: await spawnGui({ cwd, env, packaging }) };
   } catch (error) {
     return { ok: false, failure: /** @type {import("./gui.js").GuiSpawnFailure} */ (error) };
   }

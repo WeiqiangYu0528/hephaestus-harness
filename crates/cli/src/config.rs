@@ -19,7 +19,7 @@
 //! `load_mcp_config`), never a direct dependency (Global Constraint 5: `cli` never names that
 //! crate; `crate_source_never_names_the_mcp_crate` in `main.rs`'s own tests is the proof). The
 //! one thing `cli` adds on top of that crate's own `load` (which never fails — an unparseable
-//! *scope* file just contributes nothing, its own `read_scope` doc) is the SAME hard stop
+//! *scope* file just contributes nothing) is the SAME hard stop
 //! `load_with_env` already gives a broken `./hephaestus.toml`: a `.mcp.json` that EXISTS but
 //! fails to parse is the same class of mistake as a bad `--config`, not a silent "this scope
 //! contributes nothing".
@@ -169,8 +169,8 @@ pub fn load_mcp(
 /// (mcp.md §4.4) reads through, unchanged from `hephaestus-mcp`'s own `load`.
 ///
 /// Checks all three scope files for a hard parse failure BEFORE calling
-/// `hephaestus_server::load_mcp_config` (this module's own doc: that function's own `read_scope`
-/// silently treats an unparseable scope as empty, which is right for "a server entry is
+/// `hephaestus_server::load_mcp_config` (this module's own doc: that function silently treats an
+/// unparseable scope as empty, which is right for "a server entry is
 /// malformed" — §4.4's "an unset variable fails only its own server" — but wrong for "the whole
 /// file is not JSON", the same class of mistake `load_with_env` already stops hard on for a
 /// broken `./hephaestus.toml`). A MISSING file at any scope is never an error (mcp.md §4.2); only
@@ -181,39 +181,21 @@ pub fn load_mcp_with_env(
     flag: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<hephaestus_server::McpConfig, String> {
-    check_mcp_scope_parses(&state_dir.join("mcp.json"))?;
-    check_mcp_scope_parses(&cwd.join(".mcp.json"))?;
+    // The check itself lives with the loader (`hephaestus_server::check_mcp_scope_parses`, from
+    // `hephaestus-mcp`'s `check_scope_parses`) so startup and the daemon's live reload
+    // (docs/design/mcp.md §14) make one check, not two that could drift: a missing file is fine, an
+    // EXISTING file that cannot be read or is not a JSON object is a hard stop here — and, at
+    // reload, a refusal to replace a working config. Deliberately shallow: only the top-level shape,
+    // never individual server entries (a malformed entry is `resolve`'s job and becomes one
+    // server's `McpStatus::Disabled`, mcp.md §4.4).
+    hephaestus_server::check_mcp_scope_parses(&state_dir.join("mcp.json"))?;
+    hephaestus_server::check_mcp_scope_parses(&cwd.join(".mcp.json"))?;
     if let Some(flag) = flag {
-        check_mcp_scope_parses(flag)?;
+        hephaestus_server::check_mcp_scope_parses(flag)?;
     }
     Ok(hephaestus_server::load_mcp_config(
         cwd, state_dir, flag, env,
     ))
-}
-
-/// A missing `path` is fine (the ordinary case at every scope nobody configured) — only an
-/// EXISTING file that is not a JSON object is a hard stop. Deliberately shallow: this checks
-/// only the top-level shape (valid JSON, and an object, so `{"mcpServers": {...}}` can exist),
-/// never individual server entries — a malformed entry (missing `command`/`url`, a bad
-/// `${VAR}`) is `hephaestus-mcp`'s own `resolve`'s job, and it already turns that into one
-/// server's `McpStatus::Disabled` rather than a load failure (mcp.md §4.4), which this function
-/// must not override.
-fn check_mcp_scope_parses(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let contents = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&contents)
-        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-    if !value.is_object() {
-        return Err(format!(
-            "failed to parse {}: expected a JSON object (`{{\"mcpServers\": {{...}}}}`), got {}",
-            path.display(),
-            json_kind(&value)
-        ));
-    }
-    Ok(())
 }
 
 /// The literal env value that disables hooks entirely (hooks-plan.md Global Constraint 20;
@@ -242,8 +224,8 @@ pub fn load_hooks(
 /// `hephaestus-mcp`).
 ///
 /// `hephaestus-hooks`' own `load` ALREADY hard-stops on an unparseable `hooks.json` and is
-/// already silent on a missing one (that function's own doc) — unlike `.mcp.json`'s `read_scope`,
-/// which this file's own [`check_mcp_scope_parses`] has to backstop, there is no separate lenient
+/// already silent on a missing one (that function's own doc) — unlike `.mcp.json`'s loader, which
+/// `hephaestus_server::check_mcp_scope_parses` has to backstop, there is no separate lenient
 /// inner layer here for this function to be strict on top of, so this is a thin wrapper: the
 /// recursion guard, then a direct call.
 pub fn load_hooks_with_env(
@@ -254,19 +236,6 @@ pub fn load_hooks_with_env(
         return Ok((hephaestus_server::HookConfig::empty(), Vec::new()));
     }
     hephaestus_server::load_hooks_config(&state_dir.join("hooks.json"))
-}
-
-/// A short, human-readable name for `value`'s JSON type, for [`check_mcp_scope_parses`]'s error
-/// text.
-fn json_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "a boolean",
-        serde_json::Value::Number(_) => "a number",
-        serde_json::Value::String(_) => "a string",
-        serde_json::Value::Array(_) => "an array",
-        serde_json::Value::Object(_) => "an object",
-    }
 }
 
 /// Fails loud on a `[models.<name>]` key that resolution can never reach (provider-wiring

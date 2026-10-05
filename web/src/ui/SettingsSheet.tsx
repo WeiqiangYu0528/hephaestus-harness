@@ -4,11 +4,13 @@
 // (`ui/Menu.tsx`'s "Settings" row) and wired through `ui/App.tsx` exactly like the status/help
 // panels (one panel open at a time, Escape closes).
 //
-// Two groups today -- "Theme", then "Web search" (docs/design/websearch.md, 2026-10-03: the search
-// provider's API key, typed here and never shown again, `ui/WebSearchKey.tsx`) -- structured as a
-// list of GROUPS rather than hand-built sections, so each further settings row is a new entry in a
-// `SettingsGroup`-shaped list, not a rework of this file's layout (the Web search group is that
-// claim paid out: one entry, no layout change).
+// Three groups today -- "Theme", then "Web search" (docs/design/websearch.md, 2026-10-03: the search
+// provider's API key, typed here and never shown again, `ui/WebSearchKey.tsx`), then "MCP servers"
+// (the MCP-in-Settings spec, 2026-10-05: the configured servers, and the form that adds, edits and
+// removes the ones in `~/.hephaestus/mcp.json`, `ui/McpServers.tsx`) -- structured as a list of
+// GROUPS rather than hand-built sections, so each further settings row is a new entry in a
+// `SettingsGroup`-shaped list, not a rework of this file's layout (the Web search and MCP servers
+// groups are that claim paid out: one entry each, no layout change).
 //
 // Look (docs/plans/ui-mac-native-plan.md, T7): the popover family -- `bg-surface-page`, a `--rule`
 // border, a 12px radius, the soft popover shadow, a 13px semibold title and a 24px round close
@@ -18,6 +20,8 @@
 import type { ReactElement } from "react";
 
 import { ICON_STROKE, IconClose } from "./icons";
+import { McpServers } from "./McpServers";
+import type { McpServersProps } from "./McpServers";
 import type { ThemeChoice } from "./theme";
 import { WebSearchKey } from "./WebSearchKey";
 import type { WebSearchKeyProps } from "./WebSearchKey";
@@ -62,6 +66,10 @@ export interface SettingsSheetProps {
    * failure notice, whether a request can be sent, and the two actions. `ui/App.tsx` builds it from
    * the store; the sheet never touches the store itself. */
   readonly webSearch: WebSearchKeyProps;
+  /** The "MCP servers" group's own props -- the daemon's last answer about the configured servers,
+   * the sheet's failure notice, whether a request can be sent, and the two actions. `ui/App.tsx`
+   * builds it from the store, exactly as it does `webSearch`. */
+  readonly mcpServers: McpServersProps;
   readonly onClose: () => void;
 }
 
@@ -88,7 +96,7 @@ function ThemeSegment({ choice, selected, onSelect }: { readonly choice: ThemeCh
   );
 }
 
-/** One named group of settings -- "Theme" and "Web search" today, and the shape a further group
+/** One named group of settings -- "Theme", "Web search" and "MCP servers" today, and the shape a further group
  * (e.g. a future notification or accessibility group) slots into without touching
  * `SettingsSheet`'s own layout: a small muted sentence-case heading over a `content` block. */
 interface SettingsGroup {
@@ -118,8 +126,15 @@ function webSearchGroup(props: WebSearchKeyProps): SettingsGroup {
   return { title: "Web search", content: <WebSearchKey {...props} /> };
 }
 
-export function SettingsSheet({ theme, onThemeChange, webSearch, onClose }: SettingsSheetProps): ReactElement {
-  const groups: readonly SettingsGroup[] = [themeGroup(theme, onThemeChange), webSearchGroup(webSearch)];
+/** The "MCP servers" group: the configured servers and the form that edits the user-scope file. A
+ * component of its own (it owns the form's draft, typed secrets included), so this is just its entry
+ * in the list. */
+function mcpServersGroup(props: McpServersProps): SettingsGroup {
+  return { title: "MCP servers", content: <McpServers {...props} /> };
+}
+
+export function SettingsSheet({ theme, onThemeChange, webSearch, mcpServers, onClose }: SettingsSheetProps): ReactElement {
+  const groups: readonly SettingsGroup[] = [themeGroup(theme, onThemeChange), webSearchGroup(webSearch), mcpServersGroup(mcpServers)];
   return (
     <div
       role="dialog"
@@ -129,9 +144,12 @@ export function SettingsSheet({ theme, onThemeChange, webSearch, onClose }: Sett
       // (`ui/README.md`'s floating-panel convention -- the page surface reads as the more neutral
       // base for a panel floating over the transcript), lifted by the soft popover shadow, hung
       // under the 44px header at the same corner the other two use (they are mutually exclusive,
-      // so the position is never contested). Auto height: two settings do not earn a full-height
-      // sheet, and `max-h` plus the scroll keeps a longer list inside the window.
-      className="slim-scroll fixed top-14 right-4 z-20 max-h-[calc(100vh-4.5rem)] w-80 overflow-y-auto rounded-[12px] border border-rule bg-surface-page p-4 shadow-popover"
+      // so the position is never contested). Auto height: a few settings do not earn a full-height
+      // sheet, and `max-h` plus the scroll keeps a longer list -- the MCP servers group, with its
+      // form open, is the long one -- inside the window. `max-w` keeps the 320px sheet inside a
+      // phone narrower than 352px, where `right-4` and a fixed width would push its left edge off
+      // the screen.
+      className="slim-scroll fixed top-14 right-4 z-20 max-h-[calc(100vh-4.5rem)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-[12px] border border-rule bg-surface-page p-4 shadow-popover"
     >
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-[13px] font-semibold text-strong">Settings</h2>

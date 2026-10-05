@@ -20,8 +20,13 @@ pub mod dispatch;
 // same visibility `delegate`/`compaction_map` above have, since `dispatch.rs` is this module's
 // only external caller and nothing outside this crate needs to name `ServerToolHooks` itself.
 mod hooks;
+// docs/design/mcp.md §14 (Settings-managed servers and live reload): crate-private, the same
+// visibility `delegate`/`hooks` above have — `dispatch.rs` is these modules' only caller. What
+// crosses the crate boundary is the one type `cli` builds, `McpSource`, re-exported below.
+mod mcp_live;
 pub mod mcp_ops;
 pub mod mcp_pins;
+mod mcp_settings;
 pub mod recovery;
 pub mod schema;
 pub mod store;
@@ -65,8 +70,13 @@ pub use hephaestus_core::{
 // re-exports `hephaestus_core`'s discovery surface above rather than making `cli` depend on
 // `providers` for it.
 pub use hephaestus_mcp::config::{
-    Config as McpConfig, ServerSpec as McpServerSpec, load as load_mcp_config,
+    Config as McpConfig, ServerSpec as McpServerSpec, check_scope_parses as check_mcp_scope_parses,
+    load as load_mcp_config,
 };
+// docs/design/mcp.md §14: where the daemon's MCP configuration is read from, which `cli` builds
+// from the values it passes `load_mcp_config` and gives to the ingredients (`with_mcp_source`) —
+// the same re-export reason as above: `cli` never names the `mcp` crate.
+pub use mcp_live::{McpEnv, McpSource};
 // hooks-plan.md Task 11 (Global Constraint 5): `server` re-exports `hooks`'s config surface so
 // `cli` never names `hephaestus_hooks` directly — the identical reason the `mcp` re-export just
 // above exists, one subsystem earlier.

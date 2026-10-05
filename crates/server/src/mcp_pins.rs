@@ -639,9 +639,21 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// the bundle's store IS the store).
 pub struct PinStore {
     path: PathBuf,
+    /// The server definitions and pool every fingerprint is computed from — behind a lock because
+    /// [`PinStore::rebind`] swaps them when the daemon reloads its MCP config (docs/design/mcp.md
+    /// §14). A reader takes the `Arc` and drops the lock at once (see [`PinStore::binding`]), so no
+    /// lock is held across a connection, and a swap never waits for one.
+    binding: Mutex<Arc<Binding>>,
+    records: Mutex<Records>,
+}
+
+/// What a [`PinStore`] answers `status`/`observe` questions about: the resolved server
+/// definitions and the live [`Pool`] over them (mcp.md §5.1's one pool per daemon). Replaced whole
+/// by [`PinStore::rebind`], never edited, so a reader always sees a definition set and the pool
+/// built from it together.
+struct Binding {
     servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
     pool: Arc<Pool>,
-    records: Mutex<Records>,
 }
 
 /// Hand-written, not derived — `records`' `PinRecord`s are fine to print, but `pool` has no
@@ -675,10 +687,39 @@ impl PinStore {
         let records = open_or_create_records(&path)?;
         Ok(PinStore {
             path,
-            servers,
-            pool,
+            binding: Mutex::new(Arc::new(Binding { servers, pool })),
             records: Mutex::new(records),
         })
+    }
+
+    /// Points this store at a new set of server definitions and the pool built from them — the
+    /// daemon's MCP config changed (docs/design/mcp.md §14) and **the store is kept, not
+    /// reopened**: one pin store per daemon per file (webfetch-plan.md Global Constraint 18), so
+    /// the pins already recorded, the one `Mutex` and the one writer all carry across. Nothing here
+    /// touches `records` or the file: **a rebind approves nothing and forgets nothing.**
+    ///
+    /// Pins are fingerprints of a definition (mcp.md §6.3), so what a rebind changes is the
+    /// question each pin is asked of. A pin recorded for a definition that is unchanged still
+    /// matches it (`status` answers `Pinned`); an edited server hashes to a different fingerprint,
+    /// so it is `Unpinned` and asks again; a removed one is `Unknown`, which also asks. No answer
+    /// of an unchanged definition differs from before.
+    ///
+    /// A call already in flight keeps the binding it read ([`PinStore::binding`] hands out an
+    /// `Arc`), so a swap neither blocks on nor corrupts it. The old pool's children stop when its
+    /// last holder drops it — the adapter an earlier turn still holds, not this store.
+    pub fn rebind(
+        &self,
+        pool: Arc<Pool>,
+        servers: BTreeMap<String, Result<ServerSpec, McpStatus>>,
+    ) {
+        *self.binding.lock().expect("pin store binding poisoned") =
+            Arc::new(Binding { servers, pool });
+    }
+
+    /// The current [`Binding`], by `Arc`: the lock is held only for the clone, so a caller can
+    /// connect through `binding.pool` without holding it ([`PinStore::rebind`] never waits).
+    fn binding(&self) -> Arc<Binding> {
+        Arc::clone(&self.binding.lock().expect("pin store binding poisoned"))
     }
 
     /// [`Self::open`] with no MCP servers and an empty [`Pool`]: for a daemon that has no
@@ -715,7 +756,8 @@ impl PinStore {
         server: &str,
         tool: Option<&str>,
     ) -> Result<McpFingerprint, McpApproval> {
-        let spec = match self.servers.get(server) {
+        let binding = self.binding();
+        let spec = match binding.servers.get(server) {
             None => {
                 return Err(McpApproval::Unknown {
                     detail: format!("no MCP server named {server:?} is configured"),
@@ -731,7 +773,7 @@ impl PinStore {
         match tool {
             None => Ok(McpFingerprint::new(hex_sha256(&server_bytes(server, spec)))),
             Some(tool_name) => {
-                let roster = self.pool.roster(Some(server));
+                let roster = binding.pool.roster(Some(server));
                 let entry = roster
                     .servers
                     .into_iter()
@@ -859,7 +901,8 @@ impl PinStore {
     /// own hand-written `Debug` already redacts `env`/header values, and this reuses it rather
     /// than re-deciding what to print.
     fn describe(&self, server: &str, tool: Option<&str>) -> String {
-        let spec_desc = match self.servers.get(server) {
+        let binding = self.binding();
+        let spec_desc = match binding.servers.get(server) {
             Some(Ok(spec)) => format!("{spec:?}"),
             Some(Err(status)) => format!("{status:?}"),
             None => "<not configured>".to_string(),
@@ -1546,6 +1589,136 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // ---- `rebind` (docs/design/mcp.md §14): the store is kept, the definitions behind it swap ----
+
+    /// A stdio `ServerSpec` over the fixture binary with `args` — the same server, defined
+    /// differently, which is all a definition change is.
+    fn fixture_spec_with(args: &[&str]) -> ServerSpec {
+        ServerSpec {
+            transport: hephaestus_mcp::config::Transport::Stdio {
+                command: fixture_path().to_str().expect("utf8 path").to_string(),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                env: Map::new(),
+            },
+        }
+    }
+
+    /// What a reload does to a store: a fresh pool over a new definition set, bound to the SAME
+    /// store. Nothing is spawned (`Pool::new` is lazy), so no fixture process runs.
+    fn rebind_to(store: &PinStore, servers: Vec<(&str, ServerSpec)>) {
+        let servers: Map<String, Result<ServerSpec, McpStatus>> = servers
+            .into_iter()
+            .map(|(name, spec)| (name.to_string(), Ok(spec)))
+            .collect();
+        let pool = Arc::new(Pool::new(hephaestus_mcp::config::Config {
+            servers: servers.clone(),
+        }));
+        store.rebind(pool, servers);
+    }
+
+    /// The property the live reload rests on: a pin recorded before a rebind for a definition
+    /// that did not change still answers `Pinned` after it; the same server edited asks again
+    /// (`Unpinned`, a different fingerprint); a removed one is `Unknown`, which also asks; and
+    /// putting the original definition back finds the original pin where it was — a rebind
+    /// approves nothing and forgets nothing.
+    #[test]
+    fn rebind_keeps_a_pin_for_an_unchanged_definition_and_asks_again_for_an_edited_one() {
+        let dir = temp_dir("rebind-pins");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        let fingerprint = match store.status("fixture", None) {
+            McpApproval::Unpinned { fingerprint, .. } => fingerprint,
+            other => panic!("expected Unpinned before pinning, got {other:?}"),
+        };
+        store
+            .pin(
+                fingerprint,
+                PinRecord {
+                    server: "fixture".to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(11),
+                },
+            )
+            .expect("pin must succeed");
+        assert_eq!(store.status("fixture", None), McpApproval::Pinned);
+
+        rebind_to(&store, vec![("fixture", fixture_spec())]);
+        assert_eq!(
+            store.status("fixture", None),
+            McpApproval::Pinned,
+            "an unchanged definition keeps its pin across a rebind"
+        );
+
+        rebind_to(&store, vec![("fixture", fixture_spec_with(&["--edited"]))]);
+        match store.status("fixture", None) {
+            McpApproval::Unpinned { summary, .. } => assert!(
+                summary.contains("--edited"),
+                "the card describes the edited definition: {summary}"
+            ),
+            other => panic!("an edited definition must ask again, got {other:?}"),
+        }
+
+        rebind_to(&store, vec![]);
+        assert!(
+            matches!(store.status("fixture", None), McpApproval::Unknown { .. }),
+            "a removed server is Unknown, never Pinned"
+        );
+
+        rebind_to(&store, vec![("fixture", fixture_spec())]);
+        assert_eq!(
+            store.status("fixture", None),
+            McpApproval::Pinned,
+            "the original pin was never dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rebind is not a write: the pin file's bytes are untouched, and the records a store held
+    /// before it — an MCP pin and a host pin here — are the records it holds after.
+    #[test]
+    fn rebind_writes_nothing_and_keeps_every_kind_of_pin() {
+        let dir = temp_dir("rebind-no-write");
+        let store = store_with(vec![("fixture", fixture_spec())], &dir);
+        store
+            .pin_web(&url("https://pinned.example/"), Timestamp(5))
+            .expect("pin_web must succeed");
+        let before = fs::read(&store.path).expect("the pin file exists");
+
+        rebind_to(&store, vec![("other", fixture_spec_with(&["--other"]))]);
+
+        assert_eq!(
+            fs::read(&store.path).expect("the pin file still exists"),
+            before,
+            "a rebind must not touch the file"
+        );
+        assert_eq!(
+            hephaestus_core::WebApprovals::status(&store, "https://pinned.example/x"),
+            WebApproval::Pinned,
+            "a host pin is not about MCP and survives a rebind"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A store opened with no servers — a daemon that started with none — is rebound to its first
+    /// non-empty config: the same store, now answering for the new server.
+    #[test]
+    fn a_host_pin_only_store_is_rebound_to_the_first_non_empty_config() {
+        let dir = temp_dir("rebind-first");
+        let store = PinStore::open_without_mcp(dir.join("mcp-approvals.json"))
+            .expect("open_without_mcp must succeed on a fresh directory");
+        assert!(matches!(
+            store.status("fixture", None),
+            McpApproval::Unknown { .. }
+        ));
+
+        rebind_to(&store, vec![("fixture", fixture_spec())]);
+
+        assert!(
+            matches!(store.status("fixture", None), McpApproval::Unpinned { .. }),
+            "the store now knows the server and, unpinned, asks"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     // ---- a tool-level pin, via `status_from_entry` — the freshness-checked path
     // (`TurnScopedApprovals`'s own), the "in-turn entry used" path of this task's three ----
 
@@ -1557,7 +1730,7 @@ mod tests {
         // this turn's own `mcp_search` `Tool::execute` — the test's own connection, not
         // `status_from_entry`'s (that method's own doc: it takes `entry` rather than fetching
         // one, mcp-plan.md Global Constraint 9).
-        let entry = live_entry(&store.pool, "fixture");
+        let entry = live_entry(&store.binding().pool, "fixture");
 
         let fingerprint = match store.status_from_entry("fixture", "echo", &entry) {
             McpApproval::Unpinned { fingerprint, .. } => fingerprint,
@@ -1591,7 +1764,7 @@ mod tests {
     fn status_from_entry_is_unknown_for_a_tool_the_entry_does_not_advertise() {
         let dir = temp_dir("tool-entry-unknown");
         let store = store_with(vec![("fixture", fixture_spec())], &dir);
-        let entry = live_entry(&store.pool, "fixture");
+        let entry = live_entry(&store.binding().pool, "fixture");
         assert!(matches!(
             store.status_from_entry("fixture", "no-such-tool", &entry),
             McpApproval::Unknown { .. }
@@ -1675,7 +1848,7 @@ mod tests {
     fn turn_scoped_approvals_prefers_the_in_turn_entry_when_one_is_recorded() {
         let dir = temp_dir("turn-scoped-with-entry");
         let store = Arc::new(store_with(vec![("fixture", fixture_spec())], &dir));
-        let entry = live_entry(&store.pool, "fixture");
+        let entry = live_entry(&store.binding().pool, "fixture");
 
         // A STAND-IN pin, keyed under the NAME-MATCH shape `PinStore::status`'s no-entry path
         // would accept — proves `TurnScopedApprovals` does NOT take that shortcut when an entry
@@ -1800,7 +1973,7 @@ mod tests {
         let dir = temp_dir("observe-unpinned");
         let store = store_with(vec![("fixture", fixture_spec())], &dir);
 
-        let entry = live_entry(&store.pool, "fixture");
+        let entry = live_entry(&store.binding().pool, "fixture");
         let observed = store.observe("fixture", &entry).expect("fixture resolves");
         assert!(matches!(observed.status, McpStatus::Ready { tools: 2, .. }));
         assert_eq!(observed.pinned, None, "nothing has been pinned yet");
@@ -1815,7 +1988,7 @@ mod tests {
         let dir = temp_dir("observe-pinned-matching");
         let store = store_with(vec![("fixture", fixture_spec())], &dir);
 
-        let entry = live_entry(&store.pool, "fixture");
+        let entry = live_entry(&store.binding().pool, "fixture");
         let observed = store.observe("fixture", &entry).expect("fixture resolves");
         store
             .pin(
@@ -1843,7 +2016,7 @@ mod tests {
         // rather than merely absent.
         let dir = temp_dir("observe-stale-pin");
         let original = store_with(vec![("fixture", fixture_spec())], &dir);
-        let original_entry = live_entry(&original.pool, "fixture");
+        let original_entry = live_entry(&original.binding().pool, "fixture");
         let original_fingerprint = original
             .observe("fixture", &original_entry)
             .expect("fixture resolves")
@@ -1872,7 +2045,7 @@ mod tests {
         let mutated = PinStore::open(dir.join("mcp-approvals.json"), pool, servers)
             .expect("PinStore::open must succeed reopening the same pin file");
 
-        let mutated_entry = live_entry(&mutated.pool, "fixture");
+        let mutated_entry = live_entry(&mutated.binding().pool, "fixture");
         let observed = mutated
             .observe("fixture", &mutated_entry)
             .expect("fixture still resolves");

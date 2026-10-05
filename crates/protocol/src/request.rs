@@ -6,6 +6,8 @@
 //! below exists precisely so a change to one without the other is caught by
 //! `method_names_match_the_spec_table`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -272,6 +274,30 @@ pub enum Request {
     /// exactly the spec's shape.
     #[serde(rename = "websearch/key")]
     WebsearchKey(WebsearchKeyAction),
+
+    /// Lists, saves and removes the MCP servers the daemon is configured with — the Settings
+    /// sheet's "MCP servers" group (the MCP-in-Settings spec, 2026-10-05). `list` reads every
+    /// configured server at every scope (docs/design/mcp.md §4.2); `save` and `remove` edit one
+    /// server in the USER-scope file only (`$HEPH_STATE_DIR/mcp.json`) — the project's
+    /// `.mcp.json` and a `--mcp-config` file are the user's own files, never this method's to
+    /// write. Every action answers `Response::McpServers`: the whole roster again plus the path
+    /// of the file the edits go to, so a client re-renders from the answer and never merges
+    /// into its own copy.
+    ///
+    /// The second method that carries secrets, and it holds the rule `websearch/key` holds:
+    /// `save`'s `env` and `headers` values arrive as `SecretString`s, and the answer names keys
+    /// and header NAMES, never a value — a value goes in and never comes back out.
+    ///
+    /// Daemon-level, not session-scoped: the file belongs to the daemon's state directory, so
+    /// this names no session, can be asked before any session exists, and nothing about it can
+    /// reach any session's event log. It maps to `Capability::Models` — the standing
+    /// `models/list` and `websearch/key` already have — rather than adding a capability arm.
+    ///
+    /// The params ARE the action enum (a newtype variant over an internally tagged enum), so
+    /// `params` is `{"action":"list"}`, `{"action":"save","name":"…","server":{…}}` or
+    /// `{"action":"remove","name":"…"}`.
+    #[serde(rename = "mcp/servers")]
+    McpServers(McpServersAction),
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -369,6 +395,76 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// The params of `mcp/servers` (the MCP-in-Settings spec): an internally tagged enum, `action`
+/// naming the verb. Landed here, beside `Request`, because it is a *request* parameter, not
+/// part of anything the server hands back.
+///
+/// No validation lives on the wire type: what makes a server usable (exactly one of `command`
+/// and `url`, a name and header names the file and HTTP can carry) is the loader's rule and,
+/// where a definition is written, the handler's — never this type's — and a malformed `params`
+/// (an unknown action, a `save` with no `name` or no `server`) is a decode error, never a
+/// defaulted action.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum McpServersAction {
+    /// Lists every configured server at every scope. Reads no secret values.
+    List,
+    /// Creates or replaces one server in the user-scope file. The members of `server` are
+    /// exactly what is stored afterwards: nothing of a replaced entry's `command`, `args`,
+    /// `url`, `env` or `headers` survives except the values a `null` `env`/`headers` entry says
+    /// to keep (docs/design/mcp.md §4.2's whole-replacement rule, applied one level in).
+    Save {
+        /// The server's name: its key in the file's `mcpServers` object, and the name the
+        /// model sees.
+        name: String,
+        /// The definition to store.
+        server: McpServerInput,
+    },
+    /// Deletes one server from the user-scope file. A server defined only at the project or
+    /// flag scope is not this method's to delete.
+    Remove {
+        /// The server to delete.
+        name: String,
+    },
+}
+
+/// One MCP server's definition as a client sends it in `mcp/servers` `save`: the user-scope
+/// file's own entry shape (docs/design/mcp.md §4.2) — a stdio server (`command`, `args`, `env`)
+/// or an HTTP one (`url`, `headers`). Every field is `#[serde(default)]`, so a stdio server's
+/// `save` need not mention `url` or `headers` and an HTTP server's need not mention `command`.
+/// `Default` is the all-absent value serde itself falls back to — not a usable server, since it
+/// has neither `command` nor `url`.
+///
+/// No validation lives on the wire type: exactly one of `command` and `url` is the loader's
+/// rule (an entry with both or neither loads as `McpStatus::Disabled`, which
+/// `McpServerView::problem` reports), and what a handler does with a definition that breaks it
+/// is the handler's rule, not this shape's.
+///
+/// The values of `env` and `headers` are `SecretString`s — tokens and API keys, credentials
+/// by construction — so no `Debug` rendering of this input, of the action holding it or of any
+/// container holding that can put a value in a log. The KEYS are not secret and do print, so a
+/// log line can still say which variables and headers a refused save carried.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, TS)]
+pub struct McpServerInput {
+    /// The stdio server's executable; `None` for an HTTP server.
+    #[serde(default)]
+    pub command: Option<String>,
+    /// The stdio server's arguments, in order.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The stdio server's environment, by variable name.
+    /// Value `null` = keep the value already stored for this key.
+    #[serde(default)]
+    pub env: BTreeMap<String, Option<SecretString>>,
+    /// The HTTP server's endpoint; `None` for a stdio server.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The headers sent with every request to an HTTP server, by header name.
+    /// Value `null` = keep the value already stored for this header.
+    #[serde(default)]
+    pub headers: BTreeMap<String, Option<SecretString>>,
+}
+
 /// An event minus the fields the single writer owns. A client cannot express a `Seq` — the
 /// protocol-level restatement of "the writer mints every `Seq`" (Global Constraint 3).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -400,8 +496,12 @@ impl Request {
             }
             // `websearch/key` is daemon-level provider configuration asked with no session —
             // the standing `models/list` already has — so it joins `Models` instead of adding
-            // a capability arm docs/design/websearch.md does not name.
-            Request::ListModels {} | Request::WebsearchKey(_) => Some(Capability::Models),
+            // a capability arm docs/design/websearch.md does not name. `mcp/servers` is the
+            // same kind of method (daemon-level MCP configuration, no session) and joins it
+            // for the same reason.
+            Request::ListModels {} | Request::WebsearchKey(_) | Request::McpServers(_) => {
+                Some(Capability::Models)
+            }
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             Request::TurnDiff { .. } => Some(Capability::Diffs),
@@ -422,7 +522,8 @@ impl Request {
     /// agnostic: it is asked *before* any session exists (spec §4.1). `blob/put`/`blob/get`
     /// (Task 15) are session-agnostic too: a blob is content-addressed, not scoped to any one
     /// session (spec §2.4). So is `websearch/key`: a provider key belongs to the daemon's
-    /// credentials file, not to a session. Exhaustive, no `_` arm.
+    /// credentials file, not to a session. So is `mcp/servers`: the user-scope server file
+    /// belongs to the daemon's state directory, not to a session. Exhaustive, no `_` arm.
     pub fn session(&self) -> Option<&SessionId> {
         match self {
             Request::Initialize { .. } => None,
@@ -453,6 +554,9 @@ impl Request {
             // Daemon-level: the key belongs to the daemon's credentials file, never to a
             // session, so nothing about this request reaches any session's log.
             Request::WebsearchKey(_) => None,
+            // Daemon-level: the user-scope server file belongs to the daemon's state
+            // directory, never to a session, for the same reason.
+            Request::McpServers(_) => None,
         }
     }
 
@@ -483,6 +587,7 @@ impl Request {
             Request::ListSkills { .. } => "skill/list",
             Request::SetMode { .. } => "session/setMode",
             Request::WebsearchKey(_) => "websearch/key",
+            Request::McpServers(_) => "mcp/servers",
         }
     }
 
@@ -515,6 +620,7 @@ impl Request {
         "skill/list",
         "session/setMode",
         "websearch/key",
+        "mcp/servers",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -713,13 +819,32 @@ mod tests {
                 }),
                 "websearch/key",
             ),
+            (
+                Request::McpServers(McpServersAction::Save {
+                    name: "github".to_string(),
+                    server: McpServerInput {
+                        command: Some("npx".to_string()),
+                        args: vec!["-y".to_string(), "server-github".to_string()],
+                        env: BTreeMap::from([
+                            (
+                                "GITHUB_TOKEN".to_string(),
+                                Some(SecretString::new("ghp-test-token")),
+                            ),
+                            ("GITHUB_HOST".to_string(), None),
+                        ]),
+                        url: None,
+                        headers: BTreeMap::new(),
+                    },
+                }),
+                "mcp/servers",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 24, "Request has 24 variants");
+        assert_eq!(variants.len(), 25, "Request has 25 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -848,14 +973,31 @@ mod tests {
                 Some(Capability::Models)
             );
         }
+        // `mcp/servers` is the same kind of method — daemon-level MCP configuration, asked with
+        // no session — so it takes the same standing: `Models`, no new capability arm.
+        for action in [
+            McpServersAction::List,
+            McpServersAction::Save {
+                name: "n".to_string(),
+                server: McpServerInput::default(),
+            },
+            McpServersAction::Remove {
+                name: "n".to_string(),
+            },
+        ] {
+            assert_eq!(
+                Request::McpServers(action).capability(),
+                Some(Capability::Models)
+            );
+        }
 
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
         // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`, `Diffs`
         // (diffs.md §5.3 — served in BOTH splits, unconditionally, joining `Models` and
         // `Blobs` as the third such capability), and `Skills` (skills.md §7.2 — served in
         // BOTH splits unconditionally too, the same `Diffs` reasoning: a fact about the
-        // build, not about the control inbox). `websearch/key` is in this set through
-        // `Models`.
+        // build, not about the control inbox). `websearch/key` and `mcp/servers` are in this
+        // set through `Models`.
         let served: BTreeSet<Capability> = [
             Capability::Sessions,
             Capability::Append,
@@ -1108,6 +1250,365 @@ mod tests {
         assert_eq!(decoded.expose(), "tvly-abc");
     }
 
+    /// The MCP-in-Settings spec's `mcp/servers` params, pinned literally for all three actions
+    /// (and both transports of `save`): `{"action":"list"}`, `{"action":"save","name":"…",
+    /// "server":{…}}`, `{"action":"remove","name":"…"}` under `"method":"mcp/servers"`. `server`
+    /// carries all five members explicitly — an `env`/`headers` value of `null` ("keep what is
+    /// stored") is a `null` on the wire, never an omitted key. A round trip alone would accept
+    /// any self-consistent encoding, so the exact JSON is the assertion, in both directions.
+    #[test]
+    fn mcp_servers_wire_shapes_are_pinned() {
+        let cases = [
+            (
+                Request::McpServers(McpServersAction::List),
+                serde_json::json!({"method": "mcp/servers", "params": {"action": "list"}}),
+            ),
+            (
+                Request::McpServers(McpServersAction::Save {
+                    name: "github".to_string(),
+                    server: McpServerInput {
+                        command: Some("npx".to_string()),
+                        args: vec!["-y".to_string(), "server-github".to_string()],
+                        env: BTreeMap::from([
+                            ("GITHUB_HOST".to_string(), None),
+                            (
+                                "GITHUB_TOKEN".to_string(),
+                                Some(SecretString::new("ghp-abc")),
+                            ),
+                        ]),
+                        url: None,
+                        headers: BTreeMap::new(),
+                    },
+                }),
+                serde_json::json!({
+                    "method": "mcp/servers",
+                    "params": {
+                        "action": "save",
+                        "name": "github",
+                        "server": {
+                            "command": "npx",
+                            "args": ["-y", "server-github"],
+                            "env": {"GITHUB_HOST": null, "GITHUB_TOKEN": "ghp-abc"},
+                            "url": null,
+                            "headers": {}
+                        }
+                    }
+                }),
+            ),
+            (
+                Request::McpServers(McpServersAction::Save {
+                    name: "remote".to_string(),
+                    server: McpServerInput {
+                        url: Some("https://mcp.example.com/rpc".to_string()),
+                        headers: BTreeMap::from([
+                            ("Authorization".to_string(), None),
+                            ("X-Api-Key".to_string(), Some(SecretString::new("k-123"))),
+                        ]),
+                        ..McpServerInput::default()
+                    },
+                }),
+                serde_json::json!({
+                    "method": "mcp/servers",
+                    "params": {
+                        "action": "save",
+                        "name": "remote",
+                        "server": {
+                            "command": null,
+                            "args": [],
+                            "env": {},
+                            "url": "https://mcp.example.com/rpc",
+                            "headers": {"Authorization": null, "X-Api-Key": "k-123"}
+                        }
+                    }
+                }),
+            ),
+            (
+                Request::McpServers(McpServersAction::Remove {
+                    name: "github".to_string(),
+                }),
+                serde_json::json!({
+                    "method": "mcp/servers",
+                    "params": {"action": "remove", "name": "github"}
+                }),
+            ),
+        ];
+        for (request, expected) in cases {
+            assert_eq!(request.method(), "mcp/servers");
+            assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+            let decoded: Request = serde_json::from_value(expected).unwrap();
+            assert_eq!(decoded, request);
+        }
+    }
+
+    /// The shapes arrive through the real client envelope, where `Request` is
+    /// `#[serde(flatten)]`ed into `ClientMessage` — the same serde corner `websearch/key`
+    /// pinned (flatten + adjacently tagged + a newtype variant holding an internally tagged
+    /// enum), now with a nested struct and two string-keyed maps whose values may be `null` inside
+    /// it, so it is decoded from raw JSON-RPC lines rather than assumed.
+    #[test]
+    fn mcp_servers_decodes_inside_the_client_envelope() {
+        let line = r#"{"jsonrpc":"2.0","id":7,"method":"mcp/servers","params":{"action":"save","name":"github","server":{"command":"npx","args":["-y"],"env":{"GITHUB_HOST":null,"GITHUB_TOKEN":"ghp-abc"},"url":null,"headers":{}}}}"#;
+        let message: ClientMessage = serde_json::from_str(line).unwrap();
+        assert_eq!(message.id, Some(RequestId::Number(7)));
+        assert_eq!(
+            message.request,
+            Request::McpServers(McpServersAction::Save {
+                name: "github".to_string(),
+                server: McpServerInput {
+                    command: Some("npx".to_string()),
+                    args: vec!["-y".to_string()],
+                    env: BTreeMap::from([
+                        ("GITHUB_HOST".to_string(), None),
+                        (
+                            "GITHUB_TOKEN".to_string(),
+                            Some(SecretString::new("ghp-abc"))
+                        ),
+                    ]),
+                    url: None,
+                    headers: BTreeMap::new(),
+                },
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        );
+
+        for (line, expected) in [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"mcp/servers","params":{"action":"list"}}"#,
+                McpServersAction::List,
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"mcp/servers","params":{"action":"remove","name":"github"}}"#,
+                McpServersAction::Remove {
+                    name: "github".to_string(),
+                },
+            ),
+        ] {
+            let message: ClientMessage = serde_json::from_str(line).unwrap();
+            assert_eq!(message.request, Request::McpServers(expected));
+        }
+    }
+
+    /// Every `McpServerInput` member is `#[serde(default)]`: a `save` that names only `command`
+    /// (a stdio server) or only `url` (an HTTP one) decodes with the rest empty, and an empty
+    /// `server` object decodes too, to the all-absent value — a shape, not a usable server (what a
+    /// handler does with one is its own rule). Raw JSON literals, so the ABSENT-key case is proven
+    /// rather than an explicit empty value round-tripped.
+    #[test]
+    fn mcp_servers_input_members_default_when_absent() {
+        let save = |server: &str| -> McpServerInput {
+            let json = format!(
+                r#"{{"method":"mcp/servers","params":{{"action":"save","name":"a","server":{server}}}}}"#
+            );
+            match serde_json::from_str::<Request>(&json).unwrap() {
+                Request::McpServers(McpServersAction::Save { name, server }) => {
+                    assert_eq!(name, "a");
+                    server
+                }
+                other => panic!("expected a save, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            save(r#"{"command":"npx"}"#),
+            McpServerInput {
+                command: Some("npx".to_string()),
+                ..McpServerInput::default()
+            }
+        );
+        assert_eq!(
+            save(r#"{"url":"https://mcp.example.com"}"#),
+            McpServerInput {
+                url: Some("https://mcp.example.com".to_string()),
+                ..McpServerInput::default()
+            }
+        );
+        assert_eq!(save("{}"), McpServerInput::default());
+        let empty = McpServerInput::default();
+        assert!(empty.command.is_none() && empty.url.is_none());
+        assert!(empty.args.is_empty() && empty.env.is_empty() && empty.headers.is_empty());
+    }
+
+    /// `null` in `env`/`headers` is the "keep what is stored" marker, so it has to stay distinct
+    /// from an empty string and from a value, in both directions: `null` decodes to `None`, `""` to
+    /// `Some` of an empty secret (what that means is the handler's call), a string to `Some`, and
+    /// a `None` encodes back as `null` — present on the wire, never an omitted key.
+    #[test]
+    fn mcp_servers_null_env_and_header_values_stay_distinct_from_empty_ones() {
+        let line = r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"env":{"KEEP":null,"EMPTY":"","NEW":"v"},"headers":{"Authorization":null}}}}"#;
+        let request: Request = serde_json::from_str(line).unwrap();
+        let Request::McpServers(McpServersAction::Save { server, .. }) = &request else {
+            panic!("expected a save, got {request:?}");
+        };
+        assert_eq!(server.env.get("KEEP"), Some(&None));
+        assert_eq!(server.env.get("EMPTY"), Some(&Some(SecretString::new(""))));
+        assert_eq!(server.env.get("NEW"), Some(&Some(SecretString::new("v"))));
+        assert_eq!(server.headers.get("Authorization"), Some(&None));
+        // Absent from the map entirely is a different statement from `null` (the key is dropped,
+        // not kept), and the decoded map says so.
+        assert_eq!(server.env.get("ABSENT"), None);
+
+        let json = serde_json::to_value(&request).unwrap();
+        let env = json["params"]["server"]["env"].as_object().unwrap();
+        assert_eq!(env.get("KEEP"), Some(&serde_json::Value::Null));
+        assert_eq!(env.get("EMPTY"), Some(&serde_json::json!("")));
+        assert_eq!(env.get("NEW"), Some(&serde_json::json!("v")));
+        assert!(!env.contains_key("ABSENT"));
+        assert_eq!(
+            json["params"]["server"]["headers"]["Authorization"],
+            serde_json::Value::Null
+        );
+        let round_tripped: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(round_tripped, request);
+    }
+
+    /// An action the protocol does not define is a decode error — never a silently-defaulted
+    /// `list`. The method itself is KNOWN, so transport can answer `-32602` (bad params) rather
+    /// than `-32601` (no such method).
+    #[test]
+    fn mcp_servers_unknown_action_fails_to_decode() {
+        assert!(Request::is_known_method("mcp/servers"));
+        for bad in [
+            r#"{"method":"mcp/servers","params":{"action":"upsert","name":"a"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"restart","name":"a"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"List"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"Save","name":"a","server":{}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":""}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(bad).is_err(),
+                "must not decode: {bad}"
+            );
+        }
+    }
+
+    /// A malformed `mcp/servers` is a decode error — never a defaulted action, a `save` with an
+    /// empty name, or a secret that is quietly some other type. (Whether a well-formed `save`
+    /// is acceptable — a usable server, a name the file can hold — is the handler's rule and is
+    /// not asked of the wire type.)
+    #[test]
+    fn mcp_servers_rejects_malformed_params() {
+        for bad in [
+            r#"{"method":"mcp/servers"}"#,
+            r#"{"method":"mcp/servers","params":null}"#,
+            r#"{"method":"mcp/servers","params":"list"}"#,
+            r#"{"method":"mcp/servers","params":{}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","server":{}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":null}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":7,"server":{}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"command":7}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"args":"npx"}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"args":[1]}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"env":["K"]}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"env":{"K":7}}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"headers":{"H":true}}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"save","name":"a","server":{"headers":"H: v"}}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"remove"}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"remove","name":null}}"#,
+            r#"{"method":"mcp/servers","params":{"action":"remove","name":7}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(bad).is_err(),
+                "must not decode: {bad}"
+            );
+        }
+    }
+
+    /// The secret-handling rule, restated for the second method that carries secrets: an `env`
+    /// or `headers` VALUE is never put in a Debug string. The wire type holds each in a
+    /// `SecretString`, whose `Debug` prints `[redacted]`, so every container that derives `Debug`
+    /// over it is safe by construction — the input, the action, `Request`, `ClientMessage`, a
+    /// `Vec`/`Option` of either, in plain and pretty (`{:#?}`) form. Each rendering is checked on
+    /// its own, because a one-off check on `Request` alone would not notice a later hand-written
+    /// `Debug` on a container that forgot the redaction. The KEYS are not secret and do print —
+    /// asserted too, so a log line can still say which variables and headers a refused save
+    /// carried.
+    #[test]
+    fn mcp_servers_debug_never_prints_a_secret_value() {
+        const ENV_VALUE: &str = "ENV-VALUE-MUST-NOT-SHOW-0123456789";
+        const HEADER_VALUE: &str = "Bearer HEADER-VALUE-MUST-NOT-SHOW-9876543210";
+        let server = McpServerInput {
+            command: Some("npx".to_string()),
+            args: vec!["-y".to_string()],
+            env: BTreeMap::from([
+                ("API_KEY".to_string(), Some(SecretString::new(ENV_VALUE))),
+                ("KEPT".to_string(), None),
+            ]),
+            url: Some("https://mcp.example.com".to_string()),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                Some(SecretString::new(HEADER_VALUE)),
+            )]),
+        };
+        let action = McpServersAction::Save {
+            name: "github".to_string(),
+            server: server.clone(),
+        };
+        let request = Request::McpServers(action.clone());
+        let message = ClientMessage {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(1)),
+            request: request.clone(),
+        };
+
+        let renderings = [
+            format!("{server:?}"),
+            format!("{server:#?}"),
+            format!("{action:?}"),
+            format!("{action:#?}"),
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{message:?}"),
+            format!("{message:#?}"),
+            format!("{:?}", vec![request.clone()]),
+            format!("{:?}", Some(&message)),
+        ];
+        for rendered in &renderings {
+            assert!(
+                !rendered.contains(ENV_VALUE)
+                    && !rendered.contains("ENV-VALUE")
+                    && !rendered.contains(HEADER_VALUE)
+                    && !rendered.contains("HEADER-VALUE")
+                    && !rendered.contains("Bearer"),
+                "a Debug rendering leaked a secret value: {rendered}"
+            );
+            assert!(
+                rendered.contains("[redacted]"),
+                "a Debug rendering of a secret-bearing value must say it was redacted: {rendered}"
+            );
+            assert!(
+                rendered.contains("API_KEY") && rendered.contains("Authorization"),
+                "a Debug rendering names its keys: {rendered}"
+            );
+        }
+
+        // The two actions with no secret in them have nothing to redact and say so plainly.
+        assert_eq!(format!("{:?}", McpServersAction::List), "List");
+        assert_eq!(
+            format!(
+                "{:?}",
+                McpServersAction::Remove {
+                    name: "github".to_string()
+                }
+            ),
+            "Remove { name: \"github\" }"
+        );
+        // `expose` is the one way out, and it is explicit.
+        assert_eq!(
+            server.env["API_KEY"].as_ref().map(SecretString::expose),
+            Some(ENV_VALUE)
+        );
+        assert_eq!(
+            server.headers["Authorization"]
+                .as_ref()
+                .map(SecretString::expose),
+            Some(HEADER_VALUE)
+        );
+    }
+
     /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —
     /// these structurally carry no `SessionId` (see the doc comment on `Request::session`).
     /// `Some` for every other variant. This is exhaustive over `all_variants()` deliberately:
@@ -1125,6 +1626,8 @@ mod tests {
             "blob/get",
             // Daemon-level: a provider key belongs to the daemon, never to a session.
             "websearch/key",
+            // Daemon-level: the user-scope server file belongs to the daemon too.
+            "mcp/servers",
         ]
         .into_iter()
         .collect();

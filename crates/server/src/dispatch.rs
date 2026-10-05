@@ -44,6 +44,19 @@
 //! which reads the key per call, runs on a turn thread inside `Tool::execute`, never here; so does
 //! `LiveIngredients::build`'s own read of the same flag (it keeps the `Agent`'s tool list in step
 //! with the `Preamble`), except on the test-only inline turn path.
+//!
+//! **A fourth exception, 2026-10-05 (docs/design/mcp.md §14):** the daemon's MCP configuration is
+//! re-read when a session is created and when a turn starts — the three scope files (the user's
+//! `$HEPH_STATE_DIR/mcp.json`, the project's `.mcp.json`, a `--mcp-config` file), each one small file
+//! read, compared byte for byte with the last load (`crate::mcp_live::McpLive`) — and `mcp/servers`
+//! reads those files and, for `save` and `remove`, writes the user-scope one atomically
+//! (`crate::mcp_settings`). Both are reached only through `AgentIngredients::catalog`/`mcp`/`build`
+//! and `AgentIngredients::mcp_source`, so every ingredients type in this file's own tests keeps the
+//! trait's defaults (no source, no reload, the base catalog) and every existing `handle` test stays
+//! exactly as pure as the first paragraph claims. Only [`LiveIngredients`] and
+//! [`RediscoveringNoProviders`], `cli`'s production ingredients, are given a source. A changed config
+//! never touches the dispatch thread beyond those reads: the new pool is built lazily, and a server
+//! process is spawned, as before, inside `mcp_search`/`mcp_call` on a turn thread.
 
 // concurrent-turns-plan.md Task 2: `Ref`/`RefMut` join `RefCell` — `SinkCell::{read,write}`'s
 // `Shared` arm names them directly (`StoreSink`'s own doc explains the enum they back).
@@ -72,10 +85,10 @@ use hephaestus_events::{
 use hephaestus_events::HookOutcome;
 use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
-    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, ModelProfileView, NoSnapshotReason,
-    Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId, Response, RpcError,
-    ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
-    VersionKind, WebsearchKeyAction, WebsearchKeySource,
+    JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, McpServersAction, ModelProfileView,
+    NoSnapshotReason, Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId,
+    Response, RpcError, ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation,
+    SkillSkippedView, SkillView, VersionKind, WebsearchKeyAction, WebsearchKeySource,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -112,6 +125,7 @@ use crate::controls::{
     RoutedControl, RoutedInbox, ThreadedApprover, ThreadedControls, TurnShares,
 };
 use crate::credentials::{CredentialError, CredentialStore, KeySource};
+use crate::mcp_live::{McpBundle, McpLive, McpSource, McpView};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
 // concurrent-turns-plan.md Task 2: the append-server vocabulary — `Server::handle_store_op`
@@ -248,6 +262,18 @@ pub trait AgentIngredients: Send + Sync {
         Arc<dyn hephaestus_core::McpOperations>,
         Arc<crate::mcp_pins::PinStore>,
     )> {
+        None
+    }
+
+    /// Where this build's MCP configuration is read from — the project directory, the state
+    /// directory, the optional `--mcp-config` file and the environment — which is what
+    /// `mcp/servers` lists and edits (docs/design/mcp.md §14), and what a daemon re-reads to
+    /// notice a change. Default: `None`, so `mcp/servers` answers that MCP settings are not
+    /// available in this daemon, and nothing reloads — every ingredients type in this file's own
+    /// tests keeps it, exactly as [`credentials`](AgentIngredients::credentials) is kept. Overridden
+    /// by [`LiveIngredients`] and [`RediscoveringNoProviders`] once `cli` has given them a source
+    /// (`with_mcp_source`).
+    fn mcp_source(&self) -> Option<Arc<McpSource>> {
         None
     }
 
@@ -446,6 +472,13 @@ pub struct RediscoveringNoProviders {
     /// answer no `pins()`, which drops every approval from `wrap_pin_policy`'s stack — the MCP
     /// ones included.
     pins: Option<Arc<crate::mcp_pins::PinStore>>,
+    /// The daemon's live MCP configuration (docs/design/mcp.md §14), set by
+    /// [`RediscoveringNoProviders::with_mcp_source`]: the source the three scope files are re-read
+    /// from, the one pin store above, and the bundle currently in force — which is where `mcp`
+    /// moves when a source is given. `None` from [`RediscoveringNoProviders::new`]. `rediscover`
+    /// clones this `Arc` onto every `LiveIngredients` it builds, so a daemon that discovered its
+    /// provider after a reload carries the SAME bundle and the SAME store, never a second holder.
+    live: Option<Arc<McpLive>>,
     /// The daemon's ONE web adapter (webfetch-plan.md Task 11): built here, over `Fetcher::new()`
     /// (no IO), replaced by [`RediscoveringNoProviders::with_web_proxy`], and cloned onto every
     /// `LiveIngredients` `rediscover` builds, so the proxy source `cli` supplied at startup is the
@@ -469,6 +502,7 @@ impl RediscoveringNoProviders {
             mcp: None,
             eviction_dir: None,
             pins: None,
+            live: None,
             web: Arc::new(crate::web_ops::WebAdapter::new(
                 hephaestus_fetch::Fetcher::new(),
             )),
@@ -506,6 +540,7 @@ impl RediscoveringNoProviders {
         mcp_config: hephaestus_mcp::config::Config,
         pin_path: PathBuf,
     ) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        refuse_a_store_change_after_a_source(self.live.as_ref());
         refuse_mcp_after_a_host_pin_store(self.pins.as_ref(), self.mcp.as_ref());
         let bundle = McpBundle::open(mcp_config, pin_path)?;
         self.pins = Some(Arc::clone(&bundle.pins));
@@ -526,8 +561,33 @@ impl RediscoveringNoProviders {
     /// `with_mcp`, or twice, is a programming error and **panics**, loudly at startup, rather than
     /// letting two stores exist.
     pub fn with_pin_store(mut self, path: PathBuf) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        refuse_a_store_change_after_a_source(self.live.as_ref());
         self.pins = Some(open_host_pin_store(self.pins.as_ref(), path)?);
         Ok(self)
+    }
+
+    /// Gives the daemon the source its MCP configuration is read from, so a change to it —
+    /// including one the Settings sheet makes through `mcp/servers` — reaches a session created or
+    /// a turn started after it, with no restart (docs/design/mcp.md §14) — the
+    /// [`LiveIngredients::with_mcp_source`] twin, and `rediscover` carries the result onto every
+    /// `LiveIngredients` it builds. Also what makes this daemon answer `mcp/servers` at all:
+    /// a provider-less daemon already serves it, as it serves `websearch/key`.
+    ///
+    /// **Call it LAST**, after [`with_mcp`](RediscoveringNoProviders::with_mcp) or
+    /// [`with_pin_store`](RediscoveringNoProviders::with_pin_store): it adopts the bundle and the
+    /// store they set, and a later call to either would leave the live holder pointing at a store
+    /// the daemon no longer has, so both **panic** if it has already run. Infallible and IO-free.
+    pub fn with_mcp_source(mut self, source: McpSource) -> Self {
+        assert!(
+            self.live.is_none(),
+            "with_mcp_source called twice: one live MCP configuration per daemon"
+        );
+        self.live = Some(Arc::new(McpLive::new(
+            Arc::new(source),
+            self.pins.clone(),
+            self.mcp.take(),
+        )));
+        self
     }
 
     /// Builds the daemon's one web adapter over a `Fetcher` that asks `source` for its proxy
@@ -591,6 +651,7 @@ impl RediscoveringNoProviders {
             mcp: None,
             eviction_dir: None,
             pins: None,
+            live: None,
             web: Arc::new(crate::web_ops::WebAdapter::new(
                 hephaestus_fetch::Fetcher::new(),
             )),
@@ -637,6 +698,13 @@ impl AgentIngredients for RediscoveringNoProviders {
         self.web.credentials().cloned()
     }
 
+    /// The source [`with_mcp_source`](RediscoveringNoProviders::with_mcp_source) wired, so a
+    /// daemon with no provider yet already serves `mcp/servers`: the servers are the user's to
+    /// configure whether or not a model is.
+    fn mcp_source(&self) -> Option<Arc<McpSource>> {
+        self.live.as_ref().map(|live| live.source())
+    }
+
     /// Runs the SAME ladder `cli`'s startup `load_config` runs (`hephaestus_core::discover_config`,
     /// provider-wiring.md §3.9), over this instance's own env/transport. Warnings (a keyed
     /// source whose listing failed) are dropped here rather than surfaced: this is a quiet
@@ -661,7 +729,10 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// because a bare `LiveIngredients::build` falls back to `core`'s
     /// `cwd.join(".hephaestus-evicted")`.
     ///
-    /// It also carries `self.pins` and `self.web` forward (webfetch-plan.md Task 11): **one pin
+    /// It also carries `self.live` forward (docs/design/mcp.md §14) — the daemon's live MCP
+    /// configuration, one `Arc` per daemon, so a provider that appears after the config changed
+    /// gets the bundle currently in force and the config keeps reloading — and `self.pins` and
+    /// `self.web` (webfetch-plan.md Task 11): **one pin
     /// store and one web adapter per daemon, cloned never reopened** — and the web-search key
     /// store with them, which the adapter holds (`with_credentials`). A `LiveIngredients` built
     /// without the store would answer no `pins()`, so `wrap_pin_policy` would drop every approval
@@ -678,6 +749,9 @@ impl AgentIngredients for RediscoveringNoProviders {
             }
             if let Some(pins) = &self.pins {
                 live.pins = Some(Arc::clone(pins));
+            }
+            if let Some(holder) = &self.live {
+                live.live = Some(Arc::clone(holder));
             }
             live.web = Arc::clone(&self.web);
             if let Some(dir) = &self.eviction_dir {
@@ -1311,6 +1385,14 @@ pub struct LiveIngredients {
     /// exclusive. While `None`, `build` leaves its policy alone, and a `webfetch` call asks "no web
     /// approvals store is wired for this session".
     pins: Option<Arc<crate::mcp_pins::PinStore>>,
+    /// The daemon's live MCP configuration (docs/design/mcp.md §14): `None` until
+    /// [`LiveIngredients::with_mcp_source`] gives it the source the three scope files are re-read
+    /// from. While `None`, every MCP answer is `mcp` above, fixed at start, exactly as before; once
+    /// it is `Some`, it HOLDS the bundle (`mcp` moves into it) and `catalog`, `build` and `mcp`
+    /// ask it, which is what lets a config change reach a session created or a turn started after
+    /// it. One `Arc` per daemon: `RediscoveringNoProviders::rediscover` copies it onto the
+    /// ingredients it builds.
+    live: Option<Arc<McpLive>>,
 }
 
 /// Whether `store` reports a usable web-search key right now: the catalog flag's one question. No
@@ -1320,39 +1402,6 @@ pub struct LiveIngredients {
 /// `websearch`, and `websearch/key`'s `status` is where the reason is shown.
 fn search_key_configured(store: Option<&Arc<CredentialStore>>) -> bool {
     store.is_some_and(|store| store.status().is_ok_and(|status| status.configured))
-}
-
-/// One live MCP pool, shared by its [`McpAdapter`](crate::mcp_ops::McpAdapter) wrapper and its
-/// [`PinStore`](crate::mcp_pins::PinStore) wrapper — never two `Pool`s for one configured set of
-/// servers (mcp.md §5.1's "one pool per daemon"). Both `ops` and `pins` are `Arc`s so
-/// [`AgentIngredients::mcp`]'s per-call clone is cheap and carries no borrow of `self`; `Clone`
-/// on the bundle itself is the same "cheap, no re-open" property one level up — it is how
-/// [`RediscoveringNoProviders::rediscover`] hands a freshly-built [`LiveIngredients`] the SAME
-/// pool a provider-less daemon already opened, rather than calling
-/// [`PinStore::open`](crate::mcp_pins::PinStore::open) a second time (server-crate.md's
-/// `RediscoveringNoProviders` gap, closed).
-#[derive(Clone)]
-struct McpBundle {
-    ops: Arc<dyn hephaestus_core::McpOperations>,
-    pins: Arc<crate::mcp_pins::PinStore>,
-}
-
-impl McpBundle {
-    /// The one place `Pool::new` + `PinStore::open` run (mcp.md §5.1: exactly one `Arc<Pool>`
-    /// per configured set of servers) — shared by [`LiveIngredients::with_mcp`] and
-    /// [`RediscoveringNoProviders::with_mcp`] so both callers open the SAME kind of bundle the
-    /// SAME way, rather than one of them hand-rolling a second copy of this construction.
-    fn open(
-        mcp_config: hephaestus_mcp::config::Config,
-        pin_path: PathBuf,
-    ) -> Result<Self, crate::mcp_pins::PinStoreError> {
-        let servers = mcp_config.servers.clone();
-        let pool = Arc::new(hephaestus_mcp::pool::Pool::new(mcp_config));
-        let ops: Arc<dyn hephaestus_core::McpOperations> =
-            Arc::new(crate::mcp_ops::McpAdapter::new(Arc::clone(&pool)));
-        let pins = Arc::new(crate::mcp_pins::PinStore::open(pin_path, pool, servers)?);
-        Ok(McpBundle { ops, pins })
-    }
 }
 
 /// The one place a host-pin-only [`PinStore`](crate::mcp_pins::PinStore) is opened for a daemon
@@ -1399,6 +1448,21 @@ fn refuse_mcp_after_a_host_pin_store(
     );
 }
 
+/// `with_mcp`'s and `with_pin_store`'s refusal to run after `with_mcp_source` (docs/design/mcp.md
+/// §14), shared by [`LiveIngredients`] and [`RediscoveringNoProviders`]: the live holder adopted the
+/// store and the bundle those two set at the moment it was attached, so a later one would swap the
+/// daemon's store out from under it — and two stores over one file is the data-loss bug
+/// [`open_host_pin_store`] panics for. `with_mcp_source` is the LAST builder call; breaking that
+/// is a programming error, loud at startup.
+fn refuse_a_store_change_after_a_source(live: Option<&Arc<McpLive>>) {
+    assert!(
+        live.is_none(),
+        "with_mcp or with_pin_store called after with_mcp_source: with_mcp_source must be the \
+         last of the three — one pin store per daemon per file (webfetch-plan.md Global \
+         Constraint 18)"
+    );
+}
+
 impl LiveIngredients {
     /// Wraps `config` and `home` (memory-plan Task 4: `cli` passes the same `$HOME`-derived
     /// value it also hands to `Server::with_home_dir`, so the preamble's project-instruction
@@ -1423,6 +1487,7 @@ impl LiveIngredients {
                 hephaestus_fetch::Fetcher::new(),
             )),
             pins: None,
+            live: None,
         }
     }
 
@@ -1449,6 +1514,7 @@ impl LiveIngredients {
         mcp_config: hephaestus_mcp::config::Config,
         pin_path: PathBuf,
     ) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        refuse_a_store_change_after_a_source(self.live.as_ref());
         refuse_mcp_after_a_host_pin_store(self.pins.as_ref(), self.mcp.as_ref());
         let bundle = McpBundle::open(mcp_config, pin_path)?;
         self.pins = Some(Arc::clone(&bundle.pins));
@@ -1471,8 +1537,37 @@ impl LiveIngredients {
     /// twice, is a programming error and **panics** (`open_host_pin_store`'s own doc has the
     /// argument): `cli::server_for` picks exactly one by whether `.mcp.json` is configured.
     pub fn with_pin_store(mut self, path: PathBuf) -> Result<Self, crate::mcp_pins::PinStoreError> {
+        refuse_a_store_change_after_a_source(self.live.as_ref());
         self.pins = Some(open_host_pin_store(self.pins.as_ref(), path)?);
         Ok(self)
+    }
+
+    /// Gives the daemon the source its MCP configuration is read from (docs/design/mcp.md §14):
+    /// `cli::server_for` builds one `McpSource` from the project directory, the state directory and
+    /// `--mcp-config` — the values `load_mcp_config` was given at startup — and passes it here, and
+    /// to [`RediscoveringNoProviders::with_mcp_source`] in the provider-less branch. From then on
+    /// the config is re-read when a session is created and when a turn starts, a change builds a
+    /// new pool behind the SAME pin store ([`PinStore::rebind`](crate::mcp_pins::PinStore::rebind)),
+    /// and the daemon answers `mcp/servers` ([`mcp_source`](AgentIngredients::mcp_source)).
+    ///
+    /// **Call it LAST**, after [`with_mcp`](LiveIngredients::with_mcp) or
+    /// [`with_pin_store`](LiveIngredients::with_pin_store): it adopts the bundle and the store they
+    /// set, and either one called afterwards would leave the live holder pointing at a store the
+    /// daemon no longer has, so both **panic** if this has already run. A daemon with no store at
+    /// all (neither was called, or `with_pin_store` failed and `cli` carried on) is given the
+    /// source all the same — its settings are listed and edited — and simply never reloads. Infallible
+    /// and IO-free.
+    pub fn with_mcp_source(mut self, source: McpSource) -> Self {
+        assert!(
+            self.live.is_none(),
+            "with_mcp_source called twice: one live MCP configuration per daemon"
+        );
+        self.live = Some(Arc::new(McpLive::new(
+            Arc::new(source),
+            self.pins.clone(),
+            self.mcp.take(),
+        )));
+        self
     }
 
     /// Rebuilds the daemon's web adapter over a `Fetcher` that asks `source` for its proxy
@@ -1509,14 +1604,32 @@ impl LiveIngredients {
     /// The config-gated tool groups this build offers RIGHT NOW: the one place both flags are
     /// computed, read by [`build`](AgentIngredients::build) and [`catalog`](AgentIngredients::catalog)
     /// alike, so the `Preamble`'s tool list and the tools an `Agent` is built with come from one
-    /// `CatalogFeatures` and cannot drift (Global Constraint 24). `mcp` is a fact about the daemon
-    /// (a `.mcp.json` was configured at startup); `websearch` is a fact about the key store, read
-    /// now: a session created after a key is saved is offered the tool, one created after it is
-    /// cleared is not, and a session already open keeps the `Preamble` it has.
+    /// `CatalogFeatures` and cannot drift (Global Constraint 24). **Both flags are facts read
+    /// now**: `websearch` from the key store, `mcp` from the live MCP configuration
+    /// ([`mcp_view`](LiveIngredients::mcp_view), which re-reads the scope files when they changed).
+    /// So a session created after a key is saved — or after a server is added — is offered the
+    /// tool(s); one created after the key is cleared, or the last server removed, is not; and a
+    /// session already open keeps the `Preamble` it has (docs/design/mcp.md §14).
     fn catalog_features(&self) -> hephaestus_core::CatalogFeatures {
         hephaestus_core::CatalogFeatures {
-            mcp: self.mcp.is_some(),
+            mcp: self.mcp_view().serving,
             websearch: search_key_configured(self.web.credentials()),
+        }
+    }
+
+    /// The MCP seam as of now. With a source ([`with_mcp_source`](LiveIngredients::with_mcp_source))
+    /// that is [`McpLive::current`] — which first re-reads the three scope files and, if any file's
+    /// bytes changed since the last load, builds a new pool behind the same pin store; without one
+    /// it is the bundle fixed at start, `serving` exactly when there is one, as before this existed.
+    /// The one place `catalog`, `build` and `mcp` ask the question, so they cannot disagree about
+    /// which config they are answering for.
+    fn mcp_view(&self) -> McpView {
+        match &self.live {
+            Some(live) => live.current(),
+            None => McpView {
+                bundle: self.mcp.clone(),
+                serving: self.mcp.is_some(),
+            },
         }
     }
 
@@ -1574,7 +1687,15 @@ impl AgentIngredients for LiveIngredients {
         // `[websearch?, mcp_search?, mcp_call?]`, and which of the three exist is
         // `catalog_features()`'s answer — the SAME function `catalog()` reads — so the two tool
         // lists are built from one `CatalogFeatures`.
-        let features = self.catalog_features();
+        let mut features = self.catalog_features();
+        // docs/design/mcp.md §14: the `Agent` keeps the pair for as long as the daemon HAS an MCP
+        // bundle — `catalog_features().mcp` (what a NEW session's `Preamble` is built from) is
+        // false once every server was removed, but a session still open then has `mcp_search` in
+        // the `Preamble` it was created with, and its next turn must answer with no servers rather
+        // than fail with an unknown tool. Only ever more tools than `catalog()` offers, never fewer:
+        // a tool a model was never told of is a tool it does not call. Without a source, bundle and
+        // `serving` are the same fact and this changes nothing.
+        features.mcp |= self.mcp_view().bundle.is_some();
         if features.mcp || features.websearch {
             let mut with_features = hephaestus_core::catalog_with(features);
             let tail = with_features.split_off(hephaestus_core::catalog().len());
@@ -1680,15 +1801,29 @@ impl AgentIngredients for LiveIngredients {
     /// in this file, `LiveIngredients` itself with no `.mcp.json`, and every existing test
     /// double, keep answering `None`, so `dispatch_submit_turn`'s MCP-specific wiring below
     /// never runs for them.
+    ///
+    /// **With a source (docs/design/mcp.md §14) this is also the turn-start read**:
+    /// `Server::turn_seam_inputs` calls it once per turn, and [`mcp_view`](LiveIngredients::mcp_view)
+    /// re-reads the scope files first, so a turn that starts after a config change runs against the
+    /// new pool while a turn already running keeps the adapter it started with. `Some` from the
+    /// first server the daemon ever had — including a bundle over an EMPTY pool once every server
+    /// was removed, which is what lets an open session whose `Preamble` names `mcp_search` get "no
+    /// servers" as its answer.
     fn mcp(
         &self,
     ) -> Option<(
         Arc<dyn hephaestus_core::McpOperations>,
         Arc<crate::mcp_pins::PinStore>,
     )> {
-        self.mcp
-            .as_ref()
-            .map(|bundle| (Arc::clone(&bundle.ops), Arc::clone(&bundle.pins)))
+        self.mcp_view()
+            .bundle
+            .map(|bundle| (bundle.ops, bundle.pins))
+    }
+
+    /// `Some` exactly when [`LiveIngredients::with_mcp_source`] gave the daemon a source
+    /// (docs/design/mcp.md §14): what `mcp/servers` lists and edits, and what `mcp()` re-reads.
+    fn mcp_source(&self) -> Option<Arc<McpSource>> {
+        self.live.as_ref().map(|live| live.source())
     }
 
     /// Always `Some` (webfetch-plan.md Task 11): the daemon's one [`WebAdapter`](
@@ -4117,7 +4252,68 @@ impl Server {
             // formats, logs or echoes it — `dispatch_websearch_key` hands it to the store and
             // answers with a status, which cannot carry a key by construction.
             Request::WebsearchKey(action) => self.dispatch_websearch_key(id, action, emit),
+
+            // The MCP-in-Settings spec (docs/design/mcp.md §14): `mcp/servers` is daemon-level (no
+            // session, no event log) and joins `Capability::Models`. The action carries env and
+            // header values on `save`, so nothing here formats, logs or echoes it —
+            // `dispatch_mcp_servers` hands it to `crate::mcp_settings` and answers with a roster,
+            // which names keys and never holds a value.
+            Request::McpServers(action) => self.dispatch_mcp_servers(id, &action, emit),
         }
+    }
+
+    /// `mcp/servers` (docs/design/mcp.md §14): `list` reports every configured MCP server at every
+    /// scope, `save` creates or replaces one in the user-scope file `$HEPH_STATE_DIR/mcp.json`, and
+    /// `remove` deletes one from it. All three answer `Response::McpServers` — the path of that file
+    /// and the whole roster, a `save` or `remove` answering exactly like the `list` that runs right
+    /// after it — so a client re-renders from the answer and never merges. The roster names each
+    /// entry's `env` keys and header names and never a value, which no member of it could carry:
+    /// a value goes in and never comes back out.
+    ///
+    /// **Daemon-level and logged nowhere**, like `websearch/key`: no session, no store handle, no
+    /// event log; the call and its params are not logged, and `SecretString`'s `Debug` would print
+    /// `[redacted]` if something did. It does file IO of its own (this module's "fourth
+    /// exception"): the scope files are read, and `save`/`remove` write the user one atomically.
+    /// What a `save` changes reaches a session created or a turn started afterwards through the
+    /// reload `LiveIngredients` makes when it next asks; nothing here rebuilds anything.
+    ///
+    /// **Refusals carry one line** (`crate::mcp_settings::SettingsError`, which never holds a
+    /// value): a request that breaks a rule is `invalid_params`, a file the daemon cannot use is
+    /// `internal_error` — `mcp_settings_error` maps them. With no source wired
+    /// (`AgentIngredients::mcp_source` is `None`) the answer is `BadFrame`, saying so.
+    fn dispatch_mcp_servers(
+        &self,
+        id: RequestId,
+        action: &McpServersAction,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let Some(source) = self.ingredients.mcp_source() else {
+            return emit(error_data(
+                Some(id),
+                ErrorData::BadFrame {
+                    detail: MCP_SETTINGS_UNAVAILABLE.to_string(),
+                },
+            ));
+        };
+        let outcome = match action {
+            McpServersAction::List => crate::mcp_settings::list(&source),
+            McpServersAction::Save { name, server } => {
+                crate::mcp_settings::save(&source, name, server)
+                    .and_then(|()| crate::mcp_settings::list(&source))
+            }
+            McpServersAction::Remove { name } => crate::mcp_settings::remove(&source, name)
+                .and_then(|()| crate::mcp_settings::list(&source)),
+        };
+        emit(match outcome {
+            Ok(listing) => ok(
+                Some(id),
+                Response::McpServers {
+                    path: listing.path,
+                    servers: listing.servers,
+                },
+            ),
+            Err(error) => error_frame(Some(id), mcp_settings_error(&error)),
+        });
     }
 
     /// `websearch/key` (docs/design/websearch.md, brief S5): `status` asks the daemon's key store
@@ -8726,6 +8922,13 @@ fn error_frame(id: Option<RequestId>, err: RpcError) -> ServerMessage {
 const WEBSEARCH_KEY_UNAVAILABLE: &str =
     "web search keys are unavailable: this server has no credential store";
 
+/// What `mcp/servers` answers when the ingredients carry no MCP source
+/// (`AgentIngredients::mcp_source` is `None`): a daemon built by `cli` always has one, so this is an
+/// embedder's or a test double's answer.
+// PROVENANCE: the MCP-in-Settings spec (2026-10-05): "answer a clear refusal ('MCP settings are
+// not available in this daemon')" for ingredients with no MCP settings source.
+const MCP_SETTINGS_UNAVAILABLE: &str = "MCP settings are not available in this daemon";
+
 /// A key's source on the wire. Exhaustive, no `_` arm: a third source is a compile error here.
 fn key_source_view(source: KeySource) -> WebsearchKeySource {
     match source {
@@ -8753,6 +8956,26 @@ fn websearch_key_error(error: &CredentialError) -> RpcError {
         | CredentialError::WrongOwner { .. }
         | CredentialError::Malformed { .. }
         | CredentialError::Io { .. } => RpcError {
+            code: hephaestus_protocol::codes::INTERNAL_ERROR,
+            message,
+            data: None,
+        },
+    }
+}
+
+/// The wire error for a refused `mcp/servers` call, carrying `SettingsError`'s own sentence — one
+/// line that names the rule or the file and, by construction, holds no `env` or header value. A
+/// request that breaks a rule (a bad name, both a command and a url, a `null` with nothing saved
+/// behind it) is `invalid_params`: the VALUE is not acceptable. A user file the daemon cannot use
+/// is `internal_error` — a fact about its own files, which Settings shows so the user can fix it —
+/// as `websearch_key_error` treats a credentials file. No `ErrorData` carries either and none is
+/// added (+0). Exhaustive, no `_` arm: a new kind of refusal must be classified.
+fn mcp_settings_error(error: &crate::mcp_settings::SettingsError) -> RpcError {
+    use crate::mcp_settings::SettingsError;
+    let message = error.message().to_string();
+    match error {
+        SettingsError::Refused(_) => RpcError::invalid_params(message),
+        SettingsError::File(_) => RpcError {
             code: hephaestus_protocol::codes::INTERNAL_ERROR,
             message,
             data: None,
@@ -8903,7 +9126,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::SetMode { .. }
         // `WebsearchKey` carries only an action tag and, for `set`, a key string — no
         // `ContentBlock` anywhere in its shape either.
-        | Request::WebsearchKey(_) => false,
+        | Request::WebsearchKey(_)
+        // `McpServers` carries only an action tag and, for `save`, a name and a server
+        // definition of strings — no `ContentBlock` anywhere in its shape either.
+        | Request::McpServers(_) => false,
     }
 }
 
@@ -24600,6 +24826,732 @@ mod tests {
             from_inline_site.decide(&call, &cwd),
             from_threaded_site.decide(&call, &cwd),
             "the two call sites must produce byte-identical decisions for identical inputs"
+        );
+    }
+
+    // =====================================================================================
+    // docs/design/mcp.md §14 (the MCP-in-Settings spec, 2026-10-05): the `mcp/servers` method and
+    // the live reload it feeds. Everything runs against temp directories. No server process is
+    // spawned except where a test says the fixture is used: a roster is only ever asked of a
+    // `Disabled` server (an unset `${VAR}`), which is listed without being contacted.
+    // =====================================================================================
+
+    use hephaestus_protocol::{McpScope, McpServerInput, McpServerView};
+
+    /// A value every leak assertion below looks for.
+    const MCP_SECRET: &str = "mcp-SECRET-MUST-NOT-BE-ECHOED";
+
+    /// The directories of one daemon: the state directory — `mcp.json` and `mcp-approvals.json`
+    /// beside each other, as in production; not created, the pin store makes it `0700` on first
+    /// open — and the project directory (`.mcp.json`).
+    struct McpSettingsRig {
+        state: McpPinsTempDir,
+        project: McpPinsTempDir,
+    }
+
+    impl McpSettingsRig {
+        fn new(label: &str) -> Self {
+            let rig = McpSettingsRig {
+                state: McpPinsTempDir::new(&format!("{label}-state")),
+                project: McpPinsTempDir::new(&format!("{label}-project")),
+            };
+            std::fs::create_dir_all(&rig.project.path).expect("create the project directory");
+            rig
+        }
+
+        fn user_file(&self) -> PathBuf {
+            self.state.path.join("mcp.json")
+        }
+
+        fn write_user(&self, text: &str) {
+            std::fs::create_dir_all(&self.state.path).unwrap();
+            std::fs::write(self.user_file(), text).expect("write mcp.json");
+        }
+
+        fn source(&self) -> McpSource {
+            McpSource::new(
+                &self.project.path,
+                &self.state.path,
+                None,
+                Arc::new(|_: &str| None),
+            )
+        }
+
+        /// What `cli::server_for` builds for a daemon that started with no servers: a host-pin-only
+        /// store, then — LAST — the source.
+        fn ingredients(&self) -> LiveIngredients {
+            LiveIngredients::new(openai_agent_config(), None)
+                .with_pin_store(self.state.path.join("mcp-approvals.json"))
+                .expect("the pin store opens in a fresh directory")
+                .with_mcp_source(self.source())
+        }
+    }
+
+    fn mcp_servers(server: &mut Server, id: u64, action: McpServersAction) -> Vec<ServerMessage> {
+        server.handle(msg(id, Request::McpServers(action)))
+    }
+
+    /// What an answered `mcp/servers` says: the user file's path and the roster.
+    fn mcp_answer(out: &[ServerMessage]) -> (String, Vec<McpServerView>) {
+        match expect_result(out) {
+            Response::McpServers { path, servers } => (path, servers),
+            other => panic!("expected McpServers, got {other:?}"),
+        }
+    }
+
+    fn mcp_names(servers: &[McpServerView]) -> Vec<String> {
+        servers.iter().map(|view| view.name.clone()).collect()
+    }
+
+    /// A stdio `save`: `command`, `args`, and `env` where `None` is the "keep the stored value"
+    /// `null`.
+    fn save_stdio(
+        name: &str,
+        command: &str,
+        args: &[&str],
+        env: &[(&str, Option<&str>)],
+    ) -> McpServersAction {
+        McpServersAction::Save {
+            name: name.to_string(),
+            server: McpServerInput {
+                command: Some(command.to_string()),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                env: env
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.map(SecretString::new)))
+                    .collect(),
+                ..McpServerInput::default()
+            },
+        }
+    }
+
+    /// A server whose `command` is an unset variable: it resolves to `Disabled`, so it is listed
+    /// and counted without any process being started when a roster is asked for.
+    fn save_disabled(name: &str) -> McpServersAction {
+        save_stdio(name, "${HEPH_MCP_TEST_UNSET}", &[], &[])
+    }
+
+    fn mcp_pair() -> Vec<String> {
+        vec!["mcp_search".to_string(), "mcp_call".to_string()]
+    }
+
+    /// The whole method, through dispatch, against a real state directory: list → save (stdio) →
+    /// save (HTTP) → remove → refusals. The file is `0600`, every answer is the fresh roster, no
+    /// answer ever holds a value, and the method is daemon-level — an open session gains no event.
+    #[test]
+    fn mcp_servers_lists_saves_and_removes_through_dispatch_without_echoing_a_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = McpSettingsRig::new("mcp-servers-round-trip");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        let events_before = event_count(&server, &session);
+
+        let listed = mcp_servers(&mut server, 10, McpServersAction::List);
+        let (path, servers) = mcp_answer(&listed);
+        assert_eq!(path, rig.user_file().display().to_string());
+        assert!(servers.is_empty());
+        assert!(!rig.user_file().exists(), "a list creates nothing");
+
+        let saved = mcp_servers(
+            &mut server,
+            11,
+            save_stdio(
+                "searxng",
+                "npx",
+                &["-y", "mcp-searxng"],
+                &[("SEARXNG_URL", Some(MCP_SECRET))],
+            ),
+        );
+        let (_, servers) = mcp_answer(&saved);
+        assert_eq!(mcp_names(&servers), vec!["searxng"]);
+        assert_eq!(servers[0].scope, McpScope::User);
+        assert_eq!(servers[0].overridden_by, None);
+        assert_eq!(servers[0].command.as_deref(), Some("npx"));
+        assert_eq!(servers[0].args, vec!["-y", "mcp-searxng"]);
+        assert_eq!(servers[0].env_keys, vec!["SEARXNG_URL"]);
+        assert_eq!(servers[0].problem, None);
+        assert_eq!(
+            std::fs::metadata(rig.user_file())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_to_string(rig.user_file())
+                .unwrap()
+                .contains(MCP_SECRET),
+            "the value goes to the file"
+        );
+
+        let http = McpServersAction::Save {
+            name: "remote".to_string(),
+            server: McpServerInput {
+                url: Some("https://mcp.example.com/rpc".to_string()),
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    Some(SecretString::new(MCP_SECRET)),
+                )]),
+                ..McpServerInput::default()
+            },
+        };
+        let saved_http = mcp_servers(&mut server, 12, http);
+        let (_, servers) = mcp_answer(&saved_http);
+        assert_eq!(
+            mcp_names(&servers),
+            vec!["remote", "searxng"],
+            "sorted by name"
+        );
+        assert_eq!(
+            servers[0].url.as_deref(),
+            Some("https://mcp.example.com/rpc")
+        );
+        assert_eq!(servers[0].header_keys, vec!["Authorization"]);
+
+        let removed = mcp_servers(
+            &mut server,
+            13,
+            McpServersAction::Remove {
+                name: "searxng".to_string(),
+            },
+        );
+        assert_eq!(mcp_names(&mcp_answer(&removed).1), vec!["remote"]);
+
+        // Refusals: one line, the right class of error, nothing written.
+        let before = std::fs::read(rig.user_file()).unwrap();
+        let gone = mcp_servers(
+            &mut server,
+            14,
+            McpServersAction::Remove {
+                name: "searxng".to_string(),
+            },
+        );
+        assert_eq!(
+            expect_error_code(&gone),
+            hephaestus_protocol::codes::INVALID_PARAMS
+        );
+        assert!(
+            error_message(&gone).contains("no server"),
+            "{}",
+            error_message(&gone)
+        );
+        let bad = mcp_servers(
+            &mut server,
+            15,
+            save_stdio("bad name", "run", &[], &[("K", Some(MCP_SECRET))]),
+        );
+        assert_eq!(
+            expect_error_code(&bad),
+            hephaestus_protocol::codes::INVALID_PARAMS
+        );
+        let unknown_null = mcp_servers(
+            &mut server,
+            16,
+            save_stdio("fresh", "run", &[], &[("FOO", None)]),
+        );
+        assert_eq!(
+            error_message(&unknown_null),
+            "no saved value for FOO; type one"
+        );
+        assert_eq!(std::fs::read(rig.user_file()).unwrap(), before);
+
+        for out in [
+            &listed,
+            &saved,
+            &saved_http,
+            &removed,
+            &gone,
+            &bad,
+            &unknown_null,
+        ] {
+            assert_no_leak(out, MCP_SECRET);
+        }
+        assert_eq!(
+            event_count(&server, &session),
+            events_before,
+            "mcp/servers is daemon-level and must append to no session's log"
+        );
+    }
+
+    /// A user file the daemon cannot use is `internal_error` carrying the spec's sentence — so
+    /// Settings can show it — from `list`, `save` and `remove` alike, and is left byte for byte.
+    #[test]
+    fn mcp_servers_with_an_unparseable_user_file_answers_the_fix_and_leaves_it_alone() {
+        let rig = McpSettingsRig::new("mcp-servers-bad-file");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        rig.write_user("{ not json");
+
+        let sentence = format!(
+            "{} is not valid JSON; fix or delete it",
+            rig.user_file().display()
+        );
+        for (n, action) in [
+            McpServersAction::List,
+            save_stdio("s", "run", &[], &[("K", Some(MCP_SECRET))]),
+            McpServersAction::Remove {
+                name: "s".to_string(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = mcp_servers(&mut server, 2 + n as u64, action);
+            assert_eq!(
+                expect_error_code(&out),
+                hephaestus_protocol::codes::INTERNAL_ERROR
+            );
+            assert_eq!(error_message(&out), sentence);
+            assert_no_leak(&out, MCP_SECRET);
+        }
+        assert_eq!(
+            std::fs::read(rig.user_file()).unwrap(),
+            b"{ not json",
+            "the daemon never overwrites a file it cannot read"
+        );
+    }
+
+    /// With no MCP source wired — `test_server()`'s bare ingredients, any embedder that never
+    /// called `with_mcp_source` — every action answers one clear refusal and echoes nothing.
+    #[test]
+    fn mcp_servers_without_a_source_says_mcp_settings_are_unavailable() {
+        let mut server = test_server();
+        server.handle(initialize(1));
+
+        for (n, action) in [
+            McpServersAction::List,
+            save_stdio("s", "run", &[], &[("K", Some(MCP_SECRET))]),
+            McpServersAction::Remove {
+                name: "s".to_string(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out = mcp_servers(&mut server, 2 + n as u64, action);
+            assert_eq!(
+                expect_error_code(&out),
+                hephaestus_protocol::codes::INVALID_REQUEST
+            );
+            match expect_error(&out) {
+                ErrorData::BadFrame { detail } => {
+                    assert_eq!(detail, "MCP settings are not available in this daemon")
+                }
+                other => panic!("expected BadFrame, got {other:?}"),
+            }
+            assert_no_leak(&out, MCP_SECRET);
+        }
+    }
+
+    /// The live reload, through dispatch: a daemon that started with no servers, then a save, then
+    /// `session/create` — the new session is offered the MCP pair, right after the built-ins, and
+    /// a session created before keeps the `Preamble` it has — and the open session's NEXT turn
+    /// runs against the new pool (`turn_seam_inputs` is the one read a turn start makes).
+    #[test]
+    fn a_save_after_start_reaches_new_sessions_and_the_next_turn_but_not_an_open_preamble() {
+        let rig = McpSettingsRig::new("mcp-live-save");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        let base = tool_names(&hephaestus_core::catalog());
+
+        let before = expect_session_created(&mut server, 2);
+        assert_eq!(preamble_tool_names(&server, &before), base);
+        assert!(
+            server
+                .turn_seam_inputs("/repo".to_string(), None, Timestamp(1))
+                .mcp
+                .is_none(),
+            "a daemon that has never had a server runs turns with no MCP bundle"
+        );
+
+        let saved = mcp_servers(&mut server, 3, save_disabled("late"));
+        assert_eq!(mcp_names(&mcp_answer(&saved).1), vec!["late"]);
+
+        let after = expect_session_created(&mut server, 4);
+        let mut with_pair = base.clone();
+        with_pair.extend(mcp_pair());
+        assert_eq!(
+            preamble_tool_names(&server, &after),
+            with_pair,
+            "a session created after the change is offered the pair, appended last"
+        );
+        assert_eq!(
+            preamble_tool_names(&server, &before),
+            base,
+            "an open session keeps the Preamble it has"
+        );
+
+        // The open session's next turn: the seam a turn start reads carries the new pool.
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(2));
+        let (ops, pins) = seams.mcp.as_ref().expect("the next turn has the new pool");
+        let roster: Vec<String> = ops
+            .roster(None)
+            .servers
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(roster, vec!["late"]);
+        assert!(Arc::ptr_eq(
+            pins,
+            &server.ingredients.pins().expect("the daemon's one store")
+        ));
+    }
+
+    /// Constraint 24 under a live config: `catalog()` and `build()` name the same tools whenever
+    /// the daemon has servers, and after every server is removed they differ in exactly one
+    /// documented way — a NEW session's `Preamble` gets no pair, while `build()` still includes it
+    /// so that a session whose `Preamble` has it gets an answer, not an unknown-tool failure.
+    #[test]
+    fn removing_every_server_gives_new_sessions_no_pair_and_open_ones_an_empty_pool() {
+        let rig = McpSettingsRig::new("mcp-live-remove-all");
+        let ingredients = rig.ingredients();
+        let mut server = server_over(Box::new(ingredients));
+        server.handle(initialize(1));
+        let base = tool_names(&hephaestus_core::catalog());
+        let mut with_pair = base.clone();
+        with_pair.extend(mcp_pair());
+        let cwd = std::env::temp_dir();
+
+        mcp_servers(&mut server, 2, save_disabled("only"));
+        let open = expect_session_created(&mut server, 3);
+        assert_eq!(preamble_tool_names(&server, &open), with_pair);
+        let (_, built, _, _, _) = server
+            .ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        assert_eq!(
+            tool_names(&server.ingredients.catalog()),
+            tool_names(&built),
+            "with servers, the Preamble's tools are the Agent's tools"
+        );
+
+        let removed = mcp_servers(
+            &mut server,
+            4,
+            McpServersAction::Remove {
+                name: "only".to_string(),
+            },
+        );
+        assert!(mcp_answer(&removed).1.is_empty());
+
+        let fresh = expect_session_created(&mut server, 5);
+        assert_eq!(
+            preamble_tool_names(&server, &fresh),
+            base,
+            "every server removed: a new session is offered no pair"
+        );
+        assert_eq!(
+            preamble_tool_names(&server, &open),
+            with_pair,
+            "the open session's Preamble is frozen"
+        );
+
+        // What the open session's next turn gets: a bundle over an EMPTY pool, and an Agent that
+        // still has `mcp_search`, so the call answers with no servers rather than failing.
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(3));
+        let (ops, _) = seams.mcp.as_ref().expect("a bundle over an empty pool");
+        assert!(ops.roster(None).servers.is_empty());
+        let (_, built, _, _, _) = server
+            .ingredients
+            .build(&cwd, "none")
+            .expect("openai dialect constructs cleanly");
+        assert_eq!(
+            tool_names(&built),
+            with_pair,
+            "the Agent keeps the pair, so an open session's mcp_search answers"
+        );
+    }
+
+    /// A reload rebinds the SAME pin store — `Arc::ptr_eq` before and after, through `pins()` and
+    /// through `mcp()`'s bundle — and keeps every pin: one recorded for a definition that did not
+    /// change answers `Pinned` after a reload, an edited definition answers `Unpinned` (it asks
+    /// again), and putting the definition back finds the original pin. The pin file still holds it.
+    #[test]
+    fn a_reload_rebinds_the_same_pin_store_and_an_edited_definition_asks_again() {
+        use hephaestus_core::McpApprovals;
+        let rig = McpSettingsRig::new("mcp-live-pins");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        let store = server.ingredients.pins().expect("a store is open");
+        let status = || store.status("alpha", None);
+
+        // A server that resolves (an unset variable would make it `Disabled`, with no fingerprint
+        // to pin); its command does not exist and is never started.
+        let original = |value: &str| {
+            save_stdio(
+                "alpha",
+                "mcp-reload-test-no-such-binary",
+                &["--serve"],
+                &[("TOKEN", Some(value))],
+            )
+        };
+        mcp_servers(&mut server, 2, original("first-value"));
+        let (_, mcp_store) = server
+            .ingredients
+            .mcp()
+            .expect("the first server builds a bundle");
+        assert!(
+            Arc::ptr_eq(&store, &mcp_store),
+            "the bundle holds the daemon's one store, not a second"
+        );
+        assert!(Arc::ptr_eq(&store, &server.ingredients.pins().unwrap()));
+
+        let fingerprint = match status() {
+            hephaestus_core::McpApproval::Unpinned { fingerprint, .. } => fingerprint,
+            other => panic!("an unpinned server asks, got {other:?}"),
+        };
+        store
+            .pin(
+                fingerprint,
+                crate::mcp_pins::PinRecord {
+                    server: "alpha".to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(9),
+                },
+            )
+            .expect("pin");
+        assert_eq!(status(), hephaestus_core::McpApproval::Pinned);
+
+        // The same definition with a rotated secret: a value is not part of a fingerprint.
+        mcp_servers(&mut server, 3, original("rotated-value"));
+        let _ = server.ingredients.mcp();
+        assert_eq!(status(), hephaestus_core::McpApproval::Pinned);
+
+        // An edited definition — one more argument — asks again.
+        mcp_servers(
+            &mut server,
+            4,
+            save_stdio(
+                "alpha",
+                "mcp-reload-test-no-such-binary",
+                &["--serve", "--edited"],
+                &[("TOKEN", Some("rotated-value"))],
+            ),
+        );
+        let _ = server.ingredients.mcp();
+        assert!(
+            matches!(status(), hephaestus_core::McpApproval::Unpinned { .. }),
+            "an edited server is asked about again"
+        );
+
+        // Put back: the original pin was never dropped, and the store never changed.
+        mcp_servers(&mut server, 5, original("rotated-value"));
+        let (_, last_store) = server.ingredients.mcp().expect("bundle");
+        assert_eq!(status(), hephaestus_core::McpApproval::Pinned);
+        assert!(Arc::ptr_eq(&store, &last_store));
+        assert!(Arc::ptr_eq(&store, &server.ingredients.pins().unwrap()));
+        let pin_file = std::fs::read_to_string(rig.state.path.join("mcp-approvals.json")).unwrap();
+        assert!(pin_file.contains("\"server\":\"alpha\""), "{pin_file}");
+    }
+
+    /// A file that does not parse at reload keeps the last good bundle — the same adapter, the same
+    /// pool — and the catalog still offers the pair; a fixed file then reloads.
+    #[test]
+    fn an_unparseable_user_file_at_reload_keeps_the_old_bundle() {
+        let rig = McpSettingsRig::new("mcp-live-bad-file");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        mcp_servers(&mut server, 2, save_disabled("alpha"));
+        let (old_ops, _) = server.ingredients.mcp().expect("bundle");
+
+        rig.write_user("{ this is not json");
+        let (kept_ops, _) = server.ingredients.mcp().expect("the old bundle is kept");
+        assert!(
+            Arc::ptr_eq(&old_ops, &kept_ops),
+            "a bad file must not replace a working config"
+        );
+        let session = expect_session_created(&mut server, 3);
+        let mut with_pair = tool_names(&hephaestus_core::catalog());
+        with_pair.extend(mcp_pair());
+        assert_eq!(preamble_tool_names(&server, &session), with_pair);
+
+        rig.write_user(r#"{"mcpServers": {"beta": {"command": "${HEPH_MCP_TEST_UNSET}"}}}"#);
+        let (new_ops, _) = server.ingredients.mcp().expect("bundle");
+        assert!(!Arc::ptr_eq(&old_ops, &new_ops), "a fixed file reloads");
+        let names: Vec<String> = new_ops
+            .roster(None)
+            .servers
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(names, vec!["beta"]);
+    }
+
+    /// The pool the next turn gets really serves a server saved after start: the fixture, saved
+    /// through `mcp/servers`, answers a roster with its tools.
+    #[test]
+    fn a_server_saved_after_start_is_served_by_the_pool_the_next_turn_gets() {
+        let rig = McpSettingsRig::new("mcp-live-fixture");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        let fixture = mcp_fixture_path();
+
+        mcp_servers(
+            &mut server,
+            2,
+            save_stdio("fixture", fixture.to_str().expect("utf8 path"), &[], &[]),
+        );
+
+        let seams = server.turn_seam_inputs("/repo".to_string(), None, Timestamp(1));
+        let (ops, _) = seams.mcp.as_ref().expect("the next turn has the new pool");
+        let roster = ops.roster(Some("fixture"));
+        let entry = roster.servers.first().expect("the fixture is rostered");
+        assert!(
+            matches!(entry.status, hephaestus_events::McpStatus::Ready { .. }),
+            "{:?}",
+            entry.status
+        );
+        assert!(!entry.tools.is_empty());
+    }
+
+    /// A provider-less daemon already serves `mcp/servers` — the servers are the user's to
+    /// configure whether or not a model is — and `rediscover` carries the live holder onto the
+    /// `LiveIngredients` it builds. Run as two daemon lifetimes, the second started the way `cli`
+    /// starts one with servers configured (the startup config, then the source built before it):
+    /// the bundle it started with is in force after rediscovery, the holder is the same `Arc`, and
+    /// a save made after the provider appeared still reloads.
+    #[test]
+    fn a_provider_less_daemon_serves_mcp_servers_and_rediscovery_carries_the_live_holder() {
+        let rig = McpSettingsRig::new("mcp-live-rediscover");
+        let transport = ScriptedDiscoveryTransport::new();
+        let pin_path = rig.state.path.join("mcp-approvals.json");
+
+        // First life, no provider and no servers: the method is already answered, and the edit
+        // lands in the user file.
+        let mut early = server_over(Box::new(
+            RediscoveringNoProviders::with_env_and_transport(
+                fake_env(&[]),
+                Box::new(transport.clone()),
+            )
+            .with_pin_store(pin_path.clone())
+            .expect("the pin store opens in a fresh directory")
+            .with_mcp_source(rig.source()),
+        ));
+        early.handle(initialize(1));
+        let saved = mcp_servers(&mut early, 2, save_disabled("early"));
+        assert_eq!(mcp_names(&mcp_answer(&saved).1), vec!["early"]);
+        drop(early);
+
+        // Second life, still no provider, now WITH a server: `cli`'s order — source first, then
+        // the startup load — and `with_mcp` for a non-empty config, `with_mcp_source` last.
+        let source = rig.source();
+        let startup =
+            hephaestus_mcp::config::load(&rig.project.path, &rig.state.path, None, &|_: &str| None);
+        assert_eq!(startup.servers.len(), 1);
+        let ingredients = RediscoveringNoProviders::with_env_and_transport(
+            fake_env(&[]),
+            Box::new(transport.clone()),
+        )
+        .with_mcp(startup, pin_path)
+        .expect("the bundle's store opens over the file the first life made")
+        .with_mcp_source(source);
+        let before = ingredients.mcp_source().expect("a source is wired");
+        let mut server = server_after_rediscovery(ingredients, &transport);
+        let carried = server
+            .ingredients
+            .mcp_source()
+            .expect("the rediscovered LiveIngredients answers the source");
+        assert!(
+            Arc::ptr_eq(&before, &carried),
+            "rediscovery must carry the daemon's one live holder"
+        );
+        let session = expect_session_created(&mut server, 3);
+        let mut with_pair = tool_names(&hephaestus_core::catalog());
+        with_pair.extend(mcp_pair());
+        assert_eq!(
+            preamble_tool_names(&server, &session),
+            with_pair,
+            "the bundle the daemon started with survives rediscovery"
+        );
+
+        let more = mcp_servers(&mut server, 4, save_disabled("later"));
+        assert_eq!(mcp_names(&mcp_answer(&more).1), vec!["early", "later"]);
+        let (ops, _) = server.ingredients.mcp().expect("bundle");
+        let roster: Vec<String> = ops
+            .roster(None)
+            .servers
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            roster,
+            vec!["early", "later"],
+            "and the config keeps reloading after rediscovery"
+        );
+    }
+
+    /// A daemon whose pin directory could not be prepared has no store, so nothing to rebind: it
+    /// lists and edits its settings (the method needs only the source) and never reloads — a
+    /// session created after the save is offered no pair.
+    #[test]
+    fn a_daemon_with_a_source_and_no_store_lists_and_edits_but_never_reloads() {
+        let rig = McpSettingsRig::new("mcp-live-no-store");
+        let ingredients =
+            LiveIngredients::new(openai_agent_config(), None).with_mcp_source(rig.source());
+        assert!(ingredients.pins().is_none());
+        let mut server = server_over(Box::new(ingredients));
+        server.handle(initialize(1));
+
+        let saved = mcp_servers(&mut server, 2, save_disabled("alpha"));
+        assert_eq!(mcp_names(&mcp_answer(&saved).1), vec!["alpha"]);
+        let session = expect_session_created(&mut server, 3);
+        assert_eq!(
+            preamble_tool_names(&server, &session),
+            tool_names(&hephaestus_core::catalog()),
+            "no store, no reload: the saved server waits for a restart"
+        );
+        assert!(server.ingredients.mcp().is_none());
+    }
+
+    /// `with_mcp_source` is the last of the three builders: `with_mcp` and `with_pin_store` after it
+    /// would swap the daemon's store out from under the live holder, and fail loudly instead.
+    #[test]
+    #[should_panic(expected = "with_mcp_source must be the last")]
+    fn with_pin_store_after_with_mcp_source_is_refused() {
+        let rig = McpSettingsRig::new("mcp-builder-order");
+        let _ = LiveIngredients::new(openai_agent_config(), None)
+            .with_mcp_source(rig.source())
+            .with_pin_store(rig.state.path.join("mcp-approvals.json"));
+    }
+
+    /// The same refusal for `with_mcp`, and for the provider-less type.
+    #[test]
+    #[should_panic(expected = "with_mcp_source must be the last")]
+    fn with_mcp_after_with_mcp_source_is_refused_on_the_provider_less_type_too() {
+        let rig = McpSettingsRig::new("mcp-builder-order-rediscovering");
+        let _ = RediscoveringNoProviders::default()
+            .with_mcp_source(rig.source())
+            .with_mcp(
+                hephaestus_mcp::config::Config {
+                    servers: BTreeMap::new(),
+                },
+                rig.state.path.join("mcp-approvals.json"),
+            );
+    }
+
+    /// One live configuration per daemon: a second `with_mcp_source` is a programming error.
+    #[test]
+    #[should_panic(expected = "with_mcp_source called twice")]
+    fn with_mcp_source_twice_is_refused() {
+        let rig = McpSettingsRig::new("mcp-source-twice");
+        let _ = LiveIngredients::new(openai_agent_config(), None)
+            .with_mcp_source(rig.source())
+            .with_mcp_source(rig.source());
+    }
+
+    /// The default `mcp_source` is `None` for every ingredients type that was not given one —
+    /// including `LiveIngredients` itself — so `mcp/servers` is refused, and nothing reloads.
+    #[test]
+    fn ingredients_that_were_given_no_source_answer_none() {
+        assert!(NoProvidersConfigured.mcp_source().is_none());
+        assert!(EchoIngredients.mcp_source().is_none());
+        assert!(RediscoveringNoProviders::default().mcp_source().is_none());
+        assert!(
+            LiveIngredients::new(openai_agent_config(), None)
+                .mcp_source()
+                .is_none()
         );
     }
 }

@@ -931,23 +931,47 @@ fn load_config(
 /// A present-but-unparseable `.mcp.json` at any scope is `config::load_mcp`'s own hard stop
 /// (`crates/cli/src/config.rs`'s doc: "the same class of mistake as a bad `--config`") — reported
 /// and turned into `ExitCode::FAILURE` here, the same shape as `load_config`'s own `Err` arm.
+///
+/// Returns the config together with the [`McpSource`](hephaestus_server::McpSource) it was loaded
+/// from (docs/design/mcp.md §14): the source is built from this function's own three arguments, so
+/// it can never name different files than the load did, and it is built BEFORE the load, so a file
+/// edited in between differs from the source's baseline and is picked up by the daemon's first
+/// reload instead of lost. Startup itself is unchanged — its lines, its hard stop; the source is
+/// what lets the daemon re-read the files later.
 fn load_mcp_and_report(
     cwd: &Path,
     state_dir: &Path,
     flag: Option<&Path>,
-) -> Result<hephaestus_server::McpConfig, ExitCode> {
+) -> Result<McpStartup, ExitCode> {
+    let source = hephaestus_server::McpSource::new(
+        cwd,
+        state_dir,
+        flag,
+        Arc::new(|name: &str| std::env::var(name).ok()),
+    );
     match config::load_mcp(cwd, state_dir, flag) {
-        Ok(cfg) => {
-            for line in mcp_startup_lines(&cfg) {
+        Ok(config) => {
+            for line in mcp_startup_lines(&config) {
                 eprintln!("{line}");
             }
-            Ok(cfg)
+            Ok(McpStartup { config, source })
         }
         Err(e) => {
             eprintln!("failed to load MCP config: {e}");
             Err(ExitCode::FAILURE)
         }
     }
+}
+
+/// What a daemon starts with for MCP: the config resolved at startup and the source it came from,
+/// which the ingredients keep (`with_mcp_source`) to re-read it when a session is created or a turn
+/// starts (docs/design/mcp.md §14). One value because they are one fact, built together by
+/// [`load_mcp_and_report`] and passed together to [`server_for`].
+struct McpStartup {
+    /// The roster as resolved at startup — what the pool and the startup lines are made from.
+    config: hephaestus_server::McpConfig,
+    /// Where it was read from, and what the three files held when it was.
+    source: hephaestus_server::McpSource,
 }
 
 /// The lines [`load_mcp_and_report`] prints, as plain data — split out so the shape is an
@@ -1037,9 +1061,9 @@ fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConf
 /// setter here already treats that as "no global layer" rather than an error (memory.md §2.7,
 /// Global Constraint 17).
 ///
-/// mcp-plan.md Task 12: `mcp_config` (`load_mcp_and_report`'s own return value, resolved and
+/// mcp-plan.md Task 12: `mcp.config` (`load_mcp_and_report`'s own return value, resolved and
 /// reported BEFORE this is called, same ordering as `cfg`) wires into the `Some(cfg)` branch via
-/// `LiveIngredients::with_mcp(mcp_config, mcp_pin_path)` — but ONLY when `mcp_config.servers` is
+/// `LiveIngredients::with_mcp(mcp.config, mcp_pin_path)` — but ONLY when `mcp.config.servers` is
 /// non-empty, so the "no `.mcp.json` anywhere" case is byte-identical to every build before this
 /// task (`with_mcp`'s own doc: "the off path is untouched"). This is fallible (`with_mcp` opens
 /// the approval pin store, real file IO — mode/ownership verification), which is why this
@@ -1076,6 +1100,13 @@ fn load_hooks_and_report(state_dir: &Path) -> Result<hephaestus_server::HookConf
 /// goes to `with_web_proxy` on both branches. The signature, and so the four callers, are
 /// unchanged by both tasks.
 ///
+/// docs/design/mcp.md §14: `mcp.source` goes to `with_mcp_source` on BOTH branches, LAST — after
+/// `with_mcp` or `with_pin_store` has opened the daemon's one pin store, which the live holder
+/// adopts — so the daemon re-reads its MCP config when a session is created or a turn starts,
+/// answers `mcp/servers`, and a daemon with no pin store at all (the directory could not be
+/// prepared) still lists and edits its settings and says once that it will not reload. Startup is
+/// otherwise untouched: its lines, its hard stop, the pin directory step and [`pin_store_plan`].
+///
 /// docs/design/websearch.md (brief S5): ONE [`credential_store_for`] store — the state directory
 /// that holds `mcp_pin_path`, and the real environment, read once — goes to `with_credentials` on
 /// both branches, so a daemon with no provider yet already serves `websearch/key` and `rediscover`
@@ -1089,11 +1120,15 @@ fn server_for(
     cfg: Option<AgentConfig>,
     workspace: PathBuf,
     eviction_dir: PathBuf,
-    mcp_config: hephaestus_server::McpConfig,
+    mcp: McpStartup,
     mcp_pin_path: PathBuf,
     hooks_config: hephaestus_server::HookConfig,
     permission_mode: Option<PermissionMode>,
 ) -> Result<Server, String> {
+    let McpStartup {
+        config: mcp_config,
+        source: mcp_source,
+    } = mcp;
     // mcp-plan.md Task 16's second finding: `PinStore::open` (below, via `with_mcp` or
     // `with_pin_store`) refuses a state directory looser than `0700` rather than repairing it, and
     // `$HEPH_STATE_DIR` is routinely ALREADY loose by the time this runs (`state::ensure_project_dir`
@@ -1168,13 +1203,11 @@ fn server_for(
                     None => live,
                 }
             };
-            match plan {
-                PinStorePlan::McpBundle => Box::new(
-                    build_live(cfg)
-                        .with_mcp(mcp_config, mcp_pin_path)
-                        .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
-                ),
-                PinStorePlan::HostPinsOnly => Box::new(match host_pin_path {
+            let live = match plan {
+                PinStorePlan::McpBundle => build_live(cfg)
+                    .with_mcp(mcp_config, mcp_pin_path)
+                    .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
+                PinStorePlan::HostPinsOnly => match host_pin_path {
                     Some(path) => {
                         build_live(cfg.clone())
                             .with_pin_store(path)
@@ -1184,8 +1217,10 @@ fn server_for(
                             })
                     }
                     None => build_live(cfg),
-                }),
-            }
+                },
+            };
+            // LAST: the source adopts the store the arm above opened (or none).
+            Box::new(live.with_mcp_source(mcp_source))
         }
         None => {
             let build_rediscovering = || {
@@ -1201,13 +1236,11 @@ fn server_for(
                     None => rediscovering,
                 }
             };
-            match plan {
-                PinStorePlan::McpBundle => Box::new(
-                    build_rediscovering()
-                        .with_mcp(mcp_config, mcp_pin_path)
-                        .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
-                ),
-                PinStorePlan::HostPinsOnly => Box::new(match host_pin_path {
+            let rediscovering = match plan {
+                PinStorePlan::McpBundle => build_rediscovering()
+                    .with_mcp(mcp_config, mcp_pin_path)
+                    .map_err(|e| format!("failed to open the MCP approval pin store: {e}"))?,
+                PinStorePlan::HostPinsOnly => match host_pin_path {
                     Some(path) => build_rediscovering()
                         .with_pin_store(path)
                         .unwrap_or_else(|e| {
@@ -1215,8 +1248,11 @@ fn server_for(
                             build_rediscovering()
                         }),
                     None => build_rediscovering(),
-                }),
-            }
+                },
+            };
+            // LAST, as on the other branch: `rediscover` carries the result onto every
+            // `LiveIngredients` it builds.
+            Box::new(rediscovering.with_mcp_source(mcp_source))
         }
     };
     let mut server = Server::with_ingredients(store, ingredients, Box::new(CoreSystemClock));
@@ -1455,8 +1491,8 @@ fn run_serve_stdio(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
-        Ok(cfg) => cfg,
+    let mcp = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(mcp) => mcp,
         Err(code) => return code,
     };
     let hooks_config = match load_hooks_and_report(&state_dir) {
@@ -1468,7 +1504,7 @@ fn run_serve_stdio(
         cfg,
         workspace,
         state::eviction_dir(&state_dir, &cwd_string),
-        mcp_config,
+        mcp,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
         permission_mode,
@@ -1657,11 +1693,11 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let mcp_config_flag = mcp_config_path(args);
-    let mcp_config =
-        match load_mcp_and_report(&workspace, &state_dir_for_mcp, mcp_config_flag.as_deref()) {
-            Ok(cfg) => cfg,
-            Err(code) => return code,
-        };
+    let mcp = match load_mcp_and_report(&workspace, &state_dir_for_mcp, mcp_config_flag.as_deref())
+    {
+        Ok(mcp) => mcp,
+        Err(code) => return code,
+    };
     let hooks_config = match load_hooks_and_report(&state_dir_for_mcp) {
         Ok(config) => config,
         Err(code) => return code,
@@ -1671,7 +1707,7 @@ fn run_serve_ws(bind: SocketAddr, args: &[String]) -> ExitCode {
         cfg,
         workspace,
         eviction_dir,
-        mcp_config,
+        mcp,
         state_dir_for_mcp.join("mcp-approvals.json"),
         hooks_config,
         permission_mode,
@@ -2484,8 +2520,8 @@ fn run_repl(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
-        Ok(cfg) => cfg,
+    let mcp = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(mcp) => mcp,
         Err(code) => return code,
     };
     let hooks_config = match load_hooks_and_report(&state_dir) {
@@ -2497,7 +2533,7 @@ fn run_repl(
         cfg,
         workspace,
         state::eviction_dir(&state_dir, &cwd_string),
-        mcp_config,
+        mcp,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
         permission_mode,
@@ -2615,8 +2651,8 @@ fn run_tui(
         Ok(cfg) => cfg,
         Err(code) => return code,
     };
-    let mcp_config = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
-        Ok(cfg) => cfg,
+    let mcp = match load_mcp_and_report(&workspace, &state_dir, mcp_config_flag.as_deref()) {
+        Ok(mcp) => mcp,
         Err(code) => return code,
     };
     let hooks_config = match load_hooks_and_report(&state_dir) {
@@ -2628,7 +2664,7 @@ fn run_tui(
         cfg,
         workspace,
         state::eviction_dir(&state_dir, &cwd_string),
-        mcp_config,
+        mcp,
         state_dir.join("mcp-approvals.json"),
         hooks_config,
         permission_mode,
@@ -4617,6 +4653,57 @@ mod tests {
             "a configured server's line must name its transport: {fetch_line}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// docs/design/mcp.md §14: the startup load hands back the source it loaded from, built from
+    /// its own three arguments — the project directory, the state directory, the `--mcp-config`
+    /// file — so the daemon re-reads exactly the files it started from. The source is opaque to
+    /// this crate; its `Debug` names the paths and nothing else.
+    #[test]
+    fn load_mcp_and_report_hands_back_the_source_it_loaded_from() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-main-mcp-startup-source-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        std::fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}}}"#,
+        )
+        .expect("write fixture .mcp.json");
+        let state_dir = dir.join("state");
+        let flag = dir.join("flag.mcp.json");
+
+        let startup = load_mcp_and_report(&dir, &state_dir, Some(&flag))
+            .unwrap_or_else(|_| panic!("a well-formed project file must load"));
+
+        assert_eq!(startup.config.servers.len(), 1);
+        let named = format!("{:?}", startup.source);
+        for path in [&dir, &state_dir, &flag] {
+            assert!(
+                named.contains(&path.display().to_string()),
+                "the source must name {}: {named}",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup hard stop is unchanged by building a source first: an existing but unparseable
+    /// `.mcp.json` still turns into a failure exit, not a source over a broken file.
+    #[test]
+    fn load_mcp_and_report_still_stops_hard_on_an_unparseable_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-cli-main-mcp-startup-hard-stop-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        std::fs::write(dir.join(".mcp.json"), "{ not json").expect("write fixture");
+
+        let outcome = load_mcp_and_report(&dir, &dir.join("state"), None);
+
+        assert!(outcome.is_err(), "a broken .mcp.json must stop startup");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

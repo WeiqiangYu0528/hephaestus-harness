@@ -167,12 +167,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 18 + 3 + 3 = 24 = REQUEST_METHODS.length (the websearch spec's websearch/key entered NEVER as a brand-new method, 17 + 3 + 4 = 24, and the Settings sheet's key field RE-BUCKETS it to SLOT_BOUND in the same commit as its sender, the blob/put and session/delete shape: REQUEST_METHODS does not grow, one method moves from NEVER to SLOT_BOUND)", () => {
-    expect(SLOT_BOUND.length).toBe(18);
+  it("the arithmetic: 19 + 3 + 3 = 25 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method, 18 + 3 + 4 = 25 -- which is what grew REQUEST_METHODS from 24 -- and the Settings sheet's MCP servers group RE-BUCKETS it to SLOT_BOUND in the same commit as its sender, the blob/put and websearch/key shape: REQUEST_METHODS does not grow again, one method moves from NEVER to SLOT_BOUND)", () => {
+    expect(SLOT_BOUND.length).toBe(19);
     expect(CONTROL.length).toBe(3);
     expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(24);
-    expect(REQUEST_METHODS.length).toBe(24);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(25);
+    expect(REQUEST_METHODS.length).toBe(25);
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -236,13 +236,19 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).not.toContain("websearch/key");
   });
 
+  it("SLOT_BOUND names mcp/servers, and CONTROL/NEVER do not -- the MCP-in-Settings spec's method, re-bucketed from NEVER by the Settings sheet's MCP servers group (an ordinary request: the daemon answers list/save/remove synchronously and nothing on the server blocks waiting for a client, so CONTROL is the wrong bucket), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("mcp/servers");
+    expect(CONTROL).not.toContain("mcp/servers");
+    expect(NEVER).not.toContain("mcp/servers");
+  });
+
   it("NEVER is exactly the three log/* methods no client path reaches, nothing else", () => {
     expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context"]);
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-one methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-two methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(21);
+    expect(wire.size).toBe(22);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -422,6 +428,18 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     expect(state.pendingIntent).toBeNull();
     expect(state.webSearchKey.status).toEqual({ configured: false, source: null });
 
+    // The Settings sheet's MCP servers group (the MCP-in-Settings spec): `mcp/servers` on the
+    // ordinary slot, asked for its list when the sheet opens. Driven directly too -- the
+    // `mcp_servers` event is its one real caller.
+    state = step(state, { type: "mcp_servers", action: { action: "list" } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_mcp_servers" });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "mcp_servers", path: "/state/mcp.json", servers: [] } },
+    });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.mcpServers).toEqual({ path: "/state/mcp.json", servers: [], notice: null });
+
     const reached = new Set(sentRequestMethods);
     // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code
     // path THIS walk -- or any other -- ever drives: `runtime/blobs.ts`'s `GET /blob/{hash}`
@@ -438,11 +456,12 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
     // intent, exercised by `reducer.test.ts`'s own export describe block instead. All FIVE
     // carved out BY NAME, deliberately, rather than silently loosening the assertion.
-    // `session/delete`, `session/setMode` and `websearch/key` are NOT carved out: the
-    // delete/toggle/key-status steps above are exactly what drive them (permission-modes-plan.md
-    // Task 9 removes the SIXTH carve-out this comment used to name, now that `set_mode` gives
-    // `session/setMode` a real caller; docs/design/websearch.md's `websearch_key` event does the
-    // same for `websearch/key`).
+    // `session/delete`, `session/setMode`, `websearch/key` and `mcp/servers` are NOT carved out: the
+    // delete/toggle/key-status/server-list steps above are exactly what drive them
+    // (permission-modes-plan.md Task 9 removes the SIXTH carve-out this comment used to name, now
+    // that `set_mode` gives `session/setMode` a real caller; docs/design/websearch.md's
+    // `websearch_key` event does the same for `websearch/key`, and the MCP-in-Settings spec's
+    // `mcp_servers` event for `mcp/servers`).
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");

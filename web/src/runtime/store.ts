@@ -28,6 +28,7 @@ export {
   echoAttribute,
   initialState,
   isOrdinarySlotBusy,
+  mcpServersBusy,
   noComposerNoticeFor,
   sessionStatus,
   sessionStatusFor,
@@ -81,6 +82,11 @@ export { diffKey } from "./diffs";
 // reducer's own "would a request be refused right now" predicate (`webSearchKeyBusy`, re-exported
 // above), the same Constraint-14 reason as every other `runtime/` re-export on this page.
 export type { WebSearchKeyState, WebSearchKeyStatus } from "./webSearchKey";
+// The MCP-in-Settings spec's Settings group, the same shape again: `ui/McpServers.tsx` draws the
+// daemon's last answer about the configured servers (a TYPE -- the state holds names, never a
+// secret value) and `ui/App.tsx` hands it the reducer's own "would a request be refused right now"
+// predicate (`mcpServersBusy`, re-exported above).
+export type { McpServersState } from "./mcpServers";
 // todo-plan.md Task 7 (docs/design/todo.md §6.2): `ui/TodoPanel.tsx` needs the liveness
 // predicate (Global Constraint 19's TypeScript twin of `hephaestus_events::todo_list_is_live`)
 // and the progress counter as VALUES -- re-exported here for the same Constraint-14 reason as

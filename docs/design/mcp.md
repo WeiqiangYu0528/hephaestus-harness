@@ -50,6 +50,7 @@ Status: agreed design, pre-implementation. Decided 2026-09-01.
 | Which MCP primitives v1 supports, and the trigger for each that it does not | §7 |
 | `SCHEMA_VERSION` / `PROTOCOL_VERSION` / `DB_SCHEMA_VERSION` impact | §8 |
 | What design.md 2.8's "one protocol" claim actually means, now that it is buildable | §9 |
+| Editing servers from the Settings sheet, and a daemon that notices the edit | §14 |
 
 **What it does not decide.** Hooks (§7, §9 — they are the *trigger* for the extension protocol
 proper, not part of this slice). Hephaestus as an MCP *server* (openclaw's `openclaw mcp serve`,
@@ -314,6 +315,11 @@ question not arise.
 > built-in catalog, or the built-in catalog **plus exactly `mcp_search` and `mcp_call`, appended
 > last** — and which of the two is a function of the config file, evaluated before
 > `author_preamble` runs.
+
+*Amended 2026-10-05 (§14): "the config file" is read when each session is created, not once when
+the daemon starts. The ruling is what makes that safe — the Preamble carries the pair or not and
+never a server, so a changed set of servers cannot change a cache prefix, only whether a session
+created afterwards has one.*
 
 *Revised after cross-review, 2026-09-01: this ruling enumerated the two lists as
 `[read, write, edit, bash, grep, glob]` and that list plus two. The built-in roster is not this
@@ -671,7 +677,7 @@ canonical bytes. `HashMap` appears nowhere, and a `grep`-shaped test asserts it,
 | Enterprise / managed allow-deny layer | claude-code's `managed-mcp.json` | A deployment with an administrator distinct from the user. This is a solo research harness; there is no such person |
 | Plugin-scoped servers | claude-code, openclaw's `openclaw.plugin.json` | A plugin system. There isn't one (§9) |
 | Per-tool visibility filters | codex's `mcp_tool_exposure.rs` | §2.2 makes the context argument moot; the trigger is a *permission* need — wanting a server's read tools without its write tools — and it lands as a `Policy`, not a config filter (§6) |
-| Live config reload | opencode's `ToolsChanged` reaction | A daemon that outlives a config edit *and* a user who notices. Restarting the daemon is one command |
+| ~~Live config reload~~ | opencode's `ToolsChanged` reaction | **Shipped 2026-10-05 — §14.** The trigger was a daemon that outlives a config edit *and* a user who notices, and the Settings sheet is that user: it edits `mcp.json` while the daemon runs. It is not opencode's reaction (nothing is pushed into a running turn or session): a change reaches the next session and the next turn |
 
 ---
 
@@ -688,6 +694,11 @@ turn") is free here.
 > it. The pool lives in `server`'s ingredients — the same lifetime as the store and the
 > subscriptions — so one daemon runs at most one child per configured server no matter how many
 > sessions are open. jcode's `SharedMcpPool` is the same choice for the same reason.
+
+*Amended 2026-10-05 (§14): "the pool lives in `server`'s ingredients" is still true, and so is "at
+most one child per configured server" — but the pool is no longer for the daemon's whole life. When
+the config changes, the next session or turn builds a fresh pool and the old one is dropped by its
+last holder (a turn already running), which stops its children.*
 
 Shutdown: on `Drop` (stdin closed, then `wait` with a bounded kill), and on the idle-shutdown
 path `gateway` §6.6 already owns. A daemon that exits leaves no orphan.
@@ -1600,3 +1611,207 @@ item does not have to re-find it.
    `0700`, chmod a loose plain directory, never a symlink or foreign dir), wired once in
    `server_for` when an MCP config is present; `PinStore::open`'s own refusal is unchanged.
 
+---
+
+## 14. Settings-managed servers and live reload (2026-10-05)
+
+The user's ruling, 2026-10-05, in its own words:
+
+> **"MCP servers in Settings."** The app's Settings sheet lists configured MCP servers and adds,
+> edits and removes servers in the user-scope file `$HEPH_STATE_DIR/mcp.json` (default
+> `~/.hephaestus/mcp.json`). Nothing about any particular server is built in; the harness never
+> starts or manages a server's backing service; the model finds configured servers only through the
+> existing `mcp_search`/`mcp_call` pair.
+
+Three consequences fall out of that last sentence and are the shape of everything below. **No server
+is special**: the method takes a name and a definition and knows nothing about what either means.
+**The harness is not a service manager**: `npx -y some-mcp-server` is a command line the daemon
+runs lazily, as §5.1 already says, and whatever backing service that server talks to is the user's
+to run. **The model's
+interface is unchanged**: §2.2's pair, whatever the servers are. What is new is a way for a person
+to change the file while the daemon runs (§14.1–§14.3) and a daemon that notices (§14.5).
+
+*One sentence of context, because it decides whether `npx …`-style commands work from the app at
+all:* the Mac app now gives the daemon the login shell's `PATH` (mac-app.md §5.1, 2026-10-05), so a
+`command` of `npx`, `uvx` or `docker` resolves when the app is launched from Finder, where the
+inherited `PATH` is launchd's and holds none of them.
+
+### 14.1 The method, and its version cost
+
+`mcp/servers` is one daemon-level, session-less method whose params are an `action`-tagged enum:
+`list`, `save` (a `name` and a `server`), `remove` (a `name`). Every action answers
+`Response::McpServers { path, servers }` — the absolute path of the user-scope file and the whole
+roster — so a `save` or `remove` is answered exactly like the `list` that runs right after it and a
+client re-renders from the answer, never merging into its own copy. It joins the standing
+`Capability::Models`, as `models/list` and `websearch/key` did, rather than adding an arm.
+
+**§8.2's "no method" ruling still stands, and is not what this overturns.** That ruling answered a
+live *status* view — `mcp/status` — and held that status rides `stream/event` (`McpServerObserved`)
+because a `JournalEvent` fans out and rehydrates for free. This method *edits configuration*: a
+different job, with no event to ride and no session to put one in.
+
+Cost, as deltas: `PROTOCOL_VERSION` 24 → 25; `Request::METHODS` **+1**, `Response::VARIANTS`
+**+1**, `Notification::METHODS` **+0**, `Capability` arms **+0**, `ErrorData::VARIANTS` **+0**;
+`events::SCHEMA_VERSION` **+0** and `DB_SCHEMA_VERSION` **+0** — a server definition is a line in a
+file, never an event and never a row; no new crate and no new dependency.
+
+### 14.2 Save and Remove
+
+`save` and `remove` edit the **user-scope file only**. The project's `.mcp.json` and a
+`--mcp-config` file are the user's own, and no method of this daemon writes them.
+
+**Validation.** Each refusal is one line and writes nothing:
+
+- `name`: 1–64 characters from `[A-Za-z0-9_-]`.
+- Exactly one of `command` (non-blank after trimming) or `url` (starting `http://` or `https://`).
+  A blank value of either counts as absent, so a form that sends an empty field for the transport it
+  is not using still saves.
+- A command server has no `headers`; a URL server has no `args` and no `env`.
+- `env` keys match `[A-Za-z_][A-Za-z0-9_]*`. Header names are 1–128 visible ASCII characters with no
+  `:`.
+- A `null` value for a key not already stored in that user-scope entry is refused — *"no saved value
+  for FOO; type one"*. `null` is the wire's way of saying "keep what is stored", which is how an
+  edit leaves a token it cannot show (a response never carries one, §14.6) untouched.
+- `remove` of a name that is not in the user-scope file is refused, saying which other scope
+  defines it, if one does ("it is defined in the project file (…), which Settings does not edit").
+  `remove` does **not** check the name's syntax: a hand-written file may hold a name `save` would
+  refuse, and Settings must still be able to take it out.
+
+**The file.**
+
+- The user file is read as a JSON value. A missing file is `{"mcpServers":{}}`. A file that does not
+  parse, or whose top level or `mcpServers` is not an object, is refused — *"<path> is not valid
+  JSON; fix or delete it"* — and **the daemon never overwrites a file it cannot read**: it is left
+  byte for byte as it was. (One refusal beyond the list in the ruling, added at implementation: a
+  file that is valid JSON of the right outer shape but holds an entry the loader cannot type — a
+  `command` that is a number — would make the loader drop the whole file, so a server saved beside
+  it would never run. It gets its own sentence, "…has a server entry the loader cannot read; fix or
+  delete it", and is refused the same way.)
+- `save` replaces `mcpServers[name]` **whole**, with `{"command", "args", "env"}` or `{"url",
+  "headers"}`: the members sent are exactly what is stored, except that a `null` value takes the
+  value already stored for that key. §4.2's whole-replacement rule, applied one level in: nothing of
+  an old entry survives that the request did not name. `${VAR}` text is stored as typed; the loader
+  expands it (§4.4).
+- `remove` deletes `mcpServers[name]` and nothing else. Every other server and every other
+  top-level member is kept as the value it was. (A rewritten file lists its keys alphabetically —
+  this workspace does not enable `serde_json`'s `preserve_order`, as `credentials.json` also records
+  — and is pretty-printed, because a person reads it.)
+- **The write is atomic**: a `0600` scratch file in the same directory, synced, renamed over the
+  target — the one writer `credentials.json` already used, extracted rather than copied
+  (`crates/server/src/credentials.rs`'s `write_private_file`). The result is `0600` whatever the
+  umask or the old file's mode was; a missing state directory is created `0700`. A `mcp.json` that
+  is a symlink — a dotfiles setup — is written *through*: the file it points at is replaced
+  atomically and the link stays a link; a link that points nowhere is replaced by a regular file.
+
+### 14.3 List
+
+`list` reports **every entry of every scope** — user `$HEPH_STATE_DIR/mcp.json`, project
+`<cwd>/.mcp.json`, flag `--mcp-config PATH` — sorted by name and then by scope, user, project, flag.
+For each name the highest scope's entry is in effect (§4.2) and each lower entry carries
+`overridden_by`: the highest scope that defines the name. Settings shows what a higher scope is
+hiding as well as what is in effect, which is why a hidden entry is listed at all.
+
+`problem` is the resolver's own reason — `McpStatus::Disabled { reason }` from the existing
+`resolve`, reached through `load` — for the entry **in effect**: an unset `${VAR}`, both or neither
+of `command` and `url`, a `"type"` that disagrees with the transport. It is `None` for a healthy
+entry and **always `None` for an overridden one**, which runs nothing. `path` is the absolute
+user-scope path whether or not the file exists.
+
+A project or flag file that does not parse contributes no entries, as it contributes no servers to
+the loader. A user file that exists and cannot be used makes `list` refuse with §14.2's sentence, so
+Settings can show the user which file to fix instead of an empty list.
+
+### 14.4 One read, three answers
+
+`hephaestus_mcp::config::Snapshot` is the three scope files read **once**. `Snapshot::resolve` is
+`load`'s own body, `Snapshot::entries` is `list`'s per-scope view (names of `env` keys and headers,
+never their values — the values are dropped where the entry is built), and `Snapshot::check` is the
+hard-stop test startup always made, moved out of `crates/cli` so that startup and a reload make one
+check rather than two that could drift. All three work from the same bytes, so a file that changes
+mid-call can never make a config disagree with the bytes a caller remembers it was built from. `==`
+on two snapshots is "no file changed".
+
+### 14.5 Live reload
+
+**Before this**, `cli` loaded the config once at daemon start and a saved change waited for a
+restart. **Now** the daemon re-reads the three scope files **when a session is created and when a
+turn starts**. If any file's bytes changed since the last load it builds a new pool from the new
+config; if nothing changed, nothing is rebuilt. It compares bytes, not modification times, so a
+save that lands inside the clock's resolution is seen and a `touch` is not a change.
+
+- **A session created after a change gets the new set** — including the `mcp_search`/`mcp_call`
+  pair when the daemon previously had no servers. **An open session keeps its tool list**: its
+  `Preamble` was written when it was created. This is exactly how `websearch` already behaves
+  (`LiveIngredients::catalog_features`: "a session already open keeps the `Preamble` it has") and it
+  is the same mechanism — one function that `catalog()` and `build()` both read, evaluating a live
+  fact *now* (§14.7 records the one place `build()` reads it differently, and why). But an open
+  session's **next turn uses the new pool**: the turn-start read (`AgentIngredients::mcp`, called
+  once per turn by `Server::turn_seam_inputs`) hands it the bundle in force then.
+- **If every server is removed**, new sessions get no pair, and an open session that has the pair
+  gets a bundle over an empty pool, so `mcp_search` answers *"No MCP servers are configured"* rather
+  than failing with an unknown tool.
+- **One pin store per daemon per file stays true** (webfetch-plan.md Global Constraint 18). The
+  existing `PinStore` is **rebound** to the new pool and server map — `PinStore::rebind` — and never
+  reopened: the pins already recorded, the one `Mutex` and the one writer all carry across. A daemon
+  that started with no servers has a host-pin-only store; the first non-empty config rebinds that
+  same store. A daemon with no store at all (its directory could not be prepared) does no reload and
+  says so once; its settings are still listed and edited, and take effect at the next start.
+- **A turn already running keeps the adapter it started with.** The old pool's server processes stop
+  when its last holder drops it.
+- **A file that does not parse keeps the last good config** and logs one line; the same bad bytes
+  are not logged again, and restoring the bytes the config was loaded from is "nothing changed" and
+  rebuilds nothing. **Startup keeps its own hard stop** — a daemon does not start over a broken
+  file; it merely refuses to be broken by one.
+- **`cli` builds the source before it loads the startup config** (`McpSource::new` reads the three
+  files, and that read is the baseline the first reload compares against), so an edit that lands
+  between the two differs from the baseline and the first reload picks it up rather than losing it.
+- **Pins stay fingerprints of a definition** (§6.3), so an edited server is asked about again, and a
+  removed one is `Unknown`, which also asks. **A reload approves nothing**, and anything ambiguous
+  answers `Ask`/`Unknown`, never `Allow`. A rotated secret is not an edit — values were never in a
+  fingerprint (§6.3) — and does not re-ask.
+
+**Where it runs.** On the dispatch thread: `session/create`'s catalog read and `turn/submit`'s
+seam read each cost three small file reads and a byte comparison when nothing changed. That is a
+new entry in `dispatch.rs`'s list of narrow dispatch-thread IO exceptions (its module doc's "fourth
+exception"), together with `mcp/servers`' own reads and its one atomic write. A changed config adds
+no IO there beyond those reads: the new pool is built lazily and a server process is spawned, as
+before, inside `mcp_search`/`mcp_call` on a turn thread.
+
+### 14.6 Secrets
+
+`env` and header values are only ever written to the file. They arrive as `SecretString`s, so no
+`Debug` rendering of a request can hold one, and **no event, log line, error string or response ever
+does**: the roster carries key *names*, so there is no member a value could ride in, and every
+refusal is a fixed sentence plus a validated name, a key or header name, or a path. A name or key
+that failed its own syntax check is never quoted back, since a secret pasted into the wrong field
+would be. `Snapshot` holds file bytes and prints sizes, never content. A value goes in and never
+comes back out — the rule `websearch/key` holds for the search key.
+
+### 14.7 Two decisions worth reading, and what is left
+
+**`build()` may offer more than `catalog()`, in one case, on purpose.** Both read
+`catalog_features()` (Constraint 24), whose `mcp` flag is "the config has servers right now" — the
+fact a *new* session's Preamble is built from. `build()`, which constructs the `Agent` of a turn,
+ORs in one more: "the daemon has had a bundle at all". Without it, removing the last server would
+make a still-open session's `mcp_search` — announced in the Preamble it was created with — fail as
+an unknown tool, where the ruling says it answers with no servers. The difference runs one way only
+(the Agent may have a tool no Preamble announced; it never lacks one a Preamble did), so the
+drift Constraint 24 exists to close — a tool that runs without having been announced to the model
+that calls it — cannot arise from it: a model does not call a tool it was never told of, and if one
+did, the call would answer "no servers". With a config that has servers, the two lists are
+identical, and a test pins both that and the single exception.
+
+**What is not closed here.**
+
+1. `PinStore`'s by-name tool-level check (`matches_a_stored_pin`, §13.2 item 5) trusts a stored
+   `(server, tool)` pin without recomputing anything. That predates this section and is unchanged,
+   but Settings makes it easier to meet: an edited server's tool pin still answers `Pinned` for an
+   `mcp_call` with no `mcp_search` earlier in the same turn, until a later `mcp_search` observes the
+   server's new definition and asks (§6.3's lazy re-verification). The server-level check — what
+   `mcp_search` asks — re-asks on every edit.
+2. A turn running while the config changes records its post-turn `McpServerObserved` against the
+   store's *new* definitions. Rare, and at worst a skipped or differently-fingerprinted observation.
+3. Neither the project file nor a `--mcp-config` file is ever edited by the daemon, so a server
+   defined only there is listed and cannot be removed from Settings; the refusal says where it is.
+4. The reload compares the three files' bytes. A daemon launched with a `--mcp-config` path that
+   later moves or disappears sees that file vanish as a change, and its servers with it.

@@ -496,6 +496,31 @@ bundled binary needs anything beyond "exists and is executable at a known path" 
 next to it, a working-directory assumption — that is new information about `hephaestus-cli`'s own
 portability this document cannot predict from outside `crates/`, and it would surface here first.
 
+**Ruling (2026-10-05): the packaged app resolves the login-shell `PATH`.**
+
+> When `app.isPackaged`, the shell runs the user's login shell once at launch, before the first
+> `spawnGui`: `<shell> -l -i -c 'printf "%s%s%s" "<BEGIN>" "$PATH" "<END>"'`, stdin `/dev/null`, a
+> 5-second timeout, where `<shell>` is `process.env.SHELL`, else `os.userInfo().shell`, else
+> `/bin/zsh`. It spawns `hephaestus gui` with `PATH` replaced by the text between the markers. Any
+> failure (no shell, non-zero exit, timeout, missing markers, empty result) keeps `process.env.PATH`
+> and logs one line. Only `PATH` is taken; no other variable crosses. The dev shell (not packaged) is
+> started from a terminal and keeps its `PATH`.
+
+Why. A Finder or Dock launch inherits launchd's `PATH`, `/usr/bin:/bin:/usr/sbin:/sbin`, not a login
+shell's, and the bundled-binary rung above finds only `hephaestus` itself. The daemon that
+`hephaestus gui` starts inherits the environment `spawnGui` gave that command, and what the daemon
+runs inherits the daemon's `PATH`: the agent's `bash` tool, hook commands and stdio MCP servers
+(`npx -y mcp-searxng`). From Finder none of them could find Homebrew (`/opt/homebrew/bin`, where
+`node` and `npx` live), `docker` (`/usr/local/bin`) or cargo's binaries. Taking only `PATH` means
+nothing a user's rc files export (keys, `HEPH_*` overrides) reaches the daemon through the app. Both
+desktop peers do this lookup, opencode (`-il -c 'env -0'`, the whole environment, 5 s;
+`../opencode/packages/desktop/src/main/shell-env.ts`) and t3code (`-ilc`, marker-delimited, 5 s;
+`../t3code/packages/shared/src/shell.ts`); this differs from opencode only in taking `PATH` alone. A
+daemon that is already running keeps the `PATH` it started with (`hephaestus gui` attaches to it and
+starts nothing), so the first launch after an upgrade can still show the old `PATH` until that daemon
+idles out (gateway-crate.md §6.6). The code is `electron/src/shellPath.js`, called from `main.js`'s
+`daemonEnv`.
+
 ### 5.2 Getting the binary into the bundle
 
 `electron-builder`'s `extraResources` config places `target/release/hephaestus` at

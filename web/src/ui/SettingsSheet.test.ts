@@ -2,8 +2,9 @@
 // renderer that needs no DOM (Global Constraint 13 bans jsdom; `ui/Composer.test.ts` and
 // `ui/App.test.ts` already use this pattern) -- and `createElement`, never JSX (this file is
 // `.ts`). The sheet's own markup holds no hooks; its "Web search" row owns one piece of state (the
-// typed key, `ui/WebSearchKey.tsx`), which a static render shows at its initial, empty value --
-// the row's own behaviour is pinned in `ui/WebSearchKey.test.ts`.
+// typed key, `ui/WebSearchKey.tsx`) and its "MCP servers" group another (the form's draft,
+// `ui/McpServers.tsx`), which a static render shows at their initial, empty values -- each one's
+// own behaviour is pinned in `ui/WebSearchKey.test.ts` and `ui/McpServers.test.ts`.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -12,6 +13,7 @@ import { SettingsSheet, THEME_CAPTION, THEME_LABEL, THEME_SEGMENTS } from "./Set
 import type { SettingsSheetProps } from "./SettingsSheet";
 import { applyTheme, datasetThemeFor, loadTheme, parseStoredTheme, saveTheme, THEME_CHOICES } from "./theme";
 import type { ThemeChoice, ThemeStorage, ThemeTarget } from "./theme";
+import type { McpServerView } from "../wire/generated/McpServerView";
 
 describe("THEME_CHOICES (the closed set)", () => {
   it("names exactly system/dark/light, no dup", () => {
@@ -66,15 +68,36 @@ describe("THEME_SEGMENTS -- the control reads System / Light / Dark", () => {
   });
 });
 
-function renderSheet(theme: ThemeChoice = "system", webSearch: Partial<SettingsSheetProps["webSearch"]> = {}): string {
+function renderSheet(
+  theme: ThemeChoice = "system",
+  webSearch: Partial<SettingsSheetProps["webSearch"]> = {},
+  mcpServers: Partial<SettingsSheetProps["mcpServers"]> = {},
+): string {
   return renderToStaticMarkup(
     createElement(SettingsSheet, {
       theme,
       onThemeChange: () => undefined,
       webSearch: { status: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...webSearch },
+      mcpServers: { servers: null, path: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...mcpServers },
       onClose: () => undefined,
     }),
   );
+}
+
+/** A user-scope server as the daemon reports it. */
+function mcpServer(overrides: Partial<McpServerView> = {}): McpServerView {
+  return {
+    name: "searxng",
+    scope: "user",
+    overridden_by: null,
+    command: "npx",
+    args: ["-y", "mcp-searxng"],
+    url: null,
+    env_keys: ["SEARXNG_URL"],
+    header_keys: [],
+    problem: null,
+    ...overrides,
+  };
 }
 
 /** Every `<button …>` opening tag in `markup`, in document order. */
@@ -156,12 +179,12 @@ describe("SettingsSheet markup -- the popover shell and the three-segment contro
 });
 
 describe("SettingsSheet markup -- the Web search group, a second group below Theme (the websearch spec)", () => {
-  it("is a second section, titled 'Web search', after the Theme section and before nothing else", () => {
+  it("is a second section, titled 'Web search', after the Theme section and before the MCP servers section", () => {
     const markup = renderSheet();
     const sections = [...markup.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
-    expect(sections).toEqual(["theme settings", "web search settings"]);
+    expect(sections).toEqual(["theme settings", "web search settings", "mcp servers settings"]);
     const titles = [...markup.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map((m) => m[1]);
-    expect(titles).toEqual(["Theme", "Web search"]);
+    expect(titles).toEqual(["Theme", "Web search", "MCP servers"]);
   });
 
   it("keeps the Theme group exactly as it was: the radiogroup is still inside the first section", () => {
@@ -174,7 +197,7 @@ describe("SettingsSheet markup -- the Web search group, a second group below The
 
   it("holds the Tavily line, the status line, a password input and a Save button", () => {
     const markup = renderSheet("system", { status: { configured: false, source: null } });
-    const group = markup.slice(markup.indexOf('aria-label="web search settings"'));
+    const group = markup.slice(markup.indexOf('aria-label="web search settings"'), markup.indexOf('aria-label="mcp servers settings"'));
     expect(group).toContain(">Tavily</p>");
     expect(group).toContain("Not set. Get a free key at tavily.com.");
     expect(group).toContain('type="password"');
@@ -198,6 +221,68 @@ describe("SettingsSheet markup -- the Web search group, a second group below The
     const radios = buttonTags(renderSheet("light", { status: { configured: true, source: "file" } })).filter((tag) => tag.includes('role="radio"'));
     expect(radios).toHaveLength(3);
     expect(radios.filter((tag) => tag.includes('aria-checked="true"'))).toHaveLength(1);
+  });
+});
+
+describe("SettingsSheet markup -- the MCP servers group, a third group below Web search (the MCP-in-Settings spec)", () => {
+  /** The MCP servers section, from its opening tag to the end of the sheet (it is the last one). */
+  function mcpGroup(markup: string): string {
+    return markup.slice(markup.indexOf('aria-label="mcp servers settings"'));
+  }
+
+  it("is the third and last section, titled 'MCP servers', after Web search", () => {
+    const markup = renderSheet();
+    expect(markup.indexOf('aria-label="mcp servers settings"')).toBeGreaterThan(markup.indexOf('aria-label="web search settings"'));
+    expect(markup.indexOf('aria-label="web search settings"')).toBeGreaterThan(markup.indexOf('aria-label="theme settings"'));
+    expect(markup).toContain(">MCP servers</h3>");
+    expect(mcpGroup(markup)).toContain('data-testid="mcp-servers"');
+  });
+
+  it("starts with no list and an Add server button: nothing is invented before the daemon answers", () => {
+    const group = mcpGroup(renderSheet());
+    expect(group).not.toContain("No MCP servers");
+    expect(group).not.toContain('data-testid="mcp-server-row"');
+    expect(group).toMatch(/<button[^>]*data-testid="mcp-add"[^>]*>/);
+    expect(group).not.toContain('data-testid="mcp-form"');
+  });
+
+  it("lists the servers the daemon reported, with the path under the list", () => {
+    const group = mcpGroup(
+      renderSheet("system", {}, { servers: [mcpServer(), mcpServer({ name: "docs", scope: "project", command: null, args: [], url: "https://example.com/mcp", env_keys: [] })], path: "/Users/me/.hephaestus/mcp.json" }),
+    );
+    expect([...group.matchAll(/data-mcp-server="([^"]*)"/g)].map((m) => m[1])).toEqual(["searxng", "docs"]);
+    expect(group).toContain("npx -y mcp-searxng");
+    expect(group).toContain("Saved in /Users/me/.hephaestus/mcp.json. New sessions pick up changes.");
+  });
+
+  it("shows the daemon's failure sentence in the group, and not in the other two", () => {
+    const markup = renderSheet("system", {}, { notice: "Another request is still in flight. Try again in a moment." });
+    expect(mcpGroup(markup)).toContain("Another request is still in flight. Try again in a moment.");
+    expect(markup.slice(0, markup.indexOf('aria-label="mcp servers settings"'))).not.toContain("Another request is still in flight");
+  });
+
+  it("leaves the other groups alone: still three theme radios, one checked, and the key row's own Save", () => {
+    const markup = renderSheet("light", { status: { configured: true, source: "file" } }, { servers: [mcpServer()], path: "/p" });
+    const radios = buttonTags(markup).filter((tag) => tag.includes('role="radio"'));
+    expect(radios).toHaveLength(3);
+    expect(radios.filter((tag) => tag.includes('aria-checked="true"'))).toHaveLength(1);
+    expect(markup).toContain('aria-label="tavily api key"');
+    expect(markup).toMatch(/<button[^>]*data-testid="web-search-save"[^>]*>Save<\/button>/);
+  });
+
+  it("keeps every existing hook: the dialog, its name, the close button, the key row's test ids", () => {
+    const markup = renderSheet("system", { status: { configured: true, source: "file" } }, { servers: [mcpServer()] });
+    for (const hook of ['data-testid="settings-sheet"', 'aria-label="settings"', 'aria-label="close settings"', 'data-testid="web-search-key"', 'data-testid="web-search-status"', 'data-testid="web-search-save"', 'data-testid="web-search-remove"']) {
+      expect(markup, hook).toContain(hook);
+    }
+  });
+
+  it("the sheet stays inside a narrow phone: its width is capped by the viewport as well as fixed at 20rem", () => {
+    const shell = renderSheet().match(/<div[^>]*data-testid="settings-sheet"[^>]*>/)?.[0];
+    expect(shell).toBeDefined();
+    expect(shell).toContain("w-80");
+    expect(shell).toContain("max-w-[calc(100vw-2rem)]");
+    expect(shell).toContain("overflow-y-auto");
   });
 });
 

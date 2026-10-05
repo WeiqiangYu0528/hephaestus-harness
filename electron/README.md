@@ -27,6 +27,12 @@ already on `PATH`.
 e2e specs give every launch a fresh temp directory this way. Anything but a non-empty absolute path
 is ignored.
 
+The packaged `.app` (below) also asks your login shell for its `PATH` once at launch (`-l -i`, 5 s
+limit, only `PATH` is read) and starts the daemon with it, so the agent's bash tool, hooks and stdio MCP
+servers find Homebrew, npm and cargo binaries when the app is opened from Finder or the Dock. If that
+fails it keeps the launch `PATH` and logs one line (mac-app.md §5.1). The dev run above is started from
+a terminal and keeps the `PATH` it was started with.
+
 ## Packaging (mac-app.md — a double-clickable `.app`, run by the maintainer, not by an agent)
 
 ```bash

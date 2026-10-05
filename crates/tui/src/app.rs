@@ -1976,6 +1976,12 @@ impl<W: Write> App<W> {
             // a forced compile-time arm with no caller. It reads nothing from the answer, which
             // carries no key and names only whether and from where one is configured.
             Response::WebsearchKey { .. } => {}
+            // `mcp/servers`'s answer (the MCP-in-Settings spec): no TUI code path sends the
+            // request — servers are edited from the web Settings sheet or the file itself — so
+            // this is the `Response::WebsearchKey` shape again: a forced compile-time arm with
+            // no caller. It reads nothing from the answer, which names a server's variables and
+            // headers and never a value.
+            Response::McpServers { .. } => {}
         }
     }
 }

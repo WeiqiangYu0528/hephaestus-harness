@@ -547,36 +547,56 @@ impl CredentialStore {
         }
     }
 
-    /// Writes `document` as the credentials file: a `0600` scratch file beside it, synced, then
-    /// renamed over it, so a reader sees the old file or the new one and never half of either.
+    /// Writes `document` as the credentials file through [`write_private_file`]: a reader sees
+    /// the old file or the new one and never half of either.
     fn write_document(&self, document: &JsonMap) -> Result<(), CredentialError> {
         let path = self.path();
         let mut bytes = serde_json::to_vec(document).expect("a JSON object always serializes");
         bytes.push(b'\n');
-        let scratch = self.state_dir.join(format!(
-            ".{CREDENTIALS_FILE_NAME}.{}.{}.tmp",
-            std::process::id(),
-            SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&scratch)?;
-            // The mode above is cut by the umask; make it exactly `0600` whatever that was.
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&scratch, &path)
-        })();
-        written.map_err(|source| {
-            // Never leave a key-bearing scratch file behind.
-            let _ = fs::remove_file(&scratch);
-            io_error(&path, source)
-        })
+        write_private_file(&path, &bytes).map_err(|source| io_error(&path, source))
     }
+}
+
+/// Writes `bytes` as the file `path`, atomically and private: a `0600` scratch file beside it
+/// (`.<file name>.<pid>.<n>.tmp`, in the same directory so the rename cannot cross a filesystem),
+/// synced, then renamed over the target — so a reader sees the old file or the new one and never
+/// half of either, and the result is `0600` whatever the umask or the old file's mode was. The
+/// scratch file is removed on any failure: it may hold a key, and none is left behind.
+///
+/// The one writer for every file this crate keeps secrets in: `credentials.json` (above) and, since
+/// docs/design/mcp.md §14, the user-scope `mcp.json` (`crate::mcp_settings`), whose `env` and
+/// header values are tokens. Creating or checking the directory stays each caller's own business.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path has no file name",
+        ));
+    };
+    let scratch = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&scratch)?;
+        // The mode above is cut by the umask; make it exactly `0600` whatever that was.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&scratch, path)
+    })();
+    if written.is_err() {
+        // Never leave a key-bearing scratch file behind.
+        let _ = fs::remove_file(&scratch);
+    }
+    written
 }
 
 /// An [`CredentialError::Io`] for `path`.
@@ -766,6 +786,53 @@ mod tests {
         for text in rendered {
             assert!(!text.contains(secret), "an error printed the key: {text}");
         }
+    }
+
+    // -- `write_private_file`, the writer the credentials file and `mcp.json` share -----------
+
+    /// The shared writer: the target ends `0600` with exactly the bytes given — replacing a looser
+    /// file — and no scratch file is left beside it.
+    #[test]
+    fn write_private_file_replaces_atomically_and_privately_and_leaves_no_scratch_file() {
+        let base = TempDir::new("shared-writer");
+        let path = base.path().join("some.json");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_file(&path, b"new bytes").expect("the write succeeds");
+
+        assert_eq!(fs::read(&path).unwrap(), b"new bytes");
+        assert_eq!(mode_of(&path), 0o600);
+        let names: Vec<String> = fs::read_dir(base.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["some.json"], "no scratch file is left");
+    }
+
+    /// A write that fails at the rename (a non-empty directory where the file goes) is an error and
+    /// takes its scratch file with it: a key-bearing file is never left behind. A path with no file
+    /// name is refused before anything is created.
+    #[test]
+    fn write_private_file_removes_its_scratch_file_when_it_fails() {
+        let base = TempDir::new("shared-writer-fails");
+        let path = base.path().join("target");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("occupant"), b"x").unwrap();
+
+        assert!(write_private_file(&path, b"secret").is_err());
+        let names: Vec<String> = fs::read_dir(base.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["target"],
+            "the failed write left nothing beside it"
+        );
+
+        let err = write_private_file(Path::new("/"), b"secret").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     // -- the happy path -----------------------------------------------------------------------

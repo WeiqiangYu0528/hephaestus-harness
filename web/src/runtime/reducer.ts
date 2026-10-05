@@ -44,6 +44,8 @@ import {
   webSearchKeyAfterReply,
 } from "./webSearchKey";
 import type { WebSearchKeyState } from "./webSearchKey";
+import { INITIAL_MCP_SERVERS, MCP_SERVERS_BUSY, MCP_SERVERS_NOT_CONNECTED, mcpServersAfterReply } from "./mcpServers";
+import type { McpServersState } from "./mcpServers";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
@@ -54,6 +56,7 @@ import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { ErrorData } from "../wire/generated/ErrorData";
 import type { Event } from "../wire/generated/Event";
 import type { HiddenFilter } from "../wire/generated/HiddenFilter";
+import type { McpServersAction } from "../wire/generated/McpServersAction";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { RpcError } from "../wire/generated/RpcError";
@@ -243,6 +246,15 @@ export type PendingIntent =
    * this reducer needs, and a `set`'s key lives in the request alone -- see
    * `runtime/webSearchKey.ts`'s own header. */
   | { readonly kind: "awaiting_websearch_key" }
+  /** The Settings sheet's "MCP servers" group's own in-flight step (the MCP-in-Settings spec,
+   * 2026-10-05): an `mcp/servers` sent from the `mcp_servers` case occupies the SAME ordinary slot
+   * every other `PendingIntent` does -- no new bypass (Global Constraint 7: `runtime/methods.ts`
+   * buckets `mcp/servers` `SLOT_BOUND`, not `CONTROL`, since the daemon answers `list`/`save`/
+   * `remove` synchronously and nothing on the server blocks waiting for a client). No fields, and
+   * deliberately none that could hold a secret: the reply (`Response::McpServers`) is the whole
+   * roster again and names everything this reducer needs, and a `save`'s env and header values live
+   * in the request alone -- see `runtime/mcpServers.ts`'s own header. */
+  | { readonly kind: "awaiting_mcp_servers" }
   /** The `Session log ⤓` export loop's own in-flight step (observability.md §4.7,
    * observability-plan.md Task 5): a `log/events` sent from the `export_session_log` case, or
    * from this SAME case advancing itself one page at a time, occupies the SAME ordinary slot
@@ -606,6 +618,20 @@ export interface AppState {
    * switch resets it. THE KEY ITSELF IS NEVER HERE: a typed key rides one `websearch_key` event
    * into one `websearch/key` request and is not kept by this state, this reducer or any other. */
   readonly webSearchKey: WebSearchKeyState;
+  /** The Settings sheet's "MCP servers" group (the MCP-in-Settings spec, user ruling 2026-10-05):
+   * the roster the daemon last reported and the sentence for a request it could not answer -- see
+   * {@link McpServersState}. Daemon-level, not session-scoped (the file belongs to the daemon's
+   * state directory), so nothing about a session switch resets it. THE VALUES OF A SAVED SERVER'S
+   * ENV AND HEADERS ARE NEVER HERE: they ride one `mcp_servers` event into one `mcp/servers`
+   * request and are kept by no state, this reducer or any other. */
+  readonly mcpServers: McpServersState;
+  /** A `list` asked for while the key row's own request held the ordinary slot, waiting for that
+   * request's reply (`sendMcpServers`'s own doc has why). The Settings sheet asks both questions
+   * the moment it opens, and the slot takes one at a time (Global Constraint 7), so the second
+   * would otherwise be refused on every open. `true` only between those two replies; carries no
+   * data, and in particular nothing a person typed -- a `save` or `remove` is never deferred, only
+   * this one parameterless read. Cleared by transport loss ({@link applyTransportLoss}). */
+  readonly queuedMcpList: boolean;
 }
 
 /** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
@@ -877,7 +903,22 @@ export type AppEvent =
    * not the chat, not a retry slot (a refused `set` is dropped, and the person types it again). The
    * test that pins this walks every string reachable from the state
    * (`runtime/webSearchKey.test.ts`'s `reaches`). */
-  | { readonly type: "websearch_key"; readonly action: WebsearchKeyAction };
+  | { readonly type: "websearch_key"; readonly action: WebsearchKeyAction }
+  /** One request about the configured MCP servers (the MCP-in-Settings spec, 2026-10-05): the
+   * Settings sheet dispatches `{ action: "list" }` when it opens, `{ action: "save", name, server }`
+   * from the form's Save and `{ action: "remove", name }` from a row's confirmed Remove -- the
+   * wire's own `McpServersAction`, passed through as the request's `params` so the event cannot
+   * name a verb the protocol does not have. Issued on the ordinary slot and REFUSED, never queued,
+   * when it is busy or there is no connection (the refusal is the sheet's own notice, not a
+   * transcript row -- see {@link mcpServersRefusal}); the one exception is a `list` asked for while
+   * the key row's request is in flight, which waits for it (see {@link sendMcpServers}).
+   *
+   * THE `save` EVENT CARRIES THE TYPED ENV AND HEADER VALUES, and this reducer is where they stop:
+   * they are copied into the one `send_request` effect and into nothing else -- not `mcpServers`,
+   * not `pendingIntent`, not the chat, not a retry slot (a refused `save` is dropped, and the
+   * person types it again). The test that pins this walks every string reachable from the state
+   * (`runtime/mcpServers.test.ts`'s `reaches`). */
+  | { readonly type: "mcp_servers"; readonly action: McpServersAction };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -1113,6 +1154,8 @@ export function initialState(): AppState {
     skills: null,
     queuedSkillSubmit: null,
     webSearchKey: INITIAL_WEB_SEARCH_KEY,
+    mcpServers: INITIAL_MCP_SERVERS,
+    queuedMcpList: false,
   };
 }
 
@@ -1424,6 +1467,79 @@ function sendWebSearchKey(applied: AppState, action: WebsearchKeyAction): [AppSt
   ];
 }
 
+/** Why an `mcp/servers` request cannot be sent right now, as the sentence the Settings sheet shows --
+ * or `null` when it can. The same two reasons, in the same order, as {@link webSearchKeyRefusal}
+ * (the two rows share one slot and one sheet): no connection to send it on, or the ordinary slot is
+ * held ({@link isOrdinarySlotBusy}). NOT `entry.kind === "ready"` either: the file belongs to the
+ * daemon's state directory, not to a session, so the group works before a session exists and with
+ * no model provider configured. */
+function mcpServersRefusal(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): string | null {
+  if (state.connection.type !== "connected") {
+    return MCP_SERVERS_NOT_CONNECTED;
+  }
+  if (isOrdinarySlotBusy(state)) {
+    return MCP_SERVERS_BUSY;
+  }
+  return null;
+}
+
+/** Whether an `mcp/servers` request would be refused right now -- the Settings sheet disables its
+ * Save, Edit and Remove buttons on exactly this, so a person is never offered a button the reducer
+ * will decline, and the values they typed are not spent on a refusal. The same function the
+ * `mcp_servers` case decides with, so the two cannot drift. */
+export function mcpServersBusy(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): boolean {
+  return mcpServersRefusal(state) !== null;
+}
+
+/** The wire half of the `mcp_servers` event: the one `mcp/servers` request, `action` as its params,
+ * or the refusal as the sheet's notice and nothing sent. `applied` is the caller's own
+ * already-`appliedCount`-bumped state. Sending clears the previous notice at once, so a stale
+ * failure is never shown beside a request that is already answering it. The env and header values
+ * in a `save` action are read from `action` into the effect and from nowhere else into anything.
+ *
+ * Two cases of `list` are not refusals, because the Settings sheet asks for one the instant it
+ * opens, right behind the key row's `websearch/key` `status`, and one slot takes one request at a
+ * time (Global Constraint 7) -- refusing it would show "another request is still in flight" on
+ * every open and leave the list empty:
+ *   - while the key row's own request is in flight, the `list` WAITS for it (`queuedMcpList`) and
+ *     goes out the instant that reply lands ({@link releaseQueuedMcpList});
+ *   - while an `mcp/servers` request is in flight, it is DROPPED: that reply is the whole roster
+ *     again (`Response::McpServers`), so a second `list` could only repeat it.
+ * `save` and `remove` are never deferred or dropped: they are refused like any other request, and
+ * the sheet greys their buttons on the same predicate ({@link mcpServersBusy}). */
+function sendMcpServers(applied: AppState, action: McpServersAction): [AppState, Effect[]] {
+  if (action.action === "list") {
+    if (applied.pendingIntent?.kind === "awaiting_mcp_servers") {
+      return [applied, []];
+    }
+    if (applied.connection.type === "connected" && applied.pendingIntent?.kind === "awaiting_websearch_key") {
+      return [{ ...applied, queuedMcpList: true, mcpServers: { ...applied.mcpServers, notice: null } }, []];
+    }
+  }
+  const refusal = mcpServersRefusal(applied);
+  if (refusal !== null) {
+    return [{ ...applied, mcpServers: { ...applied.mcpServers, notice: refusal } }, []];
+  }
+  return [
+    {
+      ...applied,
+      pendingIntent: { kind: "awaiting_mcp_servers" },
+      mcpServers: { ...applied.mcpServers, notice: null },
+    },
+    requestEffects([{ method: "mcp/servers", params: action }]),
+  ];
+}
+
+/** Sends the `list` that {@link sendMcpServers} deferred, if there is one, now that the key row's
+ * reply has freed the slot. A no-op otherwise, which is every reply but the first after the sheet
+ * opens. */
+function releaseQueuedMcpList(state: AppState): [AppState, Effect[]] {
+  if (!state.queuedMcpList) {
+    return [state, []];
+  }
+  return sendMcpServers({ ...state, queuedMcpList: false }, { action: "list" });
+}
+
 /** The mode chip's fixed cycle (auto-mode-plan.md Task 9): `ask -> auto -> plan -> ask`, ratified
  * as this exact order, not "the only possible total mapping" the way a two-arm toggle's own
  * opposite-of-the-current-value was -- a three-arm cycle has other total mappings, and this one
@@ -1639,7 +1755,20 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   // alone -- a failed `set` must not leave a row in the chat history of whatever session is on
   // screen, which is also where a key a daemon had echoed would otherwise persist.
   if (intent.kind === "awaiting_websearch_key") {
-    return [{ ...state, pendingIntent: null, webSearchKey: webSearchKeyAfterReply(state.webSearchKey, outcome) }, []];
+    // The reply frees the slot for the `list` the Settings sheet asked for right behind this
+    // request, if it did ({@link sendMcpServers}).
+    return releaseQueuedMcpList({
+      ...state,
+      pendingIntent: null,
+      webSearchKey: webSearchKeyAfterReply(state.webSearchKey, outcome),
+    });
+  }
+  // `awaiting_mcp_servers` is pulled out for the identical reason: the "MCP servers" group's own
+  // failure is its notice, not a transcript row, and a refused `save` must leave nothing in the chat
+  // history of whatever session is on screen -- the daemon's text may name the server definition
+  // the person was typing.
+  if (intent.kind === "awaiting_mcp_servers") {
+    return [{ ...state, pendingIntent: null, mcpServers: mcpServersAfterReply(state.mcpServers, outcome) }, []];
   }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
@@ -2228,6 +2357,11 @@ function applyTransportLoss(state: AppState): AppState {
     approvals: [],
     pendingIntent: null,
     queuedSkillSubmit: null,
+    // The `list` the Settings sheet deferred behind the key row's request ({@link
+    // AppState.queuedMcpList}) waited for a reply that can no longer come. Nothing to tell the
+    // person about it: the sheet shows the connection banner above it, and reopening the sheet asks
+    // again.
+    queuedMcpList: false,
     diffs,
   };
 }
@@ -3544,6 +3678,18 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     case "websearch_key": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       return sendWebSearchKey(applied, event.action);
+    }
+
+    // The Settings sheet's "MCP servers" group (the MCP-in-Settings spec, 2026-10-05): `mcp/servers`
+    // on the ordinary slot -- `list` when the sheet opens, `save`/`remove` from the form and the
+    // rows -- refused (never queued) when the slot is busy or the connection is down, the same
+    // stance `websearch_key` just above takes, since `mcp/servers` is bucketed `SLOT_BOUND` too
+    // (`runtime/methods.ts`). Like it, it needs no session and says nothing in the transcript: its
+    // refusal and its failure are the sheet's own notice. The one deferral is a `list` behind the
+    // key row's own request ({@link sendMcpServers}).
+    case "mcp_servers": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return sendMcpServers(applied, event.action);
     }
 
     default:

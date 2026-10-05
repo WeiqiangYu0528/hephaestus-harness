@@ -304,6 +304,18 @@ pub enum Response {
         /// `false`. An explicit `null` on the wire, never an omitted member.
         source: Option<WebsearchKeySource>,
     },
+    /// Answers `mcp/servers` — all three actions, with the same shape (the MCP-in-Settings
+    /// spec): a `save` or `remove` is answered exactly like the `list` that ran right after it,
+    /// so a client re-renders from the answer and never merges. **Never carries a secret value,
+    /// by construction:** each server is reported by its `env` and `headers` NAMES, so there is
+    /// no member a value could ride in. A value goes in and never comes back out.
+    McpServers {
+        /// Absolute path of the user-scope file the `save` and `remove` actions edit
+        /// (`$HEPH_STATE_DIR/mcp.json`).
+        path: String,
+        /// Every configured server, sorted by name then scope (user, project, flag).
+        servers: Vec<McpServerView>,
+    },
 }
 
 /// Where the web-search key the daemon would use comes from (docs/design/websearch.md), carried by
@@ -319,6 +331,58 @@ pub enum WebsearchKeySource {
     Env,
     /// The credentials file in the daemon's state directory.
     File,
+}
+
+/// One configured MCP server as `mcp/servers` reports it (the MCP-in-Settings spec): the wire
+/// view of one entry of one scope's file (docs/design/mcp.md §4.2). It carries the NAMES of an
+/// entry's environment variables and headers and never their values — there is no member a value
+/// could ride in, the rule `Response::WebsearchKey` holds for the search key. A name defined at
+/// several scopes appears once per scope, the lower entries marked `overridden_by`, because
+/// Settings shows what a higher scope is hiding as well as what is in effect.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct McpServerView {
+    /// The server's name: its key in the file's `mcpServers` object.
+    pub name: String,
+    /// The scope whose file defines this entry.
+    pub scope: McpScope,
+    /// `Some(scope)` when a higher scope defines the same name, so this entry is not in effect
+    /// (a higher scope replaces a lower one whole, docs/design/mcp.md §4.2); `None` for the
+    /// entry that is. An explicit `null` on the wire, never an omitted member.
+    pub overridden_by: Option<McpScope>,
+    /// The stdio server's executable; `None` when the entry has none.
+    pub command: Option<String>,
+    /// The stdio server's arguments, in order.
+    pub args: Vec<String>,
+    /// The HTTP server's endpoint; `None` when the entry has none.
+    pub url: Option<String>,
+    /// The names of the environment variables the entry sets. Names only — a value never
+    /// crosses the wire in a response.
+    pub env_keys: Vec<String>,
+    /// The names of the headers the entry sets. Names only, for the same reason.
+    pub header_keys: Vec<String>,
+    /// Why the effective entry cannot run — the `reason` of `McpStatus::Disabled`
+    /// (`crates/mcp/src/config.rs`): an unset `${VAR}`, both or neither of `command` and `url`, a
+    /// `"type"` that disagrees with the transport. `None` when it can, and always `None` for an
+    /// overridden entry (it is not in effect, so there is nothing to run). An explicit `null` on
+    /// the wire, never an omitted member.
+    pub problem: Option<String>,
+}
+
+/// The scope an MCP server definition lives at (docs/design/mcp.md §4.2), carried by
+/// `McpServerView::scope` and `McpServerView::overridden_by`. A fieldless enum, so a plain
+/// snake_case string is enough — no tag needed, the same shape `WebsearchKeySource` and
+/// `HiddenFilter` use. Declaration order IS precedence order, lowest first, and `Ord` follows
+/// it: it is also the order `Response::McpServers::servers` lists one name's scopes in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum McpScope {
+    /// `$HEPH_STATE_DIR/mcp.json` — the user's own file, and the only scope `mcp/servers`'s
+    /// `save` and `remove` write.
+    User,
+    /// `.mcp.json` in the project directory.
+    Project,
+    /// The file `--mcp-config PATH` names.
+    Flag,
 }
 
 /// One skill the session's project would offer, as `skill/list` reports it (docs/design/
@@ -403,11 +467,14 @@ impl Response {
     ///
     /// 22 -> 23 (docs/design/websearch.md, 2026-10-03 — a delta, never a literal): `WebsearchKey`
     /// is the only addition, answering `websearch/key`.
-    pub const VARIANTS: usize = 23;
+    ///
+    /// 23 -> 24 (the MCP-in-Settings spec, 2026-10-05 — a delta, never a literal): `McpServers`
+    /// is the only addition, answering `mcp/servers`.
+    pub const VARIANTS: usize = 24;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
-    /// 22-entry list below plus `"models"` reinserted at its declared position.
+    /// 23-entry list below plus `"models"` reinserted at its declared position.
     pub const NAMES: [&'static str; Self::VARIANTS] = [
         "initialized",
         "session_created",
@@ -432,6 +499,7 @@ impl Response {
         "skills",
         "mode_set",
         "websearch_key",
+        "mcp_servers",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -460,6 +528,7 @@ impl Response {
             Response::Skills { .. } => "skills",
             Response::ModeSet { .. } => "mode_set",
             Response::WebsearchKey { .. } => "websearch_key",
+            Response::McpServers { .. } => "mcp_servers",
         }
     }
 }
@@ -841,7 +910,42 @@ mod tests {
                 configured: true,
                 source: Some(WebsearchKeySource::File),
             },
+            Response::McpServers {
+                path: "/home/u/.hephaestus/mcp.json".to_string(),
+                servers: vec![
+                    sample_mcp_server_view(),
+                    McpServerView {
+                        scope: McpScope::Project,
+                        overridden_by: None,
+                        command: None,
+                        args: vec![],
+                        url: Some("https://mcp.example.com/rpc".to_string()),
+                        env_keys: vec![],
+                        header_keys: vec!["Authorization".to_string()],
+                        problem: Some(
+                            "environment variable \"MCP_TOKEN\" is not set and has no `:-default`"
+                                .to_string(),
+                        ),
+                        ..sample_mcp_server_view()
+                    },
+                ],
+            },
         ]
+    }
+
+    /// A user-scope stdio entry that a project-scope entry of the same name overrides.
+    fn sample_mcp_server_view() -> McpServerView {
+        McpServerView {
+            name: "github".to_string(),
+            scope: McpScope::User,
+            overridden_by: Some(McpScope::Project),
+            command: Some("npx".to_string()),
+            args: vec!["-y".to_string(), "server-github".to_string()],
+            url: None,
+            env_keys: vec!["GITHUB_TOKEN".to_string()],
+            header_keys: vec![],
+            problem: None,
+        }
     }
 
     /// Pins `Response::NAMES` against every real variant's `kind()`, in TRUE declaration
@@ -877,8 +981,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            22,
-            "Response has 22 variants (Models is exercised separately)"
+            23,
+            "Response has 23 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -944,6 +1048,7 @@ mod tests {
             "skills",
             "mode_set",
             "websearch_key",
+            "mcp_servers",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -1291,6 +1396,184 @@ mod tests {
             let round_tripped: WebsearchKeySource = serde_json::from_value(json).unwrap();
             assert_eq!(round_tripped, variant);
         }
+    }
+
+    /// The MCP-in-Settings spec's `mcp/servers` result, pinned literally: the tag, `path`, and
+    /// `servers` carrying every `McpServerView` member explicitly. Three honest states — a
+    /// user-scope stdio entry a project entry overrides (`overridden_by` set, `url` and
+    /// `problem` `null`), the effective project HTTP entry that cannot run (`overridden_by`,
+    /// `command` `null`, `problem` a sentence), and a daemon with no servers at all (`servers`
+    /// an empty array) — each `null` an explicit member, never an omitted one.
+    #[test]
+    fn mcp_servers_wire_shape_is_pinned() {
+        let cases = [
+            (
+                Response::McpServers {
+                    path: "/home/u/.hephaestus/mcp.json".to_string(),
+                    servers: vec![
+                        sample_mcp_server_view(),
+                        McpServerView {
+                            scope: McpScope::Project,
+                            overridden_by: None,
+                            command: None,
+                            args: vec![],
+                            url: Some("https://mcp.example.com/rpc".to_string()),
+                            env_keys: vec![],
+                            header_keys: vec!["Authorization".to_string()],
+                            problem: Some(
+                                "environment variable \"MCP_TOKEN\" is not set".to_string(),
+                            ),
+                            ..sample_mcp_server_view()
+                        },
+                    ],
+                },
+                serde_json::json!({
+                    "type": "mcp_servers",
+                    "path": "/home/u/.hephaestus/mcp.json",
+                    "servers": [
+                        {
+                            "name": "github",
+                            "scope": "user",
+                            "overridden_by": "project",
+                            "command": "npx",
+                            "args": ["-y", "server-github"],
+                            "url": null,
+                            "env_keys": ["GITHUB_TOKEN"],
+                            "header_keys": [],
+                            "problem": null,
+                        },
+                        {
+                            "name": "github",
+                            "scope": "project",
+                            "overridden_by": null,
+                            "command": null,
+                            "args": [],
+                            "url": "https://mcp.example.com/rpc",
+                            "env_keys": [],
+                            "header_keys": ["Authorization"],
+                            "problem": "environment variable \"MCP_TOKEN\" is not set",
+                        },
+                    ],
+                }),
+            ),
+            (
+                Response::McpServers {
+                    path: "/home/u/.hephaestus/mcp.json".to_string(),
+                    servers: vec![],
+                },
+                serde_json::json!({
+                    "type": "mcp_servers",
+                    "path": "/home/u/.hephaestus/mcp.json",
+                    "servers": [],
+                }),
+            ),
+        ];
+        for (response, expected) in cases {
+            assert_eq!(response.kind(), "mcp_servers");
+            let json = serde_json::to_value(&response).unwrap();
+            assert_eq!(json, expected);
+            let round_tripped: Response = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, response);
+        }
+    }
+
+    /// `mcp/servers` "never echoes a secret value" (the MCP-in-Settings spec): whatever the
+    /// state, the answer's members are exactly the tag plus `path` and `servers`, and a server's
+    /// are exactly the nine named ones — `env_keys` and `header_keys` are arrays of NAMES, and
+    /// nothing in the shape is a map a value could ride in. No later server code can put one
+    /// there without first changing this wire shape (and failing this test).
+    #[test]
+    fn mcp_servers_response_has_no_member_a_secret_could_ride_in() {
+        let value = serde_json::to_value(Response::McpServers {
+            path: "/home/u/.hephaestus/mcp.json".to_string(),
+            servers: vec![McpServerView {
+                header_keys: vec!["Authorization".to_string(), "X-Api-Key".to_string()],
+                ..sample_mcp_server_view()
+            }],
+        })
+        .unwrap();
+        let sorted_keys = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(sorted_keys(&value), vec!["path", "servers", "type"]);
+
+        let server = &value["servers"][0];
+        assert_eq!(
+            sorted_keys(server),
+            vec![
+                "args",
+                "command",
+                "env_keys",
+                "header_keys",
+                "name",
+                "overridden_by",
+                "problem",
+                "scope",
+                "url"
+            ]
+        );
+        for names in [&server["env_keys"], &server["header_keys"]] {
+            let names = names.as_array().expect("names are an array, not a map");
+            assert!(names.iter().all(serde_json::Value::is_string));
+        }
+        assert_eq!(
+            server["header_keys"],
+            serde_json::json!(["Authorization", "X-Api-Key"])
+        );
+    }
+
+    /// The three `scope` spellings a client matches on, pinned the way `WebsearchKeySource`'s and
+    /// `HiddenFilter`'s are — and a spelling the protocol does not define is a decode error, not
+    /// a defaulted scope.
+    #[test]
+    fn mcp_scope_wire_spellings_are_pinned() {
+        let variants = [
+            (McpScope::User, "user"),
+            (McpScope::Project, "project"),
+            (McpScope::Flag, "flag"),
+        ];
+        for (variant, expected) in variants {
+            let json = serde_json::to_value(variant).unwrap();
+            assert_eq!(json, serde_json::Value::String(expected.to_string()));
+            let round_tripped: McpScope = serde_json::from_value(json).unwrap();
+            assert_eq!(round_tripped, variant);
+        }
+        for bad in ["User", "global", "local", ""] {
+            assert!(
+                serde_json::from_value::<McpScope>(serde_json::Value::String(bad.to_string()))
+                    .is_err(),
+                "{bad:?} must not decode as a scope"
+            );
+        }
+    }
+
+    /// Declaration order is precedence order, lowest first (docs/design/mcp.md §4.2: user, then
+    /// project, then flag), and `McpScope`'s `Ord` is that order — so "sorted by name then scope
+    /// (user, project, flag)", the order `mcp/servers` lists servers in, is exactly a sort on the
+    /// `(name, scope)` pair, and "a HIGHER scope overrides" is exactly `>`.
+    #[test]
+    fn mcp_scope_orders_by_precedence_lowest_first() {
+        assert!(McpScope::User < McpScope::Project);
+        assert!(McpScope::Project < McpScope::Flag);
+
+        let mut entries = vec![
+            ("b", McpScope::Flag),
+            ("a", McpScope::Project),
+            ("b", McpScope::User),
+            ("a", McpScope::User),
+        ];
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                ("a", McpScope::User),
+                ("a", McpScope::Project),
+                ("b", McpScope::User),
+                ("b", McpScope::Flag),
+            ]
+        );
     }
 
     /// Test 7 (brief): `SessionSummary` serializes `last_turn`/`last_step` (both the `None`

@@ -17,12 +17,13 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table, RE-BUCKETED
  * gui.md §8 item 7, batch G2, again for item 9, diffs-plan.md Task 11, and again for compaction,
- * compaction-plan.md Task 12, and once more for docs/design/websearch.md's key field): the methods
- * reachable from a client code path that occupy the SINGLE in-flight ordinary slot (Global
- * Constraint 7) -- `initialize` (the connection handshake, `runtime/connection.ts`), `models/list`
- * + `session/list` + `session/create` + `stream/subscribe` (the entry sequence,
- * `runtime/entry.ts`), `session/resume` + `stream/unsubscribe` + `session/close` + `turn/submit` (the
- * switch/new/close/submit chains, `runtime/reducer.ts`), `blob/put` (paste-to-attach,
+ * compaction-plan.md Task 12, once more for docs/design/websearch.md's key field, and once more for
+ * the MCP-in-Settings spec's `mcp/servers`): the methods reachable from a client code path that
+ * occupy the SINGLE in-flight ordinary slot (Global Constraint 7) -- `initialize` (the connection
+ * handshake, `runtime/connection.ts`), `models/list` + `session/list` + `session/create` +
+ * `stream/subscribe` (the entry sequence, `runtime/entry.ts`), `session/resume` +
+ * `stream/unsubscribe` + `session/close` + `turn/submit` (the switch/new/close/submit chains,
+ * `runtime/reducer.ts`), `blob/put` (paste-to-attach,
  * `runtime/reducer.ts`'s `paste_image` case: measured client-side, sent on the ordinary slot
  * exactly like every other SLOT_BOUND method here, no new bypass) + `blob/get` (bucketed here on
  * the SAME reasoning as `blob/put` -- it rides the identical protocol shape and slot -- even
@@ -105,7 +106,23 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * to solve. Its capability is `Capability::Models` (the standing the other session-less,
  * deployment-scoped method has), already served and already required by `models/list`, so no
  * capability changes and none is added. `methods.test.ts`'s layer-1 walk drives it directly,
- * the same way it drives `session/setMode`. */
+ * the same way it drives `session/setMode`.
+ *
+ * `mcp/servers` (the MCP-in-Settings spec, 2026-10-05; `Request::McpServers`, PROTOCOL_VERSION
+ * 24 -> 25): the ninth method to go through the re-bucketing shape, and the third to enter `NEVER`
+ * as a brand-new method and leave it in a later commit (`blob/put`/`blob/get` and `websearch/key`
+ * are the first two). It entered `NEVER` because nothing sent it yet; the Settings sheet's "MCP
+ * servers" group is its sender (`runtime/reducer.ts`'s `mcp_servers` case: `list` when the sheet
+ * opens, `save` from the form, `remove` from a row's confirmed Remove), so it moves here in the same
+ * commit. Bucketed here rather than `CONTROL` for the identical reasoning `websearch/key` states:
+ * the daemon answers all three actions synchronously from a file in its state directory and
+ * nothing on the server blocks waiting for a client's answer, so there is no deadlock for a bypass
+ * to solve. Its capability is `Capability::Models`, already served and already required by
+ * `models/list` and `websearch/key`, so no capability changes and none is added. It shares the
+ * ordinary slot with `websearch/key` and the Settings sheet asks both questions when it opens, so
+ * the reducer lets a `list` wait for the key row's reply instead of refusing it
+ * (`runtime/reducer.ts`'s `sendMcpServers`). `methods.test.ts`'s layer-1 walk drives it directly,
+ * the same way it drives `websearch/key`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -125,6 +142,7 @@ export const SLOT_BOUND = [
   "skill/list",
   "log/events",
   "websearch/key",
+  "mcp/servers",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
@@ -177,7 +195,17 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * landed and why. The clause that used to end this paragraph ("until then no client can reach it,
  * and the key it carries has no client-side home at all") is deleted with it: the key has still
  * no client-side home, by design -- `runtime/webSearchKey.ts` explains why -- but the method now
- * has a client path. */
+ * has a client path.
+ *
+ * `mcp/servers` (the MCP-in-Settings spec, 2026-10-05; `Request::McpServers`, PROTOCOL_VERSION
+ * 24 -> 25) entered here as a brand-new method, decided into `NEVER` only because no web-client
+ * code path sent it yet, and moved OUT of this bucket with its sender, the Settings sheet's "MCP
+ * servers" group -- see `SLOT_BOUND`'s own doc for where it landed and why, the third time this
+ * bucket has held a new method for exactly one task (`blob/put`/`blob/get`, `websearch/key`). The
+ * clause that used to end this paragraph ("until then no client can reach it, and the secret values
+ * it carries have no client-side home at all") is deleted with it: the values have still no
+ * client-side home, by design -- `runtime/mcpServers.ts` explains why -- but the method now has a
+ * client path. What is left here is the three `log/*` methods no client path reaches. */
 export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test

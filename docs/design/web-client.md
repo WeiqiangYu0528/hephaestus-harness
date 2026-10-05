@@ -1210,6 +1210,20 @@ clears `data-theme` on `<html>` (`ui/theme.ts`'s `applyTheme`) and persists the 
 `localStorage` key — a client-local, web-only affordance with no protocol method and no TUI
 counterpart.
 
+The Settings sheet is no longer theme-only (2026-10-05): below Theme it has two groups that talk to
+the daemon, each one entry in `SettingsSheet`'s list of groups. **Web search**
+([websearch.md](websearch.md), 2026-10-03) holds the search provider's key, typed once and never
+shown again. **MCP servers** (`ui/McpServers.tsx`) lists every server the daemon is configured with
+(`mcp/servers` `list`, asked when the sheet opens) and adds, edits and removes the ones in the
+user-scope file `~/.hephaestus/mcp.json` (`save`, `remove`); project and `--mcp-config` entries carry
+a tag and are not editable, no particular server is built in, and a saved change reaches new
+sessions only. Both are write-only for secrets: an environment or header value is typed into a
+password input, leaves component state on Save or Cancel, rides one request and is held by no store;
+the daemon answers with names, and an Edit's saved key comes back as an empty row marked "saved",
+sent as `null` (keep what is stored) unless retyped. Both are ordinary requests on the one
+in-flight slot (`runtime/methods.ts`'s `SLOT_BOUND`), so the reducer sends the list the moment the
+key row's status reply frees the slot instead of refusing it.
+
 **Visual identity superseded 2026-09-03 by
 [docs/plans/ui-product-pass.md](../plans/ui-product-pass.md), the identity of record; the
 architecture this section describes — one semantic token layer, themed twice, no raw hex,
