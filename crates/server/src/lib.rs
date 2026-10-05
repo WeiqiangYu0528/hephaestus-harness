@@ -26,6 +26,10 @@ mod hooks;
 mod mcp_live;
 pub mod mcp_ops;
 pub mod mcp_pins;
+// docs/design/mcp.md §15.1: what the daemon last learned about each server's tools, and the
+// background warm-up that learns it — crate-private, the visibility `mcp_live` above has, since
+// `McpLive` is its only caller.
+mod mcp_roster;
 mod mcp_settings;
 pub mod recovery;
 pub mod schema;

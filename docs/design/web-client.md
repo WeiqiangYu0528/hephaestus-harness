@@ -841,7 +841,7 @@ The TypeScript port of `crates/tui/src/chat.rs:101-178`, member for member:
 | `ChatItem` | Carries | From |
 |---|---|---|
 | `user` | `text`, `echo: EchoState` | `UserMessage { origin: Human \| Steer }` |
-| `origin_note` | `origin: UserOrigin`, `text` | `UserMessage` with any other origin — a dim one-liner labelled by origin |
+| `origin_note` | `origin: UserOrigin`, `text` | `UserMessage` with any other origin — a dim one-liner labelled by origin; a `skill` note, and the `synthetic` MCP tool catalog (text opening `<available_mcp_tools>`, mcp.md §15.2), collapse to `skill: <name> (<size>)` / `MCP tools (<size>)` and expand to their sanitized text on a click |
 | `assistant` | `thinking`, `text` | `AssistantMessage` |
 | `streaming` | `step: StepId`, `thinking`, `text` | grows from `StreamDelta`; replaced in place by the step's `AssistantMessage` |
 | `tool` | `ToolCard { call, name, summary, state }` | one per declared `ToolCallRef`, in declared order |

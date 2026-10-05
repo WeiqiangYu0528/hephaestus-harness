@@ -239,6 +239,21 @@ impl<'a> ObservingMcp<'a> {
             .cloned()
     }
 
+    /// Every `ServerEntry` a `roster` call returned during this turn — the last one for each
+    /// server, in name order. What `McpLive::observed` takes after the turn to keep the daemon's
+    /// roster cache (docs/design/mcp.md §15.1) in step with what the model was actually shown:
+    /// like the post-turn `McpServerObserved` loop it needs no MCP round trip, since these were
+    /// fetched inside `mcp_search`'s own gated `Tool::execute`. Empty when no `roster` call ran.
+    #[must_use]
+    pub fn rostered(&self) -> Vec<ServerEntry> {
+        self.entries
+            .lock()
+            .expect("observed-entry mutex poisoned")
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// A cheap `Arc` clone of the SAME shared entries map [`Self::entry`] reads from — the seam
     /// `crate::mcp_pins::TurnScopedApprovals` needs (mcp-plan.md Global Constraint 9/18, Task
     /// 16's own finding: `AllowlistPolicy::decide` must never itself connect to the live `Pool`
@@ -628,5 +643,56 @@ mod tests {
             Duration::from_secs(1),
         );
         assert_eq!(observing.touched(), vec!["alpha".to_string()]);
+    }
+
+    #[test]
+    fn rostered_is_empty_until_a_roster_call_runs_and_ignores_calls() {
+        // docs/design/mcp.md §15.1: what `McpLive::observed` takes after a turn. A turn that
+        // never called `mcp_search` (or only called `mcp_call`, which returns no roster) hands
+        // over nothing.
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        assert!(observing.rostered().is_empty());
+        observing.call(
+            "alpha",
+            "echo",
+            serde_json::json!({}),
+            Duration::from_secs(1),
+        );
+        assert!(
+            observing.rostered().is_empty(),
+            "a tools/call carries no roster"
+        );
+    }
+
+    #[test]
+    fn rostered_is_every_entry_a_roster_call_returned_in_name_order_the_latest_for_each() {
+        let pool = Arc::new(Pool::new(two_server_config()));
+        let adapter = McpAdapter::new(pool);
+        let observing = ObservingMcp::new(&adapter);
+        observing.roster(Some("beta"));
+        assert_eq!(
+            observing
+                .rostered()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["beta"],
+            "a filtered roster records only the server it named"
+        );
+        observing.roster(None);
+        observing.roster(Some("alpha"));
+        let rostered = observing.rostered();
+        assert_eq!(
+            rostered
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"],
+            "one entry per server, sorted, however many times each was rostered"
+        );
+        assert_eq!(Some(rostered[0].clone()), observing.entry("alpha"));
+        assert_eq!(Some(rostered[1].clone()), observing.entry("beta"));
     }
 }

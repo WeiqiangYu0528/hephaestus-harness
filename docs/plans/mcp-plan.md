@@ -107,13 +107,19 @@ Code comments cite these by number, as `core`'s, `gateway`'s and `vcs`'s do.
    (Amendment 5's consequential edits); a task that lands pool IO without it has left the hard
    rules' own list stale, which is the failure that paragraph's list shape exists to prevent.
    **A task that adds a thread here is a defect**, and a task that adds a background poller has
-   built §3.4's deferred SSE channel by accident.
+   built §3.4's deferred SSE channel by accident. *(Amended 2026-10-05, mcp.md §15.1: "here" is
+   `crates/mcp`, whose invariant this is. `server`'s warm-up is one bounded thread per trigger —
+   not a poller, no timer, no retry ladder — spawned by `McpLive`, never by `Server::handle`.)*
 8. **The closed surface is untouched.** `SurfaceEvent::VARIANTS` stays 5. No task may add a
    surface variant, and `project()` continues to ignore every `JournalEvent`.
 9. **Global Constraint 18 is not weakened.** Every MCP round trip happens inside a
    `Tool::execute` that `core::step` dispatched after `orchestrator::gate` returned `Proceed`.
    `crates/mcp` is reachable from no other path, and `crates/tools/src` never names
    `hephaestus_mcp` — both proven by test, not by review (Tasks 10, 16).
+   **Amended 2026-10-05 (docs/design/mcp.md §15.1), for one call:** the `tools/list` of a *trusted*
+   server — one in the user-scope file, or one whose server-level pin answers `Pinned` — made by the
+   daemon's background warm-up. The user's own configuration is the consent; an untrusted server is
+   never started by it, and no `tools/call` is made outside the gate.
 10. **Constants cite provenance.** `crates/mcp/src/constants.rs` carries every `pub const` with a
     `PROVENANCE:` comment and the `include_str!` self-reading test copied from
     `crates/core/src/config.rs` and `crates/vcs/src/config.rs`. "Seemed reasonable" is not

@@ -56,7 +56,17 @@
 //! exactly as pure as the first paragraph claims. Only [`LiveIngredients`] and
 //! [`RediscoveringNoProviders`], `cli`'s production ingredients, are given a source. A changed config
 //! never touches the dispatch thread beyond those reads: the new pool is built lazily, and a server
-//! process is spawned, as before, inside `mcp_search`/`mcp_call` on a turn thread.
+//! process is spawned, as before, inside `mcp_search`/`mcp_call` on a turn thread — **with one
+//! exception, since 2026-10-05 (docs/design/mcp.md §15.1), which is a thread of its own and adds
+//! nothing to this list:** after the startup load, after a reload and at `session/create`, a
+//! background `mcp-warm-up` thread asks the pool for the tool list of each *trusted* server (the user
+//! scope, or a server a pin approves; an unapproved one is never started), so that the first turn's
+//! `<available_mcp_tools>` message can tell the model what exists. Dispatch only claims the work under
+//! a lock and returns (`AgentIngredients::mcp_warm_up`), renders the message from memory when a
+//! session's first turn starts (`AgentIngredients::mcp_catalog`, never waiting on a server), and
+//! hands a turn's own rosters to a cache (`AgentIngredients::mcp_observed`): no MCP round trip, no
+//! file read beyond the reload check above. Every ingredients type in this file's own tests keeps the
+//! defaults (`None`, and two no-ops), so every existing `handle` test stays as pure as before.
 
 // concurrent-turns-plan.md Task 2: `Ref`/`RefMut` join `RefCell` — `SinkCell::{read,write}`'s
 // `Shared` arm names them directly (`StoreSink`'s own doc explains the enum they back).
@@ -275,6 +285,42 @@ pub trait AgentIngredients: Send + Sync {
     /// (`with_mcp_source`).
     fn mcp_source(&self) -> Option<Arc<McpSource>> {
         None
+    }
+
+    /// The `<available_mcp_tools>` message a session's first turn carries (docs/design/mcp.md
+    /// §15.2): what this daemon knows of its configured MCP servers' tools, rendered now from its
+    /// roster cache and **never waiting on a server** — `None` when no server is configured (no
+    /// message at all) and for every build without a live MCP configuration. `dispatch_submit_turn`
+    /// is the one caller, and asks only for a session whose `Preamble` offers `mcp_search` and
+    /// `mcp_call`, on its first turn. Default: `None`, kept by every ingredients type in this file's
+    /// own tests, so every existing `handle` test keeps the prelude it always had. Overridden by
+    /// [`LiveIngredients`], over its [`McpLive`].
+    fn mcp_catalog(&self) -> Option<String> {
+        None
+    }
+
+    /// Starts, in the background, the warm-up of any trusted MCP server that has no tool list yet
+    /// or whose last attempt failed (docs/design/mcp.md §15.1) — the retry a failure waits for.
+    /// `session/create` calls it right after `catalog()`, which is what has just run the reload
+    /// check, so it sees the configuration the new session's `Preamble` was built from. Returns at
+    /// once and contacts nothing on the calling thread: the work is a thread, and an untrusted
+    /// server is never started by it. Default: nothing — as for [`mcp_catalog`](
+    /// AgentIngredients::mcp_catalog), overridden by [`LiveIngredients`] and
+    /// [`RediscoveringNoProviders`] over the daemon's one [`McpLive`].
+    fn mcp_warm_up(&self) {}
+
+    /// Hands the daemon the rosters a finished turn's `mcp_search` fetched (docs/design/mcp.md
+    /// §15.1): `ops` is the adapter that turn ran against (so a daemon can tell it from a pool a
+    /// reload has since replaced) and `entries` what each `roster` call returned, which
+    /// `ObservingMcp` already gathered for the post-turn `McpServerObserved` loop. No MCP round
+    /// trip and no waiting — it records what was fetched inside `mcp_search`'s own gated
+    /// `Tool::execute`. Called from the dispatch thread on the inline path and from the turn thread
+    /// on the threaded one, hence `&self` over `Send + Sync` state. Default: nothing.
+    fn mcp_observed(
+        &self,
+        _ops: &Arc<dyn hephaestus_core::McpOperations>,
+        _entries: &[hephaestus_core::ServerEntry],
+    ) {
     }
 
     /// The live web seam for this build (webfetch-plan.md Task 11, webfetch.md §7.5): the
@@ -703,6 +749,16 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// configure whether or not a model is.
     fn mcp_source(&self) -> Option<Arc<McpSource>> {
         self.live.as_ref().map(|live| live.source())
+    }
+
+    /// A daemon with no provider yet creates sessions too, and a server that failed at start may
+    /// have been fixed since: the retry `session/create` owes it (docs/design/mcp.md §15.1) runs
+    /// here as it does on [`LiveIngredients`], over the same holder `rediscover` hands on. There is
+    /// no `mcp_catalog` or `mcp_observed` override: this type never runs a turn.
+    fn mcp_warm_up(&self) {
+        if let Some(live) = &self.live {
+            live.warm_up();
+        }
     }
 
     /// Runs the SAME ladder `cli`'s startup `load_config` runs (`hephaestus_core::discover_config`,
@@ -1824,6 +1880,32 @@ impl AgentIngredients for LiveIngredients {
     /// (docs/design/mcp.md §14): what `mcp/servers` lists and edits, and what `mcp()` re-reads.
     fn mcp_source(&self) -> Option<Arc<McpSource>> {
         self.live.as_ref().map(|live| live.source())
+    }
+
+    /// Rendered by the daemon's [`McpLive`] (docs/design/mcp.md §15.2): `None` without a source —
+    /// a daemon whose bundle is fixed at start has no roster cache to render from, and says
+    /// nothing, exactly as before this existed.
+    fn mcp_catalog(&self) -> Option<String> {
+        self.live.as_ref().and_then(|live| live.catalog())
+    }
+
+    /// The warm-up `session/create` owes a failed or unlisted trusted server (docs/design/mcp.md
+    /// §15.1), through the same holder.
+    fn mcp_warm_up(&self) {
+        if let Some(live) = &self.live {
+            live.warm_up();
+        }
+    }
+
+    /// What a finished turn's `mcp_search` fetched, into the same holder's roster cache.
+    fn mcp_observed(
+        &self,
+        ops: &Arc<dyn hephaestus_core::McpOperations>,
+        entries: &[hephaestus_core::ServerEntry],
+    ) {
+        if let Some(live) = &self.live {
+            live.observed(ops, entries);
+        }
     }
 
     /// Always `Some` (webfetch-plan.md Task 11): the daemon's one [`WebAdapter`](
@@ -4621,6 +4703,11 @@ impl Server {
         // comment), so the `Preamble` authored below and the tools an `Agent` is actually built
         // with can never drift apart.
         let tools = self.ingredients.catalog();
+        // docs/design/mcp.md §15.1: right AFTER `catalog()`, which is what ran the reload check —
+        // so the warm-up sees the configuration this session's `Preamble` was just built from. It
+        // returns at once (the work is a background thread) and starts only trusted servers; a
+        // build with no live MCP configuration keeps the trait's no-op default.
+        self.ingredients.mcp_warm_up();
         let prompt = build_system_prompt(Path::new(cwd), self.home_dir.as_deref(), &tools);
 
         // The sink emits each appended event as a `stream/event` AT APPEND TIME
@@ -4961,6 +5048,30 @@ impl Server {
         })
     }
 
+    /// The `<available_mcp_tools>` prelude message for `session`'s next submission, or `None`
+    /// (docs/design/mcp.md §15.2): due only on the session's first turn
+    /// ([`mcp_catalog_due`], read off the log) and only when the daemon has a catalog to give
+    /// ([`AgentIngredients::mcp_catalog`] — `None` when no server is configured). Attributed
+    /// `UserOrigin::Synthetic`: harness-generated, and `project()` never branches on origin, so the
+    /// model reads it as an ordinary user message, in the slot `dispatch_submit_turn` gives it.
+    /// Cheap: one early-ending scan of the log, and on a first turn the reload check and an
+    /// in-memory render — no server is contacted and none is waited for.
+    fn mcp_catalog_injection(&self, session: &SessionId) -> Option<PreludeInjection> {
+        let due = self
+            .store()
+            .log(session)
+            .ok()
+            .is_some_and(|log| mcp_catalog_due(log.events()));
+        if !due {
+            return None;
+        }
+        let text = self.ingredients.mcp_catalog()?;
+        Some(PreludeInjection {
+            origin: UserOrigin::Synthetic,
+            content: vec![ContentBlock::Text { text }],
+        })
+    }
+
     /// `turn/submit` (Task 10; streaming per the §6.4 split): builds a `core::Agent` over a
     /// [`StoreSink`] wrapping this session and runs one turn to completion. Turn events reach
     /// subscribers AT APPEND TIME (spec §6.4.2): the sink emits each `stream/event` the
@@ -5088,6 +5199,17 @@ impl Server {
             });
         }
 
+        // docs/design/mcp.md §15.2: the `<available_mcp_tools>` message — on a session's first
+        // turn, when its tool list has `mcp_search` and `mcp_call` — is rendered here, from the
+        // daemon's roster cache, without waiting on any server, and pushed onto `injections`
+        // right BEHIND the skills catalog (inside the skills block below, or just after it when
+        // that block does not run). Computed up front, and consumed at exactly one of the two
+        // places, so a submission the skills block refuses (an unknown name) has marked nothing:
+        // whether the message is due is read off the session's own log (a user message is already
+        // there or it is not), never off a flag set on the way, so a submission that fails before
+        // the prelude does not count as the first turn.
+        let mut mcp_catalog = self.mcp_catalog_injection(&session);
+
         // skills-plan.md Task 10 (docs/design/skills.md §5.3, §4.4, §4.5), BEFORE `Agent::new`:
         // resolve every named skill against a FRESH scan (Global Constraint 19 — never the
         // frozen catalog), expand each, and prepend the frozen catalog on this session's first
@@ -5181,6 +5303,12 @@ impl Server {
                 }
             }
 
+            // docs/design/mcp.md §15.2: the MCP catalog takes the slot right behind the skills
+            // catalog (whether or not this turn carried one), ahead of every expanded body — each
+            // body's `SkillExpanded.slot` below is `injections.len()` at its own push, so it
+            // already counts this message.
+            injections.extend(mcp_catalog.take());
+
             // skills.md §4.4's slot table: expanded bodies follow the catalog, in submission
             // order. `injections.len()` at each push IS the slot `SkillExpanded` records,
             // since `Agent::run_turn` numbers prelude slots from 0 in exactly this vec's order
@@ -5216,6 +5344,10 @@ impl Server {
                 }
             }
         }
+
+        // docs/design/mcp.md §15.2: a session with no skills served and none named never entered
+        // the block above; its MCP catalog goes here, still ahead of any hook's context.
+        injections.extend(mcp_catalog.take());
 
         // hooks-plan.md Task 10 (hooks.md §3.1, §10): `UserPromptSubmit`, before the `Agent` is
         // built, its own `additionalContext` (if any) pushed to `injections` AFTER the skills
@@ -5708,7 +5840,14 @@ impl Server {
         // the result down `StoreOp::ObserveMcp`, whose handler calls the same
         // `append_mcp_observations`. Before Task 4c this loop lived here and nowhere else, and a
         // threaded turn appended no `McpServerObserved` at all.
-        if let Some((_, pins)) = &seams.mcp {
+        if let Some((mcp_ops, pins)) = &seams.mcp {
+            // docs/design/mcp.md §15.1: what this turn's `mcp_search` fetched also feeds the
+            // daemon's roster cache, so the next session's catalog lists those tools. In memory
+            // only — the rosters were fetched inside the tool call, as above.
+            if let Some(observing) = &observing_mcp {
+                self.ingredients
+                    .mcp_observed(mcp_ops, &observing.rostered());
+            }
             let observed = collect_mcp_observations(pins, observing_mcp.as_ref());
             if let Err(e) = self.append_mcp_observations(
                 &session,
@@ -6295,7 +6434,14 @@ impl Server {
                             // observed as finished, matching the inline path's own ordering.
                             // Fire-and-forget: nothing here waits on an answer, and a dropped
                             // channel means dispatch is already gone.
-                            if let Some((_, pins)) = &seams.mcp {
+                            if let Some((mcp_ops, pins)) = &seams.mcp {
+                                // docs/design/mcp.md §15.1: the same hand-off the inline path
+                                // makes, from this thread — `ingredients` is the `Arc` this
+                                // closure already holds for `build()`, and the call records into
+                                // memory only.
+                                if let Some(observing) = &observing_mcp {
+                                    ingredients.mcp_observed(mcp_ops, &observing.rostered());
+                                }
                                 let observed =
                                     collect_mcp_observations(pins, observing_mcp.as_ref());
                                 if !observed.is_empty() {
@@ -7867,6 +8013,41 @@ impl hephaestus_core::CompactionHooks for ServerCompactionHooks {
         )?;
         Ok(slot_after_skills + 1)
     }
+}
+
+/// Whether the `<available_mcp_tools>` message is due for the session whose log is `events`
+/// (docs/design/mcp.md §15.2): its `Preamble` offers both MCP proxy tools **and** no user message
+/// has been logged yet. The second half is what makes it once-per-session without a flag of its
+/// own: a turn's prelude messages are appended by `Agent::run_turn` itself, at its first step, so
+/// "the log holds a user message" is exactly "a turn got as far as its prelude" — and a submission
+/// that failed before that (an unknown skill, a hook's refusal, a `build()` error) leaves none, and
+/// the next one is the first turn again. The skills catalog's own once-ness is a flag the store sets
+/// as it builds the injection, which marks a submission that then fails; this cannot be marked early
+/// because nothing is marked. The scan stops at the first user message, which a first turn appends
+/// within its first few events, so it reads a handful of events however long the session has run.
+///
+/// The first half reads the session's own `Preamble`, not the daemon's current configuration: a
+/// session created before a server was added has no `mcp_search` to be told about, and one created
+/// before every server was removed still has.
+fn mcp_catalog_due(events: &[Event]) -> bool {
+    let mut offers_the_pair = false;
+    for event in events {
+        let EventBody::Surface(surface) = &event.body else {
+            continue;
+        };
+        match surface {
+            SurfaceEvent::Preamble(preamble) => {
+                let offers = |name: &str| preamble.tools.iter().any(|tool| tool.name == name);
+                offers_the_pair = offers(hephaestus_core::policy::MCP_SEARCH_TOOL_NAME)
+                    && offers(hephaestus_core::policy::MCP_CALL_TOOL_NAME);
+            }
+            SurfaceEvent::UserMessage(_) => return false,
+            SurfaceEvent::AssistantMessage(_)
+            | SurfaceEvent::ToolResult(_)
+            | SurfaceEvent::Shadow(_) => {}
+        }
+    }
+    offers_the_pair
 }
 
 /// skills.md §11.2's re-append (compaction.md §8.3's ruling, which this spec's plan consumes):
@@ -12583,6 +12764,10 @@ mod tests {
             // own doc: "a new impl that forgets to add itself to `named` below makes the count
             // assertion fail first."
             "TimedQueueIngredients",
+            // docs/design/mcp.md §15 (this file's `McpCatalogProbe`, in the section that closes
+            // this module) wraps another ingredients type to record the three MCP-catalog hooks —
+            // one more `impl AgentIngredients for` block this census must name.
+            "McpCatalogProbe",
         ];
         assert_eq!(
             named.len(),
@@ -12683,6 +12868,13 @@ mod tests {
             "TimedQueueIngredients must keep the trait's no-op default skills() too, like every \
              other test double here — it exists only to script per-session timed turns for the \
              concurrent-turns throughput fixture, not to exercise skills"
+        );
+        assert!(
+            McpCatalogProbe::over(Box::new(EchoIngredients), None, false)
+                .0
+                .skills()
+                .is_none(),
+            "McpCatalogProbe answers a skill source only when it was built with one"
         );
     }
 
@@ -25553,5 +25745,616 @@ mod tests {
                 .mcp_source()
                 .is_none()
         );
+    }
+
+    // =====================================================================================
+    // docs/design/mcp.md §15: the model's MCP tool catalog — the first-turn prelude message, the
+    // warm-up trigger at `session/create` and the post-turn hand-off of a turn's rosters. The
+    // rendering itself is `core::render_mcp_catalog`'s (tested there) and the cache and the
+    // warm-up are `mcp_roster`'s and `mcp_live`'s; what is proven HERE is `dispatch`'s own part:
+    // when the message is due, where it goes, and that the hooks are called from both turn paths.
+    // =====================================================================================
+
+    /// What an [`McpCatalogProbe`] saw, kept by the test (the `Server` owns the probe itself).
+    #[derive(Clone)]
+    struct ProbeLog {
+        /// Calls of `mcp_warm_up`.
+        warm_ups: Arc<std::sync::atomic::AtomicUsize>,
+        /// Every `mcp_observed` hand-off, in order.
+        hand_offs: Arc<Mutex<Vec<HandOff>>>,
+        /// Whether `catalog()` offers the `mcp_search`/`mcp_call` pair — flipped by a test to
+        /// create a session that does not have it.
+        offer_pair: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// One `mcp_observed` call.
+    #[derive(Debug, PartialEq)]
+    struct HandOff {
+        /// Whether `ops` was the pool the probe's own `mcp()` answers — the one in force.
+        in_force: bool,
+        /// Each server the turn's rosters named, with the tool count its `Ready` status reported.
+        servers: Vec<(String, u32)>,
+    }
+
+    impl ProbeLog {
+        fn warm_ups(&self) -> usize {
+            self.warm_ups.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn hand_offs(&self) -> Vec<HandOff> {
+            std::mem::take(&mut *self.hand_offs.lock().expect("hand-offs"))
+        }
+    }
+
+    /// Wraps another `AgentIngredients` and answers the three MCP-catalog hooks itself: a canned
+    /// `mcp_catalog`, a count of `mcp_warm_up` calls and a record of every `mcp_observed`. `build`,
+    /// `roster` and `mcp` are the wrapped type's (so a turn runs exactly as it does there), and
+    /// `catalog` is the built-ins plus the MCP pair, or the built-ins alone — the knob
+    /// [`ProbeLog::offer_pair`] turns, to make a session whose `Preamble` has no pair.
+    struct McpCatalogProbe {
+        inner: Box<dyn AgentIngredients>,
+        skills: Option<LiveSkillSource>,
+        catalog_text: Option<String>,
+        log: ProbeLog,
+    }
+
+    impl McpCatalogProbe {
+        /// A probe over `inner` that answers `catalog_text` as the catalog, with a real skill
+        /// source when `with_skills` (over `LocalFsOperations`, like `SkillAwareIngredients`).
+        fn over(
+            inner: Box<dyn AgentIngredients>,
+            catalog_text: Option<&str>,
+            with_skills: bool,
+        ) -> (Self, ProbeLog) {
+            let log = ProbeLog {
+                warm_ups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                hand_offs: Arc::new(Mutex::new(Vec::new())),
+                offer_pair: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            };
+            let probe = McpCatalogProbe {
+                inner,
+                skills: with_skills.then(|| {
+                    LiveSkillSource::new(Box::new(hephaestus_core::LocalFsOperations), None)
+                }),
+                catalog_text: catalog_text.map(str::to_string),
+                log: log.clone(),
+            };
+            (probe, log)
+        }
+    }
+
+    impl AgentIngredients for McpCatalogProbe {
+        fn build(
+            &self,
+            cwd: &Path,
+            model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            self.inner.build(cwd, model)
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            self.inner.roster()
+        }
+
+        fn skills(&self) -> Option<&dyn SkillSource> {
+            self.skills
+                .as_ref()
+                .map(|source| source as &dyn SkillSource)
+        }
+
+        fn catalog(&self) -> Vec<Box<dyn Tool>> {
+            if self
+                .log
+                .offer_pair
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                hephaestus_core::catalog_with(hephaestus_core::CatalogFeatures {
+                    mcp: true,
+                    websearch: false,
+                })
+            } else {
+                hephaestus_core::catalog()
+            }
+        }
+
+        fn mcp(&self) -> Option<McpBundle> {
+            self.inner.mcp()
+        }
+
+        fn mcp_catalog(&self) -> Option<String> {
+            self.catalog_text.clone()
+        }
+
+        fn mcp_warm_up(&self) {
+            self.log
+                .warm_ups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn mcp_observed(
+            &self,
+            ops: &Arc<dyn hephaestus_core::McpOperations>,
+            entries: &[hephaestus_core::ServerEntry],
+        ) {
+            let in_force = self
+                .inner
+                .mcp()
+                .is_some_and(|(current, _)| Arc::ptr_eq(&current, ops));
+            let servers = entries
+                .iter()
+                .map(|entry| {
+                    let tools = match entry.status {
+                        hephaestus_events::McpStatus::Ready { tools, .. } => tools,
+                        _ => u32::MAX,
+                    };
+                    (entry.name.clone(), tools)
+                })
+                .collect();
+            self.log
+                .hand_offs
+                .lock()
+                .expect("hand-offs")
+                .push(HandOff { in_force, servers });
+        }
+
+        /// `build` is not free of side effects for every wrapped type; see the trait's own doc.
+        fn context_window(&self, _cwd: &Path, _model: &str) -> Option<u32> {
+            None
+        }
+    }
+
+    /// The catalog text the probe answers: tagged like the real block, so it is recognizable.
+    const PROBE_CATALOG: &str = "<available_mcp_tools>\nprobe catalog\n</available_mcp_tools>";
+
+    /// The prelude of turn 0's first step: `(slot, origin, text)`, by slot.
+    fn first_prelude(events: &[Event]) -> Vec<(u16, UserOrigin, String)> {
+        let mut prelude: Vec<(u16, UserOrigin, String)> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(m)) if m.step == StepId::new(0, 0) => {
+                    let text = match m.content.as_slice() {
+                        [ContentBlock::Text { text }] => text.clone(),
+                        other => panic!("expected one Text block, got {other:?}"),
+                    };
+                    Some((m.slot, m.origin, text))
+                }
+                _ => None,
+            })
+            .collect();
+        prelude.sort_by_key(|(slot, _, _)| *slot);
+        prelude
+    }
+
+    /// How many user messages in the whole log carry the probe's catalog.
+    fn catalog_messages(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.body,
+                    EventBody::Surface(SurfaceEvent::UserMessage(m))
+                        if matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text == PROBE_CATALOG)
+                )
+            })
+            .count()
+    }
+
+    fn submit(server: &mut Server, id: u64, session: &SessionId, text: &str) -> Vec<ServerMessage> {
+        server.handle(msg(
+            id,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text(text)],
+                skills: vec![],
+            },
+        ))
+    }
+
+    /// A repository for the probe tests that serves one skill, `code-review`.
+    fn probe_repo(label: &str) -> SkillSourceTempDir {
+        let repo = SkillSourceTempDir::new(label);
+        git_marker(&repo);
+        write_code_review_skill(&repo);
+        repo
+    }
+
+    /// The message goes right behind the skills catalog and ahead of an expanded body, and the
+    /// human's content stays last; `SkillExpanded` names the slot the body really took, which now
+    /// counts the message. A second turn adds none.
+    #[test]
+    fn the_first_turn_carries_the_mcp_catalog_behind_the_skills_catalog_and_never_again() {
+        let repo = probe_repo("mcp-catalog-order");
+        let (probe, _log) =
+            McpCatalogProbe::over(Box::new(EchoIngredients), Some(PROBE_CATALOG), true);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("please go")],
+                skills: vec![SkillInvocation {
+                    name: "code-review".to_string(),
+                    arguments: Some("src/auth.rs".to_string()),
+                }],
+            },
+        ));
+        assert!(matches!(
+            expect_result(&out),
+            Response::TurnSubmitted { .. }
+        ));
+        submit(&mut server, 4, &session, "turn two");
+
+        let events = skill_test_events(&mut server, 5, &session);
+        let prelude = first_prelude(&events);
+        let origins: Vec<(u16, UserOrigin)> = prelude.iter().map(|(s, o, _)| (*s, *o)).collect();
+        assert_eq!(
+            origins,
+            vec![
+                (0, UserOrigin::Skill),
+                (1, UserOrigin::Synthetic),
+                (2, UserOrigin::Skill),
+                (3, UserOrigin::Human),
+            ],
+            "skills catalog, MCP catalog, expanded body, human: {prelude:?}"
+        );
+        assert!(prelude[0].2.contains("<available_skills>"));
+        assert_eq!(prelude[1].2, PROBE_CATALOG);
+        assert!(prelude[2].2.contains("Review the diff: src/auth.rs"));
+        assert_eq!(prelude[3].2, "please go");
+
+        let slots: Vec<u16> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Journal(JournalEvent::SkillExpanded { slot, .. }) => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            slots,
+            vec![2],
+            "the body's slot counts the MCP catalog ahead of it"
+        );
+        assert_eq!(
+            catalog_messages(&events),
+            1,
+            "once per session, not once per turn"
+        );
+    }
+
+    /// A build that serves no skills still gets the message, ahead of the human's content.
+    #[test]
+    fn without_skills_the_mcp_catalog_still_leads_the_humans_content() {
+        let (probe, _log) =
+            McpCatalogProbe::over(Box::new(EchoIngredients), Some(PROBE_CATALOG), false);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        submit(&mut server, 3, &session, "hello");
+        submit(&mut server, 4, &session, "again");
+
+        let events = skill_test_events(&mut server, 5, &session);
+        let prelude = first_prelude(&events);
+        assert_eq!(
+            prelude
+                .iter()
+                .map(|(slot, origin, _)| (*slot, *origin))
+                .collect::<Vec<_>>(),
+            vec![(0, UserOrigin::Synthetic), (1, UserOrigin::Human)]
+        );
+        assert_eq!(prelude[0].2, PROBE_CATALOG);
+        assert_eq!(catalog_messages(&events), 1);
+    }
+
+    /// No message when the daemon has no catalog (no server configured): the prelude is the
+    /// human's content alone, as before this existed.
+    #[test]
+    fn no_catalog_means_no_message_at_all() {
+        let (probe, _log) = McpCatalogProbe::over(Box::new(EchoIngredients), None, false);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        submit(&mut server, 3, &session, "hello");
+
+        let events = skill_test_events(&mut server, 4, &session);
+        let prelude = first_prelude(&events);
+        assert_eq!(
+            prelude
+                .iter()
+                .map(|(slot, origin, _)| (*slot, *origin))
+                .collect::<Vec<_>>(),
+            vec![(0, UserOrigin::Human)]
+        );
+    }
+
+    /// A submission that fails before the prelude does not use up the session's first turn: the
+    /// log holds no user message yet, so the next submission is the first turn again.
+    #[test]
+    fn a_submission_that_fails_before_the_prelude_does_not_count_as_the_first_turn() {
+        let repo = probe_repo("mcp-catalog-failed-first");
+        let (probe, _log) =
+            McpCatalogProbe::over(Box::new(EchoIngredients), Some(PROBE_CATALOG), true);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        let session = expect_session_created_at(&mut server, 2, &repo.path);
+
+        let refused = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("first try")],
+                skills: vec![SkillInvocation {
+                    name: "no-such-skill".to_string(),
+                    arguments: None,
+                }],
+            },
+        ));
+        assert!(matches!(
+            expect_error(&refused),
+            ErrorData::UnknownSkill { .. }
+        ));
+        let before = skill_test_events(&mut server, 4, &session);
+        assert_eq!(catalog_messages(&before), 0);
+
+        submit(&mut server, 5, &session, "second try");
+        let after = skill_test_events(&mut server, 6, &session);
+        assert_eq!(
+            catalog_messages(&after),
+            1,
+            "the first turn that ran carried it"
+        );
+        let prelude = first_prelude(&after);
+        assert!(
+            prelude
+                .iter()
+                .any(|(_, origin, text)| *origin == UserOrigin::Synthetic && text == PROBE_CATALOG),
+            "{prelude:?}"
+        );
+        assert_eq!(
+            prelude.last().map(|(_, o, t)| (*o, t.as_str())),
+            Some((UserOrigin::Human, "second try"))
+        );
+    }
+
+    /// Whether the session is told is a fact about ITS tool list: a session created without
+    /// `mcp_search` is told nothing even once the daemon has a catalog, and one created with it is.
+    #[test]
+    fn only_a_session_whose_preamble_offers_the_pair_is_told() {
+        let (probe, log) =
+            McpCatalogProbe::over(Box::new(EchoIngredients), Some(PROBE_CATALOG), false);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+
+        log.offer_pair
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let without = expect_session_created_with_real_cwd(&mut server, 2);
+        log.offer_pair
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let with = expect_session_created_with_real_cwd(&mut server, 3);
+
+        submit(&mut server, 4, &without, "hello");
+        submit(&mut server, 5, &with, "hello");
+        let without_events = skill_test_events(&mut server, 6, &without);
+        let with_events = skill_test_events(&mut server, 7, &with);
+        assert_eq!(
+            catalog_messages(&without_events),
+            0,
+            "no mcp_search in this session's tool list, so nothing to tell it about"
+        );
+        assert_eq!(catalog_messages(&with_events), 1);
+    }
+
+    /// `session/create` asks for the warm-up, once per session, and a turn asks for none.
+    #[test]
+    fn session_create_asks_the_ingredients_to_warm_up_and_a_turn_does_not() {
+        let (probe, log) = McpCatalogProbe::over(Box::new(EchoIngredients), None, false);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        assert_eq!(log.warm_ups(), 0);
+
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        assert_eq!(log.warm_ups(), 1);
+        submit(&mut server, 3, &session, "hello");
+        assert_eq!(log.warm_ups(), 1, "a turn start retries nothing");
+        expect_session_created_with_real_cwd(&mut server, 4);
+        assert_eq!(log.warm_ups(), 2);
+    }
+
+    /// A turn over a real MCP pool whose `mcp_search` fetched two rosters: the inline path hands
+    /// both to the ingredients, tagged as the pool in force.
+    #[test]
+    fn an_inline_turn_hands_the_rosters_it_fetched_to_the_ingredients() {
+        let dir = McpPinsTempDir::new("handoff-inline");
+        let mut servers = BTreeMap::new();
+        servers.insert("alpha".to_string(), Ok(mcp_fixture_spec(&[])));
+        servers.insert("beta".to_string(), Ok(mcp_fixture_spec(&[])));
+        let (ops, pins) = mcp_bundle(servers, dir.path.join("mcp-approvals.json"));
+        let inner = McpTestIngredients {
+            current: Arc::new(Mutex::new((ops, pins))),
+            next_call_id: std::sync::atomic::AtomicU64::new(0),
+        };
+        let (probe, log) = McpCatalogProbe::over(Box::new(inner), None, false);
+        let mut server = server_over(Box::new(probe));
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        submit(&mut server, 3, &session, "search please");
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
+        assert_eq!(
+            log.hand_offs(),
+            vec![HandOff {
+                in_force: true,
+                servers: vec![("alpha".to_string(), 2), ("beta".to_string(), 2)],
+            }]
+        );
+    }
+
+    /// The same hand-off from a threaded turn — the path every real daemon takes — made by the
+    /// turn thread itself, before the turn is observed as finished.
+    #[test]
+    fn a_threaded_turn_hands_the_rosters_it_fetched_to_the_ingredients() {
+        let dir = McpPinsTempDir::new("handoff-threaded");
+        let mut servers = BTreeMap::new();
+        servers.insert("alpha".to_string(), Ok(mcp_fixture_spec(&[])));
+        let (ops, pins) = mcp_bundle(servers, dir.path.join("mcp-approvals.json"));
+        let inner = McpTestIngredients {
+            current: Arc::new(Mutex::new((ops, pins))),
+            next_call_id: std::sync::atomic::AtomicU64::new(0),
+        };
+        let (probe, log) = McpCatalogProbe::over(Box::new(inner), None, false);
+        let mut server = server_over(Box::new(probe));
+        server.enable_turn_threads();
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+
+        let out = submit(&mut server, 3, &session, "search please");
+        assert!(matches!(
+            expect_result(&out),
+            Response::TurnSubmitted { .. }
+        ));
+        run_threaded_turn_to_completion(&mut server);
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
+        assert_eq!(
+            log.hand_offs(),
+            vec![HandOff {
+                in_force: true,
+                servers: vec![("alpha".to_string(), 2)],
+            }]
+        );
+    }
+
+    /// `mcp_catalog_due`, case by case: the pair, and no user message yet.
+    #[test]
+    fn the_catalog_is_due_only_for_a_session_with_the_pair_and_no_user_message_yet() {
+        let preamble = |names: &[&str]| Event {
+            seq: Seq(0),
+            session: SessionId::new("s"),
+            at: Timestamp(0),
+            body: EventBody::Surface(SurfaceEvent::Preamble(Preamble {
+                system_prompt: SystemPrompt("p".to_string()),
+                tools: names
+                    .iter()
+                    .map(|name| hephaestus_events::ToolSchemaSnapshot {
+                        name: (*name).to_string(),
+                        description: String::new(),
+                        input_schema: serde_json::json!({}),
+                    })
+                    .collect(),
+            })),
+        };
+        let journal = Event {
+            seq: Seq(1),
+            session: SessionId::new("s"),
+            at: Timestamp(0),
+            body: EventBody::Journal(JournalEvent::TurnStarted {
+                turn: TurnId(0),
+                trigger: TurnTrigger::UserInput,
+            }),
+        };
+        let user_message = Event {
+            seq: Seq(2),
+            session: SessionId::new("s"),
+            at: Timestamp(0),
+            body: EventBody::Surface(SurfaceEvent::UserMessage(UserMessage {
+                step: StepId::new(0, 0),
+                slot: 0,
+                origin: UserOrigin::Human,
+                content: vec![ContentBlock::text("hi")],
+            })),
+        };
+        let pair = ["read", "mcp_search", "mcp_call"];
+
+        assert!(
+            mcp_catalog_due(&[preamble(&pair)]),
+            "a fresh session with the pair"
+        );
+        assert!(
+            mcp_catalog_due(&[preamble(&pair), journal.clone()]),
+            "journal events are not messages: a turn that opened and went no further is not a first turn"
+        );
+        assert!(
+            !mcp_catalog_due(&[preamble(&pair), journal, user_message.clone()]),
+            "a user message is in the log: the prelude was appended"
+        );
+        assert!(
+            !mcp_catalog_due(&[preamble(&["read", "mcp_search"])]),
+            "half a pair"
+        );
+        assert!(
+            !mcp_catalog_due(&[preamble(&["read", "mcp_call"])]),
+            "the other half"
+        );
+        assert!(!mcp_catalog_due(&[preamble(&["read", "bash"])]), "no pair");
+        assert!(
+            !mcp_catalog_due(&[user_message]),
+            "no Preamble to read a tool list from"
+        );
+        assert!(!mcp_catalog_due(&[]));
+    }
+
+    /// Every ingredients type that was given no live MCP configuration answers the defaults:
+    /// no catalog, and the two hooks do nothing.
+    #[test]
+    fn ingredients_without_a_live_mcp_configuration_have_no_catalog_and_the_hooks_do_nothing() {
+        let none: Arc<dyn hephaestus_core::McpOperations> = Arc::new(hephaestus_core::NoMcpServers);
+        let all: Vec<Box<dyn AgentIngredients>> = vec![
+            Box::new(NoProvidersConfigured),
+            Box::new(EchoIngredients),
+            Box::new(RediscoveringNoProviders::default()),
+            Box::new(LiveIngredients::new(openai_agent_config(), None)),
+        ];
+        for ingredients in &all {
+            assert_eq!(ingredients.mcp_catalog(), None);
+            ingredients.mcp_warm_up();
+            ingredients.mcp_observed(&none, &[]);
+        }
+    }
+
+    /// A live daemon renders its catalog from its configuration as it changes: none before a
+    /// server, the block once one is saved, none again when it is removed. The server here has a
+    /// definition the loader cannot resolve, so nothing is spawned and the line is its reason.
+    #[test]
+    fn a_live_daemons_catalog_follows_its_configuration() {
+        let rig = McpSettingsRig::new("mcp-catalog-live");
+        let mut server = server_over(Box::new(rig.ingredients()));
+        server.handle(initialize(1));
+        assert_eq!(server.ingredients.mcp_catalog(), None);
+
+        mcp_servers(&mut server, 2, save_disabled("late"));
+        let block = server
+            .ingredients
+            .mcp_catalog()
+            .expect("a server is configured now");
+        assert!(
+            block.starts_with(hephaestus_core::MCP_CATALOG_OPEN_TAG),
+            "{block}"
+        );
+        assert!(block.contains("- late: unavailable ("), "{block}");
+
+        mcp_servers(
+            &mut server,
+            3,
+            McpServersAction::Remove {
+                name: "late".to_string(),
+            },
+        );
+        assert_eq!(server.ingredients.mcp_catalog(), None);
     }
 }

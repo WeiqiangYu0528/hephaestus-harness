@@ -43,6 +43,7 @@ import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
+import type { UserOrigin } from "../wire/generated/UserOrigin";
 import { agentMessageLabel, knownChildIdsOf, outcomeSuffix, parseChildResults } from "./agentMessage";
 import { DiffPanel } from "./DiffPanel";
 import { ICON_SIZE, ICON_STROKE, IconAgents, IconChevronDown, IconChevronRight, IconClose, IconSpinner, IconWarning, IconWork } from "./icons";
@@ -451,6 +452,28 @@ export function skillNoteLabel(text: string): string {
   return name !== null ? `skill: ${sanitize(name, "strict").text} (${size})` : `skill catalog (${size})`;
 }
 
+/** The opening tag of the one message the daemon adds to a session's first turn to tell the model
+ * which MCP tools exist (mcp.md §15.2) -- `crates/core/src/mcp_catalog.rs`'s `MCP_CATALOG_OPEN_TAG`,
+ * which `crates/tui/src/render.rs` spells the same way. The message is origin `synthetic`, like a
+ * mode line or a hook's context, so the tag is the only thing that tells it from them. */
+const MCP_TOOLS_OPEN_TAG = "<available_mcp_tools>";
+
+/** Whether an origin note is that message: origin `synthetic` AND text that BEGINS with the tag.
+ * Nothing else qualifies -- not another origin carrying the tag, not a synthetic note that mentions
+ * it further in -- so every other synthetic note keeps the muted line it always had. */
+export function isMcpToolsNote(origin: UserOrigin, text: string): boolean {
+  return origin === "synthetic" && text.startsWith(MCP_TOOLS_OPEN_TAG);
+}
+
+/** The collapsed header for that message: `MCP tools (<size>)`, the size being the whole raw
+ * message's UTF-8 byte count in `skillNoteLabel`'s own `N.N KB`. No server's or tool's name is in
+ * it -- they are text a server wrote -- so unlike the skill label there is nothing here to
+ * sanitize; the full text sits behind the click, through the same `prose` sanitizer every other
+ * origin note body crosses. */
+export function mcpToolsNoteLabel(text: string): string {
+  return `MCP tools (${formatKb(new TextEncoder().encode(text).length)})`;
+}
+
 /** The header both kinds of work-row-style line share (a group of tool calls, a thinking block):
  * one full-width button -- an icon, the label, and a chevron on the right that shows on hover or
  * keyboard focus and turns a quarter when the row is open. The focus ring is the global
@@ -590,6 +613,56 @@ function ThinkingRow({ text, streaming }: Pick<ThinkingRowViewProps, "text" | "s
   return <ThinkingRowView text={text} streaming={streaming} open={open} onToggle={() => setOpen((prev) => !prev)} />;
 }
 
+/** The collapsed note both origin notes that collapse share: a muted button `> <label>` and, once
+ * clicked, the full SANITIZED text under it, `data-origin` naming the kind for a test. A plain
+ * function, called directly (the `workRowHeader` shape): the open state lives in the two small
+ * components below, each with its own `useState`, and this is only the markup they both draw. */
+function collapsedOriginNote({
+  origin,
+  label,
+  expanded,
+  onToggle,
+  text,
+  images,
+  context,
+}: {
+  readonly origin: "skill" | "synthetic";
+  readonly label: string;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly text: string;
+  readonly images: readonly ChatImage[];
+  readonly context: ImageRenderContext;
+}): ReactElement {
+  return (
+    <div role="listitem" data-chat-kind="origin_note" data-origin={origin} className="flex flex-col items-start gap-1">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        aria-label={`toggle ${label}`}
+        className={`flex items-center gap-1.5 rounded-chip text-left hover:text-body ${NOTE}`}
+      >
+        {/* The focus ring is the global `:focus-visible` outline in `index.css`; nothing here
+            suppresses it. */}
+        <IconChevronRight
+          size={NOTE_ICON_SIZE}
+          strokeWidth={ICON_STROKE}
+          aria-hidden="true"
+          className={`shrink-0 transition-transform duration-(--dur-fast) ease-(--ease) ${expanded ? "rotate-90" : ""}`}
+        />
+        {label}
+      </button>
+      {expanded ? (
+        <div className="rounded-card bg-surface-card px-3 py-2 text-[12px] leading-[18px] text-muted">
+          <ProseText text={text} />
+          <ChatImages images={images} context={context} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** A `UserOrigin::Skill` origin note (skills.md §10.1, §10.2, skills-plan.md Task 16): renders
  * COLLAPSED by default -- a muted line `> skill: <name> (<size>)` -- with the full, SANITIZED body
  * reachable by a click, `data-origin="skill"` naming the kind for a test. The TUI's own
@@ -613,34 +686,41 @@ function SkillOriginNote({
   readonly context: ImageRenderContext;
 }): ReactElement {
   const [expanded, setExpanded] = useState(false);
-  const label = skillNoteLabel(text);
-  return (
-    <div role="listitem" data-chat-kind="origin_note" data-origin="skill" className="flex flex-col items-start gap-1">
-      <button
-        type="button"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-        aria-label={`toggle ${label}`}
-        className={`flex items-center gap-1.5 rounded-chip text-left hover:text-body ${NOTE}`}
-      >
-        {/* The focus ring is the global `:focus-visible` outline in `index.css`; nothing here
-            suppresses it. */}
-        <IconChevronRight
-          size={NOTE_ICON_SIZE}
-          strokeWidth={ICON_STROKE}
-          aria-hidden="true"
-          className={`shrink-0 transition-transform duration-(--dur-fast) ease-(--ease) ${expanded ? "rotate-90" : ""}`}
-        />
-        {label}
-      </button>
-      {expanded ? (
-        <div className="rounded-card bg-surface-card px-3 py-2 text-[12px] leading-[18px] text-muted">
-          <ProseText text={text} />
-          <ChatImages images={images} context={context} />
-        </div>
-      ) : null}
-    </div>
-  );
+  return collapsedOriginNote({
+    origin: "skill",
+    label: skillNoteLabel(text),
+    expanded,
+    onToggle: () => setExpanded((prev) => !prev),
+    text,
+    images,
+    context,
+  });
+}
+
+/** The MCP tool catalog (mcp.md §15.2), collapsed the way the skill catalog is: `> MCP tools
+ * (<size>)`, and the whole message -- every server and tool the daemon told the model about --
+ * behind the click. It is text servers wrote (descriptions, names), so it crosses the same
+ * `prose` sanitizer as a skill body, and it is not in the DOM until opened. `data-origin` stays
+ * `synthetic`, which is what the message's origin is; the label is what names the kind. */
+function McpToolsOriginNote({
+  text,
+  images,
+  context,
+}: {
+  readonly text: string;
+  readonly images: readonly ChatImage[];
+  readonly context: ImageRenderContext;
+}): ReactElement {
+  const [expanded, setExpanded] = useState(false);
+  return collapsedOriginNote({
+    origin: "synthetic",
+    label: mcpToolsNoteLabel(text),
+    expanded,
+    onToggle: () => setExpanded((prev) => !prev),
+    text,
+    images,
+    context,
+  });
 }
 
 /** What the agent-message card needs to name whose message it is (`agentMessage.ts`'s
@@ -711,6 +791,11 @@ function buildRenderers(
       // through its own component.
       if (item.origin === "skill") {
         return <SkillOriginNote text={item.text} images={item.images} context={context} />;
+      }
+      // mcp.md §15.2: the one synthetic note that is the MCP tool catalog collapses the same way.
+      // Every other synthetic note falls through to the muted line below, unchanged.
+      if (isMcpToolsNote(item.origin, item.text)) {
+        return <McpToolsOriginNote text={item.text} images={item.images} context={context} />;
       }
       // A steer is the person's own typed line, so it is the same blue pill, captioned.
       // (`projection/chat.ts` folds `Steer` into the ordinary `user` item -- see

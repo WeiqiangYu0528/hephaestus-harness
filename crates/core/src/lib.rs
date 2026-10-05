@@ -29,6 +29,7 @@ pub mod hooks;
 pub mod ingredients;
 pub mod instructions;
 pub mod mcp_approvals;
+pub mod mcp_catalog;
 pub mod mode_prelude;
 pub mod orchestrator;
 pub mod policy;
@@ -102,6 +103,11 @@ pub use instructions::{
     ReadOutcome, ResolvedRoot, Root, RootChain, read_memory, read_text, resolve_for_cwd,
 };
 pub use mcp_approvals::{McpApproval, McpApprovals};
+// docs/design/mcp.md §15.2: the `<available_mcp_tools>` block `server` renders into a session's
+// first-turn prelude — `render_catalog`'s sibling, re-exported on the same terms.
+pub use mcp_catalog::{
+    MCP_CATALOG_OPEN_TAG, McpCatalogServer, McpCatalogState, render_mcp_catalog,
+};
 pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_prelude_needed};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{

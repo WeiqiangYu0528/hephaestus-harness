@@ -211,6 +211,17 @@ fn skill_note_label(text: &str) -> String {
     }
 }
 
+/// The collapsed one-line summary for the one `UserOrigin::Synthetic` message that is the MCP tool
+/// catalog (docs/design/mcp.md §15.2): `MCP tools (<size>)`. The message is recognized by origin AND
+/// by its text opening with `<available_mcp_tools>` — the tag `core`'s `MCP_CATALOG_OPEN_TAG` spells,
+/// repeated here because this crate may not depend on `core` — so every other synthetic note (a mode
+/// line, a hook's context) keeps the generic first-line rendering, and `None` says so. The size is
+/// the whole message's, the figure `web/`'s `mcpToolsNoteLabel` computes the same way.
+fn mcp_tools_note_label(origin: UserOrigin, text: &str) -> Option<String> {
+    (origin == UserOrigin::Synthetic && text.starts_with("<available_mcp_tools>"))
+        .then(|| format!("MCP tools ({})", format_kb(text.len())))
+}
+
 /// Pulls `name` out of a `<skill name="…" …>` wrapper's opening tag. `None` for anything
 /// else (the catalog message, or a malformed wrapper) — callers treat that as "not a named
 /// body" rather than guessing at one.
@@ -1303,6 +1314,9 @@ pub fn render_chat_item(item: &ChatItem, current_session: Option<&str>) -> Vec<L
                     format!("▸ {}", skill_note_label(text)),
                     dim(),
                 ))]
+            } else if let Some(label) = mcp_tools_note_label(*origin, text) {
+                // docs/design/mcp.md §15.2: the MCP tool catalog collapses the same way.
+                vec![Line::from(Span::styled(format!("▸ {label}"), dim()))]
             } else {
                 let first = text.lines().next().unwrap_or("");
                 vec![Line::from(Span::styled(
@@ -3099,6 +3113,55 @@ mod tests {
         let rendered = line_text(&lines[0]);
         assert!(rendered.starts_with("▸ skill catalog ("), "{rendered}");
         assert!(rendered.ends_with(" KB)"), "{rendered}");
+    }
+
+    // docs/design/mcp.md §15.2: the MCP tool catalog is one `Synthetic` message; it collapses to
+    // `▸ MCP tools (<size>)` and every other synthetic note stays the generic first-line row.
+    #[test]
+    fn the_mcp_tool_catalog_note_renders_collapsed_with_its_size() {
+        let text = "<available_mcp_tools>\nMCP servers the user configured add these tools.\n\
+                    - fixture/echo(text): Echo back the given text.\n</available_mcp_tools>";
+        let item = crate::chat::ChatItem::OriginNote {
+            origin: UserOrigin::Synthetic,
+            text: text.to_string(),
+            images: Vec::new(),
+        };
+        let lines = render_chat_item(&item, None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            line_text(&lines[0]),
+            format!("▸ MCP tools ({})", format_kb(text.len()))
+        );
+        assert!(!line_text(&lines[0]).contains("fixture"));
+    }
+
+    #[test]
+    fn only_a_synthetic_note_that_opens_with_the_tag_is_the_mcp_tool_catalog() {
+        let block = "<available_mcp_tools>\n- a/b(): c\n</available_mcp_tools>";
+        assert_eq!(
+            mcp_tools_note_label(UserOrigin::Synthetic, block),
+            Some(format!("MCP tools ({})", format_kb(block.len())))
+        );
+        // Another origin carrying the tag, and a synthetic note that does not begin with it.
+        assert_eq!(mcp_tools_note_label(UserOrigin::Skill, block), None);
+        assert_eq!(mcp_tools_note_label(UserOrigin::FollowUp, block), None);
+        assert_eq!(
+            mcp_tools_note_label(UserOrigin::Synthetic, "You are in plan mode."),
+            None
+        );
+        assert_eq!(
+            mcp_tools_note_label(UserOrigin::Synthetic, &format!(" {block}")),
+            None
+        );
+        let other = crate::chat::ChatItem::OriginNote {
+            origin: UserOrigin::Synthetic,
+            text: "You are in plan mode.".to_string(),
+            images: Vec::new(),
+        };
+        assert_eq!(
+            line_text(&render_chat_item(&other, None)[0]),
+            "· synthetic: You are in plan mode."
+        );
     }
 
     #[test]

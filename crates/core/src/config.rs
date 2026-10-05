@@ -173,6 +173,41 @@ pub const SKILL_BODY_MAX_BYTES: usize = 65_536;
 /// (skills.md §4.4), so the same budget buys less.
 pub const SKILL_CATALOG_MAX_BYTES: usize = 8_192;
 
+/// The rendered `<available_mcp_tools>` catalog block's byte budget (mcp.md §15.2). Over budget,
+/// entries drop from the end and a footer line says how many.
+///
+/// PROVENANCE: [`SKILL_CATALOG_MAX_BYTES`], unchanged, by the maintainer's ruling of 2026-10-05
+/// ("Total budget 8192 bytes like `SKILL_CATALOG_MAX_BYTES`"). The block rides the same first-turn
+/// prelude as the skills catalog, so it is paid in the same place and buys the same amount.
+pub const MCP_CATALOG_MAX_BYTES: usize = 8_192;
+
+/// How many characters of a tool's description the `<available_mcp_tools>` block keeps, ellipsis
+/// included (mcp.md §15.2).
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up. The maintainer's
+/// ruling of 2026-10-05 fixed the figure; it is one summary line, enough for the model to pick a
+/// tool by name and purpose, with the full text a `mcp_search` away.
+pub const MCP_CATALOG_DESCRIPTION_MAX_CHARS: usize = 160;
+
+/// How many parameter names one tool's line in the `<available_mcp_tools>` block lists before it
+/// ends the list with an ellipsis (mcp.md §15.2).
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up. The maintainer's
+/// ruling of 2026-10-05 fixed the figure; the line is a pointer to `mcp_search`'s full schema, not
+/// a copy of it.
+pub const MCP_CATALOG_MAX_PARAMS: usize = 8;
+
+/// How many characters of a server name, a tool name or a parameter name the
+/// `<available_mcp_tools>` block keeps, ellipsis included (mcp.md §15.2).
+///
+/// PROVENANCE: NONE — an invented bound, flagged as such rather than dressed up. Every one of these
+/// strings is text a server or a configuration file wrote, and without a bound one absurd name
+/// could use the whole budget and push every other server's tools out of the block (entries drop
+/// from the end). Sixty-four is the longest name Settings accepts for a server (mcp.md §14.2) and
+/// the same order as the 64-byte cap the corpus's `mcp__<server>__<tool>` convention puts on a
+/// whole tool name (mcp.md §2.3).
+pub const MCP_CATALOG_NAME_MAX_CHARS: usize = 64;
+
 /// The maximum number of skills one scan will list (skills.md §2.6). Past this, an otherwise
 /// valid candidate is skipped rather than listed.
 ///

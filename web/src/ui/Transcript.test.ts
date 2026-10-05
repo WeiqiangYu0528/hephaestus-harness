@@ -25,8 +25,10 @@ import {
   hookOutcomeText,
   hookReasonText,
   isInFlight,
+  isMcpToolsNote,
   mcpDefinitionChangedText,
   mcpStatusText,
+  mcpToolsNoteLabel,
   permissionModeChangedText,
   skillNoteLabel,
 } from "./Transcript";
@@ -160,6 +162,51 @@ describe("skillNoteLabel -- the collapsed `▸ skill: <name> (<KB>)` header (ski
 
   it("the catalog label has no name to sanitize and reads as it always did", () => {
     expect(skillNoteLabel("<available_skills>\n- a: b\n</available_skills>")).toMatch(/^skill catalog \(\d+\.\d KB\)$/);
+  });
+});
+
+// mcp.md §15.2: the daemon adds one `synthetic` message to a session's first turn that names the
+// MCP tools the model has -- `<available_mcp_tools>` -- and the transcript collapses it the way it
+// collapses the skill catalog. `isMcpToolsNote` is the detection (origin AND leading tag, nothing
+// looser), `mcpToolsNoteLabel` the header; `crates/tui/src/render.rs`'s own `mcp_tools_note_label`
+// is the twin, and both must agree on the size figure.
+describe("isMcpToolsNote -- which synthetic note is the MCP tool catalog (mcp.md §15.2)", () => {
+  const block = "<available_mcp_tools>\nMCP servers the user configured add these tools.\n- fixture/echo(text): Echo back the given text.\n</available_mcp_tools>";
+
+  it("is a synthetic note whose text opens with the tag", () => {
+    expect(isMcpToolsNote("synthetic", block)).toBe(true);
+  });
+
+  it("is not another origin, even one carrying the tag", () => {
+    for (const origin of ["human", "steer", "follow_up", "project_instructions", "skill"] as const) {
+      expect(isMcpToolsNote(origin, block), origin).toBe(false);
+    }
+  });
+
+  it("is not a synthetic note that does not BEGIN with the tag -- a mode line, a hook's context, a mention", () => {
+    expect(isMcpToolsNote("synthetic", "You are in plan mode. Investigate and design.")).toBe(false);
+    expect(isMcpToolsNote("synthetic", `see ${block}`)).toBe(false);
+    expect(isMcpToolsNote("synthetic", ` ${block}`)).toBe(false);
+    expect(isMcpToolsNote("synthetic", "<available_skills>\n- a: b\n</available_skills>")).toBe(false);
+    expect(isMcpToolsNote("synthetic", "")).toBe(false);
+  });
+});
+
+describe("mcpToolsNoteLabel -- the collapsed `MCP tools (<KB>)` header (mcp.md §15.2)", () => {
+  it("is the label and the whole message's byte size, one decimal, binary kilobytes", () => {
+    const open = "<available_mcp_tools>";
+    const text = open + "a".repeat(2150 - open.length);
+    expect(new TextEncoder().encode(text).length).toBe(2150);
+    expect(mcpToolsNoteLabel(text)).toBe("MCP tools (2.1 KB)");
+  });
+
+  it("counts UTF-8 bytes, not UTF-16 code units, and carries no name from the message", () => {
+    const text = "<available_mcp_tools>\n- 服务/工具(): " + "é".repeat(600) + "\n</available_mcp_tools>";
+    expect(text.length).toBeLessThan(new TextEncoder().encode(text).length);
+    const kb = new TextEncoder().encode(text).length / 1024;
+    const label = mcpToolsNoteLabel(text);
+    expect(label).toBe(`MCP tools (${kb.toFixed(1)} KB)`);
+    expect(label).not.toContain("服务");
   });
 });
 
@@ -1272,6 +1319,28 @@ describe("meta rows are one muted 12px line each, with their data-* kept", () =>
     expect(row.props.role).toBe("listitem");
     for (const [name, value] of Object.entries(attrs)) {
       expect(row.props[name], name).toBe(value);
+    }
+  });
+
+  it("the MCP tool catalog is the collapsing note, not a muted line: the tree carries the component and the full text for when it opens", () => {
+    const text = "<available_mcp_tools>\nMCP servers the user configured add these tools.\n- fixture/echo(text): Echo back the given text.\n</available_mcp_tools>";
+    const tree = listTree([{ kind: "origin_note", origin: "synthetic", text, images: [] }]);
+    const [note] = collectElements(tree, named("McpToolsOriginNote"));
+    expect(note?.props.text).toBe(text);
+    // `McpToolsOriginNote` is a nested component, left unexpanded here (its `useState` is
+    // Playwright's territory): what `TranscriptList` itself drew is only the component, so neither
+    // the muted line's markup nor the message's text is anywhere in this tree.
+    expect(collectElements(tree, (element) => element.props["data-origin"] === "synthetic")).toHaveLength(0);
+    expect(textOf(tree)).not.toContain("fixture/echo");
+  });
+
+  it("every other synthetic note is exactly the muted line it was", () => {
+    for (const text of ["You are in plan mode.", "mentions <available_mcp_tools> in passing", ""]) {
+      const row = rowOf(listTree([{ kind: "origin_note", origin: "synthetic", text, images: [] }]), "origin_note");
+      muted(row);
+      expect(row.props["data-origin"]).toBe("synthetic");
+      expect(typeof row.type === "function").toBe(false);
+      expect(textOf(row)).toContain("synthetic");
     }
   });
 

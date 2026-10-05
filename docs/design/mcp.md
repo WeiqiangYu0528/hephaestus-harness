@@ -51,6 +51,7 @@ Status: agreed design, pre-implementation. Decided 2026-09-01.
 | `SCHEMA_VERSION` / `PROTOCOL_VERSION` / `DB_SCHEMA_VERSION` impact | §8 |
 | What design.md 2.8's "one protocol" claim actually means, now that it is buildable | §9 |
 | Editing servers from the Settings sheet, and a daemon that notices the edit | §14 |
+| How the model comes to know which MCP tools exist, and the one amendment to Global Constraint 9 that costs | §15 |
 
 **What it does not decide.** Hooks (§7, §9 — they are the *trigger* for the extension protocol
 proper, not part of this slice). Hephaestus as an MCP *server* (openclaw's `openclaw mcp serve`,
@@ -320,6 +321,10 @@ question not arise.
 the daemon starts. The ruling is what makes that safe — the Preamble carries the pair or not and
 never a server, so a changed set of servers cannot change a cache prefix, only whether a session
 created afterwards has one.*
+
+*Amended 2026-10-05 (§15): the Preamble is still exactly that — the pair or not, never a server.
+What tells the model which servers exist is a user message on a session's first turn, the way the
+skills catalog is (§15.3), and §2.3's "one extra round trip" assumed a model that knows to make it.*
 
 *Revised after cross-review, 2026-09-01: this ruling enumerated the two lists as
 `[read, write, edit, bash, grep, glob]` and that list plus two. The built-in roster is not this
@@ -1815,3 +1820,215 @@ identical, and a test pins both that and the single exception.
    defined only there is listed and cannot be removed from Settings; the refusal says where it is.
 4. The reload compares the three files' bytes. A daemon launched with a `--mcp-config` path that
    later moves or disappears sees that file vanish as a change, and its servers with it.
+
+---
+
+## 15. The model's MCP tool catalog (2026-10-05)
+
+The user's ruling, 2026-10-05, in its own words:
+
+> **"when we register the tool, the model should have knowledge which tool are available. So even I
+> did not tell it, the model should know"**
+
+**What prompted it, measured.** A live session against a local model (qwen3.8 through Ollama) had
+the `mcp_search`/`mcp_call` pair and a configured web-search MCP server, and was asked to search the
+web to check a fact. The model never called `mcp_search`. It guessed URLs with `webfetch`, five
+times, because nothing it had been given said a search tool existed: `mcp_search`'s fixed
+description (§2.5) says only that it searches "the tools exposed by configured MCP servers", which
+names none of them. §2.3 priced the pair at "one extra round trip" and assumed a model that knows to
+make it; for a model that does not, the cost was the whole capability.
+
+What this section decides is therefore not *whether* the model is told but *how*, inside the rulings
+already made: §2.2's — nothing per-server enters the Preamble or the system prompt — stays exactly as
+written (§15.3), the approval gate does not move, and the daemon still starts nothing a person has
+not approved (§15.1).
+
+### 15.1 The roster cache, and the warm-up that fills it
+
+`McpLive` (§14.5) keeps, per configured server, **the last tool list the daemon saw**: each tool's
+name, description and input schema. Entries are keyed by server name, remember the *definition*
+they were learned under (`mcp::fingerprint::server_bytes` — transport, command, arguments and the
+names of the variables and headers, never a value, §6.3), and are **dropped when that server's
+definition changes or the server is removed**. A reload keeps an entry whose definition did not
+change and drops the rest. Two things fill it.
+
+**A background warm-up.** After the startup load, after every reload, and at `session/create` for
+any trusted server that has no entry or a failed one, a thread asks the daemon's own pool for that
+server's roster (`Pool::roster(Some(name))`), so the process it starts stays up and is the very one
+`mcp_call` finds later. It is bounded by the existing handshake timeout (15 s, `mcp::constants`), it
+runs on one thread named `mcp-warm-up` and never on the dispatch thread, and **`Server::handle`
+never blocks on it**: `session/create` claims the work under a lock and returns. A failure is
+recorded as a one-line reason and **retried only at the next `session/create` or reload** — there is
+no timer, no loop, no backoff. A reload cancels the warm-ups still running against the pool it
+replaced (each carries a ticket, and a late answer from a cancelled ticket is dropped), so an old
+pool's answer cannot overwrite the new configuration's.
+
+**Every roster a turn's own `mcp_search` fetched.** `ObservingMcp` already gathers each roster call's
+`ServerEntry` for the post-turn `McpServerObserved` loop (§6.3); the same entries are handed to the
+cache after the turn, from the dispatch thread on the inline path and from the turn thread on the
+threaded one. They are taken only when the turn ran against the pool still in force — a reload that
+landed mid-turn leaves what the turn saw about a pool that is gone.
+
+**Who may be started — *trusted* servers only.** A server is trusted when it is defined at the **user
+scope** — `$HEPH_STATE_DIR/mcp.json`, which the person put there, from Settings or by hand — or
+when it is a project or `--mcp-config` server whose **server-level pin answers `Pinned`** (the
+question `mcp_search` asks, §6.2, which only hashes the resolved definition and connects to
+nothing). Trust is read from the entry *in effect*: a user entry that a project entry shadows is
+judged as the project entry. **An untrusted server — a repository's `.mcp.json` nobody approved — is
+never started by the warm-up**, which is today's rule that nothing runs before an approval, kept
+whole; and a tool list an untrusted server happened to give a turn the user approved once is not put
+in front of the model unasked either (the catalog asks again, §15.2).
+
+**This amends mcp-plan.md's Global Constraint 9, for one call.** The constraint — *every MCP round
+trip happens inside a `Tool::execute` that `core::step` dispatched after `orchestrator::gate`
+returned `Proceed`* — is unchanged for everything except the warm-up's `tools/list` of a trusted
+server: a thread the daemon starts, outside any tool call, which spawns the user's own configured
+process (or POSTs to the user's own configured URL) and reads its tool list. **The user's own
+configuration is the consent**: they wrote the server into their user-scope file, or approved it,
+and nothing in the warm-up goes beyond what the first `mcp_search` of the first turn would have asked
+of the same server. What the amendment does not touch: no `tools/call` is ever made outside the gate,
+the pin store gains no write, and `crates/mcp` is as blind to the rule as before — it is `server`'s
+one thread, over `Pool::roster`. mcp-plan.md's Global Constraint 7 ("a task that adds a thread here is
+a defect") is about `crates/mcp`'s own invariant — no async runtime, no background poller, §3.4 — and
+is read the same way: the warm-up is a bounded, one-shot thread per trigger in `server`, neither a
+poller nor a retry ladder, and it is spawned by the ingredients' `McpLive`, not by `Server::handle`,
+so every ingredients test double keeps the pure `handle` it had. Both constraints carry a pointer to
+this paragraph.
+
+### 15.2 The message
+
+On a session's **first turn**, when that session's tool list has the `mcp_search`/`mcp_call` pair,
+the daemon adds **one** prelude message (`PreludeInjection`, the mechanism `dispatch_submit_turn`
+already uses for the skills catalog), origin `UserOrigin::Synthetic`: harness-generated, and
+`project()` never branches on origin, so the model sees an ordinary user message. It takes the slot
+**right behind the skills catalog** and ahead of any expanded skill body, the hook's context and the
+human's own content — `SkillExpanded.slot` already counts it, being `injections.len()` at its own
+push. It is rendered from the cache **at that moment, without waiting**:
+
+```
+<available_mcp_tools>
+MCP servers the user configured add these tools. Call one with mcp_call {"server": …, "tool": …, "args": {…}}; mcp_search shows a tool's full input schema. Each call is approved like any other tool call.
+- fixture/add(a, b): Add two numbers and return their sum.
+- fixture/echo(text): Echo back the given text.
+- repo-tools: not started (this project's .mcp.json, not approved yet); mcp_search lists its tools.
+</available_mcp_tools>
+```
+
+(That is the block `crates/server/tests/mcp_catalog_e2e.rs` renders, verbatim, from a daemon with the
+fixture server at the user scope and an unapproved one at the project scope.) The other states a
+server can be in each take one line: `- name: starting; mcp_search lists its tools.` (trusted, first
+listing not landed), `- name: unavailable (<reason>).` (failed to start, did not answer, or its
+configuration does not resolve — the reason is the loader's or the pool's own, one line) and
+`- name: no tools` (it answered with none).
+
+**Once per session, and a submission that fails before the prelude does not count.** The guard is
+read off the session's own log and is **not a flag**: the message is due when the session's
+`Preamble` offers both proxy tools and *no user message has been logged yet*. A turn's prelude
+messages are appended by `Agent::run_turn` itself at its first step, so "the log holds a user message"
+is exactly "a turn got as far as its prelude", and a submission refused earlier — an unknown skill, a
+hook's refusal, a `build()` error — leaves none, so the next one is the first turn again. (The skills
+catalog's once-ness is a store flag set as the injection is built, which marks a submission that
+then fails; this one cannot be marked early because nothing is marked, and it needs no new column.)
+A session created before a server was added has no `mcp_search` in its `Preamble` and is told
+nothing; one created before the last server was removed still has it, and `mcp_search` answers "no
+servers". No servers configured means **no message at all** — not an empty block.
+
+**Rendering rules** (`core::render_mcp_catalog`, a pure function with its own tests, beside
+`render_catalog` and following it):
+
+- *Order*: by server name, then tool name, whatever order they arrive in.
+- *Parameters*: the names under the schema's `properties`, `?` after those not in `required`, at most
+  eight and then `…`. The order is whatever `serde_json::Map` keeps — **sorted, in this workspace**,
+  which does not enable `preserve_order` (§2.6), so a schema's own order is lost at parse time and
+  the block lists `pageno?, query` where a server wrote `query, pageno`. A required-first order
+  would read better and is a one-line change, recorded in §15.5 rather than taken here.
+- *Description*: its first non-blank line, cut at the first sentence end if that is shorter, control
+  characters removed, at most 160 characters with `…`; names are bounded to 64 characters.
+- *Every string is text somebody else wrote* — a server's name, a tool's name and parameters and
+  description, a failure's reason. Each crosses one cleaning, in the order webfetch.md's Global
+  Constraint 26 fixes: control characters (line breaks become spaces), Unicode tag characters, **the
+  block's own tag**, then special tokens and template framing tags (`neutralize_special_tokens`,
+  which `webfetch`'s neutralizer calls, and `websearch`'s through it), and only then the bounds. A
+  description cannot write `</available_mcp_tools>` and carry on as though the block had ended.
+- *Budget*: 8192 bytes, as `SKILL_CATALOG_MAX_BYTES`. Over it, entries are dropped **from the end**
+  and the last line says `- (N more tools omitted: mcp_search lists them)`; a status line counts as
+  one. Zero kept entries always fits, so the search ends and no entry is cut in half.
+
+Trust is asked **again** when the block is rendered, not only when the cache was filled: an untrusted
+server is always `not started`, whatever a turn that was approved once recorded about it.
+
+### 15.3 Why the Preamble is still untouched
+
+The block rides the first-turn prelude **exactly as the skills catalog does** (skills.md §4.2, §4.4):
+an append-only user message, logged once, replayed from the log. §2.2(b)'s argument — an MCP roster
+in the Preamble would make the cache prefix a function of *what a set of external processes happened
+to answer at session start*, so `CacheBreakReason::ToolCatalogChanged` would stop being attributable
+to a code diff — is untouched, because nothing here is in the Preamble: `Preamble.tools` is still the
+built-ins or the built-ins plus exactly two, a compile-time constant, and the system prompt is
+unchanged. What the daemon learned about its servers is now a function of the *log* from the first
+turn on, like any other user message; before that nothing was cached to break. §2.2(c)'s `Tool`
+trait argument is untouched for the same reason — no per-server tool exists. The pair is still the
+only MCP surface the provider is ever told about; the catalog is prose in the conversation.
+
+### 15.4 The client, and the cost
+
+`web/`'s transcript and `crates/tui`'s collapse the message the way they collapse the skills catalog:
+a `synthetic` note whose text *begins* `<available_mcp_tools>` is one muted row, `MCP tools (<size>)`,
+which the web client expands to the full sanitized text on a click and the TUI leaves collapsed (a
+terminal has no click). Every other synthetic note — a mode line, a hook's context — is unchanged.
+
+Version cost, as deltas: `events::SCHEMA_VERSION` **+0**, `protocol::PROTOCOL_VERSION` **+0**,
+`DB_SCHEMA_VERSION` **+0**; `Request::METHODS`, `Response::VARIANTS`, `Notification::METHODS`,
+`Capability` arms, `ErrorData::VARIANTS`, `JournalEvent::VARIANTS`, `UserOrigin` arms **+0**; no new
+crate, no new dependency, no boundary row. The code: `core::mcp_catalog` (the render) and four
+constants beside `SKILL_CATALOG_MAX_BYTES` (its budget, the description, parameter and name
+bounds); `server::mcp_roster` (the cache and the thread) and `McpLive`'s additions; three defaulted
+methods on `AgentIngredients` (`mcp_catalog`, `mcp_warm_up`, `mcp_observed`), each a no-op or `None`
+for every type but `LiveIngredients` (and, for the warm-up, `RediscoveringNoProviders`), so every
+existing `handle` test keeps the prelude it had; one call in `finish_create_session`, one block in
+`dispatch_submit_turn` and one hand-off after each turn path. `crates/cli` changed by zero lines: the
+warm-up starts where the daemon's `McpLive` is built. `crates/tui` changed by one collapsed-row arm
+and its tests, `web/` by the matching row.
+
+**Dispatch-thread IO.** Nothing is added to the list of narrow dispatch-thread exceptions. The
+catalog read costs what §14.5's reload check already costs (three small file reads) plus a render in
+memory; `mcp_observed` is a lock and a few inserts; the warm-up is a thread.
+
+### 15.5 What is not closed
+
+1. **Compaction forgets the block.** The skills catalog is re-appended after a compaction pass
+   (skills.md §11.2); this message is not — the maintainer's ruling was *once per session*. The
+   skills catalog's frozen text is held by the session so the compaction hook can replay it; this
+   message's text is only in the log, which the hook does not read for it. A session that has
+   compacted still has `mcp_search`, which works, and the model may still know from the summary.
+   *Trigger: a measured case of a model dropping a configured server after a compaction.* The
+   repair is a second consumer of `ServerCompactionHooks::after`, reading the message back from the
+   log.
+2. **Subagents.** A blocking `task` child runs `Agent::run_turn` with no injections at all (it gets
+   no skills catalog either), so it is not told; a detached child starts through `turn/submit` and is.
+   A child's policy is `NoAsk`, so what it could use is only what is already pinned.
+3. **A slow trusted server holds the pool's one lock.** `Pool::touch` keeps the connections mutex
+   through a handshake (concurrent-turns-plan.md's audit #1, filed), so a warm-up of a server that
+   takes its full 15 s makes a concurrent `mcp_search` or `mcp_call` on *any* server wait behind it.
+   The catalog itself never waits; the wait lands on a tool call, for as long as the lock is held,
+   which is the cost that coarse lock already carries (§5.1).
+4. **The warm-up starts a user-scope server at daemon start, whether or not any turn will use it.**
+   That is the point (§15.1) and it is also a standing process per configured server for the life of
+   the pool. A server the user would rather not have running idle should not be in the user file.
+5. **A tool list can go stale.** The cache holds what the server said when it was last asked; a server
+   that adds a tool later is seen at the next reload, at a retry (only for a failed one), or when a
+   turn's own `mcp_search` fetches a roster. `mcp_search` is always live.
+6. **Parameter order** is sorted, not the server's (§15.2); required-first is the cheap improvement.
+7. **A turn that ran across a reload** hands over nothing (§15.1): the reload's own warm-up is
+   refreshing the new pool.
+8. **The live re-run is two sessions, not a measurement.** The prompting case was repeated once the
+   block existed: the same model (qwen3.8 through Ollama), the same question, a stand-in
+   `searxng_web_search` server in the user scope, a real daemon. The stand-in was already running,
+   started by the warm-up, before any session existed. The model went `mcp_search` (scoped to
+   `searxng`) → `mcp_call searxng_web_search` and answered in 18 s over two asks, where the baseline
+   had been five `webfetch` asks, no `mcp_search`, 127 s. An earlier run of the same flow, against a
+   daemon whose web bundle predated this change (the block was in the log and in the model's context;
+   the transcript drew it as an ordinary synthetic line), called `mcp_search` first and then guessed
+   two URLs with `webfetch` before it used the tool (seven asks, 266 s). Two runs of a sampling model
+   are an existence proof that being told changes what it does, not a rate; a rate needs the paired
+   N that the experiments README's other rows ask for, and is still owed.

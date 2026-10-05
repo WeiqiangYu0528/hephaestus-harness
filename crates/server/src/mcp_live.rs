@@ -46,16 +46,44 @@
 //! the config as it is then — so a session created after a change gets `mcp_search`/`mcp_call`
 //! when there are now servers and does not when there are none, and a session already open keeps
 //! the `Preamble` it has. What an open session's *next turn* uses is the new pool.
+//!
+//! # What the model is told (docs/design/mcp.md §15)
+//!
+//! The same holder keeps what the daemon last learned about each server's tools
+//! ([`RosterCache`]) and renders it into the one `<available_mcp_tools>` message a session's first
+//! turn carries ([`McpLive::catalog`]), so a model that was never told a web-search server exists
+//! still knows to look. Three things fill the cache: a background warm-up after the startup load
+//! and after every reload ([`McpLive::new`], [`McpLive::reload_if_changed`]), the same warm-up at
+//! `session/create` for a server with no list yet or a failed one ([`McpLive::warm_up`]), and every
+//! roster a turn's own `mcp_search` fetched ([`McpLive::observed`]).
+//!
+//! **Trust decides who may be started.** A server is *trusted* when it is defined in the user scope
+//! (`$HEPH_STATE_DIR/mcp.json` — the user put it there, by hand or from Settings, and that is the
+//! consent) or when it is a project or `--mcp-config` server whose server-level pin answers
+//! `Pinned`. The warm-up starts trusted servers and nothing else: a repository's `.mcp.json` that
+//! nobody approved is never run by it, which is the rule that nothing runs before an approval,
+//! unchanged. The catalog says so of such a server instead of listing its tools.
+//!
+//! **Nothing here waits.** The warm-up is a thread ([`crate::mcp_roster::spawn_warm_up`]), and every
+//! method below returns without touching a server: a catalog is rendered from whatever the cache
+//! holds at that moment, and a server whose first listing has not landed is reported as starting.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hephaestus_mcp::config::{Config, Snapshot};
+use hephaestus_core::{
+    McpApproval, McpApprovals, McpCatalogServer, McpCatalogState, McpOperations, ServerEntry,
+    render_mcp_catalog,
+};
+use hephaestus_mcp::config::{Config, Scope, Snapshot};
+use hephaestus_mcp::fingerprint::server_bytes;
 use hephaestus_mcp::pool::Pool;
 
 use crate::mcp_ops::McpAdapter;
 use crate::mcp_pins::{PinStore, PinStoreError};
+use crate::mcp_roster::{Claim, Learned, RosterCache, learned_from, problem_text, spawn_warm_up};
 
 /// The environment lookup `${VAR}` expansion reads (mcp.md §4.4) — the same shape
 /// `hephaestus_mcp::config::load` takes, owned so a daemon can keep it for every reload.
@@ -223,6 +251,28 @@ pub(crate) struct McpLive {
     /// What changes: behind one lock, held while the files are read and the bundle is built, so
     /// two threads asking at once cannot apply an older snapshot over a newer one.
     state: Mutex<LiveState>,
+    /// What the daemon last learned about each server's tools (docs/design/mcp.md §15.1), shared by
+    /// `Arc` with the warm-up threads. Its own lock, taken after `state`'s when both are held and
+    /// never the other way round.
+    roster: Arc<RosterCache>,
+}
+
+/// One configured server as the warm-up and the catalog read it: computed from a [`Snapshot`] and
+/// the pin store at the moment it is asked, never kept (a pin made a moment ago must count).
+struct Planned {
+    /// The configured name.
+    name: String,
+    /// The highest scope that defines it — the entry in effect (mcp.md §4.2).
+    scope: Scope,
+    /// What the server is, for the roster cache: `mcp::fingerprint::server_bytes` of the resolved
+    /// definition (no secret value in it). `None` when the config could not resolve it.
+    definition: Option<Vec<u8>>,
+    /// Why the config could not resolve it — an unset variable, both or neither of `command` and
+    /// `url` — as one line. `Some` exactly when `definition` is `None`.
+    problem: Option<String>,
+    /// Whether the warm-up may start it: the user scope, or a server-level pin that answers
+    /// `Pinned`. Always `false` for a server with a `problem`: there is nothing to start.
+    trusted: bool,
 }
 
 /// [`McpLive`]'s mutable half.
@@ -244,13 +294,17 @@ impl McpLive {
     /// started with no servers) over `pins` (the store that bundle holds, or the host-pin-only one;
     /// `None` when the daemon has no store). The startup config is taken to be what `source` held
     /// when it was built ([`McpSource::new`]'s own doc).
+    ///
+    /// **Starts the startup warm-up** (docs/design/mcp.md §15.1): a background thread asks the
+    /// startup bundle's pool for the tool list of each trusted server, and this returns at once —
+    /// nothing here waits on a server.
     pub(crate) fn new(
         source: Arc<McpSource>,
         pins: Option<Arc<PinStore>>,
         startup: Option<McpBundle>,
     ) -> Self {
         let baseline = source.baseline.clone();
-        McpLive {
+        let live = McpLive {
             source,
             pins,
             state: Mutex::new(LiveState {
@@ -259,7 +313,16 @@ impl McpLive {
                 loaded: baseline,
                 warned_no_store: false,
             }),
+            roster: Arc::new(RosterCache::new()),
+        };
+        // The startup load is a load: warm every trusted server of the bundle the daemon starts
+        // with (mcp.md §15.1), in the background — this constructor returns at once.
+        {
+            let state = live.state.lock().expect("mcp live state poisoned");
+            let plan = live.plan(&state.loaded);
+            live.warm(&state, &plan, Claim::Every);
         }
+        live
     }
 
     /// Where the config comes from, for `mcp/servers`.
@@ -321,6 +384,195 @@ impl McpLive {
             eprintln!("hephaestus: mcp: configuration changed; now {servers} server(s)");
         }
         state.loaded = now;
+
+        // docs/design/mcp.md §15.1: what was learned about a server whose definition did not
+        // change survives the reload and the rest is dropped, and the new pool — which has
+        // started nothing — is warmed, in the background, for every trusted server.
+        let plan = self.plan(&state.loaded);
+        self.roster.retain(
+            plan.iter()
+                .filter_map(|p| p.definition.as_deref().map(|d| (p.name.as_str(), d))),
+        );
+        self.warm(state, &plan, Claim::Every);
+    }
+
+    /// Every server of `loaded` (the files the bundle in force was built from), in name order, with
+    /// what the warm-up and the catalog need to know of each. Reads no file and contacts no server:
+    /// a resolve over bytes already in memory, and one server-level pin lookup per server.
+    fn plan(&self, loaded: &Snapshot) -> Vec<Planned> {
+        // The highest scope that defines each name is the entry in effect — `mcp_settings::listing`'s
+        // own rule — and it is the one trust is asked about: a user entry a project entry shadows
+        // is not what runs.
+        let mut scopes: BTreeMap<String, Scope> = BTreeMap::new();
+        for entry in loaded.entries() {
+            scopes
+                .entry(entry.name)
+                .and_modify(|top| *top = (*top).max(entry.scope))
+                .or_insert(entry.scope);
+        }
+        self.source
+            .resolve(loaded)
+            .servers
+            .into_iter()
+            .map(|(name, resolved)| {
+                // A name that no scope claims cannot be in the config; if it ever were, the answer
+                // that asks for an approval is the safe one.
+                let scope = scopes.get(&name).copied().unwrap_or(Scope::Project);
+                match resolved {
+                    Ok(spec) => Planned {
+                        definition: Some(server_bytes(&name, &spec)),
+                        problem: None,
+                        trusted: self.trusted(&name, scope),
+                        name,
+                        scope,
+                    },
+                    Err(status) => Planned {
+                        definition: None,
+                        problem: Some(problem_text(&status)),
+                        trusted: false,
+                        name,
+                        scope,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the warm-up may start `name`, defined at `scope`: the user's own file is the
+    /// consent, and anything else needs its server-level pin to answer `Pinned` (the question
+    /// `mcp_search` asks, which only hashes the resolved definition and connects to nothing).
+    fn trusted(&self, name: &str, scope: Scope) -> bool {
+        scope == Scope::User
+            || self
+                .pins
+                .as_ref()
+                .is_some_and(|pins| pins.status(name, None) == McpApproval::Pinned)
+    }
+
+    /// Takes on, and starts a background warm-up for, the trusted servers in `plan` that `claim`
+    /// makes due, against the bundle in force in `state` (the pool a later `mcp_call` will use).
+    /// Returns at once; does nothing for a daemon with no bundle or no servers.
+    fn warm(&self, state: &LiveState, plan: &[Planned], claim: Claim) {
+        let Some(bundle) = state.bundle.as_ref().filter(|bundle| bundle.servers > 0) else {
+            return;
+        };
+        let wanted: Vec<(String, Vec<u8>)> = plan
+            .iter()
+            .filter(|planned| planned.trusted)
+            .filter_map(|planned| Some((planned.name.clone(), planned.definition.clone()?)))
+            .collect();
+        let claimed = self.roster.claim(&wanted, claim);
+        if !claimed.is_empty() {
+            let _ = spawn_warm_up(Arc::clone(&bundle.ops), Arc::clone(&self.roster), claimed);
+        }
+    }
+
+    /// `session/create`'s half of the warm-up (docs/design/mcp.md §15.1): starts one, in the
+    /// background, for each trusted server that has no tool list yet or whose last attempt failed —
+    /// which is where a failure is retried, and the only place besides a load or a reload. A server
+    /// that answered is not asked again, and one being warmed already is not started twice.
+    pub(crate) fn warm_up(&self) {
+        let state = self.state.lock().expect("mcp live state poisoned");
+        let plan = self.plan(&state.loaded);
+        self.warm(&state, &plan, Claim::Missing);
+    }
+
+    /// The `<available_mcp_tools>` message for a session's first turn (docs/design/mcp.md §15.2),
+    /// or `None` when no server is configured — no message at all. Rendered from the cache as it
+    /// stands, after the same reload check [`current`](Self::current) makes, and **never waits**:
+    /// a trusted server with no list yet is `starting`, an untrusted one is `not started`, a failed
+    /// one says why, and `mcp_search` finds out the rest.
+    pub(crate) fn catalog(&self) -> Option<String> {
+        let plan = {
+            let mut state = self.state.lock().expect("mcp live state poisoned");
+            self.reload_if_changed(&mut state);
+            let serving = state
+                .bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.servers > 0);
+            if !serving {
+                return None;
+            }
+            self.plan(&state.loaded)
+        };
+        let servers: Vec<McpCatalogServer> = plan
+            .iter()
+            .map(|planned| McpCatalogServer {
+                name: planned.name.clone(),
+                state: self.catalog_state(planned),
+            })
+            .collect();
+        render_mcp_catalog(&servers)
+    }
+
+    /// One server's line, from what is known of it right now. Trust is asked again here, not only
+    /// when the cache was filled: a tool list is the server's own text, and an untrusted server's
+    /// is never put in front of the model unasked, whatever a turn that was approved once happened
+    /// to record.
+    fn catalog_state(&self, planned: &Planned) -> McpCatalogState {
+        if let Some(problem) = &planned.problem {
+            return McpCatalogState::Unavailable {
+                reason: problem.clone(),
+            };
+        }
+        if !planned.trusted {
+            return McpCatalogState::NotApproved {
+                origin: origin_text(planned.scope).to_string(),
+            };
+        }
+        match planned
+            .definition
+            .as_deref()
+            .and_then(|definition| self.roster.learned(&planned.name, definition))
+        {
+            Some(Learned::Tools(tools)) => McpCatalogState::Tools(tools),
+            Some(Learned::Failed(reason)) => McpCatalogState::Unavailable { reason },
+            None => McpCatalogState::Starting,
+        }
+    }
+
+    /// Records the rosters a turn's own `mcp_search` fetched (docs/design/mcp.md §15.1): `ops` is
+    /// the adapter that turn ran against, `entries` the last `ServerEntry` each roster call
+    /// returned (`ObservingMcp::rostered`). Taken only when `ops` is still the pool in force — a
+    /// reload that landed mid-turn leaves what the turn saw about a pool that is gone, and the
+    /// reload's own warm-up is already refreshing the new one. No IO and no waiting: a lock, a
+    /// resolve over bytes in memory and a few map inserts.
+    pub(crate) fn observed(&self, ops: &Arc<dyn McpOperations>, entries: &[ServerEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        let plan = {
+            let state = self.state.lock().expect("mcp live state poisoned");
+            let in_force = state
+                .bundle
+                .as_ref()
+                .is_some_and(|bundle| Arc::ptr_eq(&bundle.ops, ops));
+            if !in_force {
+                return;
+            }
+            self.plan(&state.loaded)
+        };
+        for entry in entries {
+            let definition = plan
+                .iter()
+                .find(|planned| planned.name == entry.name)
+                .and_then(|planned| planned.definition.as_deref());
+            if let Some(definition) = definition {
+                self.roster
+                    .record(&entry.name, definition, learned_from(entry));
+            }
+        }
+    }
+}
+
+/// Where a server that is not the user's own is defined, in words — what the catalog says it is
+/// waiting on an approval for. The user scope is always trusted, so its line is never shown; it is
+/// named anyway because the match is exhaustive.
+fn origin_text(scope: Scope) -> &'static str {
+    match scope {
+        Scope::User => "the user's mcp.json",
+        Scope::Project => "this project's .mcp.json",
+        Scope::Flag => "the --mcp-config file",
     }
 }
 
@@ -328,8 +580,9 @@ impl McpLive {
 mod tests {
     use super::*;
 
-    use hephaestus_core::McpApproval;
-    use hephaestus_core::McpApprovals;
+    use hephaestus_events::{McpStage, McpStatus, Timestamp};
+
+    use crate::mcp_roster::testing::{FakeOps, failed_entry, ready_entry};
 
     /// A self-cleaning temp directory — the crate has no `tempfile` and these tests need real
     /// files (the point is reading them again).
@@ -629,6 +882,347 @@ mod tests {
         assert_eq!(
             roster_names(&bundle),
             vec!["project-only", "shared", "user-only"]
+        );
+    }
+
+    // ---- docs/design/mcp.md §15: the roster cache, the warm-up and the catalog ----
+
+    /// A holder that starts the way a daemon with servers does: the files read (BEFORE the source
+    /// is built, so the first reload sees nothing to do), the pin store bound to what they define,
+    /// and `ops` standing in for the startup bundle's pool — so the warm-up `new` starts asks `ops`
+    /// and no process is ever spawned.
+    fn started(rig: &Rig, ops: &Arc<FakeOps>) -> (McpLive, Arc<PinStore>) {
+        let source = rig.source();
+        let store = rig.store();
+        let config = source.resolve(&source.snapshot());
+        let servers: BTreeMap<_, _> = config
+            .servers
+            .iter()
+            .map(|(name, resolved)| (name.clone(), resolved.clone()))
+            .collect();
+        let count = servers.len();
+        store.rebind(Arc::new(Pool::new(config)), servers);
+        let ops: Arc<dyn McpOperations> = ops.clone();
+        let bundle = McpBundle {
+            ops,
+            pins: Arc::clone(&store),
+            servers: count,
+        };
+        let live = McpLive::new(source, Some(Arc::clone(&store)), Some(bundle));
+        (live, store)
+    }
+
+    /// Waits for every warm-up thread to finish: whatever it will record is recorded by then.
+    fn wait_until_warm(live: &McpLive) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while live.roster.warming() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a warm-up never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Records the server-level pin `mcp_search`'s `AllowAlways` would write for `server`.
+    fn pin(store: &PinStore, server: &str) {
+        let McpApproval::Unpinned { fingerprint, .. } = store.status(server, None) else {
+            panic!("an unpinned server asks");
+        };
+        store
+            .pin(
+                fingerprint,
+                crate::mcp_pins::PinRecord {
+                    server: server.to_string(),
+                    tool: None,
+                    pinned_at: Timestamp(1),
+                },
+            )
+            .expect("pin");
+    }
+
+    fn write_project(rig: &Rig, text: &str) {
+        std::fs::write(rig.project.path.join(".mcp.json"), text).expect("write .mcp.json");
+    }
+
+    /// The `<available_mcp_tools>` block, or a panic naming that there was none.
+    fn block_of(live: &McpLive) -> String {
+        live.catalog().expect("servers are configured")
+    }
+
+    /// A user-scope server is trusted, so the startup warm-up asks it once — in the background —
+    /// and the catalog lists what it answered.
+    #[test]
+    fn the_startup_warm_up_asks_a_user_scope_server_once_and_the_catalog_lists_its_tools() {
+        let rig = Rig::new("catalog-startup");
+        rig.write_user(&resolvable_config_of("alpha"));
+        let ops = Arc::new(FakeOps::new(vec![ready_entry(
+            "alpha",
+            &["search", "fetch"],
+        )]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+
+        assert_eq!(ops.called(), vec![Some("alpha".to_string())]);
+        let block = block_of(&live);
+        assert!(
+            block.contains("- alpha/fetch(): the fetch tool\n- alpha/search(): the search tool\n"),
+            "{block}"
+        );
+        // Asking for it again asks no server.
+        let _ = live.catalog();
+        assert_eq!(ops.calls_for("alpha"), 1);
+    }
+
+    /// An unapproved project server is never started by the warm-up and the catalog says so. A pin
+    /// makes it trusted — and it is still not asked until a `session/create` does it, once.
+    #[test]
+    fn an_unapproved_project_server_is_never_asked_until_a_pin_and_a_session_create() {
+        let rig = Rig::new("catalog-untrusted");
+        rig.write_user(&resolvable_config_of("alpha"));
+        write_project(&rig, &resolvable_config_of("repo"));
+        let ops = Arc::new(FakeOps::new(vec![
+            ready_entry("alpha", &["search"]),
+            ready_entry("repo", &["danger"]),
+        ]));
+        let (live, store) = started(&rig, &ops);
+        wait_until_warm(&live);
+
+        assert_eq!(
+            ops.called(),
+            vec![Some("alpha".to_string())],
+            "the project's server is not touched: nothing runs before an approval"
+        );
+        let block = block_of(&live);
+        assert!(
+            block.contains(
+                "- repo: not started (this project's .mcp.json, not approved yet); mcp_search \
+                 lists its tools.\n"
+            ),
+            "{block}"
+        );
+        assert!(!block.contains("danger"), "{block}");
+
+        // Approved: trusted from now on, but nothing has asked it yet.
+        pin(&store, "repo");
+        assert!(block_of(&live).contains("- repo: starting; mcp_search lists its tools.\n"));
+        assert_eq!(ops.calls_for("repo"), 0);
+
+        live.warm_up();
+        wait_until_warm(&live);
+        assert_eq!(ops.calls_for("repo"), 1);
+        assert!(block_of(&live).contains("- repo/danger(): the danger tool\n"));
+
+        // An answered server is not asked again at the next session.
+        live.warm_up();
+        wait_until_warm(&live);
+        assert_eq!(ops.calls_for("repo"), 1);
+        assert_eq!(ops.calls_for("alpha"), 1);
+    }
+
+    /// A `--mcp-config` server needs a pin like a project one, and an entry in the project file
+    /// that shadows a user entry is judged by the scope that runs, not by the one it hides.
+    #[test]
+    fn a_shadowed_user_entry_is_judged_by_the_scope_in_effect() {
+        let rig = Rig::new("catalog-shadow");
+        rig.write_user(r#"{"mcpServers": {"shared": {"command": "user-bin"}}}"#);
+        write_project(
+            &rig,
+            r#"{"mcpServers": {"shared": {"command": "project-bin"}}}"#,
+        );
+        let ops = Arc::new(FakeOps::new(vec![ready_entry("shared", &["x"])]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+        assert_eq!(
+            ops.calls_for("shared"),
+            0,
+            "the project entry is in effect, and nobody approved it"
+        );
+        assert!(block_of(&live).contains("- shared: not started (this project's .mcp.json"));
+    }
+
+    /// A failure is recorded as one line, and retried only by the next `session/create` — not by
+    /// asking for the catalog, not by starting a turn.
+    #[test]
+    fn a_failed_warm_up_is_retried_only_at_the_next_session_create() {
+        let rig = Rig::new("catalog-retry");
+        rig.write_user(&resolvable_config_of("alpha"));
+        let ops = Arc::new(FakeOps::new(vec![failed_entry(
+            "alpha",
+            McpStatus::Unreachable {
+                detail: "failed to start \"npx\": No such file or directory".to_string(),
+            },
+        )]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+
+        assert_eq!(ops.calls_for("alpha"), 1);
+        assert!(
+            block_of(&live).contains(
+                "- alpha: unavailable (failed to start \"npx\": No such file or directory).\n"
+            ),
+            "{}",
+            block_of(&live)
+        );
+        for _ in 0..3 {
+            let _ = live.catalog();
+            let _ = live.current();
+        }
+        assert_eq!(
+            ops.calls_for("alpha"),
+            1,
+            "nothing but session/create retries"
+        );
+
+        ops.set(ready_entry("alpha", &["search"]));
+        live.warm_up();
+        wait_until_warm(&live);
+        assert_eq!(ops.calls_for("alpha"), 2);
+        assert!(block_of(&live).contains("- alpha/search(): the search tool\n"));
+
+        live.warm_up();
+        wait_until_warm(&live);
+        assert_eq!(
+            ops.calls_for("alpha"),
+            2,
+            "an answered server is not asked again"
+        );
+    }
+
+    /// The catalog is rendered from what is there: a server whose first listing has not landed is
+    /// `starting`, and asking for the block does not wait for it.
+    #[test]
+    fn the_catalog_never_waits_for_a_server_that_is_still_starting() {
+        let rig = Rig::new("catalog-never-waits");
+        rig.write_user(&resolvable_config_of("alpha"));
+        let ops = Arc::new(FakeOps::new(vec![ready_entry("alpha", &["search"])]));
+        let release = ops.gate();
+        let (live, _store) = started(&rig, &ops);
+
+        // The warm-up thread is inside the pool, held there. `catalog` still answers.
+        assert!(block_of(&live).contains("- alpha: starting; mcp_search lists its tools.\n"));
+        release.send(()).expect("release the pool");
+        wait_until_warm(&live);
+        assert!(block_of(&live).contains("- alpha/search(): the search tool\n"));
+    }
+
+    /// A server whose configuration does not resolve has nothing to start: the catalog gives the
+    /// loader's own reason and no server is asked.
+    #[test]
+    fn a_disabled_server_is_unavailable_with_the_loaders_reason_and_never_asked() {
+        let rig = Rig::new("catalog-disabled");
+        rig.write_user(&config_of(&["bad"]));
+        let ops = Arc::new(FakeOps::new(vec![]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+
+        assert!(ops.called().is_empty());
+        let block = block_of(&live);
+        assert!(
+            block.contains(
+                "- bad: unavailable (environment variable \"UNSET_MCP_LIVE_TEST\" is not set \
+                 and has no `:-default`).\n"
+            ),
+            "{block}"
+        );
+    }
+
+    /// No server configured, no message — before any server, and after the last one is removed.
+    #[test]
+    fn no_servers_means_no_catalog() {
+        let rig = Rig::new("catalog-none");
+        let live = McpLive::new(rig.source(), Some(rig.store()), None);
+        assert_eq!(live.catalog(), None);
+
+        rig.write_user(&config_of(&["late"]));
+        assert!(
+            live.catalog()
+                .is_some_and(|block| block.contains("- late: unavailable ("))
+        );
+
+        rig.write_user(r#"{"mcpServers": {}}"#);
+        assert_eq!(live.catalog(), None, "the last server was removed");
+    }
+
+    /// What a turn's own `mcp_search` fetched is kept — when the turn ran against the pool in
+    /// force — failures included, and a pool a reload replaced is not listened to.
+    #[test]
+    fn the_rosters_a_turn_fetched_are_recorded_when_its_pool_is_still_the_one_in_force() {
+        let rig = Rig::new("catalog-observed");
+        rig.write_user(&resolvable_config_of("alpha"));
+        let ops = Arc::new(FakeOps::new(vec![ready_entry("alpha", &["old"])]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+        let in_force = live.current().bundle.expect("a bundle").ops;
+
+        live.observed(&in_force, &[ready_entry("alpha", &["fresh"])]);
+        let block = block_of(&live);
+        assert!(
+            block.contains("- alpha/fresh(): the fresh tool\n"),
+            "{block}"
+        );
+        assert!(!block.contains("alpha/old"), "{block}");
+
+        live.observed(
+            &in_force,
+            &[failed_entry(
+                "alpha",
+                McpStatus::Timeout {
+                    stage: McpStage::ListTools,
+                },
+            )],
+        );
+        assert!(block_of(&live).contains("- alpha: unavailable (timed out at list_tools).\n"));
+
+        // A turn that ran against some other pool (a reload replaced it) records nothing, and a
+        // server this configuration does not define is not invented.
+        let other: Arc<dyn McpOperations> = Arc::new(FakeOps::new(vec![]));
+        live.observed(&other, &[ready_entry("alpha", &["stale"])]);
+        live.observed(&in_force, &[ready_entry("nobody", &["ghost"])]);
+        let block = block_of(&live);
+        assert!(
+            !block.contains("stale") && !block.contains("ghost"),
+            "{block}"
+        );
+    }
+
+    /// A reload keeps nothing from the pool it replaced that it cannot vouch for: the new pool is
+    /// warmed for every trusted server, and until it answers the catalog shows what IT said.
+    #[test]
+    fn a_reload_warms_the_new_pool_instead_of_trusting_the_old_ones_lists() {
+        let rig = Rig::new("catalog-reload");
+        rig.write_user(
+            r#"{"mcpServers": {"alpha": {"command": "mcp-live-test-no-such-binary"}, "beta": {"command": "mcp-live-test-no-such-binary"}}}"#,
+        );
+        let ops = Arc::new(FakeOps::new(vec![
+            ready_entry("alpha", &["one"]),
+            ready_entry("beta", &["two"]),
+        ]));
+        let (live, _store) = started(&rig, &ops);
+        wait_until_warm(&live);
+        assert!(block_of(&live).contains("- alpha/one(): the one tool\n"));
+
+        // An edit to alpha's arguments, beta untouched: a reload, whose pool is a real one over a
+        // command that does not exist.
+        rig.write_user(
+            r#"{"mcpServers": {"alpha": {"command": "mcp-live-test-no-such-binary", "args": ["--changed"]}, "beta": {"command": "mcp-live-test-no-such-binary"}}}"#,
+        );
+        let _ = live.current();
+        wait_until_warm(&live);
+
+        let block = block_of(&live);
+        assert!(
+            block.contains("- alpha: unavailable (failed to start"),
+            "{block}"
+        );
+        assert!(
+            block.contains("- beta: unavailable (failed to start"),
+            "{block}"
+        );
+        assert_eq!(
+            ops.called().len(),
+            2,
+            "the replaced pool is asked no more: one startup call per server, and that is all"
         );
     }
 }
