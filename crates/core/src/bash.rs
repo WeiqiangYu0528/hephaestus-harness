@@ -160,13 +160,15 @@
 //! whenever `word` is not a digit sequence, which is a TRUNCATING WRITE (`echo pwned >&
 //! src/main.rs` truncates `src/main.rs` to `"pwned"`, confirmed against a real `bash`). Only
 //! `n>&digits` (duplicate an existing fd) and `n>&-` (close a fd, no operand at all) are benign.
-//! The grammar's `destination` field child is the disambiguator — a literal `number` node
-//! (`is_literal_number`) is the fd case, anything else is a filename, a `number` that carries an
-//! expansion (`>&16#$(cmd)`) included — so this, too, is a structural read (`file_redirect_is_
-//! write`/`operand_forces_write`), never a scan of the operand's bytes. `<`, `<&`, `2>&1`
-//! (read-direction — a `2>&1`'s `>&` still has a `number` operand, so it correctly resolves
-//! non-write), and `<<<` remain excluded unconditionally: bash gives none of them a
-//! write-to-file interpretation under any operand.
+//! The grammar's `destination` field child is the disambiguator — a `number` node whose own text
+//! is plain decimal digits (`is_fd_number`) is the fd case, anything else is a filename. The
+//! grammar's `number` is wider than a digit string: `0x10`, `10#12` and `16#foo` are `number`s too,
+//! and bash makes each of them a FILE NAME after `>&` (`echo x >&10#12` creates `10#12`), as it
+//! does a `number` that carries an expansion (`>&16#$(cmd)`). So the test is the node's kind AND
+//! its text, read from the node's own byte range (`file_redirect_is_write`/`operand_forces_write`),
+//! never a scan of the line. `<`, `<&`, `2>&1` (read-direction — a `2>&1`'s `>&` still has a
+//! digit-string operand, so it correctly resolves non-write), and `<<<` remain excluded
+//! unconditionally: bash gives none of them a write-to-file interpretation under any operand.
 
 use tree_sitter::Node;
 
@@ -189,7 +191,7 @@ pub struct Command {
     /// A write redirection (`>`, `>>`, `&>`, `&>>`, `>|`, or `>&FILE` — see module docs) reachable
     /// from this command, whether attached directly or through an enclosing
     /// `redirected_statement`. Never set by a read/dup redirection (`<`, `<&`, `<<<`, or `>&`
-    /// with a numeric fd operand such as `2>&1`, or the close-fd form `>&-`).
+    /// with a plain decimal-digit fd operand such as `2>&1`, or the close-fd form `>&-`).
     pub has_write_redirection: bool,
     /// `true` when the name, or any argument, failed to resolve to a clean literal. An opaque
     /// command can never be `Allow` — `policy.rs` enforces that unconditionally.
@@ -366,7 +368,7 @@ fn build_command(node: Node, source: &str) -> Command {
         name,
         args,
         has_assignment_prefix,
-        has_write_redirection: has_write_redirection(node),
+        has_write_redirection: has_write_redirection(node, source),
         opaque,
         sets_variable: false,
     }
@@ -384,21 +386,23 @@ const WRITE_REDIRECT_OPS: [&str; 5] = [">", ">>", "&>", "&>>", ">|"];
 /// other `word`, `n>&word` is documented as equivalent to `n>word 2>&1`, a TRUNCATING WRITE to a
 /// file named `word` (independently confirmed against a real `bash`: `echo pwned >& f` truncates
 /// `f` to `"pwned"`; `echo x >&2` and `echo x >&-` touch no file). The grammar's own
-/// `destination` field child disambiguates: a `number` node is the fd-dup case; a `word`,
-/// `string`, `concatenation`, or any other non-`number` literal is a filename — see
+/// `destination` field child disambiguates: a `number` node whose text is plain decimal digits is
+/// the fd-dup case; a `word`, `string`, `concatenation`, a hex or base-prefixed `number` such as
+/// `10#12` (a file name to bash too), or any other literal is a filename — see
 /// [`operand_forces_write`].
 const CONDITIONAL_WRITE_OP: &str = ">&";
 
 /// `true` when `node` (a `command`) carries a write redirection, directly or through any
 /// enclosing `redirected_statement`. See the module doc comment for the deliberate
 /// over-approximation through pipelines/lists/negation.
-fn has_write_redirection(node: Node) -> bool {
-    if node_has_write_redirect_field(node) {
+fn has_write_redirection(node: Node, source: &str) -> bool {
+    if node_has_write_redirect_field(node, source) {
         return true;
     }
     let mut current = node;
     while let Some(parent) = current.parent() {
-        if parent.kind() == "redirected_statement" && node_has_write_redirect_field(parent) {
+        if parent.kind() == "redirected_statement" && node_has_write_redirect_field(parent, source)
+        {
             return true;
         }
         current = parent;
@@ -410,17 +414,19 @@ fn has_write_redirection(node: Node) -> bool {
 /// (and, for `>&`, operand) makes it a write. `herestring_redirect` (`<<<`) is never a write and
 /// is skipped by construction (its own operator is a fixed token the grammar never labels
 /// `file_redirect`).
-fn node_has_write_redirect_field(node: Node) -> bool {
+fn node_has_write_redirect_field(node: Node, source: &str) -> bool {
     let mut cursor = node.walk();
     node.children_by_field_name("redirect", &mut cursor)
-        .any(|redirect| redirect.kind() == "file_redirect" && file_redirect_is_write(redirect))
+        .any(|redirect| {
+            redirect.kind() == "file_redirect" && file_redirect_is_write(redirect, source)
+        })
 }
 
 /// A `file_redirect` node's operator is an unnamed (anonymous) token child whose OWN kind is
 /// its literal text (`">"`, `">>"`, `"&>"`, `">&"`, …) — reading it is a node-kind comparison,
 /// not a string scan of the source bytes. `>&` additionally requires inspecting the operand (see
 /// [`CONDITIONAL_WRITE_OP`]).
-fn file_redirect_is_write(file_redirect: Node) -> bool {
+fn file_redirect_is_write(file_redirect: Node, source: &str) -> bool {
     let mut cursor = file_redirect.walk();
     let has_unconditional_write_operator = file_redirect
         .children(&mut cursor)
@@ -433,20 +439,35 @@ fn file_redirect_is_write(file_redirect: Node) -> bool {
     let has_dup_operator = file_redirect
         .children(&mut op_cursor)
         .any(|child| child.kind() == CONDITIONAL_WRITE_OP);
-    has_dup_operator && operand_forces_write(file_redirect)
+    has_dup_operator && operand_forces_write(file_redirect, source)
 }
 
-/// `true` when `file_redirect`'s `destination` field holds an operand that is NOT a literal
-/// `number` — i.e. a filename rather than a file-descriptor digit. A `number` that carries an
-/// expansion (`>&16#$(cmd)`) is not a literal ([`is_literal_number`]): bash takes whatever it
-/// expands to as a file name. An empty `destination` (the close-fd form, `>&-`, which the grammar
-/// gives no destination child at all) correctly yields `false` here (`Iterator::any` over an empty
-/// iterator is `false`).
-fn operand_forces_write(file_redirect: Node) -> bool {
+/// `true` when `file_redirect`'s `destination` field holds an operand that is NOT a plain
+/// descriptor number ([`is_fd_number`]) — i.e. a filename rather than a file-descriptor digit
+/// string. The grammar's `number` is wider than that: it also matches `0x10`, `10#12` and
+/// `16#foo`, which bash takes as FILE names after `>&`, and `16#$(cmd)`, whose expansion bash takes
+/// as one. An empty `destination` (the close-fd form, `>&-`, which the grammar gives no
+/// destination child at all) correctly yields `false` here (`Iterator::any` over an empty iterator
+/// is `false`).
+fn operand_forces_write(file_redirect: Node, source: &str) -> bool {
     let mut cursor = file_redirect.walk();
     file_redirect
         .children_by_field_name("destination", &mut cursor)
-        .any(|destination| !is_literal_number(destination))
+        .any(|destination| !is_fd_number(destination, source))
+}
+
+/// `true` when `node` is a `>&` operand that bash reads as a file descriptor: a literal `number`
+/// ([`is_literal_number`]) whose source text is plain decimal digits and nothing else. Bash
+/// duplicates a descriptor ONLY for a digit string; a hex or base-prefixed word such as `0x10`,
+/// `10#12` or `16#foo` — which the grammar also calls a `number` — is a file name, and
+/// `echo x >&10#12` creates a file called `10#12` (confirmed against a real `bash`). A leading `-`
+/// is not a digit either, so `-1` is a write here; bash closes the descriptor for it, which can
+/// only make this ask once more than it needs to.
+fn is_fd_number(node: Node, source: &str) -> bool {
+    is_literal_number(node) && {
+        let text = &source[node.byte_range()];
+        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    }
 }
 
 /// `name_node` is a `command_name` node, which always wraps exactly one child (the grammar
@@ -517,7 +538,7 @@ fn span(node: Node, source: &str) -> String {
 /// no children, and a base prefix followed by an expansion or a command substitution
 /// (`10#${X}`, `16#$(cmd)`), which carries that expansion as a named child and has whatever value
 /// the runtime gives it. Only the first is a literal. Both places that read a `number` as one,
-/// [`resolve_inner`] and [`operand_forces_write`], go through this.
+/// [`resolve_inner`] and [`is_fd_number`] (the `>&` operand), go through this.
 fn is_literal_number(node: Node) -> bool {
     node.kind() == "number" && node.named_child_count() == 0
 }
@@ -1321,11 +1342,96 @@ mod tests {
                 "expected write redirect (>&FILE): {line}"
             );
         }
-        for line in ["echo x >&2", "echo x 2>&1", "echo x >&10#12"] {
+        for line in ["echo x >&2", "echo x 2>&1"] {
             let found = commands_invoked(line).unwrap();
             assert!(
                 !found[0].has_write_redirection,
                 "expected NO write redirect (fd dup): {line}"
+            );
+        }
+    }
+
+    /// The grammar's `number` also matches hex and base-prefixed words (`0x10`, `10#12`, `16#foo`),
+    /// and bash reads `>&` followed by one of those as a FILE NAME, never a descriptor. Confirmed
+    /// against a real `bash` (3.2.57, each form in its own empty directory): `echo x >&0x1f`
+    /// creates a file named `0x1f`, `>&0x1` one named `0x1`, `>&10#12` one named `10#12`, `>&16#foo`
+    /// one named `16#foo` — while `>&2`, `2>&1`, `>&-` and `>&007` create nothing. So a `>&`
+    /// operand is a descriptor only when its source text is plain decimal digits; every other
+    /// operand is a write, and a line with one asks.
+    ///
+    /// `0x1f` itself is not a `number` to the grammar (its letter ends the `number` token, so the
+    /// longer `word` wins) and was always caught; `0x10` has digits only after the prefix and is
+    /// the hex form that was not.
+    #[test]
+    fn a_dup_operand_that_is_a_number_shaped_file_name_is_a_write_and_asks() {
+        use crate::policy::{AllowlistPolicy, Policy, PolicyDecision};
+        use hephaestus_events::{ToolCallId, ToolCallRef};
+
+        let decide = |line: &str| {
+            AllowlistPolicy::v1().decide(
+                &ToolCallRef {
+                    id: ToolCallId::new("c1"),
+                    slot: 0,
+                    name: "bash".to_string(),
+                    args: serde_json::json!({ "command": line }),
+                },
+                &std::env::temp_dir(),
+            )
+        };
+        let asks_and_writes = |line: &str| {
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                found[0].has_write_redirection,
+                "expected write redirect (>&FILE): {line}"
+            );
+            assert!(
+                matches!(decide(line), PolicyDecision::Ask { .. }),
+                "expected Ask for {line}, got {:?}",
+                decide(line)
+            );
+        };
+
+        // The forms the `number` node used to wave through. The shape is pinned first: a childless
+        // `number`, the very node a plain descriptor is, so this cannot pass by testing some other
+        // node.
+        for line in [
+            "echo x >&0x1",
+            "echo x >&0x10",
+            "echo x >&10#12",
+            "echo x >&16#foo",
+            "echo x >& 0x10",
+            "echo x 1>&16#foo",
+        ] {
+            assert!(
+                sexp(line).contains("destination: (number)"),
+                "{line}: not a childless number: {}",
+                sexp(line)
+            );
+            asks_and_writes(line);
+        }
+        // Hex with a letter parses as a `word`: a file name to the grammar as well.
+        for line in ["echo x >&0x1f", "echo x >&0xff"] {
+            assert!(
+                sexp(line).contains("destination: (word)"),
+                "{line}: not a word: {}",
+                sexp(line)
+            );
+            asks_and_writes(line);
+        }
+
+        // The descriptor forms: a digit string (a leading zero included, which bash reads as that
+        // descriptor and, with nothing open there, reports as a bad one), the close form, and the
+        // `2>&1` everyone writes.
+        for line in ["echo x >&2", "echo x 2>&1", "echo x >&007", "echo x >&-"] {
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                !found[0].has_write_redirection,
+                "expected NO write redirect (fd dup/close): {line}"
+            );
+            assert_eq!(
+                decide(line),
+                PolicyDecision::Allow,
+                "expected Allow: {line}"
             );
         }
     }
