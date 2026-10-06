@@ -47,13 +47,19 @@
 //!   grammar-guaranteed enclosing `'` characters) removed. Single-quoted bash strings can never
 //!   contain an expansion — that is a property of the bash language itself, not something this
 //!   function decides — so this is unconditionally safe, unlike the backslash case above.
-//! - a `number` (`3`, `-1`, `0x1f`, `10#12`) → its raw source text, verbatim, as a `word`'s is.
-//!   The grammar matches a number as ONE regex token with no children, so there is no expansion
-//!   inside it to resolve: `3$x` is a `concatenation` and `$((1))` an `arithmetic_expansion`, each of
-//!   which holds a `number` only as a child and stays opaque as a whole. Until the T2a brief
-//!   (2026-10-06) this fell into the catch-all below and made every command with a numeric argument
-//!   (`head -n 3 f`, `git log -5`, `npm run dev -- --port 3000`) opaque — an unnecessary `Ask`
-//!   each time, and a command that could never be remembered by "Allow always".
+//! - a `number` (`3`, `-1`, `0x1f`, `10#12`) with no named child → its raw source text, verbatim,
+//!   as a `word`'s is. The grammar's `number` rule has two forms. One is a single regex token with
+//!   no children, so there is no expansion inside it to resolve. The other is a base prefix
+//!   followed by an expansion or a command substitution (`10#${X}`, `16#$(cmd)`): a `number` node
+//!   WITH that child, whose value only the runtime knows. That form is OPAQUE like a bare `${X}`
+//!   (the command inside is still collected), and a `number` is a literal only when
+//!   `is_literal_number` says so. (The bare `10#$X` is not a `number` at all: the grammar fails
+//!   to parse it, and an unparseable command is `Ask`.) `3$x` is a `concatenation` and `$((1))` an
+//!   `arithmetic_expansion`, each of which holds a `number` only as a child and stays opaque as a
+//!   whole. Until the T2a brief (2026-10-06) a `number` fell into the catch-all below and made
+//!   every command with a numeric argument (`head -n 3 f`, `git log -5`,
+//!   `npm run dev -- --port 3000`) opaque — an unnecessary `Ask` each time, and a command that
+//!   could never be remembered by "Allow always".
 //! - anything else — `concatenation` (`git${IFS}status`), a bare `expansion`/`simple_expansion`
 //!   (`$cmd`, `${cmd}`), a `command_substitution`/`process_substitution`/`arithmetic_expansion`
 //!   used directly as a name or argument, a `string` mixing in an expansion, an `ansi_c_string`,
@@ -117,8 +123,9 @@
 //! whenever `word` is not a digit sequence, which is a TRUNCATING WRITE (`echo pwned >&
 //! src/main.rs` truncates `src/main.rs` to `"pwned"`, confirmed against a real `bash`). Only
 //! `n>&digits` (duplicate an existing fd) and `n>&-` (close a fd, no operand at all) are benign.
-//! The grammar's `destination` field child is the disambiguator — a `number` node is the fd
-//! case, anything else is a filename — so this, too, is a structural read (`file_redirect_is_
+//! The grammar's `destination` field child is the disambiguator — a literal `number` node
+//! (`is_literal_number`) is the fd case, anything else is a filename, a `number` that carries an
+//! expansion (`>&16#$(cmd)`) included — so this, too, is a structural read (`file_redirect_is_
 //! write`/`operand_forces_write`), never a scan of the operand's bytes. `<`, `<&`, `2>&1`
 //! (read-direction — a `2>&1`'s `>&` still has a `number` operand, so it correctly resolves
 //! non-write), and `<<<` remain excluded unconditionally: bash gives none of them a
@@ -311,15 +318,17 @@ fn file_redirect_is_write(file_redirect: Node) -> bool {
     has_dup_operator && operand_forces_write(file_redirect)
 }
 
-/// `true` when `file_redirect`'s `destination` field holds an operand that is NOT a plain `number`
-/// node — i.e. a filename rather than a file-descriptor digit. An empty `destination` (the
-/// close-fd form, `>&-`, which the grammar gives no destination child at all) correctly yields
-/// `false` here (`Iterator::any` over an empty iterator is `false`).
+/// `true` when `file_redirect`'s `destination` field holds an operand that is NOT a literal
+/// `number` — i.e. a filename rather than a file-descriptor digit. A `number` that carries an
+/// expansion (`>&16#$(cmd)`) is not a literal ([`is_literal_number`]): bash takes whatever it
+/// expands to as a file name. An empty `destination` (the close-fd form, `>&-`, which the grammar
+/// gives no destination child at all) correctly yields `false` here (`Iterator::any` over an empty
+/// iterator is `false`).
 fn operand_forces_write(file_redirect: Node) -> bool {
     let mut cursor = file_redirect.walk();
     file_redirect
         .children_by_field_name("destination", &mut cursor)
-        .any(|destination| destination.kind() != "number")
+        .any(|destination| !is_literal_number(destination))
 }
 
 /// `name_node` is a `command_name` node, which always wraps exactly one child (the grammar
@@ -344,7 +353,8 @@ enum Resolved {
 
 fn resolve_inner(node: Node, source: &str) -> Resolved {
     match node.kind() {
-        "word" | "number" => Resolved::Clean(span(node, source)),
+        "word" => Resolved::Clean(span(node, source)),
+        "number" if is_literal_number(node) => Resolved::Clean(span(node, source)),
         "raw_string" => {
             let raw = span(node, source);
             // Grammar-guaranteed: a `raw_string` token always begins and ends with the `'`
@@ -382,6 +392,16 @@ fn resolve_inner(node: Node, source: &str) -> Resolved {
 
 fn span(node: Node, source: &str) -> String {
     source[node.byte_range()].to_string()
+}
+
+/// `true` when `node` is a `number` that is a plain literal, with nothing in it to resolve. The
+/// grammar's `number` rule has two forms: one regex token (`3`, `-1`, `0x1f`, `10#12`), which has
+/// no children, and a base prefix followed by an expansion or a command substitution
+/// (`10#${X}`, `16#$(cmd)`), which carries that expansion as a named child and has whatever value
+/// the runtime gives it. Only the first is a literal. Both places that read a `number` as one,
+/// [`resolve_inner`] and [`operand_forces_write`], go through this.
+fn is_literal_number(node: Node) -> bool {
+    node.kind() == "number" && node.named_child_count() == 0
 }
 
 // ---- what "Allow always" remembers for a bash command ---------------------------------------
@@ -917,9 +937,14 @@ mod tests {
             ("sleep 5", vec!["5"]),
             ("git log -5", vec!["log", "-5"]),
             ("echo 0x1f 10#12", vec!["0x1f", "10#12"]),
+            ("echo -3", vec!["-3"]),
             (
                 "npm run dev -- --port 3000",
                 vec!["run", "dev", "--", "--port", "3000"],
+            ),
+            (
+                "npm run dev -- --port 3",
+                vec!["run", "dev", "--", "--port", "3"],
             ),
         ] {
             let found = commands_invoked(line).unwrap();
@@ -930,6 +955,85 @@ mod tests {
         for line in ["echo 3$x", "echo $((1))", r#"echo "3$x""#, "echo 3${x}"] {
             let found = commands_invoked(line).unwrap();
             assert!(found[0].opaque, "{line}");
+        }
+    }
+
+    /// The parse tree of `line` as the grammar's own S-expression, to pin the SHAPE a test below
+    /// is about: a test that names a `number` with a child must fail loudly, not pass vacuously,
+    /// if a grammar update ever parses the same line differently.
+    fn sexp(line: &str) -> String {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .unwrap();
+        parser.parse(line, None).unwrap().root_node().to_sexp()
+    }
+
+    /// The grammar's second `number` form, a base prefix followed by an expansion or a command
+    /// substitution (`10#${X}`, `16#$(cmd)`), is a `number` node WITH that expansion as a named
+    /// child, and its value is whatever the runtime makes it: opaque, like a bare `${X}`. The
+    /// command substitution inside it is still collected as a command of its own.
+    #[test]
+    fn a_number_with_an_expansion_child_is_opaque() {
+        // The shape is pinned first, so this test cannot pass by testing some other node.
+        assert!(sexp("echo 16#$(date)").contains("argument: (number (command_substitution"));
+        assert!(sexp("echo 10#${X}").contains("argument: (number (expansion"));
+        assert!(sexp("echo 0x10#$(date)").contains("argument: (number (command_substitution"));
+
+        let found = commands_invoked("echo 16#$(date)").unwrap();
+        assert_eq!(found.len(), 2, "the echo and the substituted date");
+        assert_eq!(found[0].name.as_deref(), Some("echo"));
+        assert!(found[0].opaque, "echo 16#$(date)");
+        assert_eq!(found[0].args, ["16#$(date)"]);
+        assert_eq!(found[1].name.as_deref(), Some("date"));
+        assert!(!found[1].opaque);
+
+        for line in ["echo 10#${X}", "echo 0x10#$(date)"] {
+            let found = commands_invoked(line).unwrap();
+            assert!(found[0].opaque, "{line}");
+        }
+
+        // The other `number` forms stay literals: a plain `-3`, a base with digits after it.
+        for (line, arg) in [("echo -3", "-3"), ("echo 10#12", "10#12")] {
+            let found = commands_invoked(line).unwrap();
+            assert!(!found[0].opaque, "{line}");
+            assert_eq!(found[0].args, [arg], "{line}");
+        }
+    }
+
+    /// The bare `10#$X` is NOT the `number`-with-a-child form: the grammar cannot parse a base
+    /// prefix followed by a simple expansion at all, so the whole line is unparseable, and an
+    /// unparseable command is `None` here and an `Ask` in `policy.rs`.
+    #[test]
+    fn a_base_prefix_before_a_bare_expansion_does_not_parse() {
+        assert!(commands_invoked("echo 10#$X").is_none());
+        assert!(commands_invoked("echo -10#$X").is_none());
+    }
+
+    /// The same rule at the other place a `number` is read as a literal: the operand of `>&`. A
+    /// `number` that carries an expansion is not a digit sequence, so bash takes its expansion as
+    /// a FILE name (confirmed against a real `bash`: `echo pwned >&16#$(echo foo)` writes
+    /// `./16#foo`), and the command is a write redirection. A plain numeric operand is still the
+    /// fd duplication it always was.
+    #[test]
+    fn a_dup_operand_that_is_a_number_with_an_expansion_is_a_write() {
+        for line in ["echo x >&16#$(echo foo)", "echo x >&10#${X}"] {
+            assert!(
+                sexp(line).contains("destination: (number ("),
+                "{line}: not the number-with-a-child shape"
+            );
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                found[0].has_write_redirection,
+                "expected write redirect (>&FILE): {line}"
+            );
+        }
+        for line in ["echo x >&2", "echo x 2>&1", "echo x >&10#12"] {
+            let found = commands_invoked(line).unwrap();
+            assert!(
+                !found[0].has_write_redirection,
+                "expected NO write redirect (fd dup): {line}"
+            );
         }
     }
 
