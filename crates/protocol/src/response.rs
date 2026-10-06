@@ -325,6 +325,53 @@ pub enum Response {
         /// The question set that was answered or dismissed.
         question: QuestionId,
     },
+    /// Answers `approval/remembered` — both actions, with the same shape (the T2a brief): a
+    /// `remove` is answered exactly like the `list` that runs right after it, so a client
+    /// re-renders from the answer and never merges. Carries what is remembered, never a command's
+    /// arguments: a bash entry is a PREFIX (`git push`), not the command line that was approved.
+    RememberedApprovals {
+        /// Absolute path of the file the approvals are stored in
+        /// (`$HEPH_STATE_DIR/mcp-approvals.json`); an empty string when the daemon has no pin
+        /// store at all, in which case `items` is empty too.
+        path: String,
+        /// Everything remembered, each kind in its own order: this project's bash prefixes first,
+        /// then webfetch hosts by scope, then the websearch provider.
+        items: Vec<RememberedApproval>,
+    },
+}
+
+/// One thing "Allow always" made the daemon remember, as `approval/remembered` reports it (the T2a
+/// brief). The wire view of one entry of the pin store: what a human reads (`label`), what to send
+/// back to forget it (`id`), and when it was approved.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct RememberedApproval {
+    /// The store's own key for this entry, opaque to the client: never parsed, shown or built,
+    /// only sent back, as it was received, in `approval/remembered`'s `remove`.
+    pub id: String,
+    /// What kind of approval this is.
+    pub kind: RememberedKind,
+    /// What a human reads: `git push` for a bash prefix, `example.com` (or `example.com:8443`) for
+    /// a webfetch host, `Tavily web search` for the search provider.
+    pub label: String,
+    /// The project directory a bash prefix was approved for: `Some` for `bash`, and an explicit
+    /// `null` on the wire, never an omitted member, for every other kind.
+    pub project: Option<String>,
+    /// When the human said "Allow always" (milliseconds, as every `Timestamp` is).
+    pub pinned_at: Timestamp,
+}
+
+/// The kinds of approval `approval/remembered` lists (the T2a brief). A fieldless, closed enum, so
+/// a plain snake_case string is enough — no tag needed, the same shape `McpScope` uses. MCP
+/// approvals are not here: the method is for what Settings can show a human.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RememberedKind {
+    /// A command prefix for one project: `git push` approves every later `git push` command in it.
+    Bash,
+    /// A host (and, for a non-default port, a port) `webfetch` may fetch from.
+    Webfetch,
+    /// A search provider `websearch` may send queries to.
+    Websearch,
 }
 
 /// Where the web-search key the daemon would use comes from (docs/design/websearch.md), carried by
@@ -483,7 +530,10 @@ impl Response {
     /// 24 -> 25 (the ask_user spec, 2026-10-06 — a delta, never a literal): `QuestionRecorded` is
     /// the only addition, answering `question/respond`. `ApprovalRecorded` could not be reused:
     /// it carries an `ApprovalId`, and a question has its own id space.
-    pub const VARIANTS: usize = 25;
+    ///
+    /// 25 -> 26 (the T2a brief, 2026-10-06 — a delta, never a literal): `RememberedApprovals` is
+    /// the only addition, answering `approval/remembered`.
+    pub const VARIANTS: usize = 26;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -514,6 +564,7 @@ impl Response {
         "websearch_key",
         "mcp_servers",
         "question_recorded",
+        "remembered_approvals",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -544,6 +595,7 @@ impl Response {
             Response::WebsearchKey { .. } => "websearch_key",
             Response::McpServers { .. } => "mcp_servers",
             Response::QuestionRecorded { .. } => "question_recorded",
+            Response::RememberedApprovals { .. } => "remembered_approvals",
         }
     }
 }
@@ -948,6 +1000,37 @@ mod tests {
             Response::QuestionRecorded {
                 question: QuestionId(5),
             },
+            Response::RememberedApprovals {
+                path: "/home/u/.hephaestus/mcp-approvals.json".to_string(),
+                items: sample_remembered_approvals(),
+            },
+        ]
+    }
+
+    /// One entry of each kind, as the store lists them: this project's bash prefix first.
+    fn sample_remembered_approvals() -> Vec<RememberedApproval> {
+        vec![
+            RememberedApproval {
+                id: "bash:/work/p\u{0}git\u{0}push".to_string(),
+                kind: RememberedKind::Bash,
+                label: "git push".to_string(),
+                project: Some("/work/p".to_string()),
+                pinned_at: Timestamp(1_700_000_000_000),
+            },
+            RememberedApproval {
+                id: "webfetch:example.com".to_string(),
+                kind: RememberedKind::Webfetch,
+                label: "example.com".to_string(),
+                project: None,
+                pinned_at: Timestamp(2),
+            },
+            RememberedApproval {
+                id: "websearch:tavily".to_string(),
+                kind: RememberedKind::Websearch,
+                label: "Tavily web search".to_string(),
+                project: None,
+                pinned_at: Timestamp(3),
+            },
         ]
     }
 
@@ -999,8 +1082,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            24,
-            "Response has 24 variants (Models is exercised separately)"
+            25,
+            "Response has 25 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -1068,6 +1151,7 @@ mod tests {
             "websearch_key",
             "mcp_servers",
             "question_recorded",
+            "remembered_approvals",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -1131,6 +1215,77 @@ mod tests {
             question_recorded,
             serde_json::json!({ "type": "question_recorded", "question": 5 })
         );
+    }
+
+    /// PINNED WIRE SHAPE for the answer to `approval/remembered` (the T2a brief): `{type, path,
+    /// items}`, each item `{id, kind, label, project, pinned_at}` with `project` an explicit `null`
+    /// for every kind but bash, and `kind` one of three snake_case strings. The `id` rides as an
+    /// ordinary JSON string, a bash one holding its NUL separators as `\u0000`.
+    #[test]
+    fn remembered_approvals_wire_shape_is_pinned() {
+        let value = serde_json::to_value(Response::RememberedApprovals {
+            path: "/home/u/.hephaestus/mcp-approvals.json".to_string(),
+            items: sample_remembered_approvals(),
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "remembered_approvals",
+                "path": "/home/u/.hephaestus/mcp-approvals.json",
+                "items": [
+                    {
+                        "id": "bash:/work/p\u{0}git\u{0}push",
+                        "kind": "bash",
+                        "label": "git push",
+                        "project": "/work/p",
+                        "pinned_at": 1_700_000_000_000u64,
+                    },
+                    {
+                        "id": "webfetch:example.com",
+                        "kind": "webfetch",
+                        "label": "example.com",
+                        "project": null,
+                        "pinned_at": 2,
+                    },
+                    {
+                        "id": "websearch:tavily",
+                        "kind": "websearch",
+                        "label": "Tavily web search",
+                        "project": null,
+                        "pinned_at": 3,
+                    },
+                ],
+            })
+        );
+        let empty = serde_json::to_value(Response::RememberedApprovals {
+            path: String::new(),
+            items: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            empty,
+            serde_json::json!({ "type": "remembered_approvals", "path": "", "items": [] })
+        );
+    }
+
+    /// The three `kind` spellings a client matches on, pinned like `WebsearchKeySource`'s: a
+    /// round trip alone would accept any consistent rename.
+    #[test]
+    fn remembered_kind_wire_spellings_are_pinned() {
+        for (kind, spelling) in [
+            (RememberedKind::Bash, "bash"),
+            (RememberedKind::Webfetch, "webfetch"),
+            (RememberedKind::Websearch, "websearch"),
+        ] {
+            let json = serde_json::to_value(kind).unwrap();
+            assert_eq!(json, serde_json::json!(spelling));
+            assert_eq!(
+                serde_json::from_value::<RememberedKind>(json).unwrap(),
+                kind
+            );
+        }
+        assert!(serde_json::from_value::<RememberedKind>(serde_json::json!("mcp")).is_err());
     }
 
     /// ctx-window Task 1: `context_window: None` and `context_window: Some(200_000)` both

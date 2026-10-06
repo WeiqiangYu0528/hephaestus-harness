@@ -84,6 +84,7 @@ export const REQUEST_METHODS = [
   "websearch/key",
   "mcp/servers",
   "question/respond",
+  "approval/remembered",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
@@ -172,9 +173,10 @@ export const RESPONSE_KINDS = [
   "websearch_key",
   "mcp_servers",
   "question_recorded",
+  "remembered_approvals",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 26;
+export const PROTOCOL_VERSION = 27;

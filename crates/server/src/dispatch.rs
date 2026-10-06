@@ -97,9 +97,9 @@ use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, McpServersAction, ModelProfileView,
     NoSnapshotReason, Notification, Outcome, PROTOCOL_VERSION, QuestionAnswer, QuestionId,
-    RepairAction, Request, RequestId, Response, RpcError, ScannedRootView, ServerMessage,
-    SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView, VersionKind,
-    WebsearchKeyAction, WebsearchKeySource,
+    RememberedApprovalsAction, RepairAction, Request, RequestId, Response, RpcError,
+    ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
+    VersionKind, WebsearchKeyAction, WebsearchKeySource,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -746,6 +746,17 @@ impl AgentIngredients for RediscoveringNoProviders {
     /// daemon with no provider yet already answers `websearch/key`.
     fn credentials(&self) -> Option<Arc<CredentialStore>> {
         self.web.credentials().cloned()
+    }
+
+    /// The pin store [`with_mcp`](RediscoveringNoProviders::with_mcp) or
+    /// [`with_pin_store`](RediscoveringNoProviders::with_pin_store) opened (the T2a brief), so a
+    /// daemon with no provider yet already answers `approval/remembered` from what a human
+    /// approved in an earlier run, instead of an empty list that would be wrong: the approvals are
+    /// the user's to manage whether or not a model is configured. This type never runs a turn
+    /// (`build` always errs), so answering the store changes no policy stack; `rediscover` copies
+    /// the same `Arc` onto the `LiveIngredients` it builds.
+    fn pins(&self) -> Option<Arc<crate::mcp_pins::PinStore>> {
+        self.pins.clone()
     }
 
     /// The source [`with_mcp_source`](RediscoveringNoProviders::with_mcp_source) wired, so a
@@ -1785,7 +1796,16 @@ impl AgentIngredients for LiveIngredients {
                 // store: `PinStore` is both an `McpApprovals` and a `WebApprovals`, so the target
                 // trait is named here, once, by type.
                 let web_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::WebApprovals>;
-                Box::new(AllowlistPolicy::v1().with_web_approvals(web_approvals))
+                // The T2a brief: the same store is the bash store, so a child — whose
+                // `NoAsk` wrapper turns every `Ask` into a `Deny` and whose own "Allow always"
+                // writes nothing — still `Allow`s a command prefix a human approved for this
+                // project.
+                let bash_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::BashApprovals>;
+                Box::new(
+                    AllowlistPolicy::v1()
+                        .with_web_approvals(web_approvals)
+                        .with_bash_approvals(bash_approvals),
+                )
             }
             None => policy,
         };
@@ -4607,7 +4627,87 @@ impl Server {
             // `dispatch_mcp_servers` hands it to `crate::mcp_settings` and answers with a roster,
             // which names keys and never holds a value.
             Request::McpServers(action) => self.dispatch_mcp_servers(id, &action, emit),
+
+            // The T2a brief ("Allow always" for bash): `approval/remembered` is daemon-level (no
+            // session, no event log) and gated by `Capability::Approvals` in `handle_emit`, like
+            // `approval/respond` and `question/respond`. Its params carry only an action tag and,
+            // for `remove`, the opaque `id` a previous answer listed.
+            Request::RememberedApprovals(action) => {
+                self.dispatch_remembered_approvals(id, &action, emit)
+            }
         }
+    }
+
+    /// `approval/remembered` (the T2a brief): `list` reports what "Allow always" made this daemon
+    /// remember — this project's bash command prefixes (`git push`), every webfetch host and the
+    /// websearch provider — and `remove` forgets one by the `id` a listing gave. Both answer
+    /// `Response::RememberedApprovals`: the path of the pin file and the whole current list, a
+    /// `remove` answering exactly like the `list` that runs right after it, so a client
+    /// re-renders from the answer and never merges. MCP approvals are not part of it
+    /// (`PinStore::remembered_list`).
+    ///
+    /// **Daemon-level and logged nowhere**, like `mcp/servers`: no session, no store handle, no
+    /// event log. **It does file IO of its own on the dispatch thread — the same class as
+    /// `mcp/servers` and `websearch/key` (this module's "fourth exception")**: `list` reads
+    /// nothing but the pin store's memory, and `remove` re-reads and atomically rewrites the one
+    /// small `mcp-approvals.json` (`PinStore::forget`). It runs on a human's click in Settings,
+    /// never inside a turn.
+    ///
+    /// **A daemon with no pin store** (`AgentIngredients::pins` is `None`: every test double, and a
+    /// build that never opened one) answers an empty list with an empty `path`, and a `remove` there
+    /// names nothing, so it is refused as an unknown `id` is.
+    ///
+    /// **Refusals carry one line**: an `id` that names nothing remembered is `invalid_params` — the
+    /// answer `mcp/servers`' `remove` of an unknown name gives — and a pin file the daemon cannot
+    /// rewrite is `internal_error`, saying the approval is forgotten for now but not saved. No
+    /// `ErrorData` carries either (+0).
+    fn dispatch_remembered_approvals(
+        &self,
+        id: RequestId,
+        action: &RememberedApprovalsAction,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let store = self.ingredients.pins();
+        if let RememberedApprovalsAction::Remove { id: remembered } = action {
+            let forgotten = match &store {
+                Some(store) => store.forget(remembered),
+                None => Ok(false),
+            };
+            match forgotten {
+                Ok(true) => {}
+                Ok(false) => {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params(format!(
+                            "nothing is remembered under the id {remembered:?}"
+                        )),
+                    ));
+                }
+                Err(error) => {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError {
+                            code: hephaestus_protocol::codes::INTERNAL_ERROR,
+                            message: format!(
+                                "forgotten for now, but not saved — it will come back when the \
+                                 daemon restarts: {error}"
+                            ),
+                            data: None,
+                        },
+                    ));
+                }
+            }
+        }
+        let (path, items) = match &store {
+            Some(store) => (
+                store.path().display().to_string(),
+                // The daemon's project directory: with none known (a bare `Server`), no bash
+                // prefix belongs to it, and the webfetch and websearch entries are still listed.
+                store.remembered_list(self.workspace.as_deref().unwrap_or(Path::new(""))),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        emit(ok(Some(id), Response::RememberedApprovals { path, items }));
     }
 
     /// `mcp/servers` (docs/design/mcp.md §14): `list` reports every configured MCP server at every
@@ -8792,7 +8892,12 @@ fn wrap_pin_policy(
         return policy;
     };
     let web_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::WebApprovals>;
-    let mut inner = AllowlistPolicy::v1().with_web_approvals(web_approvals);
+    // The T2a brief: the store is read as the bash store here too, beside the web one, so the
+    // `PinningPolicy` outside it writes (`remember`) the prefixes `decide` will read.
+    let bash_approvals = Arc::clone(pins) as Arc<dyn hephaestus_core::BashApprovals>;
+    let mut inner = AllowlistPolicy::v1()
+        .with_web_approvals(web_approvals)
+        .with_bash_approvals(bash_approvals);
     if let Some((_, observing)) = seams.mcp.as_ref().zip(observing) {
         let turn_approvals: Arc<dyn hephaestus_core::McpApprovals> = Arc::new(
             crate::mcp_pins::TurnScopedApprovals::new(Arc::clone(pins), observing.entries_handle()),
@@ -9635,7 +9740,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::McpServers(_)
         // `QuestionResponse` carries a `QuestionId` and, for an answer, labels and text as
         // `String`s — no `ContentBlock` anywhere in its shape either (the T3a brief).
-        | Request::QuestionResponse { .. } => false,
+        | Request::QuestionResponse { .. }
+        // `RememberedApprovals` carries only an action tag and, for `remove`, an `id` string — no
+        // `ContentBlock` anywhere in its shape either (the T2a brief).
+        | Request::RememberedApprovals(_) => false,
     }
 }
 
@@ -14160,6 +14268,21 @@ mod tests {
         assert!(rediscovering.pins().is_none());
     }
 
+    /// A daemon with no provider yet answers the pin store it was given (the T2a brief), the
+    /// SAME `Arc` its `rediscover`ed `LiveIngredients` will carry — so `approval/remembered`
+    /// lists what an earlier run's human approved — and none when it was given none.
+    #[test]
+    fn a_provider_less_daemon_answers_the_pin_store_it_was_given() {
+        let dir = McpPinsTempDir::new("no-provider-pins");
+        let ingredients = RediscoveringNoProviders::default()
+            .with_pin_store(dir.path.join("mcp-approvals.json"))
+            .expect("PinStore::open_without_mcp must succeed on a fresh temp directory");
+        let first = ingredients.pins().expect("the store it was given");
+        let second = ingredients.pins().expect("and every time");
+        assert!(Arc::ptr_eq(&first, &second), "one store per daemon");
+        assert!(RediscoveringNoProviders::default().pins().is_none());
+    }
+
     /// A `LiveIngredients` always answers its web adapter — with no proxy source and no pin
     /// store wired — and answers no pin store until one is opened; and every `web()` answer is
     /// the SAME adapter, one `Arc` per daemon.
@@ -15757,10 +15880,15 @@ mod tests {
                         session: session.clone(),
                     },
                 ],
-                Capability::Approvals => vec![Request::ApprovalResponse {
-                    approval: ApprovalId(1),
-                    decision: ApprovalDecision::AllowOnce,
-                }],
+                // The T2a brief: `approval/remembered` is gated by the SAME arm as
+                // `approval/respond`, so a build that cannot answer approvals refuses it too.
+                Capability::Approvals => vec![
+                    Request::ApprovalResponse {
+                        approval: ApprovalId(1),
+                        decision: ApprovalDecision::AllowOnce,
+                    },
+                    Request::RememberedApprovals(RememberedApprovalsAction::List),
+                ],
                 other => panic!("{other:?} is not in the not_yet_served set"),
             }
         }

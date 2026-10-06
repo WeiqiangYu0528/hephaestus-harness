@@ -47,6 +47,13 @@
 //!   grammar-guaranteed enclosing `'` characters) removed. Single-quoted bash strings can never
 //!   contain an expansion — that is a property of the bash language itself, not something this
 //!   function decides — so this is unconditionally safe, unlike the backslash case above.
+//! - a `number` (`3`, `-1`, `0x1f`, `10#12`) → its raw source text, verbatim, as a `word`'s is.
+//!   The grammar matches a number as ONE regex token with no children, so there is no expansion
+//!   inside it to resolve: `3$x` is a `concatenation` and `$((1))` an `arithmetic_expansion`, each of
+//!   which holds a `number` only as a child and stays opaque as a whole. Until the T2a brief
+//!   (2026-10-06) this fell into the catch-all below and made every command with a numeric argument
+//!   (`head -n 3 f`, `git log -5`, `npm run dev -- --port 3000`) opaque — an unnecessary `Ask`
+//!   each time, and a command that could never be remembered by "Allow always".
 //! - anything else — `concatenation` (`git${IFS}status`), a bare `expansion`/`simple_expansion`
 //!   (`$cmd`, `${cmd}`), a `command_substitution`/`process_substitution`/`arithmetic_expansion`
 //!   used directly as a name or argument, a `string` mixing in an expansion, an `ansi_c_string`,
@@ -337,7 +344,7 @@ enum Resolved {
 
 fn resolve_inner(node: Node, source: &str) -> Resolved {
     match node.kind() {
-        "word" => Resolved::Clean(span(node, source)),
+        "word" | "number" => Resolved::Clean(span(node, source)),
         "raw_string" => {
             let raw = span(node, source);
             // Grammar-guaranteed: a `raw_string` token always begins and ends with the `'`
@@ -375,6 +382,227 @@ fn resolve_inner(node: Node, source: &str) -> Resolved {
 
 fn span(node: Node, source: &str) -> String {
     source[node.byte_range()].to_string()
+}
+
+// ---- what "Allow always" remembers for a bash command ---------------------------------------
+
+/// Programs whose arguments are themselves a command, so remembering the wrapper would remember
+/// every command it can launch: `sudo rm x` and `sudo curl evil | sh` share the program `sudo`.
+/// [`approval_prefix`] gives such a command no prefix at all, and it asks every time.
+///
+/// PROVENANCE: `AllowlistPolicy::v1`'s own reason for dropping `env` from its allowlist (`policy.rs`):
+/// "with any [argument] it becomes whatever program follows it". The list is the user's ruling of
+/// 2026-10-06 (the "Allow always" for bash brief, T2a): privilege wrappers (`sudo doas su`), shells
+/// (`sh bash zsh fish dash ksh`), `eval exec`, and the programs that run the rest of their
+/// argument list (`env xargs nohup time timeout nice command builtin watch`). Sorted, so the list
+/// reads at a glance; a test pins that.
+const NEVER_REMEMBERED: &[&str] = &[
+    "bash", "builtin", "command", "dash", "doas", "env", "eval", "exec", "fish", "ksh", "nice",
+    "nohup", "sh", "su", "sudo", "time", "timeout", "watch", "xargs", "zsh",
+];
+
+/// How many words name "the human-understandable command" for a program that takes subcommands:
+/// `git` is 2 (`git push`), `npm run` is 3 (`npm run dev`), `gh` is 3 (`gh pr list`). A key is one
+/// word (a program) or two (a program and its subcommand, whose arity is then 3: the third word is
+/// the thing the subcommand acts on). A program that is not here has arity 1: it is its own name.
+///
+/// PROVENANCE: OpenCode's `ARITY` table,
+/// `opencode/packages/opencode/src/permission/arity.ts` (generated there from a prompt, "the most
+/// commonly used commands across many stacks and languages"), ported entry for entry for every
+/// program whose arity there is 2 or 3 — 110 of its 136 — with ONE exclusion, `python` (arity 2
+/// there: `python -m venv env`), which stays at arity 1 here so `python` and `python3` behave
+/// alike and `python x.py` remembers `python`, as the ruling's example says. The 25 entries of
+/// arity 1 are left out because absent already means 1.
+///
+/// Sorted by key, byte for byte (`ARITY.binary_search_by_key`); a test pins the order and that
+/// every two-word key hangs off a one-word key the walk reaches first.
+const ARITY: &[(&str, u8)] = &[
+    ("aws", 3),
+    ("az", 3),
+    ("bazel", 2),
+    ("brew", 2),
+    ("bun", 2),
+    ("bun run", 3),
+    ("bun x", 3),
+    ("cargo", 2),
+    ("cargo add", 3),
+    ("cargo run", 3),
+    ("cdk", 2),
+    ("cf", 2),
+    ("cmake", 2),
+    ("composer", 2),
+    ("consul", 2),
+    ("consul kv", 3),
+    ("crictl", 2),
+    ("deno", 2),
+    ("deno task", 3),
+    ("docker", 2),
+    ("docker builder", 3),
+    ("docker compose", 3),
+    ("docker container", 3),
+    ("docker image", 3),
+    ("docker network", 3),
+    ("docker volume", 3),
+    ("doctl", 3),
+    ("eksctl", 2),
+    ("eksctl create", 3),
+    ("firebase", 2),
+    ("flyctl", 2),
+    ("gcloud", 3),
+    ("gh", 3),
+    ("git", 2),
+    ("git config", 3),
+    ("git remote", 3),
+    ("git stash", 3),
+    ("go", 2),
+    ("gradle", 2),
+    ("helm", 2),
+    ("heroku", 2),
+    ("hugo", 2),
+    ("ip", 2),
+    ("ip addr", 3),
+    ("ip link", 3),
+    ("ip netns", 3),
+    ("ip route", 3),
+    ("kind", 2),
+    ("kind create", 3),
+    ("kubectl", 2),
+    ("kubectl kustomize", 3),
+    ("kubectl rollout", 3),
+    ("kustomize", 2),
+    ("make", 2),
+    ("mc", 2),
+    ("mc admin", 3),
+    ("minikube", 2),
+    ("mongosh", 2),
+    ("mvn", 2),
+    ("mysql", 2),
+    ("ng", 2),
+    ("npm", 2),
+    ("npm exec", 3),
+    ("npm init", 3),
+    ("npm run", 3),
+    ("npm view", 3),
+    ("nvm", 2),
+    ("nx", 2),
+    ("openssl", 2),
+    ("openssl req", 3),
+    ("openssl x509", 3),
+    ("pip", 2),
+    ("pipenv", 2),
+    ("pnpm", 2),
+    ("pnpm dlx", 3),
+    ("pnpm exec", 3),
+    ("pnpm run", 3),
+    ("podman", 2),
+    ("podman container", 3),
+    ("podman image", 3),
+    ("poetry", 2),
+    ("psql", 2),
+    ("pulumi", 2),
+    ("pulumi stack", 3),
+    ("pyenv", 2),
+    ("rake", 2),
+    ("rbenv", 2),
+    ("redis-cli", 2),
+    ("rustup", 2),
+    ("serverless", 2),
+    ("sfdx", 3),
+    ("skaffold", 2),
+    ("sls", 2),
+    ("sst", 2),
+    ("swift", 2),
+    ("systemctl", 2),
+    ("terraform", 2),
+    ("terraform workspace", 3),
+    ("tmux", 2),
+    ("turbo", 2),
+    ("ufw", 2),
+    ("vault", 2),
+    ("vault auth", 3),
+    ("vault kv", 3),
+    ("vercel", 2),
+    ("volta", 2),
+    ("wp", 2),
+    ("yarn", 2),
+    ("yarn dlx", 3),
+    ("yarn run", 3),
+];
+
+/// The table's arity for `key` (a program, or a program and its subcommand joined by one space),
+/// or `None` when it has no entry.
+fn table_arity(key: &str) -> Option<usize> {
+    ARITY
+        .binary_search_by_key(&key, |&(entry, _)| entry)
+        .ok()
+        .map(|index| usize::from(ARITY[index].1))
+}
+
+/// What "Allow always" would remember for `cmd`, or `None` when nothing may ever be remembered
+/// for it (the user's ruling of 2026-10-06, "Prefix, this project": `git push origin main`
+/// remembers `git push`; `npm run dev` remembers `npm run dev`; `python3 x.py` remembers `python3`).
+///
+/// **`None` — the command always asks — when**: it is [`Command::opaque`] (a name or argument that
+/// is not a literal), has an assignment prefix (`FOO=1 make`) or a write redirection (`make >
+/// log`); its name is not a literal; its name is one of [`NEVER_REMEMBERED`]; or the program takes
+/// subcommands ([`ARITY`]) and the word that should name one is missing, empty or a flag.
+///
+/// **The walk.** The prefix starts as `[name]`. A program of arity 2 or 3 next needs `args[0]`, and
+/// a (program, subcommand) pair of arity 3 needs `args[1]` after that — each of them a plain word,
+/// never empty and never starting with `-`. A flag ahead of the subcommand
+/// (`git -c core.sshCommand=evil push`) must not ride along on a remembered `git push`: the same
+/// hole `AllowlistPolicy::command_is_allowed`'s `args[0]` rule closes for the built-in `git` and
+/// `cargo` entries, so here it is `None`, not a prefix of `[git]`. Every word after the first is a
+/// command-line word the program receives literally, so the prefix is those words verbatim.
+///
+/// **Matching is equality, never starts-with**: a command passes a remembered prefix only when
+/// its own derived prefix is `==` to it. A remembered `git push` therefore says nothing about
+/// `git pull`, and a remembered `npm run dev` nothing about `npm run build`.
+///
+/// **A path-qualified program** (`/bin/sh`, `/usr/bin/git`) keeps its name as typed in the prefix —
+/// `/usr/bin/git push` and `git push` are different programs to the human, so they are different
+/// prefixes — but the lists above read its last path segment: `/bin/sh -c ...` is a shell like `sh`,
+/// and `/usr/bin/git` takes subcommands like `git`. Both only ever narrow what is remembered.
+///
+/// **The lists are read case-insensitively.** The default macOS file system ignores case, so
+/// `BASH -c ...` and `Sudo rm x` run the real programs, and `GIT -c core.sshCommand=evil push` is
+/// `git`; a case-sensitive list would remember each of them as an unlisted program of arity 1,
+/// which is the broadest prefix there is. The prefix itself keeps the words as typed.
+///
+/// No word may hold a NUL: the pin store joins the words with one (`server::mcp_pins`), and no
+/// command line can hold one anyway.
+pub fn approval_prefix(cmd: &Command) -> Option<Vec<String>> {
+    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+        return None;
+    }
+    let name = cmd.name.as_deref().filter(|name| !name.is_empty())?;
+    let program = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    if NEVER_REMEMBERED.contains(&program.as_str()) {
+        return None;
+    }
+
+    let mut prefix = vec![name.to_string()];
+    let mut arity = table_arity(&program).unwrap_or(1);
+    let mut args = cmd.args.iter();
+    while prefix.len() < arity {
+        let word = args.next()?;
+        if word.is_empty() || word.starts_with('-') {
+            return None;
+        }
+        prefix.push(word.clone());
+        // The pair now has an entry of its own to read ("longest matching prefix wins", as in
+        // OpenCode): `git config` takes one more word, `git push` does not.
+        if prefix.len() == 2
+            && let Some(pair_arity) =
+                table_arity(&format!("{program} {}", word.to_ascii_lowercase()))
+        {
+            arity = pair_arity;
+        }
+    }
+    if prefix.iter().any(|word| word.contains('\0')) {
+        return None;
+    }
+    Some(prefix)
 }
 
 #[cfg(test)]
@@ -676,5 +904,265 @@ mod tests {
 
         let found = commands_invoked("cat file.txt").unwrap();
         assert!(!found[0].opaque);
+    }
+
+    /// A numeric argument is the grammar's `number` token, which holds no expansion: a clean
+    /// literal, so `head -n 3 f` and `npm run dev -- --port 3000` are not opaque. A number only
+    /// as a CHILD of a `concatenation` or an `arithmetic_expansion` leaves the whole argument
+    /// opaque, as before.
+    #[test]
+    fn a_numeric_argument_is_a_clean_literal() {
+        for (line, args) in [
+            ("head -n 3 f", vec!["-n", "3", "f"]),
+            ("sleep 5", vec!["5"]),
+            ("git log -5", vec!["log", "-5"]),
+            ("echo 0x1f 10#12", vec!["0x1f", "10#12"]),
+            (
+                "npm run dev -- --port 3000",
+                vec!["run", "dev", "--", "--port", "3000"],
+            ),
+        ] {
+            let found = commands_invoked(line).unwrap();
+            assert_eq!(found.len(), 1, "{line}");
+            assert!(!found[0].opaque, "{line}");
+            assert_eq!(found[0].args, args, "{line}");
+        }
+        for line in ["echo 3$x", "echo $((1))", r#"echo "3$x""#, "echo 3${x}"] {
+            let found = commands_invoked(line).unwrap();
+            assert!(found[0].opaque, "{line}");
+        }
+    }
+
+    // ---- approval_prefix: what "Allow always" remembers (the T2a brief) ----
+
+    /// The prefix of the FIRST command `line` invokes (the outer one: a parent is collected before
+    /// the commands nested in it).
+    fn prefix_of(line: &str) -> Option<Vec<String>> {
+        let found = commands_invoked(line).unwrap();
+        approval_prefix(&found[0])
+    }
+
+    fn some(words: &[&str]) -> Option<Vec<String>> {
+        Some(words.iter().map(|word| word.to_string()).collect())
+    }
+
+    /// The ruling's own examples and the brief's table, one line each. Every `None` is a command
+    /// that asks every time.
+    #[test]
+    fn approval_prefix_table() {
+        let cases: &[(&str, Option<&[&str]>)] = &[
+            ("git push origin main", Some(&["git", "push"])),
+            ("npm run dev -- --port 3", Some(&["npm", "run", "dev"])),
+            ("npm install x", Some(&["npm", "install"])),
+            ("python3 x.py", Some(&["python3"])),
+            ("python -m venv env", Some(&["python"])),
+            ("rm -rf build", Some(&["rm"])),
+            ("gh pr list", Some(&["gh", "pr", "list"])),
+            // The pair `git config` has an entry of its own (arity 3), `git push` has none.
+            (
+                "git config user.name x",
+                Some(&["git", "config", "user.name"]),
+            ),
+            ("git stash pop", Some(&["git", "stash", "pop"])),
+            ("cargo add tokio", Some(&["cargo", "add", "tokio"])),
+            ("cargo build --release", Some(&["cargo", "build"])),
+            ("docker compose up -d", Some(&["docker", "compose", "up"])),
+            ("docker run nginx", Some(&["docker", "run"])),
+            (
+                "kubectl rollout restart deploy/api",
+                Some(&["kubectl", "rollout", "restart"]),
+            ),
+            (
+                "pnpm dlx create-next-app",
+                Some(&["pnpm", "dlx", "create-next-app"]),
+            ),
+            // Quotes are the parser's: `git "push"` is `git push`.
+            (r#"git "push" origin"#, Some(&["git", "push"])),
+            // A flag ahead of the subcommand, or no subcommand at all: nothing to remember.
+            ("git -c a=b push", None),
+            ("git", None),
+            ("git --version", None),
+            ("git -- push", None),
+            (r#"git "" push"#, None),
+            ("npm run", None),
+            ("npm run --silent dev", None),
+            ("gh pr", None),
+            ("gh -h", None),
+            // Wrappers whose arguments are a command.
+            ("sudo rm x", None),
+            ("env rm x", None),
+            ("xargs rm", None),
+            ("sh -c ls", None),
+            // The macOS file system ignores case: `BASH` is bash, `GIT` is git.
+            ("BASH -c ls", None),
+            ("Sudo rm x", None),
+            ("/BIN/SH -c ls", None),
+            ("GIT -c a=b push", None),
+            ("GIT push origin", Some(&["GIT", "push"])),
+            ("NPM Run dev", Some(&["NPM", "Run", "dev"])),
+            // The structural refusals.
+            ("FOO=1 make build", None),
+            ("make build > log", None),
+            // A dup (`2>&1`) is not a write redirection, so it does not refuse a prefix.
+            ("make build 2>&1", Some(&["make", "build"])),
+            ("$(x) y", None),
+            ("git push \"$BRANCH\"", None),
+        ];
+        for (line, expected) in cases {
+            let expected = expected.and_then(some);
+            assert_eq!(prefix_of(line), expected, "{line}");
+        }
+    }
+
+    /// A line of several commands has one prefix per command, each derived on its own.
+    #[test]
+    fn every_command_of_a_line_has_its_own_prefix() {
+        let found = commands_invoked("git push origin main && npm run dev -- x; ls").unwrap();
+        let prefixes: Vec<_> = found.iter().map(approval_prefix).collect();
+        assert_eq!(
+            prefixes,
+            [
+                some(&["git", "push"]),
+                some(&["npm", "run", "dev"]),
+                some(&["ls"])
+            ]
+        );
+    }
+
+    /// Every name on `NEVER_REMEMBERED`, with and without arguments, bare, quoted, path-qualified
+    /// or in capitals (the default macOS file system ignores case).
+    #[test]
+    fn never_remembered_programs_have_no_prefix_however_they_are_spelled() {
+        for name in NEVER_REMEMBERED {
+            for line in [
+                format!("{name} x"),
+                name.to_string(),
+                format!("/usr/bin/{name} x"),
+                format!("./{name} x"),
+                format!("'{name}' x"),
+                format!("{} x", name.to_uppercase()),
+            ] {
+                assert_eq!(prefix_of(&line), None, "{line}");
+            }
+        }
+        // The user's list, verbatim, and sorted.
+        let user_list = [
+            "sudo", "doas", "su", "env", "sh", "bash", "zsh", "fish", "dash", "ksh", "eval",
+            "exec", "xargs", "nohup", "time", "timeout", "nice", "command", "builtin", "watch",
+        ];
+        let mut sorted = user_list.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(NEVER_REMEMBERED, sorted.as_slice());
+    }
+
+    /// A path-qualified program keeps its name in the prefix (a different program to the human)
+    /// but takes its subcommand arity from its last path segment: `/usr/bin/git push --force` is
+    /// the prefix `/usr/bin/git push`, never the broader `/usr/bin/git`.
+    #[test]
+    fn a_path_qualified_program_keeps_its_name_and_its_subcommand_arity() {
+        assert_eq!(
+            prefix_of("/usr/bin/git push --force"),
+            some(&["/usr/bin/git", "push"])
+        );
+        assert_eq!(prefix_of("/usr/bin/git -c a=b push"), None);
+        assert_eq!(
+            prefix_of("./scripts/build.sh --fast"),
+            some(&["./scripts/build.sh"])
+        );
+        assert_ne!(prefix_of("/usr/bin/git push"), prefix_of("git push"));
+    }
+
+    /// No word of a prefix may hold a NUL (the pin store's separator); the parser never yields
+    /// one, so this builds the `Command` by hand.
+    #[test]
+    fn a_word_with_a_nul_is_never_remembered() {
+        let command = |name: &str, args: &[&str]| Command {
+            name: Some(name.to_string()),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            has_assignment_prefix: false,
+            has_write_redirection: false,
+            opaque: false,
+        };
+        assert_eq!(
+            approval_prefix(&command("git", &["push"])),
+            some(&["git", "push"])
+        );
+        assert_eq!(approval_prefix(&command("git", &["pu\0sh"])), None);
+        assert_eq!(approval_prefix(&command("gi\0t", &["push"])), None);
+        assert_eq!(approval_prefix(&command("ls\0", &[])), None);
+        // The empty name is no program at all; a nameless command is not a literal.
+        assert_eq!(approval_prefix(&command("", &["x"])), None);
+        assert_eq!(
+            approval_prefix(&Command {
+                name: None,
+                ..command("git", &["push"])
+            }),
+            None
+        );
+    }
+
+    /// Each structural fact alone refuses a prefix, on a command that would otherwise have one.
+    #[test]
+    fn each_structural_refusal_alone_gives_no_prefix() {
+        let clean = Command {
+            name: Some("git".to_string()),
+            args: vec!["push".to_string()],
+            has_assignment_prefix: false,
+            has_write_redirection: false,
+            opaque: false,
+        };
+        assert_eq!(approval_prefix(&clean), some(&["git", "push"]));
+        for refused in [
+            Command {
+                opaque: true,
+                ..clean.clone()
+            },
+            Command {
+                has_assignment_prefix: true,
+                ..clean.clone()
+            },
+            Command {
+                has_write_redirection: true,
+                ..clean.clone()
+            },
+        ] {
+            assert_eq!(approval_prefix(&refused), None, "{refused:?}");
+        }
+    }
+
+    /// The table is a sorted slice searched by binary search, so an out-of-order entry would
+    /// silently lose lookups. It is also all arity 2 and 3 (arity 1 is "absent"), has no
+    /// `python` (interpreters stay at 1), and every two-word key hangs off a one-word key of its
+    /// own, which is what the walk reads first.
+    #[test]
+    fn the_arity_table_is_sorted_and_well_formed() {
+        let keys: Vec<&str> = ARITY.iter().map(|&(key, _)| key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(keys, sorted, "ARITY must be strictly sorted by key");
+
+        assert_eq!(
+            ARITY.len(),
+            110,
+            "OpenCode's 136 entries, less 25 of arity 1 and `python`"
+        );
+        for &(key, arity) in ARITY {
+            assert!(matches!(arity, 2 | 3), "{key}: arity {arity}");
+            let words: Vec<&str> = key.split(' ').collect();
+            assert!(matches!(words.len(), 1 | 2), "{key}: one or two words");
+            if let [program, _] = words.as_slice() {
+                assert_eq!(arity, 3, "{key}: a pair's arity is its program plus two");
+                assert!(
+                    table_arity(program).is_some(),
+                    "{key}: its program has no entry"
+                );
+            }
+        }
+        assert_eq!(table_arity("python"), None);
+        assert_eq!(table_arity("python3"), None);
+        assert_eq!(table_arity("git"), Some(2));
+        assert_eq!(table_arity("npm run"), Some(3));
+        assert_eq!(table_arity("rm"), None);
     }
 }

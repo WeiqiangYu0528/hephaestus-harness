@@ -286,7 +286,21 @@ pub use view::*;
 /// `server::DB_SCHEMA_VERSION` are both unchanged: a question is never an event of its own (the
 /// call and its answer are the existing `ToolCallDispatched` and `ToolResult`) and is never in
 /// the database.
-pub const PROTOCOL_VERSION: u32 = 26;
+///
+/// 26 -> 27 (the T2a brief, "Allow always" for bash, 2026-10-06): one bump covering one protocol
+/// change — a new method, `Request::RememberedApprovals` (`approval/remembered`, params an
+/// `action`-tagged enum: `list`, or `remove` with an `id`), its answer, `Response::RememberedApprovals`
+/// (`path`, `items`), and the three wire types they need, `RememberedApprovalsAction`,
+/// `RememberedApproval` and `RememberedKind`. It lists and forgets what "Allow always" made the
+/// daemon remember — a bash command prefix for this project, a webfetch host, the websearch
+/// provider — and is daemon-level and session-less, gated by the EXISTING `Capability::Approvals`
+/// (the arm `approval/respond` and `question/respond` hold), not a new arm. A client built before
+/// this change has no arm for the method and cannot decode its answer. This spec's delta to the
+/// protocol census: `Request::METHODS` +1, `Response::VARIANTS` +1, `Notification::METHODS` +0,
+/// `Capability`'s arm count +0, `ErrorData::VARIANTS` +0. `events::SCHEMA_VERSION` and
+/// `server::DB_SCHEMA_VERSION` are both unchanged: a remembered approval is a line in the pin file,
+/// never an event and never in the database.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 #[cfg(test)]
 mod tests {
@@ -442,6 +456,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2 and `ErrorData::VARIANTS` +1 (`Question`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` carries `+ 4`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` (the earlier `TurnInFlight` and this spec's `Question`) now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` now carries `+ 5`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_unchanged_by_mcp_server_observed() {
         let baseline_request_methods = 22;
@@ -451,11 +470,11 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 4,
+            baseline_request_methods + 5,
             "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2); the \
              +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
-             mcp/servers addition and the ask_user spec's LATER question/respond addition, not this \
+             mcp/servers addition and the ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition, not this \
              task's own delta"
         );
         assert_eq!(
@@ -514,6 +533,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` and `baseline_response_variants` each carry one more `+ 1`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 5`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_unchanged_by_hook_events() {
         let baseline_request_methods = 22;
@@ -524,11 +548,11 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 4,
+            baseline_request_methods + 5,
             "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2); \
              the +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
-             mcp/servers addition and the ask_user spec's LATER question/respond addition, not this \
+             mcp/servers addition and the ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition, not this \
              task's own delta"
         );
         assert_eq!(
@@ -551,11 +575,11 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 4,
+            baseline_response_variants + 5,
             "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8); \
              the +3 is permission-modes-plan.md Task 4's LATER ModeSet addition, the websearch \
              spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers \
-             addition and the ask_user spec's LATER QuestionRecorded addition, not this task's \
+             addition and the ask_user spec's LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition, not this task's \
              own delta"
         );
     }
@@ -611,6 +635,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` carries `+ 4`, `baseline_response_variants` carries `+ 4`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 5`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_permission_modes() {
         let baseline_request_methods = 22;
@@ -621,11 +650,11 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 4,
+            baseline_request_methods + 5,
             "permission-modes-plan.md Task 4 adds exactly one method, session/setMode \
              (permission-modes.md §6.1); the other +3 are the websearch spec's LATER \
              websearch/key addition, the MCP-in-Settings spec's LATER mcp/servers addition and \
-             the ask_user spec's LATER question/respond addition, not this task's own delta"
+             the ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -651,11 +680,11 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 4,
+            baseline_response_variants + 5,
             "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
              (permission-modes.md §6.2); the other +3 are the websearch spec's LATER \
              WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers addition and \
-             the ask_user spec's LATER QuestionRecorded addition, not this task's own delta"
+             the ask_user spec's LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition, not this task's own delta"
         );
     }
 
@@ -753,6 +782,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 4`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_auto_mode() {
         let baseline_request_methods = 23;
@@ -763,7 +797,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "auto-mode-plan.md Task 4's delta to Request::METHODS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode); \
              the +3 are the websearch spec's LATER websearch/key addition, the \
@@ -790,7 +824,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 4,
             "auto-mode-plan.md Task 4's delta to Response::VARIANTS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet); \
              the +3 are the websearch spec's LATER WebsearchKey addition, the \
@@ -821,6 +855,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 4`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_concurrent_turns() {
         let baseline_request_methods = 23;
@@ -831,11 +870,11 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "concurrent-turns-plan.md Task 6's delta to Request::METHODS must be zero \
              (concurrent-turns.md §8.3 -- no new protocol method); the +3 are the websearch \
              spec's LATER websearch/key addition, the MCP-in-Settings spec's LATER \
-             mcp/servers addition and the ask_user spec's LATER question/respond addition, not \
+             mcp/servers addition and the ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition, not \
              this task's own delta"
         );
         assert_eq!(
@@ -859,11 +898,11 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 4,
             "concurrent-turns-plan.md Task 6's delta to Response::VARIANTS must be zero -- \
              TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1); the +3 are the \
              websearch spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER \
-             McpServers addition and the ask_user spec's LATER QuestionRecorded addition, not \
+             McpServers addition and the ask_user spec's LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition, not \
              this task's own delta"
         );
     }
@@ -912,6 +951,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 4`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_websearch_key() {
         let baseline_request_methods = 23;
@@ -922,7 +966,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "the websearch spec adds exactly one method, websearch/key; the other +2 are the \
              MCP-in-Settings spec's LATER mcp/servers addition and the ask_user spec's LATER \
              question/respond addition, not this task's own delta"
@@ -946,10 +990,10 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 4,
             "the websearch spec adds exactly one Response variant, WebsearchKey; the other +2 \
              are the MCP-in-Settings spec's LATER McpServers addition and the ask_user spec's \
-             LATER QuestionRecorded addition, not this task's own delta"
+             LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition, not this task's own delta"
         );
     }
 
@@ -991,6 +1035,11 @@ mod tests {
     /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
     /// task's claim compares against, so `baseline_request_methods` and `baseline_response_variants` each carry `+ 2`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
     /// ones above, the same discipline as every amendment before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 3`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_mcp_servers() {
         let baseline_request_methods = 24;
@@ -1001,9 +1050,9 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 2,
+            baseline_request_methods + 3,
             "the MCP-in-Settings spec adds exactly one method, mcp/servers; the other +1 is the \
-             ask_user spec's LATER question/respond addition"
+             ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -1024,9 +1073,9 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 2,
+            baseline_response_variants + 3,
             "the MCP-in-Settings spec adds exactly one Response variant, McpServers; the other \
-             +1 is the ask_user spec's LATER QuestionRecorded addition"
+             +2 are the ask_user spec's LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition"
         );
     }
 
@@ -1037,13 +1086,20 @@ mod tests {
     /// landed (the MCP-in-Settings spec's own result), so this asserts the DELTA, not an absolute
     /// post-bump number — the same discipline as every test above. The next bump turns this into
     /// a static historical record, exactly as it did for the test before it.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* PROTOCOL_VERSION +1 (26 -> 27) for
+    /// `approval/remembered`, so this can no longer assert against the LIVE
+    /// `crate::PROTOCOL_VERSION` — the same fate the tests above recorded for themselves one bump
+    /// earlier. Kept as a static historical record of the ask_user spec's own bump, exactly as that
+    /// test's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_ask_user() {
         let before = 25;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "the ask_user spec bumps PROTOCOL_VERSION by exactly one for question/*"
+            26,
+            "historical record of the ask_user spec's own bump, kept as a delta rather than \
+             rewritten now that the T2a brief's approval/remembered has moved the constant again"
         );
     }
 
@@ -1054,6 +1110,11 @@ mod tests {
     /// MCP-in-Settings tree: 25 methods, 3 notifications, 24 responses, 18 errors) — never as
     /// fresh absolutes. `Capability`'s arm count is unchanged: `question/respond` joins
     /// `Approvals`, the arm `approval/respond` already holds.
+    ///
+    /// *Amended by the T2a brief (2026-10-06):* `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`) have since moved the live counts this
+    /// test compares against, so `baseline_request_methods` and `baseline_response_variants` each now carry `+ 2`: one more LATER addition each, on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_ask_user() {
         let baseline_request_methods = 25;
@@ -1064,8 +1125,9 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 1,
-            "the ask_user spec adds exactly one method, question/respond"
+            baseline_request_methods + 2,
+            "the ask_user spec adds exactly one method, question/respond; the other +1 is the \
+             T2a brief's LATER approval/remembered addition"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
@@ -1086,8 +1148,69 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
+            baseline_response_variants + 2,
+            "the ask_user spec adds exactly one Response variant, QuestionRecorded; the other \
+             +1 is the T2a brief's LATER RememberedApprovals addition"
+        );
+    }
+
+    /// The T2a brief ("Allow always" for bash, 2026-10-06): `PROTOCOL_VERSION` moves by exactly one,
+    /// once, for `approval/remembered` — the method, its answer and the three types they need are
+    /// one protocol change, not several. A client built before this change cannot list or forget
+    /// what "Allow always" remembered. `before` is the value this constant carried immediately
+    /// before this change landed (the ask_user spec's own result), so this asserts the DELTA, not
+    /// an absolute post-bump number — the same discipline as every test above. The next bump turns
+    /// this into a static historical record, exactly as it did for the test before it.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_remembered_approvals() {
+        let before = 26;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "the T2a brief bumps PROTOCOL_VERSION by exactly one for approval/remembered"
+        );
+    }
+
+    /// The T2a brief's own claim, as a test: `Request::METHODS` +1 (`approval/remembered`) and
+    /// `Response::VARIANTS` +1 (`RememberedApprovals`), each asserted as a delta over the values
+    /// this change's own investigation found on HEAD before landing (the ask_user tree: 26
+    /// methods, 5 notifications, 25 responses, 19 errors) — never as fresh absolutes.
+    /// `Notification::METHODS`, `Capability`'s arm count and `ErrorData::VARIANTS` are unchanged:
+    /// the method joins `Approvals`, the arm `approval/respond` and `question/respond` hold, and
+    /// every failure rides the existing envelope errors.
+    #[test]
+    fn protocol_census_deltas_for_remembered_approvals() {
+        let baseline_request_methods = 26;
+        let baseline_notification_methods = 5;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 19;
+        let baseline_response_variants = 25;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods + 1,
+            "the T2a brief adds exactly one method, approval/remembered"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods,
+            "the T2a brief's delta to Notification::METHODS must be zero"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "the T2a brief's delta to Capability's arm count must be zero -- \
+             approval/remembered joins the existing Approvals arm"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants,
+            "the T2a brief's delta to ErrorData::VARIANTS must be zero"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
             baseline_response_variants + 1,
-            "the ask_user spec adds exactly one Response variant, QuestionRecorded"
+            "the T2a brief adds exactly one Response variant, RememberedApprovals"
         );
     }
 }

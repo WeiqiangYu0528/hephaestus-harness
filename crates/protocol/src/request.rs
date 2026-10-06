@@ -323,6 +323,25 @@ pub enum Request {
         /// which the model is told in so many words.
         answers: Option<Vec<QuestionAnswer>>,
     },
+
+    /// Lists, and removes, what the human has told the daemon to remember with "Allow always" —
+    /// the Settings sheet's "Remembered approvals" group (the T2a brief, user ruling 2026-10-06).
+    /// Three kinds are listed: a bash command PREFIX for this project (`git push`), a webfetch
+    /// host (`example.com`) and the websearch provider (`Tavily web search`); MCP approvals are not
+    /// part of this method. Both actions answer `Response::RememberedApprovals`: the whole current
+    /// list, so a client re-renders from the answer and never merges into its own copy.
+    ///
+    /// Daemon-level, not session-scoped: the approvals belong to the daemon's state directory, so
+    /// this names no session, can be asked before any session exists, and nothing about it reaches
+    /// any session's event log. **It is gated by the existing `Capability::Approvals`** — the arm
+    /// `approval/respond` and `question/respond` hold — not a new one: it is about approvals, and
+    /// a build that cannot answer approvals has nothing remembered to show.
+    ///
+    /// The params ARE the action enum (a newtype variant over an internally tagged enum), so
+    /// `params` is `{"action":"list"}` or `{"action":"remove","id":"…"}`. `remove` of an `id` that
+    /// is not in the list is refused `-32602`, as `mcp/servers`' `remove` of an unknown name is.
+    #[serde(rename = "approval/remembered")]
+    RememberedApprovals(RememberedApprovalsAction),
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -453,6 +472,24 @@ pub enum McpServersAction {
     },
 }
 
+/// The params of `approval/remembered` (the T2a brief): an internally tagged enum, `action`
+/// naming the verb. Landed here, beside `Request`, because it is a *request* parameter, not part
+/// of anything the server hands back. A malformed `params` (an unknown action, a `remove` with no
+/// `id`) is a decode error, never a defaulted action.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RememberedApprovalsAction {
+    /// Lists every remembered approval: this project's bash prefixes, the webfetch hosts and the
+    /// websearch provider.
+    List,
+    /// Forgets one, so the next matching call asks again.
+    Remove {
+        /// The `id` of an item a previous answer listed — the store's own key, opaque to the
+        /// client: never parsed, shown or built, only sent back as it was received.
+        id: String,
+    },
+}
+
 /// One MCP server's definition as a client sends it in `mcp/servers` `save`: the user-scope
 /// file's own entry shape (docs/design/mcp.md §4.2) — a stdio server (`command`, `args`, `env`)
 /// or an HTTP one (`url`, `headers`). Every field is `#[serde(default)]`, so a stdio server's
@@ -536,6 +573,9 @@ impl Request {
             Request::ApprovalResponse { .. } | Request::QuestionResponse { .. } => {
                 Some(Capability::Approvals)
             }
+            // `approval/remembered` is about approvals too — what "Allow always" stored — and
+            // joins the same arm: no capability the T2a brief does not name.
+            Request::RememberedApprovals(_) => Some(Capability::Approvals),
             Request::PutBlob { .. } | Request::GetBlob { .. } => Some(Capability::Blobs),
             Request::ListSkills { .. } => Some(Capability::Skills),
         }
@@ -589,6 +629,9 @@ impl Request {
             // Keyed by `QuestionId`, like `approval/respond` by `ApprovalId`: the server finds
             // the session.
             Request::QuestionResponse { .. } => None,
+            // Daemon-level: what was remembered belongs to the daemon's state directory, never to
+            // a session.
+            Request::RememberedApprovals(_) => None,
         }
     }
 
@@ -621,6 +664,7 @@ impl Request {
             Request::WebsearchKey(_) => "websearch/key",
             Request::McpServers(_) => "mcp/servers",
             Request::QuestionResponse { .. } => "question/respond",
+            Request::RememberedApprovals(_) => "approval/remembered",
         }
     }
 
@@ -655,6 +699,7 @@ impl Request {
         "websearch/key",
         "mcp/servers",
         "question/respond",
+        "approval/remembered",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -882,13 +927,19 @@ mod tests {
                 },
                 "question/respond",
             ),
+            (
+                Request::RememberedApprovals(RememberedApprovalsAction::Remove {
+                    id: "webfetch:example.com".to_string(),
+                }),
+                "approval/remembered",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 26, "Request has 26 variants");
+        assert_eq!(variants.len(), 27, "Request has 27 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -994,6 +1045,19 @@ mod tests {
                 Some(Capability::Approvals)
             );
         }
+        // `approval/remembered` is gated by the SAME arm too, never a new one: it is about
+        // approvals. Both actions take the same gate.
+        for action in [
+            RememberedApprovalsAction::List,
+            RememberedApprovalsAction::Remove {
+                id: "websearch:tavily".to_string(),
+            },
+        ] {
+            assert_eq!(
+                Request::RememberedApprovals(action).capability(),
+                Some(Capability::Approvals)
+            );
+        }
         assert_eq!(
             Request::ListModels {}.capability(),
             Some(Capability::Models)
@@ -1082,6 +1146,7 @@ mod tests {
                     | "turn/compact"
                     | "approval/respond"
                     | "question/respond"
+                    | "approval/remembered"
             );
             if method == "initialize" {
                 assert_eq!(request.capability(), None);
@@ -1135,6 +1200,49 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), dismissed);
         assert_ne!(answered, dismissed);
+    }
+
+    /// PINNED WIRE SHAPE for `approval/remembered` (the T2a brief, 2026-10-06): the params ARE the
+    /// action enum, `{"action":"list"}` or `{"action":"remove","id":"…"}`. A malformed params is a
+    /// decode error, never a defaulted action.
+    #[test]
+    fn approval_remembered_serde_shape() {
+        let list = Request::RememberedApprovals(RememberedApprovalsAction::List);
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            r#"{"method":"approval/remembered","params":{"action":"list"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"method":"approval/remembered","params":{"action":"list"}}"#
+            )
+            .unwrap(),
+            list
+        );
+
+        let remove = Request::RememberedApprovals(RememberedApprovalsAction::Remove {
+            id: "webfetch:example.com".to_string(),
+        });
+        let json = serde_json::to_string(&remove).unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"approval/remembered","params":{"action":"remove","id":"webfetch:example.com"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), remove);
+        assert_eq!(remove.method(), "approval/remembered");
+        assert_eq!(remove.session(), None);
+
+        for malformed in [
+            r#"{"method":"approval/remembered","params":{"action":"remove"}}"#,
+            r#"{"method":"approval/remembered","params":{"action":"purge"}}"#,
+            r#"{"method":"approval/remembered","params":{}}"#,
+            r#"{"method":"approval/remembered"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(malformed).is_err(),
+                "{malformed}"
+            );
+        }
     }
 
     #[test]
@@ -1738,6 +1846,8 @@ mod tests {
             "websearch/key",
             // Daemon-level: the user-scope server file belongs to the daemon too.
             "mcp/servers",
+            // Daemon-level: what "Allow always" remembered belongs to the state directory.
+            "approval/remembered",
         ]
         .into_iter()
         .collect();

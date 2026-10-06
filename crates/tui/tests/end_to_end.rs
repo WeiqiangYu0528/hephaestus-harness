@@ -2218,8 +2218,12 @@ fn approval_request_renders_and_allow_once_runs_the_tool_end_to_end() {
         .expect("one prompt is up");
     assert_eq!(pending.approval, ApprovalId(0));
     assert_eq!(pending.prompt.call, ToolCallId::new("date1"));
+    // The reason, then (the T2a brief) the truth about "Allow always": this daemon wires no pin
+    // store, so the button cannot remember `date` and the card says so.
     assert_eq!(
-        pending.prompt.summary, "date: not on the v1 allowlist",
+        pending.prompt.summary,
+        "date: not on the v1 allowlist. \"Allow always\" cannot remember this command; it will \
+         ask again.",
         "the REAL policy's reason, not a canned string"
     );
     assert_eq!(pending.prompt.policy, "tool-policy");

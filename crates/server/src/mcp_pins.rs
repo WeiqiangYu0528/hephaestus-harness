@@ -20,8 +20,9 @@
 //! # Host pins (webfetch-plan.md Task 10, docs/design/webfetch.md §6.3-§6.5)
 //!
 //! The same file and the same [`Mutex`] hold the approved web hosts — **one pin store per daemon
-//! per file** (webfetch-plan.md Global Constraint 18), so two stores over one file can never lose
-//! each other's updates. A host pin's key is `webfetch:` + its **scope**: the URL's host,
+//! per file** (webfetch-plan.md Global Constraint 18). (That constraint alone did not keep two
+//! DAEMONS' stores from losing each other's updates: see "One file, several daemons" below.) A
+//! host pin's key is `webfetch:` + its **scope**: the URL's host,
 //! normalized by the parser, alone when the port is its scheme's default
 //! (`webfetch:example.com`) and `host:port` otherwise (`webfetch:example.com:8443`,
 //! `webfetch:[2606:4700::1111]:8443`). Its value is `{"host": .., "port": .., "pinned_at": ..}`,
@@ -63,6 +64,42 @@
 //!   (its id must not be empty, its value must hold `pinned_at`), else [`PinStoreError::Corrupt`];
 //!   save serializes each record from its own struct. An older binary refuses a file that holds a
 //!   provider pin, as it refuses one that holds a host pin (pre-1.0: no downgrade promise).
+//!
+//! # Bash pins (the T2a brief, "Allow always" for bash, user ruling 2026-10-06)
+//!
+//! "Allow always" on a `bash` approval remembers a command PREFIX for one project — `git push origin
+//! main` remembers `git push`, `npm run dev` remembers `npm run dev`, `python3 x.py` remembers
+//! `python3` (`hephaestus_core::approval_prefix` derives it) — and a later command passes when its
+//! own prefix is EQUAL to a remembered one for the same project directory. The key is `bash:` +
+//! the project path + [`BASH_KEY_SEPARATOR`] + the prefix's words, joined by it, and the value is
+//! `{"project": .., "prefix": [..], "pinned_at": ..}`. The separator is NUL: the one byte a Unix
+//! path cannot hold, and one `approval_prefix` never lets into a word, so the key cannot be read
+//! two ways. A key is disjoint from the others (`bash:` is not hex, `webfetch:` or `websearch:`)
+//! and sorts among them by plain byte order.
+//!
+//! * **Load** decodes a `bash:` key as a [`BashPin`] whose own `project` and `prefix` must spell
+//!   exactly that key (else [`PinStoreError::Corrupt`]), as a host pin's own fields must.
+//! * **Read** is [`BashApprovals::remembered`]: a lookup of the exact key, never a starts-with.
+//! * **Write** is [`PinStore::pin_bash`], called by [`PinningPolicy::remember`] with exactly the
+//!   prefixes `AllowlistPolicy::bash_prefixes_to_remember` names, so what the approval card said
+//!   and what is stored are one list.
+//! * **List and forget** ([`PinStore::remembered_list`], [`PinStore::forget`]) back the
+//!   `approval/remembered` method: this project's bash prefixes, the webfetch hosts and the search
+//!   provider. **MCP pins are not part of it** — they are keyed by a definition's fingerprint and
+//!   have no label a human could read, so Settings neither lists nor removes them.
+//!
+//! # One file, several daemons — the write re-reads the file
+//!
+//! `mcp-approvals.json` is ONE file under `$HEPH_STATE_DIR`, shared by the daemon of every project,
+//! and each daemon holds its own [`PinStore`]. Until the T2a brief the write site saved this
+//! process's whole in-memory map, so two running daemons overwrote each other's pins: the second to
+//! pin anything silently dropped what the first had pinned since its start. Now every change goes
+//! through [`PinStore::mutate`]: re-read and decode the file as it is NOW, apply only this change
+//! (one insert or one remove) to what was read, write the result atomically
+//! (`crate::credentials::write_private_file`, the writer `credentials.json` and `mcp.json` share),
+//! and make the same change in memory. A narrow window remains between the read and the rename — no
+//! file lock — which a human clicking "Allow always" in two daemons within the same few
+//! milliseconds could hit; closing it is a lock file this store has no other use for.
 //!
 //! # Duplicated directory/file checks — a recorded debt, not an oversight
 //!
@@ -123,12 +160,16 @@ use sha2::{Digest, Sha256};
 // whatever its arguments. So this module names the web trait only by its full path, in its one
 // `impl`, and the MCP trait stays the one `store.status(..)` means here.
 use hephaestus_core::{
-    AllowlistPolicy, McpApproval, McpApprovals, Policy, PolicyDecision, ServerEntry, WebApproval,
+    AllowlistPolicy, BashApprovals, McpApproval, McpApprovals, Policy, PolicyDecision, ServerEntry,
+    WebApproval,
 };
 use hephaestus_events::{McpFingerprint, McpStatus, McpToolDigest, Timestamp, ToolCallRef};
 use hephaestus_mcp::config::ServerSpec;
 use hephaestus_mcp::fingerprint::{server_bytes, tool_bytes};
 use hephaestus_mcp::pool::Pool;
+use hephaestus_protocol::{RememberedApproval, RememberedKind};
+
+use crate::credentials::write_private_file;
 
 /// One pinned `(server, tool?)` pair, keyed by its fingerprint at pin time (mcp.md §6.4).
 /// Timestamps are caller-supplied — never `SystemTime::now()` (CLAUDE.md, Seams: "`Clock` —
@@ -197,6 +238,75 @@ const SEARCH_KEY_PREFIX: &str = "websearch:";
 struct ProviderPin {
     /// When the operator's `AllowAlways` produced this pin.
     pinned_at: Timestamp,
+}
+
+/// The pin file's key namespace for bash pins: `bash:` + the project path + [`BASH_KEY_SEPARATOR`] +
+/// the prefix's words joined by it. Disjoint from a hex digest, [`HOST_KEY_PREFIX`] and
+/// [`SEARCH_KEY_PREFIX`], so a loader tells the four kinds of entry apart by key alone.
+///
+/// PROVENANCE: the T2a brief (2026-10-06): "File key: `bash:` plus the project path plus the prefix,
+/// joined with a separator that cannot occur in either"; the prefix `bash:` is the same shape as the
+/// two before it.
+const BASH_KEY_PREFIX: &str = "bash:";
+
+/// What joins the project path and the words of a bash prefix inside a key: NUL.
+///
+/// PROVENANCE: the T2a brief asks for "a separator that cannot occur in either" the project path or
+/// the prefix. NUL is the only byte a Unix path can never hold; `hephaestus_core::approval_prefix`
+/// never yields a word holding one (no command line can), and [`bash_key_of`] refuses to key
+/// anything that does, so a key is one reading of one `(project, prefix)` and no other.
+const BASH_KEY_SEPARATOR: char = '\u{0}';
+
+/// One remembered bash prefix: the value stored under its key (the T2a brief). Timestamps are
+/// caller-supplied, like [`PinRecord`]'s.
+///
+/// Field order IS serialization order — `project`, `prefix`, `pinned_at` — because this struct,
+/// never a `serde_json::Value`, writes it (`encode_records`).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+struct BashPin {
+    /// The project directory this prefix was approved in, as the policy was asked about it (the
+    /// session's `cwd`): the same prefix in another directory is another pin.
+    project: String,
+    /// The prefix's words, as `hephaestus_core::approval_prefix` derived them: `["git", "push"]`.
+    /// Never empty.
+    prefix: Vec<String>,
+    /// When the operator's `AllowAlways` produced this pin.
+    pinned_at: Timestamp,
+}
+
+impl BashPin {
+    /// The key this record answers to — the in-memory map key, and the file key without
+    /// [`BASH_KEY_PREFIX`] — rebuilt from its own fields to check a loaded record against the key
+    /// it was found under. `None` when the fields cannot be keyed (see [`bash_key_of`]).
+    fn key(&self) -> Option<String> {
+        bash_key_of(&self.project, &self.prefix)
+    }
+}
+
+/// The key for `prefix` in `project`, without [`BASH_KEY_PREFIX`]: the project, then each word,
+/// each preceded by [`BASH_KEY_SEPARATOR`]. `None` — which means "never remembered" to every caller —
+/// for an empty project or prefix, and for any part that holds the separator, so the one reading of
+/// a key is the right one.
+fn bash_key_of(project: &str, prefix: &[String]) -> Option<String> {
+    if project.is_empty()
+        || prefix.is_empty()
+        || project.contains(BASH_KEY_SEPARATOR)
+        || prefix.iter().any(|word| word.contains(BASH_KEY_SEPARATOR))
+    {
+        return None;
+    }
+    let mut key = String::from(project);
+    for word in prefix {
+        key.push(BASH_KEY_SEPARATOR);
+        key.push_str(word);
+    }
+    Some(key)
+}
+
+/// [`bash_key_of`] for a path. `None` as well when the path is not UTF-8: two directories that
+/// differ only in invalid bytes must not share a key, so such a project simply remembers nothing.
+fn bash_key(project: &Path, prefix: &[String]) -> Option<String> {
+    bash_key_of(project.to_str()?, prefix)
 }
 
 /// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
@@ -470,6 +580,27 @@ struct Records {
     /// Search-provider pins by provider id (`tavily`): the file's key without
     /// [`SEARCH_KEY_PREFIX`].
     searches: BTreeMap<String, ProviderPin>,
+    /// Bash pins by project and prefix (the T2a brief): the file's key without
+    /// [`BASH_KEY_PREFIX`], which is [`bash_key_of`]'s answer for the pin's own fields.
+    bash: BTreeMap<String, BashPin>,
+}
+
+impl Records {
+    /// Removes the entry a client's `approval/remembered` `remove` named by `id` — one of the
+    /// three kinds that method lists, spelled as [`PinStore::remembered_list`] spells it (the
+    /// file key). `true` when it was there. **An MCP key is never removed through here**, nor is
+    /// any other string: an `id` of none of the three prefixes names nothing.
+    fn remove_remembered(&mut self, id: &str) -> bool {
+        if let Some(key) = id.strip_prefix(BASH_KEY_PREFIX) {
+            self.bash.remove(key).is_some()
+        } else if let Some(scope) = id.strip_prefix(HOST_KEY_PREFIX) {
+            self.hosts.remove(scope).is_some()
+        } else if let Some(provider) = id.strip_prefix(SEARCH_KEY_PREFIX) {
+            self.searches.remove(provider).is_some()
+        } else {
+            false
+        }
+    }
 }
 
 /// One value of the saved object: a borrowed MCP pin or a borrowed host pin. `untagged`, so each
@@ -484,6 +615,8 @@ enum Entry<'a> {
     Host(&'a HostPin),
     /// A search-provider pin, under `websearch:` + its provider id.
     Search(&'a ProviderPin),
+    /// A bash pin, under `bash:` + its project and prefix.
+    Bash(&'a BashPin),
 }
 
 /// The whole store as the bytes [`PinStore::persist`] writes: one object, sorted by key (a hex
@@ -507,16 +640,20 @@ fn encode_records(records: &Records) -> Vec<u8> {
     for (provider, pin) in &records.searches {
         entries.insert(format!("{SEARCH_KEY_PREFIX}{provider}"), Entry::Search(pin));
     }
+    for (key, pin) in &records.bash {
+        entries.insert(format!("{BASH_KEY_PREFIX}{key}"), Entry::Bash(pin));
+    }
     serde_json::to_vec(&entries)
-        .expect("a BTreeMap of PinRecord, HostPin and ProviderPin always serializes")
+        .expect("a BTreeMap of PinRecord, HostPin, ProviderPin and BashPin always serializes")
 }
 
 /// The inverse of [`encode_records`], for [`open_or_create_records`]; `None` is
 /// [`PinStoreError::Corrupt`]. The file is read as `BTreeMap<String, serde_json::Value>` (loading
 /// may use a `Value`: nothing reads its key order), then each entry decodes by its KEY: a
 /// `webfetch:` key is a [`HostPin`] whose own `host` and `port` must spell exactly that key, a
-/// `websearch:` key is a [`ProviderPin`] under a non-empty provider id, any other key is a
-/// [`PinRecord`], as before. A file with neither prefix is today's format.
+/// `websearch:` key is a [`ProviderPin`] under a non-empty provider id, a `bash:` key is a
+/// [`BashPin`] whose own `project` and `prefix` must spell exactly that key, any other key is a
+/// [`PinRecord`], as before. A file with none of the prefixes is today's format.
 fn decode_records(raw: &[u8]) -> Option<Records> {
     let entries: BTreeMap<String, serde_json::Value> = serde_json::from_slice(raw).ok()?;
     let mut records = Records::default();
@@ -533,6 +670,12 @@ fn decode_records(raw: &[u8]) -> Option<Records> {
             }
             let pin: ProviderPin = serde_json::from_value(value).ok()?;
             records.searches.insert(provider.to_owned(), pin);
+        } else if let Some(bash_key) = key.strip_prefix(BASH_KEY_PREFIX) {
+            let pin: BashPin = serde_json::from_value(value).ok()?;
+            if pin.key().as_deref() != Some(bash_key) {
+                return None;
+            }
+            records.bash.insert(bash_key.to_owned(), pin);
         } else {
             let record: PinRecord = serde_json::from_value(value).ok()?;
             records.mcp.insert(McpFingerprint::new(key), record);
@@ -637,6 +780,14 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// What keeps the FILE single-writer is webfetch-plan.md Global Constraint 18: one `PinStore` per
 /// daemon per file (`open_without_mcp` is for a daemon with no MCP bundle; with MCP configured
 /// the bundle's store IS the store).
+///
+/// **Amended by the T2a brief (2026-10-06): that was never the whole argument, and the part it
+/// left out was a real hole.** The file is shared by every PROJECT's daemon, so "one store per
+/// daemon" is several stores over one file, and the single write site saved this process's whole
+/// map: whichever daemon pinned last dropped everything the others had pinned since they started.
+/// The write now goes through [`PinStore::mutate`], which re-reads the file, applies only its own
+/// one change, and writes atomically (this module's "One file, several daemons"). The in-process
+/// argument above is unchanged and still what serializes two turn threads.
 pub struct PinStore {
     path: PathBuf,
     /// The server definitions and pool every fingerprint is computed from — behind a lock because
@@ -983,21 +1134,21 @@ impl PinStore {
         })
     }
 
-    /// Pins `fingerprint` to `record` and persists the whole store, mode preserved (the file
-    /// was created `0600` and an ordinary write never changes an existing inode's mode).
+    /// Pins `fingerprint` to `record` and writes the file ([`Self::mutate`]: the file as it is
+    /// now, with this one insert, written atomically; the same insert in memory).
     /// `core::policy::AllowlistPolicy::remember`'s missing write path (this module's top doc
     /// comment) — called by [`PinningPolicy::remember`], never directly by `core`.
     pub fn pin(&self, fingerprint: McpFingerprint, record: PinRecord) -> Result<(), PinStoreError> {
-        let mut records = self.records.lock().expect("pin store mutex poisoned");
-        records.mcp.insert(fingerprint, record);
-        self.persist(&records)
+        self.mutate(|records| {
+            records.mcp.insert(fingerprint.clone(), record.clone());
+        })
     }
 
-    /// Pins the web scope `url` names and persists the whole store, exactly as [`Self::pin`]
-    /// does (webfetch.md §6.4; called by [`PinningPolicy::remember`] strictly after an operator's
-    /// own `AllowAlways`). Writes `webfetch:` + `url.pin_scope()`, with `host = url.host_key()` and
-    /// `port = Some(url.port())` exactly when that scope names a port. It takes the parsed URL,
-    /// not a string, so this store never works out a scheme's default port (Global Constraint 15,
+    /// Pins the web scope `url` names, exactly as [`Self::pin`] does (webfetch.md §6.4; called by
+    /// [`PinningPolicy::remember`] strictly after an operator's own `AllowAlways`). Writes
+    /// `webfetch:` + `url.pin_scope()`, with `host = url.host_key()` and `port =
+    /// Some(url.port())` exactly when that scope names a port. It takes the parsed URL, not a
+    /// string, so this store never works out a scheme's default port (Global Constraint 15,
     /// coordinator ruling R4): "the scope names a port" is read off the parser's own answer — the
     /// scope is longer than the host alone — and never decided here.
     ///
@@ -1015,41 +1166,184 @@ impl PinStore {
         } else {
             Some(url.port())
         };
-        let mut records = self.records.lock().expect("pin store mutex poisoned");
-        records.hosts.insert(
-            scope,
-            HostPin {
-                host,
-                port,
-                pinned_at: at,
-            },
-        );
-        self.persist(&records)
-    }
-
-    /// Pins the search provider `provider` (`tavily`) and persists the whole store, exactly as
-    /// [`Self::pin`] and [`Self::pin_web`] do; called by [`PinningPolicy::remember`], strictly after
-    /// an operator's own `AllowAlways` for a `websearch` call. The pin covers every later search to
-    /// that provider, whatever the query says. Re-pinning replaces the record, as `pin_web` does:
-    /// the in-memory map is authoritative while the daemon runs, even when the write fails.
-    pub fn pin_search(&self, provider: &str, at: Timestamp) -> Result<(), PinStoreError> {
-        let mut records = self.records.lock().expect("pin store mutex poisoned");
-        records
-            .searches
-            .insert(provider.to_owned(), ProviderPin { pinned_at: at });
-        self.persist(&records)
-    }
-
-    /// Writes the WHOLE store — MCP pins, host pins and provider pins together — to `self.path`,
-    /// mode preserved.
-    /// The one write site in this module; callers hold `self.records`' guard across it (the
-    /// argument on [`PinStore`]), which is why it takes the already-locked [`Records`] and never
-    /// locks.
-    fn persist(&self, records: &Records) -> Result<(), PinStoreError> {
-        fs::write(&self.path, encode_records(records)).map_err(|source| PinStoreError::Io {
-            path: self.path.clone(),
-            source,
+        self.mutate(|records| {
+            records.hosts.insert(
+                scope.clone(),
+                HostPin {
+                    host: host.clone(),
+                    port,
+                    pinned_at: at,
+                },
+            );
         })
+    }
+
+    /// Pins the search provider `provider` (`tavily`), exactly as [`Self::pin`] and
+    /// [`Self::pin_web`] do; called by [`PinningPolicy::remember`], strictly after an operator's
+    /// own `AllowAlways` for a `websearch` call. The pin covers every later search to that
+    /// provider, whatever the query says. Re-pinning replaces the record, as `pin_web` does: the
+    /// in-memory map is authoritative while the daemon runs, even when the write fails.
+    pub fn pin_search(&self, provider: &str, at: Timestamp) -> Result<(), PinStoreError> {
+        self.mutate(|records| {
+            records
+                .searches
+                .insert(provider.to_owned(), ProviderPin { pinned_at: at });
+        })
+    }
+
+    /// Pins the bash command `prefix` for the project rooted at `project`, exactly as
+    /// [`Self::pin`] does (the T2a brief; called by [`PinningPolicy::remember`] strictly after an
+    /// operator's own `AllowAlways`, with the prefixes `AllowlistPolicy::bash_prefixes_to_remember`
+    /// names). Re-pinning the same prefix in the same project replaces its record.
+    ///
+    /// A pin that cannot be keyed — an empty prefix, a part holding NUL, a project path that is not
+    /// UTF-8 ([`bash_key`]) — is not recorded and is not an error: the command simply asks again,
+    /// which is what "never remembered" means.
+    pub fn pin_bash(
+        &self,
+        project: &Path,
+        prefix: &[String],
+        at: Timestamp,
+    ) -> Result<(), PinStoreError> {
+        let Some(key) = bash_key(project, prefix) else {
+            return Ok(());
+        };
+        let pin = BashPin {
+            project: project.to_string_lossy().into_owned(),
+            prefix: prefix.to_vec(),
+            pinned_at: at,
+        };
+        self.mutate(|records| {
+            records.bash.insert(key.clone(), pin.clone());
+        })
+    }
+
+    /// Everything this store remembers that Settings can show a human, for the project rooted at
+    /// `project` (the T2a brief's `approval/remembered`): that project's bash prefixes, then every
+    /// webfetch host, then the search provider — each kind in key order, so the list is a function
+    /// of the store. **MCP pins are not listed**: a fingerprint has no label a human could read,
+    /// and `approval/remembered` neither lists nor removes them (they are managed by approving or
+    /// editing the server). Another project's bash prefixes are not listed either, though they
+    /// stay in the file. This is what THIS daemon enforces — its memory — not a re-read of the
+    /// file, so a host another daemon pinned since this one started appears after a restart.
+    ///
+    /// `id` is the entry's file key (`bash:…`, `webfetch:example.com`, `websearch:tavily`), which
+    /// [`Self::forget`] takes back; a client treats it as opaque.
+    pub fn remembered_list(&self, project: &Path) -> Vec<RememberedApproval> {
+        let records = self.records.lock().expect("pin store mutex poisoned");
+        let project = project.to_str();
+        let bash = records
+            .bash
+            .iter()
+            .filter(|(_, pin)| Some(pin.project.as_str()) == project)
+            .map(|(key, pin)| RememberedApproval {
+                id: format!("{BASH_KEY_PREFIX}{key}"),
+                kind: RememberedKind::Bash,
+                label: pin.prefix.join(" "),
+                project: Some(pin.project.clone()),
+                pinned_at: pin.pinned_at,
+            });
+        let hosts = records.hosts.iter().map(|(scope, pin)| RememberedApproval {
+            id: format!("{HOST_KEY_PREFIX}{scope}"),
+            kind: RememberedKind::Webfetch,
+            label: scope.clone(),
+            project: None,
+            pinned_at: pin.pinned_at,
+        });
+        let searches = records
+            .searches
+            .iter()
+            .map(|(provider, pin)| RememberedApproval {
+                id: format!("{SEARCH_KEY_PREFIX}{provider}"),
+                kind: RememberedKind::Websearch,
+                label: search_label(provider),
+                project: None,
+                pinned_at: pin.pinned_at,
+            });
+        bash.chain(hosts).chain(searches).collect()
+    }
+
+    /// Forgets the entry `id` names (an `id` from [`Self::remembered_list`]): `Ok(true)` when it was
+    /// there, `Ok(false)` when it was not — including every `id` that is an MCP key or no key at
+    /// all, which this method never touches. The entry leaves memory FIRST, so the next call
+    /// asks again whatever happens to the file; the file is then rewritten without it
+    /// ([`Self::mutate`]'s re-read, so another daemon's pins stay), and a failure to do that is the
+    /// `Err` — the removal would not survive a restart, and the caller must say so.
+    pub fn forget(&self, id: &str) -> Result<bool, PinStoreError> {
+        let mut records = self.records.lock().expect("pin store mutex poisoned");
+        if !records.remove_remembered(id) {
+            return Ok(false);
+        }
+        self.rewrite_file(&|on_disk| {
+            on_disk.remove_remembered(id);
+        })?;
+        Ok(true)
+    }
+
+    /// The file the approvals are stored in, for `approval/remembered`'s answer.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Applies ONE change — an insert or a remove — to what the file holds now and to this
+    /// process's memory. **The one write site in this module** (beside [`Self::forget`], which
+    /// shares [`Self::rewrite_file`]): it holds `self.records`' guard across the file write (the
+    /// argument on [`PinStore`]), so two threads of this process cannot interleave, and it
+    /// re-reads the file first, so another daemon's pins — one file, several daemons — survive
+    /// this one's write (this module's top doc comment).
+    ///
+    /// The change reaches memory whether or not the file could be written: the in-memory map is
+    /// authoritative while the daemon runs, so a pin the human just gave holds even when the disk
+    /// refused it. `change` runs twice, once on each copy, so it must be the same insert or remove
+    /// both times.
+    fn mutate(&self, change: impl Fn(&mut Records)) -> Result<(), PinStoreError> {
+        let mut records = self.records.lock().expect("pin store mutex poisoned");
+        let written = self.rewrite_file(&change);
+        change(&mut records);
+        written
+    }
+
+    /// Re-reads the file (through [`open_or_create_records`], so a symlink, a loose mode or a
+    /// document that does not decode is refused here exactly as at open, and a missing file is
+    /// an empty one), applies `change` to what was read and writes the result atomically and
+    /// private ([`write_private_file`]). Takes no lock: both callers hold `self.records`'.
+    fn rewrite_file(&self, change: &dyn Fn(&mut Records)) -> Result<(), PinStoreError> {
+        let mut on_disk = open_or_create_records(&self.path)?;
+        change(&mut on_disk);
+        write_private_file(&self.path, &encode_records(&on_disk)).map_err(|source| {
+            PinStoreError::Io {
+                path: self.path.clone(),
+                source,
+            }
+        })
+    }
+}
+
+/// What a human reads for the search provider `provider` (`tavily`): its name capitalized and
+/// "web search" — `Tavily web search`. The id is the whole of what the store knows about a
+/// provider, so a second one reads the same way without a table to keep in step.
+fn search_label(provider: &str) -> String {
+    let mut chars = provider.chars();
+    match chars.next() {
+        Some(first) => format!("{}{} web search", first.to_uppercase(), chars.as_str()),
+        None => "web search".to_string(),
+    }
+}
+
+/// The bash half of the pin store (the T2a brief): what `AllowlistPolicy::decide` asks for a command
+/// the allowlist rejects. A lookup of the exact `(project, prefix)` key under the one lock — never a
+/// starts-with — that connects to nothing and writes nothing. A prefix that cannot be keyed
+/// ([`bash_key`]) is never remembered.
+impl BashApprovals for PinStore {
+    fn remembered(&self, project: &Path, prefix: &[String]) -> bool {
+        let Some(key) = bash_key(project, prefix) else {
+            return false;
+        };
+        self.records
+            .lock()
+            .expect("pin store mutex poisoned")
+            .bash
+            .contains_key(&key)
     }
 }
 
@@ -1264,6 +1558,13 @@ impl McpApprovals for TurnScopedApprovals {
 /// **`websearch` (docs/design/websearch.md)** is recognized by `core::policy::WEBSEARCH_TOOL_NAME`
 /// and pins the one provider through [`PinStore::pin_search`], whatever the call's arguments: the
 /// approval was about where the query goes, not about what it says.
+///
+/// **`bash` (the T2a brief)** is recognized first, by `core::BASH_TOOL_NAME`: `remember` asks the
+/// inner `AllowlistPolicy` which prefixes this approval covers
+/// ([`AllowlistPolicy::bash_prefixes_to_remember`] — the very list the approval card's last sentence
+/// was built from) and pins each, for the `cwd` the call ran in, through [`PinStore::pin_bash`]. A
+/// line with a redirect, a variable prefix, a substitution, a wrapper like `sudo` or a flag where a
+/// subcommand belongs yields none, so "Allow always" runs it once and stores nothing.
 pub struct PinningPolicy {
     inner: AllowlistPolicy,
     pins: Arc<PinStore>,
@@ -1278,8 +1579,9 @@ pub struct PinningPolicy {
 impl PinningPolicy {
     /// Builds the wrapper. `inner` should already carry `pins.clone()` (as `Arc<dyn
     /// McpApprovals>`) via [`AllowlistPolicy::with_mcp_approvals`] and, for `webfetch`, as `Arc<dyn
-    /// WebApprovals>` via [`AllowlistPolicy::with_web_approvals`] — this constructor wires neither
-    /// itself, so `decide` and `remember` are provably consulting the identical store.
+    /// WebApprovals>` via [`AllowlistPolicy::with_web_approvals`] and, for `bash`, as `Arc<dyn
+    /// BashApprovals>` via [`AllowlistPolicy::with_bash_approvals`] — this constructor wires none
+    /// of them itself, so `decide` and `remember` are provably consulting the identical store.
     pub fn new(inner: AllowlistPolicy, pins: Arc<PinStore>, now: Timestamp) -> Self {
         PinningPolicy { inner, pins, now }
     }
@@ -1321,6 +1623,21 @@ impl Policy for PinningPolicy {
 
     fn remember(&self, call: &ToolCallRef, cwd: &Path) {
         self.inner.remember(call, cwd);
+        // The T2a brief: `bash` pins the prefixes this approval covers, for the project it ran
+        // in. The inner policy decides WHICH — the same answer the card's sentence was built
+        // from — so a line it cannot remember (a redirect, an assignment prefix, a
+        // substitution, `sudo`, a flag ahead of the subcommand) stores nothing here, and a
+        // command that was already allowed stores nothing either. A write error is dropped, as
+        // the others' are: the in-memory pin still holds for this daemon's lifetime. Returns,
+        // as the arms below do: `bash` is not an MCP tool.
+        if call.name == hephaestus_core::BASH_TOOL_NAME {
+            if let Some(command) = call.args.get("command").and_then(|v| v.as_str()) {
+                for prefix in self.inner.bash_prefixes_to_remember(command, cwd) {
+                    let _ = self.pins.pin_bash(cwd, &prefix, self.now);
+                }
+            }
+            return;
+        }
         // Before the MCP `pin_target` logic (webfetch.md §6.4): `webfetch` is not an MCP tool, so
         // `pin_target` would answer `None` for it anyway, but the arm says what it does and
         // returns. The URL is parsed by the one parser (Global Constraint 15) — the same function
@@ -3151,6 +3468,621 @@ mod tests {
             0o755
         );
         assert!(!pin_file(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- bash pins (the T2a brief, "Allow always" for bash) ----
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| word.to_string()).collect()
+    }
+
+    /// A `bash` call carrying `command`, as the model would send it.
+    fn bash_call(command: &str) -> ToolCallRef {
+        ToolCallRef {
+            id: hephaestus_events::ToolCallId::new("call-bash"),
+            slot: 0,
+            name: hephaestus_core::BASH_TOOL_NAME.to_string(),
+            args: serde_json::json!({ "command": command }),
+        }
+    }
+
+    /// A `PinningPolicy` over `store`, wired the way production wires it, `bash` included: the
+    /// inner `AllowlistPolicy` reads the store through `with_bash_approvals`.
+    fn bash_policy(store: &Arc<PinStore>, now: u64) -> PinningPolicy {
+        let inner = AllowlistPolicy::v1()
+            .with_web_approvals(Arc::clone(store) as Arc<dyn hephaestus_core::WebApprovals>)
+            .with_bash_approvals(Arc::clone(store) as Arc<dyn BashApprovals>);
+        PinningPolicy::new(inner, Arc::clone(store), Timestamp(now))
+    }
+
+    const PROJECT: &str = "/work/p";
+
+    #[test]
+    fn a_bash_pin_round_trips_byte_identically_in_a_mixed_file() {
+        // Byte order: `0123…` < `bash:` < `fedc…` < `webfetch:` < `websearch:`. A bash key holds
+        // its two separators as the JSON escape `\u0000`, and its record is `project`, `prefix`,
+        // `pinned_at`, in that order.
+        let expected = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""bash:/work/p\u0000git\u0000push":{"project":"/work/p","prefix":["git","push"],"pinned_at":50},"#,
+            r#""bash:/work/p\u0000npm\u0000run\u0000dev":{"project":"/work/p","prefix":["npm","run","dev"],"pinned_at":60},"#,
+            r#""@B":{"server":"fixture","tool":"echo","pinned_at":20},"#,
+            r#""webfetch:example.com":{"host":"example.com","pinned_at":30},"#,
+            r#""websearch:tavily":{"pinned_at":40}}"#,
+        ));
+        let dir = temp_dir("bash-bytes");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        let project = Path::new(PROJECT);
+        // Built in the order furthest from sorted.
+        store
+            .pin_search("tavily", Timestamp(40))
+            .expect("pin_search must succeed");
+        store
+            .pin_bash(project, &words(&["npm", "run", "dev"]), Timestamp(60))
+            .expect("pin_bash must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_B), mcp_pin(Some("echo"), 20))
+            .expect("pin must succeed");
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(30))
+            .expect("pin_web must succeed");
+        store
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(50))
+            .expect("pin_bash must succeed");
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 10))
+            .expect("pin must succeed");
+        assert_eq!(file_text(&path), expected);
+        drop(store);
+
+        // The file as written loads, with the bash records keyed by project and prefix in memory;
+        // saving every record again, unchanged, rewrites the same bytes.
+        let reopened = web_store(&dir);
+        {
+            let records = reopened.records.lock().unwrap();
+            assert_eq!(records.bash.len(), 2);
+            assert_eq!(records.mcp.len(), 2);
+        }
+        assert!(reopened.remembered(project, &words(&["git", "push"])));
+        assert!(reopened.remembered(project, &words(&["npm", "run", "dev"])));
+        reopened
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(50))
+            .expect("pin_bash must succeed");
+        reopened
+            .pin_bash(project, &words(&["npm", "run", "dev"]), Timestamp(60))
+            .expect("pin_bash must succeed");
+        assert_eq!(file_text(&path), expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pin file written before bash pins existed (hex MCP keys, `webfetch:` and `websearch:`)
+    /// still loads, answers as it did, lists what Settings can show, and a bash pin added and
+    /// forgotten again leaves it byte for byte as it was.
+    #[test]
+    fn a_pin_file_written_before_bash_pins_still_loads_and_comes_back_unchanged() {
+        let contents = with_keys(concat!(
+            r#"{"@A":{"server":"fixture","tool":null,"pinned_at":10},"#,
+            r#""@B":{"server":"fixture","tool":"echo","pinned_at":20},"#,
+            r#""webfetch:example.com":{"host":"example.com","pinned_at":30},"#,
+            r#""webfetch:example.org:8443":{"host":"example.org","port":8443,"pinned_at":35},"#,
+            r#""websearch:tavily":{"pinned_at":40}}"#,
+        ));
+        let dir = private_dir("before-bash");
+        let path = write_pin_file(&dir, &contents);
+        let store = PinStore::open_without_mcp(path.clone()).expect("an older file loads");
+        {
+            let records = store.records.lock().unwrap();
+            assert_eq!(records.mcp.len(), 2);
+            assert_eq!(
+                records.hosts.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["example.com", "example.org:8443"]
+            );
+            assert_eq!(records.searches.len(), 1);
+            assert!(records.bash.is_empty());
+        }
+        assert_eq!(
+            web_status(&store, "https://example.com/"),
+            WebApproval::Pinned
+        );
+        assert_eq!(search_status(&store), WebApproval::Pinned);
+        let project = Path::new(PROJECT);
+        let labels: Vec<(RememberedKind, String)> = store
+            .remembered_list(project)
+            .into_iter()
+            .map(|item| (item.kind, item.label))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (RememberedKind::Webfetch, "example.com".to_string()),
+                (RememberedKind::Webfetch, "example.org:8443".to_string()),
+                (RememberedKind::Websearch, "Tavily web search".to_string()),
+            ]
+        );
+
+        store
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(50))
+            .expect("pin_bash must succeed");
+        let with_bash = file_text(&path);
+        assert!(with_bash.contains("bash:/work/p"), "{with_bash}");
+        assert!(
+            with_bash.contains(r#""websearch:tavily":{"pinned_at":40}"#),
+            "{with_bash}"
+        );
+        let id = store.remembered_list(project)[0].id.clone();
+        assert!(store.forget(&id).expect("forget must succeed"));
+        assert_eq!(file_text(&path), contents, "the older file, byte for byte");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bash_record_whose_fields_do_not_spell_its_key_is_corrupt_and_left_as_it_was() {
+        for (name, contents) in [
+            (
+                "bash-project-disagrees",
+                r#"{"bash:/work/p\u0000git\u0000push":{"project":"/work/q","prefix":["git","push"],"pinned_at":1}}"#,
+            ),
+            (
+                "bash-prefix-disagrees",
+                r#"{"bash:/work/p\u0000git\u0000push":{"project":"/work/p","prefix":["git","pull"],"pinned_at":1}}"#,
+            ),
+            (
+                "bash-key-without-a-separator",
+                r#"{"bash:/work/p":{"project":"/work/p","prefix":[],"pinned_at":1}}"#,
+            ),
+            (
+                "bash-key-names-no-project",
+                r#"{"bash:\u0000git":{"project":"","prefix":["git"],"pinned_at":1}}"#,
+            ),
+            (
+                "bash-record-without-pinned-at",
+                r#"{"bash:/work/p\u0000git":{"project":"/work/p","prefix":["git"]}}"#,
+            ),
+            (
+                "bash-record-is-a-host-record",
+                r#"{"bash:/work/p\u0000git":{"host":"example.com","pinned_at":1}}"#,
+            ),
+        ] {
+            assert_corrupt(name, contents);
+        }
+    }
+
+    #[test]
+    fn a_bash_pin_is_remembered_for_that_project_and_that_prefix_only_and_survives_reopening() {
+        let dir = temp_dir("bash-remembered");
+        let store = web_store(&dir);
+        let project = Path::new(PROJECT);
+        let push = words(&["git", "push"]);
+        assert!(
+            !store.remembered(project, &push),
+            "nothing is remembered yet"
+        );
+
+        store
+            .pin_bash(project, &push, Timestamp(5))
+            .expect("pin_bash must succeed");
+        assert!(store.remembered(project, &push));
+        // Another directory, another spelling of this one, a shorter or a longer prefix, another
+        // program: none of them is the same key.
+        assert!(!store.remembered(Path::new("/work/q"), &push));
+        assert!(!store.remembered(Path::new("/work/p/"), &push));
+        assert!(!store.remembered(project, &words(&["git"])));
+        assert!(!store.remembered(project, &words(&["git", "push", "origin"])));
+        assert!(!store.remembered(project, &words(&["git", "pull"])));
+        assert!(!store.remembered(project, &[]));
+        drop(store);
+
+        let reopened = web_store(&dir);
+        assert!(reopened.remembered(project, &push));
+        assert!(!reopened.remembered(Path::new("/work/q"), &push));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pin that cannot be keyed — an empty prefix or project, a part holding the NUL the key
+    /// is joined with, a project path that is not UTF-8 — is not recorded and is not an error:
+    /// the command just asks again. The file does not change, and nothing is "remembered".
+    #[test]
+    fn a_bash_pin_that_cannot_be_keyed_is_not_recorded() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = temp_dir("bash-unkeyable");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        let before = file_text(&path);
+        let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/work/\xff"));
+        for (project, prefix) in [
+            (Path::new(PROJECT), words(&[])),
+            (Path::new(""), words(&["git", "push"])),
+            (Path::new(PROJECT), words(&["git", "pu\0sh"])),
+            (Path::new("/work/p\0q"), words(&["git", "push"])),
+            (not_utf8, words(&["git", "push"])),
+        ] {
+            store
+                .pin_bash(project, &prefix, Timestamp(1))
+                .expect("an unkeyable pin is dropped, not refused");
+            assert!(
+                !store.remembered(project, &prefix),
+                "{project:?} {prefix:?}"
+            );
+        }
+        assert_eq!(file_text(&path), before, "nothing was written");
+        assert!(store.records.lock().unwrap().bash.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The lost-update hole (the T2a brief): two daemons' stores over ONE file, each pinning a
+    /// different key, and both keys are in the file afterwards — however the writes interleave. A
+    /// store that saved its own whole map would leave only the last writer's.
+    #[test]
+    fn two_stores_over_one_file_do_not_lose_each_others_pins() {
+        let dir = temp_dir("two-daemons");
+        let path = pin_file(&dir);
+        let first = web_store(&dir);
+        let second =
+            PinStore::open_without_mcp(path.clone()).expect("a second daemon opens the same file");
+
+        first
+            .pin_web(&url("https://example.com/"), Timestamp(1))
+            .expect("pin_web must succeed");
+        second
+            .pin_bash(Path::new(PROJECT), &words(&["git", "push"]), Timestamp(2))
+            .expect("pin_bash must succeed");
+        // The first writes AGAIN after the second did: its write must start from the file, not
+        // from the map it opened with.
+        first
+            .pin_search("tavily", Timestamp(3))
+            .expect("pin_search must succeed");
+        second
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 4))
+            .expect("pin must succeed");
+
+        let text = file_text(&path);
+        for key in [
+            "webfetch:example.com",
+            "bash:/work/p",
+            "websearch:tavily",
+            MCP_KEY_A,
+        ] {
+            assert!(text.contains(key), "{key} was lost: {text}");
+        }
+        // A third daemon starting now sees all four.
+        let third = web_store(&dir);
+        {
+            let records = third.records.lock().unwrap();
+            assert_eq!(records.hosts.len(), 1);
+            assert_eq!(records.bash.len(), 1);
+            assert_eq!(records.searches.len(), 1);
+            assert_eq!(records.mcp.len(), 1);
+        }
+        // Each store's OWN memory has only the changes it made (the brief: "make the same change
+        // in memory"): the first daemon enforces what it pinned until it restarts.
+        assert!(!first.remembered(Path::new(PROJECT), &words(&["git", "push"])));
+        assert!(second.remembered(Path::new(PROJECT), &words(&["git", "push"])));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_removes_exactly_the_named_remembered_entry_and_it_stays_removed() {
+        let dir = temp_dir("forget");
+        let store = web_store(&dir);
+        let project = Path::new(PROJECT);
+        let push = words(&["git", "push"]);
+        store.pin_bash(project, &push, Timestamp(1)).unwrap();
+        store
+            .pin_bash(Path::new("/work/q"), &push, Timestamp(2))
+            .unwrap();
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(3))
+            .unwrap();
+        store.pin_search("tavily", Timestamp(4)).unwrap();
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 5))
+            .unwrap();
+
+        let listed = store.remembered_list(project);
+        let ids: Vec<&str> = listed.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "bash:/work/p\0git\0push",
+                "webfetch:example.com",
+                "websearch:tavily"
+            ]
+        );
+
+        // Nothing here is a thing to forget: an empty id, an unknown scope, another kind's
+        // spelling, and — above all — an MCP key, which this method never touches.
+        for unknown in [
+            "",
+            "nope",
+            "webfetch:nowhere.example",
+            "websearch:other",
+            "bash:/work/p\0git\0pull",
+            MCP_KEY_A,
+        ] {
+            assert!(!store.forget(unknown).unwrap(), "{unknown:?}");
+        }
+        assert_eq!(
+            store.records.lock().unwrap().mcp.len(),
+            1,
+            "the MCP pin stays"
+        );
+
+        assert!(store.forget("bash:/work/p\0git\0push").unwrap());
+        assert!(
+            !store.remembered(project, &push),
+            "gone from memory at once"
+        );
+        assert!(
+            store.remembered(Path::new("/work/q"), &push),
+            "another project's pin is not this one"
+        );
+        assert!(
+            !store.forget("bash:/work/p\0git\0push").unwrap(),
+            "forgetting twice names nothing the second time"
+        );
+        assert!(store.forget("webfetch:example.com").unwrap());
+        assert!(store.forget("websearch:tavily").unwrap());
+        assert!(matches!(
+            web_status(&store, "https://example.com/"),
+            WebApproval::Unpinned { .. }
+        ));
+        assert!(matches!(
+            search_status(&store),
+            WebApproval::Unpinned { .. }
+        ));
+        drop(store);
+
+        // The removals are in the file: a daemon starting now remembers none of them.
+        let reopened = web_store(&dir);
+        assert!(!reopened.remembered(project, &push));
+        assert!(reopened.remembered(Path::new("/work/q"), &push));
+        assert!(reopened.remembered_list(project).is_empty());
+        assert_eq!(reopened.records.lock().unwrap().mcp.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `forget` rewrites from the file as it is now, so another daemon's pin survives it.
+    #[test]
+    fn forget_keeps_what_another_daemon_pinned() {
+        let dir = temp_dir("forget-two-daemons");
+        let path = pin_file(&dir);
+        let first = web_store(&dir);
+        let second = PinStore::open_without_mcp(path.clone()).unwrap();
+        first
+            .pin_web(&url("https://example.com/"), Timestamp(1))
+            .unwrap();
+        second
+            .pin_bash(
+                Path::new("/work/q"),
+                &words(&["make", "build"]),
+                Timestamp(2),
+            )
+            .unwrap();
+        assert!(first.forget("webfetch:example.com").unwrap());
+        let text = file_text(&path);
+        assert!(!text.contains("webfetch:example.com"), "{text}");
+        assert!(text.contains("bash:/work/q"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_list_labels_each_kind_and_lists_only_this_projects_bash_prefixes() {
+        let dir = temp_dir("remembered-list");
+        let store = web_store(&dir);
+        let project = Path::new(PROJECT);
+        store
+            .pin_bash(project, &words(&["npm", "run", "dev"]), Timestamp(11))
+            .unwrap();
+        store
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(12))
+            .unwrap();
+        store
+            .pin_bash(Path::new("/work/q"), &words(&["rm"]), Timestamp(13))
+            .unwrap();
+        store
+            .pin_web(&url("https://example.org:8443/x"), Timestamp(21))
+            .unwrap();
+        store
+            .pin_web(&url("https://example.com/"), Timestamp(22))
+            .unwrap();
+        store.pin_search("tavily", Timestamp(31)).unwrap();
+        store
+            .pin(McpFingerprint::new(MCP_KEY_A), mcp_pin(None, 41))
+            .unwrap();
+
+        let rows: Vec<(RememberedKind, String, Option<String>, u64)> = store
+            .remembered_list(project)
+            .into_iter()
+            .map(|item| (item.kind, item.label, item.project, item.pinned_at.0))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    RememberedKind::Bash,
+                    "git push".to_string(),
+                    Some(PROJECT.to_string()),
+                    12
+                ),
+                (
+                    RememberedKind::Bash,
+                    "npm run dev".to_string(),
+                    Some(PROJECT.to_string()),
+                    11
+                ),
+                (
+                    RememberedKind::Webfetch,
+                    "example.com".to_string(),
+                    None,
+                    22
+                ),
+                (
+                    RememberedKind::Webfetch,
+                    "example.org:8443".to_string(),
+                    None,
+                    21
+                ),
+                (
+                    RememberedKind::Websearch,
+                    "Tavily web search".to_string(),
+                    None,
+                    31
+                ),
+            ],
+            "this project's bash prefixes first, then hosts, then the provider; no MCP pin, and \
+             no other project's prefix"
+        );
+        // A project with nothing of its own still sees the web entries.
+        assert_eq!(store.remembered_list(Path::new("/work/none")).len(), 3);
+        assert_eq!(store.path(), pin_file(&dir).as_path());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_search_label_is_the_providers_name_and_web_search() {
+        assert_eq!(search_label("tavily"), "Tavily web search");
+        assert_eq!(search_label("exa"), "Exa web search");
+        assert_eq!(search_label(""), "web search");
+    }
+
+    /// The seam `PinningPolicy::remember` closes (the T2a brief): the prefixes the card promised
+    /// are what lands in the store, stamped with the turn's own clock read, and the next `decide`
+    /// reads them back — for a different argument list, never for another subcommand or project.
+    #[test]
+    fn pinning_policy_remember_pins_exactly_the_prefixes_the_card_named() {
+        let dir = temp_dir("policy-bash");
+        let store = Arc::new(web_store(&dir));
+        let policy = bash_policy(&store, 77);
+        let project = Path::new(PROJECT);
+        let call = bash_call("git push origin main && npm run dev -- --port 3000 && git push -f");
+
+        let summary = match policy.decide(&call, project) {
+            PolicyDecision::Ask { summary } => summary,
+            other => panic!("expected Ask, got {other:?}"),
+        };
+        assert!(
+            summary.ends_with(
+                ". \"Allow always\" approves every later `git push` and `npm run dev` commands \
+                 in this project."
+            ),
+            "{summary}"
+        );
+
+        policy.remember(&call, project);
+        let listed: Vec<(String, u64)> = store
+            .remembered_list(project)
+            .into_iter()
+            .map(|item| (item.label, item.pinned_at.0))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("git push".to_string(), 77),
+                ("npm run dev".to_string(), 77)
+            ]
+        );
+
+        for allowed in ["git push", "git push --force origin dev", "npm run dev"] {
+            assert_eq!(
+                policy.decide(&bash_call(allowed), project),
+                PolicyDecision::Allow,
+                "{allowed}"
+            );
+        }
+        for asks in ["git pull", "npm run build", "git push && rm x"] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(asks), project),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{asks}"
+            );
+        }
+        assert!(
+            matches!(
+                policy.decide(&bash_call("git push"), Path::new("/work/q")),
+                PolicyDecision::Ask { .. }
+            ),
+            "the same prefix in another project asks"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A line "Allow always" cannot remember stores nothing: not even the one command of it that
+    /// has a prefix (`git push` beside `sudo rm`), because the next call would still ask.
+    #[test]
+    fn pinning_policy_remember_stores_nothing_for_a_line_that_cannot_be_remembered() {
+        let dir = temp_dir("policy-bash-nothing");
+        let path = pin_file(&dir);
+        let store = Arc::new(web_store(&dir));
+        let policy = bash_policy(&store, 1);
+        let project = Path::new(PROJECT);
+        let before = file_text(&path);
+        for line in [
+            "make build > log",
+            "FOO=1 make build",
+            "sudo rm x",
+            "git -c core.sshCommand=evil push",
+            "git",
+            "$(x) y",
+            "git push \"$BRANCH\"",
+            "git push && sudo rm x",
+            "cat 'unterminated",
+        ] {
+            policy.remember(&bash_call(line), project);
+            assert!(store.remembered_list(project).is_empty(), "{line}");
+        }
+        // A bash call with no command at all, and a command that was allowed anyway.
+        policy.remember(
+            &ToolCallRef {
+                args: serde_json::json!({}),
+                ..bash_call("x")
+            },
+            project,
+        );
+        policy.remember(&bash_call("git status"), project);
+        assert!(store.remembered_list(project).is_empty());
+        assert_eq!(file_text(&path), before, "nothing was written");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A child session's stack: `NoAsk` over a policy that reads the store. It is `Allow`ed what
+    /// the human approved and denied the rest (the card's text carried verbatim), and its own
+    /// "Allow always" writes nothing — `NoAsk::remember` is a no-op even over a `PinningPolicy`.
+    #[test]
+    fn a_child_reads_remembered_prefixes_but_its_own_allow_always_writes_nothing() {
+        let dir = temp_dir("policy-bash-child");
+        let path = pin_file(&dir);
+        let store = Arc::new(web_store(&dir));
+        let project = Path::new(PROJECT);
+        store
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(1))
+            .unwrap();
+        let child = hephaestus_core::policy::NoAsk::new(Box::new(bash_policy(&store, 2)));
+
+        assert_eq!(
+            child.decide(&bash_call("git push origin main"), project),
+            PolicyDecision::Allow
+        );
+        match child.decide(&bash_call("npm run dev"), project) {
+            PolicyDecision::Deny { reason } => assert!(
+                reason.contains("approves every later `npm run dev` command in this project"),
+                "{reason}"
+            ),
+            other => panic!("expected Deny, got {other:?}"),
+        }
+
+        let before = file_text(&path);
+        child.remember(&bash_call("npm run dev"), project);
+        assert_eq!(
+            file_text(&path),
+            before,
+            "a child's Allow always writes nothing"
+        );
+        assert!(!store.remembered(project, &words(&["npm", "run", "dev"])));
         let _ = fs::remove_dir_all(&dir);
     }
 }

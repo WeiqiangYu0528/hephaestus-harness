@@ -18,7 +18,8 @@ use hephaestus_events::{PermissionMode, ToolCallRef};
 use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine, probe_backend};
 use hephaestus_tools::ASK_USER_TOOL_NAME;
 
-use crate::bash::{Command, commands_invoked};
+use crate::bash::{Command, approval_prefix, commands_invoked};
+use crate::bash_approvals::BashApprovals;
 use crate::containment::{self, WriteTarget};
 use crate::mcp_approvals::{McpApproval, McpApprovals};
 use crate::web_approvals::{WebApproval, WebApprovals, unpinned_search};
@@ -69,8 +70,10 @@ pub enum PolicyDecision {
 /// The tool name `Policy::decide` compares against to decide whether to consult the bash
 /// grammar at all. Every other tool name is allowed unconditionally by `AllowlistPolicy` —
 /// design.md 2.5 makes the ORCHESTRATOR the policy owner, not each tool, but only `bash`'s
-/// arguments are a language for it to parse.
-const BASH_TOOL_NAME: &str = "bash";
+/// arguments are a language for it to parse. `pub` since the T2a brief ("Allow always" for bash), so
+/// `server`'s `PinningPolicy` matches this very constant for the tool whose approval it now
+/// remembers, as it does `WEBFETCH_TOOL_NAME`, rather than a copy of the string.
+pub const BASH_TOOL_NAME: &str = "bash";
 
 /// `mcp_search`'s tool name (mcp.md §2.5, §6.2). Listing a server's tools is what *spawns the
 /// process* — the trust question "should this run at all" is gated exactly like `bash`'s, not
@@ -109,7 +112,11 @@ const EDIT_TOOL_NAME: &str = "edit";
 /// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`, and
 /// `webfetch` (webfetch.md §6.2), which asks about every host the human has not approved with
 /// "Allow always", via `web_approvals`, and `websearch`, which asks until the human has approved
-/// the search provider with "Allow always", via the same store's `search_status`.
+/// the search provider with "Allow always", via the same store's `search_status`. `bash` itself
+/// also passes a command the allowlist rejects when the human said "Allow always" to its
+/// [`approval_prefix`] in this project (the T2a brief, via `bash_approvals`): `git push origin
+/// main` remembers `git push`, and a command with a redirect, a variable prefix or a substitution
+/// always asks.
 ///
 /// **`remember` (`impl Policy` below) is left at [`Policy::remember`]'s no-op default and stays
 /// that way.** This type owns the read half of MCP approvals (`decide`, over `McpApprovals`'s
@@ -119,7 +126,8 @@ const EDIT_TOOL_NAME: &str = "edit";
 /// `decide` straight through, and overrides `remember` to do the write. See
 /// [`Policy::remember`]'s own doc for the fuller rationale. The same split holds for
 /// `WebApprovals` (webfetch.md §6.4): `status` is the read side, here; the host pin is written
-/// one crate up.
+/// one crate up. And for `BashApprovals`: `remembered` is the read side, here, and
+/// [`AllowlistPolicy::bash_prefixes_to_remember`] says what the write side stores.
 pub struct AllowlistPolicy {
     /// Programs allowlisted regardless of arguments — every one below has no flag capable of
     /// mutating the filesystem or persistent state, so a bare name is sound to allowlist on its
@@ -143,6 +151,12 @@ pub struct AllowlistPolicy {
     /// for a build with no approvals wired: `decide` answers `Ask` for every `webfetch` call that
     /// carries a string `url`, without ever calling `status`.
     web_approvals: Option<Arc<dyn WebApprovals>>,
+    /// The bash pin store (the "Allow always" for bash brief, T2a), PRIVATE for the reason
+    /// `web_approvals` is — `AllowlistPolicy` is the only thing that ever consults it, reached
+    /// only through `with_bash_approvals`. `None` (`v1()` sets it) is the correct default for a
+    /// build with no approvals wired: nothing is remembered, every command outside the allowlist
+    /// asks, and the card says "Allow always" cannot remember it.
+    bash_approvals: Option<Arc<dyn BashApprovals>>,
 }
 
 impl AllowlistPolicy {
@@ -211,6 +225,7 @@ impl AllowlistPolicy {
             subcommands,
             mcp_approvals: None,
             web_approvals: None,
+            bash_approvals: None,
         }
     }
 
@@ -230,6 +245,17 @@ impl AllowlistPolicy {
     /// no approvals wired (fail-closed).
     pub fn with_web_approvals(mut self, approvals: Arc<dyn WebApprovals>) -> Self {
         self.web_approvals = Some(approvals);
+        self
+    }
+
+    /// Wires the bash pin store (the "Allow always" for bash brief, T2a). The
+    /// [`Self::with_web_approvals`] shape: a builder, not a `v1()` parameter — every existing
+    /// `AllowlistPolicy::v1()` call site compiles unchanged and keeps asking about every command
+    /// outside the allowlist, which is the correct default for a build with no approvals wired
+    /// (fail-closed). With a store, a command the allowlist rejects still passes when its
+    /// [`approval_prefix`] is remembered for the `cwd` the policy is asked about.
+    pub fn with_bash_approvals(mut self, approvals: Arc<dyn BashApprovals>) -> Self {
+        self.bash_approvals = Some(approvals);
         self
     }
 
@@ -392,7 +418,109 @@ impl AllowlistPolicy {
             None => format!("{label}: not on the v1 allowlist"),
         }
     }
+
+    /// `true` when the human already said "Allow always" to `cmd`'s [`approval_prefix`] for the
+    /// project rooted at `cwd`. Never for a command with no prefix (opaque, an assignment prefix, a
+    /// write redirection, a wrapper like `sudo`, a missing subcommand), and never with no store
+    /// wired: both are `false` BEFORE the store is asked, so the store only ever hears about
+    /// prefixes the brief allows it to remember.
+    fn is_remembered(&self, cmd: &Command, cwd: &Path) -> bool {
+        let Some(approvals) = &self.bash_approvals else {
+            return false;
+        };
+        approval_prefix(cmd).is_some_and(|prefix| approvals.remembered(cwd, &prefix))
+    }
+
+    /// The commands of `commands` that neither the allowlist nor a remembered prefix lets through,
+    /// in the order the line has them: what the `Ask` is about, and — through
+    /// [`Self::bash_prefixes_to_remember`] — what an "Allow always" would pin. ONE list for both,
+    /// which is how the card's sentence and what is stored cannot drift apart.
+    fn rejected_commands<'a>(&self, commands: &'a [Command], cwd: &Path) -> Vec<&'a Command> {
+        commands
+            .iter()
+            .filter(|cmd| !self.command_is_allowed(cmd) && !self.is_remembered(cmd, cwd))
+            .collect()
+    }
+
+    /// The distinct prefixes of `rejected`, each once, in the order the line first has them — and
+    /// `None` when ANY of them has no prefix, because "Allow always" then cannot make the whole
+    /// line pass, so it remembers nothing of it (the next call would still ask). An empty
+    /// `rejected` is `Some(vec![])`.
+    fn distinct_prefixes(rejected: &[&Command]) -> Option<Vec<Vec<String>>> {
+        let mut prefixes: Vec<Vec<String>> = Vec::new();
+        for cmd in rejected {
+            let prefix = approval_prefix(cmd)?;
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix);
+            }
+        }
+        Some(prefixes)
+    }
+
+    /// The sentence that ends a bash `Ask`'s summary, and tells the human the truth about the
+    /// "Allow always" button next to it. Which form is shown is exactly whether
+    /// [`Self::bash_prefixes_to_remember`] would store anything:
+    ///
+    /// ```text
+    /// . "Allow always" approves every later `git push` command in this project.
+    /// . "Allow always" approves every later `git push` and `npm run dev` commands in this project.
+    /// . "Allow always" cannot remember this command; it will ask again.
+    /// ```
+    ///
+    /// The first two are for a line whose rejected commands ALL have a prefix, with a store wired:
+    /// each distinct prefix once, in the order the line has them (three read `a`, `b` and `c`, each
+    /// in backticks). The last is every other case. The leading `. ` is part of the sentence: the
+    /// summary is the rejection reasons joined by `; `, then this.
+    fn allow_always_sentence(&self, rejected: &[&Command]) -> String {
+        let prefixes = match (&self.bash_approvals, Self::distinct_prefixes(rejected)) {
+            (Some(_), Some(prefixes)) => prefixes,
+            _ => return ALLOW_ALWAYS_CANNOT_REMEMBER.to_string(),
+        };
+        let labels: Vec<String> = prefixes
+            .iter()
+            .map(|prefix| format!("`{}`", prefix.join(" ")))
+            .collect();
+        let Some((last, init)) = labels.split_last() else {
+            // No rejected command at all: `decide` never asks, so never writes this sentence.
+            return ALLOW_ALWAYS_CANNOT_REMEMBER.to_string();
+        };
+        let (listed, noun) = if init.is_empty() {
+            (last.clone(), "command")
+        } else {
+            (format!("{} and {last}", init.join(", ")), "commands")
+        };
+        format!(". \"Allow always\" approves every later {listed} {noun} in this project.")
+    }
+
+    /// The prefixes an "Allow always" for the bash call `command`, run in `cwd`, remembers: the
+    /// distinct prefixes of the commands that would still ask, when EVERY one of them has a prefix
+    /// (and a store is wired to answer for them later), else none. `server`'s
+    /// `PinningPolicy::remember` stores exactly these, and the card's
+    /// [`allow_always_sentence`](Self::allow_always_sentence) is built from the same list, so what
+    /// the human is told and what is written cannot disagree.
+    ///
+    /// Empty for a command that does not parse, that has nothing left to ask about, or when no
+    /// store is wired (a pin written where `decide` never looks would promise what the card
+    /// denied).
+    pub fn bash_prefixes_to_remember(&self, command: &str, cwd: &Path) -> Vec<Vec<String>> {
+        if self.bash_approvals.is_none() {
+            return Vec::new();
+        }
+        let Some(commands) = commands_invoked(command) else {
+            return Vec::new();
+        };
+        let rejected = self.rejected_commands(&commands, cwd);
+        Self::distinct_prefixes(&rejected).unwrap_or_default()
+    }
 }
+
+/// The last sentence of a bash `Ask` whose "Allow always" would remember nothing: some rejected
+/// command has no [`approval_prefix`], or no bash store is wired.
+///
+/// PROVENANCE: the T2a brief (2026-10-06), verbatim — "Allow always" cannot remember this command;
+/// it will ask again. The same string is the default of an `AllowlistPolicy` with no store.
+const ALLOW_ALWAYS_CANNOT_REMEMBER: &str =
+    ". \"Allow always\" cannot remember this command; it will ask again.";
 
 /// The auto-mode-plan.md Task 0b check (auto-mode.md §10.5): `write`/`edit` are `Ask` when
 /// their target is outside the session's writable envelope or on the protected list, `Allow`
@@ -482,32 +610,48 @@ impl Policy for AllowlistPolicy {
             return PolicyDecision::Allow;
         }
 
+        // The two asks below have no commands to remember, so "Allow always" would write nothing
+        // for either: the card says so (T2a) rather than leave the button silent.
         let Some(command) = call.args.get("command").and_then(|v| v.as_str()) else {
             return PolicyDecision::Ask {
-                summary: "bash call has no string \"command\" argument to parse".to_string(),
+                summary: format!(
+                    "bash call has no string \"command\" argument to parse{ALLOW_ALWAYS_CANNOT_REMEMBER}"
+                ),
             };
         };
 
         match commands_invoked(command) {
             None => PolicyDecision::Ask {
-                summary: format!("command does not parse as bash: {command}"),
+                summary: format!(
+                    "command does not parse as bash: {command}{ALLOW_ALWAYS_CANNOT_REMEMBER}"
+                ),
             },
             Some(commands) => {
                 // Mixed command takes the strictest decision: ANY command in the line that
                 // fails a structural gate — from a chain, a pipeline, a substitution, anywhere
                 // the parser found one — governs the whole line. One clean `git status`
                 // alongside one unresolved or write-redirected command is `Ask`, never `Allow`.
-                let rejected: Vec<String> = commands
-                    .iter()
-                    .filter(|cmd| !self.command_is_allowed(cmd))
-                    .map(|cmd| self.rejection_reason(cmd))
-                    .collect();
+                //
+                // A command the allowlist rejects still passes when the human already said
+                // "Allow always" to its `approval_prefix` in this project (T2a). Only a command
+                // WITH a prefix can: an opaque name, an assignment prefix, a write redirection
+                // or a wrapper like `sudo` has none, so it can never be remembered into an
+                // `Allow`, whatever the store holds.
+                let rejected = self.rejected_commands(&commands, cwd);
 
                 if rejected.is_empty() {
                     PolicyDecision::Allow
                 } else {
+                    let reasons: Vec<String> = rejected
+                        .iter()
+                        .map(|cmd| self.rejection_reason(cmd))
+                        .collect();
                     PolicyDecision::Ask {
-                        summary: rejected.join("; "),
+                        summary: format!(
+                            "{}{}",
+                            reasons.join("; "),
+                            self.allow_always_sentence(&rejected)
+                        ),
                     }
                 }
             }
@@ -3825,5 +3969,554 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    // ---- "Allow always" for bash (the T2a brief): a remembered prefix passes ----
+
+    const PROJECT_A: &str = "/work/project-a";
+    const PROJECT_B: &str = "/work/project-b";
+
+    /// The last sentence of a bash `Ask` when "Allow always" would remember nothing.
+    const CANNOT_REMEMBER: &str =
+        ". \"Allow always\" cannot remember this command; it will ask again.";
+
+    /// A bash store over a fixed set of `(project, prefix)` pairs — or one that says yes to
+    /// everything — that records every prefix it is asked about, so a test can say what the policy
+    /// did and did not ask it.
+    struct FakeBashStore {
+        held: Vec<(PathBuf, Vec<String>)>,
+        yes_to_everything: bool,
+        asked: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeBashStore {
+        /// A store holding `prefixes` for `project`.
+        fn holding(project: &str, prefixes: &[&[&str]]) -> Arc<Self> {
+            Arc::new(Self {
+                held: prefixes
+                    .iter()
+                    .map(|words| {
+                        (
+                            PathBuf::from(project),
+                            words.iter().map(|word| word.to_string()).collect(),
+                        )
+                    })
+                    .collect(),
+                yes_to_everything: false,
+                asked: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// A store that remembers every prefix of every project.
+        fn yes_to_everything() -> Arc<Self> {
+            Arc::new(Self {
+                held: Vec::new(),
+                yes_to_everything: true,
+                asked: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Every prefix `remembered` was asked about, in order.
+        fn asked(&self) -> Vec<Vec<String>> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl BashApprovals for FakeBashStore {
+        fn remembered(&self, project: &Path, prefix: &[String]) -> bool {
+            self.asked.lock().unwrap().push(prefix.to_vec());
+            self.yes_to_everything
+                || self
+                    .held
+                    .iter()
+                    .any(|(held_project, words)| held_project == project && words == prefix)
+        }
+    }
+
+    /// `AllowlistPolicy::v1()` reading `store`, wired as production wires it.
+    fn with_store(store: &Arc<FakeBashStore>) -> AllowlistPolicy {
+        AllowlistPolicy::v1().with_bash_approvals(Arc::clone(store) as Arc<dyn BashApprovals>)
+    }
+
+    fn ask_summary(decision: &PolicyDecision) -> &str {
+        match decision {
+            PolicyDecision::Ask { summary } => summary,
+            other => panic!("expected Ask, got {other:?}"),
+        }
+    }
+
+    /// A numeric argument is a clean literal (`bash.rs`: the grammar's `number` token), so an
+    /// allowlisted program with one is allowed instead of asking; an expansion beside the digits
+    /// still asks. (`head -n 3 f`, `git log -5` and `echo 5` were all an `Ask` before the T2a
+    /// brief, because a `number` fell into the opaque catch-all.)
+    #[test]
+    fn an_allowlisted_program_with_a_numeric_argument_is_allowed() {
+        let policy = AllowlistPolicy::v1();
+        for line in ["head -n 3 f", "tail -n 20 log", "git log -5", "echo 5"] {
+            assert_eq!(
+                policy.decide(&bash_call(line), &cwd()),
+                PolicyDecision::Allow,
+                "{line}"
+            );
+        }
+        for line in ["head -n 3$x f", "echo $((1))"] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(line), &cwd()),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    /// A remembered prefix passes whatever follows it, as one command or in a chain.
+    #[test]
+    fn a_remembered_prefix_passes_whatever_follows_it() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(
+            PROJECT_A,
+            &[&["git", "push"], &["npm", "run", "dev"], &["python3"]],
+        );
+        let policy = with_store(&store);
+        for line in [
+            "git push",
+            "git push origin main",
+            "git push --force origin main",
+            "git 'push' origin dev",
+            "npm run dev",
+            "npm run dev -- --port 3",
+            "python3 x.py",
+            "python3 -c 'print(1)'",
+            "git push && npm run dev && git status",
+        ] {
+            assert_eq!(
+                policy.decide(&bash_call(line), project),
+                PolicyDecision::Allow,
+                "{line}"
+            );
+        }
+    }
+
+    /// Everything the remembered prefix is NOT still asks: another subcommand, another script,
+    /// another project, a flag ahead of the subcommand, and a build with no store wired at all.
+    #[test]
+    fn what_was_not_remembered_still_asks() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[&["git", "push"], &["npm", "run", "dev"]]);
+        let policy = with_store(&store);
+        for line in [
+            "git pull",
+            "git",
+            "git -c core.sshCommand=evil push",
+            "npm run build",
+            "npm run",
+            "npm install",
+            "python3 x.py",
+            "git push && git pull",
+        ] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(line), project),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{line}"
+            );
+        }
+
+        // The same words, remembered for another directory.
+        assert!(matches!(
+            policy.decide(&bash_call("git push"), Path::new(PROJECT_B)),
+            PolicyDecision::Ask { .. }
+        ));
+        // And with nothing wired, nothing is remembered.
+        assert!(matches!(
+            AllowlistPolicy::v1().decide(&bash_call("git push"), project),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// A remembered prefix matches a command only when the command's own derived prefix is EQUAL
+    /// to it: a shorter one (a hand-edited file holding `git`, or `npm run`) and a longer one
+    /// (`git push origin`) both match nothing, so a remembered wrapper never grows into every
+    /// command under it.
+    #[test]
+    fn matching_is_equality_never_starts_with() {
+        let project = Path::new(PROJECT_A);
+        let shorter = FakeBashStore::holding(PROJECT_A, &[&["git"], &["npm", "run"], &["npm"]]);
+        let policy = with_store(&shorter);
+        for line in ["git push origin main", "npm run dev", "npm install x"] {
+            assert!(
+                matches!(
+                    policy.decide(&bash_call(line), project),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{line}"
+            );
+        }
+
+        let longer = FakeBashStore::holding(PROJECT_A, &[&["git", "push", "origin"]]);
+        assert!(matches!(
+            with_store(&longer).decide(&bash_call("git push origin main"), project),
+            PolicyDecision::Ask { .. }
+        ));
+    }
+
+    /// A command with no prefix asks whatever the store would say, and the store is never even
+    /// asked about it: an opaque name or argument, an assignment prefix, a write redirection, a
+    /// wrapper that runs its arguments, a missing or flag-shaped subcommand.
+    #[test]
+    fn a_command_with_no_prefix_always_asks_and_the_store_is_never_consulted() {
+        let project = Path::new(PROJECT_A);
+        for line in [
+            "FOO=1 make build",
+            "make build > log",
+            "git push \"$BRANCH\"",
+            "sudo rm x",
+            "env rm x",
+            "bash -c ls",
+            "/bin/sh -c ls",
+            "git -c a=b push",
+            "git",
+            "npm run",
+        ] {
+            let store = FakeBashStore::yes_to_everything();
+            assert!(
+                matches!(
+                    with_store(&store).decide(&bash_call(line), project),
+                    PolicyDecision::Ask { .. }
+                ),
+                "{line}"
+            );
+            assert_eq!(store.asked(), Vec::<Vec<String>>::new(), "{line}");
+        }
+
+        // `$(x) y` has an opaque outer command and a clean inner `x`: the store hears about `x`
+        // (it has a prefix) and about nothing else, and the line still asks.
+        let store = FakeBashStore::yes_to_everything();
+        assert!(matches!(
+            with_store(&store).decide(&bash_call("$(x) y"), project),
+            PolicyDecision::Ask { .. }
+        ));
+        assert_eq!(store.asked(), vec![vec!["x".to_string()]]);
+    }
+
+    /// Every command of a line must pass: one remembered, one not, is an `Ask` about the one
+    /// that was not — and only that one is named on the card.
+    #[test]
+    fn every_command_of_a_line_must_pass_and_the_card_names_only_the_one_that_did_not() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[&["git", "push"]]);
+        assert_eq!(
+            with_store(&store).decide(&bash_call("git push && rm -rf build"), project),
+            PolicyDecision::Ask {
+                summary: "rm: not on the v1 allowlist. \"Allow always\" approves every later \
+                          `rm` command in this project."
+                    .to_string()
+            }
+        );
+    }
+
+    /// The summary of a bash `Ask`: today's reasons joined by `; `, then one sentence that tells
+    /// the human the truth about the button — the two forms, written out in full.
+    #[test]
+    fn the_ask_summary_ends_with_the_truth_about_allow_always() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[]);
+        let with = with_store(&store);
+        let without = AllowlistPolicy::v1();
+
+        const GIT: &str = "git: subcommand must be a bare one of [diff, log, status]";
+        let cases: &[(&str, String, String)] = &[
+            (
+                "rm -rf build",
+                "rm: not on the v1 allowlist".to_string(),
+                ". \"Allow always\" approves every later `rm` command in this project.".to_string(),
+            ),
+            (
+                "git push origin main",
+                GIT.to_string(),
+                ". \"Allow always\" approves every later `git push` command in this project."
+                    .to_string(),
+            ),
+            (
+                "npm run dev && git push",
+                format!("npm: not on the v1 allowlist; {GIT}"),
+                ". \"Allow always\" approves every later `npm run dev` and `git push` commands \
+                 in this project."
+                    .to_string(),
+            ),
+            (
+                "npm run dev && git push && rm x",
+                format!("npm: not on the v1 allowlist; {GIT}; rm: not on the v1 allowlist"),
+                ". \"Allow always\" approves every later `npm run dev`, `git push` and `rm` \
+                 commands in this project."
+                    .to_string(),
+            ),
+            // The same prefix twice is named once; both reasons are still listed.
+            (
+                "git push && git push origin",
+                format!("{GIT}; {GIT}"),
+                ". \"Allow always\" approves every later `git push` command in this project."
+                    .to_string(),
+            ),
+            // One command with no prefix makes the whole sentence the other form.
+            (
+                "git push && sudo rm x",
+                format!("{GIT}; sudo: not on the v1 allowlist"),
+                CANNOT_REMEMBER.to_string(),
+            ),
+            (
+                "FOO=1 make build",
+                "make: preceded by a variable assignment".to_string(),
+                CANNOT_REMEMBER.to_string(),
+            ),
+            (
+                "make build > log",
+                "make: has a write redirection".to_string(),
+                CANNOT_REMEMBER.to_string(),
+            ),
+            (
+                "$(x) y",
+                "<unresolved>: name or an argument is not a resolvable literal; \
+                 x: not on the v1 allowlist"
+                    .to_string(),
+                CANNOT_REMEMBER.to_string(),
+            ),
+            (
+                "git -c a=b push",
+                GIT.to_string(),
+                CANNOT_REMEMBER.to_string(),
+            ),
+        ];
+        for (line, reasons, sentence) in cases {
+            assert_eq!(
+                with.decide(&bash_call(line), project),
+                PolicyDecision::Ask {
+                    summary: format!("{reasons}{sentence}")
+                },
+                "{line}"
+            );
+            // With no store wired, every line says it cannot be remembered.
+            assert_eq!(
+                without.decide(&bash_call(line), project),
+                PolicyDecision::Ask {
+                    summary: format!("{reasons}{CANNOT_REMEMBER}")
+                },
+                "{line} (no store)"
+            );
+        }
+    }
+
+    /// Commands that cannot be parsed, and calls with no command, are asks "Allow always" cannot
+    /// remember either, and the card says so rather than leave the button silent.
+    #[test]
+    fn an_unparseable_or_missing_command_says_allow_always_cannot_remember_it() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::yes_to_everything();
+        for policy in [with_store(&store), AllowlistPolicy::v1()] {
+            assert_eq!(
+                policy.decide(&bash_call("cat 'unterminated"), project),
+                PolicyDecision::Ask {
+                    summary: format!(
+                        "command does not parse as bash: cat 'unterminated{CANNOT_REMEMBER}"
+                    )
+                }
+            );
+            assert_eq!(
+                policy.decide(&call("bash", serde_json::json!({})), project),
+                PolicyDecision::Ask {
+                    summary: format!(
+                        "bash call has no string \"command\" argument to parse{CANNOT_REMEMBER}"
+                    )
+                }
+            );
+        }
+    }
+
+    /// The backticked prefixes the sentence of an `Ask` summary names, each as its words joined by
+    /// a space; `None` for the "cannot remember" form (and for a summary with neither).
+    fn sentence_labels(summary: &str) -> Option<Vec<String>> {
+        let named = summary.split_once("approves every later ")?.1;
+        Some(
+            named
+                .split('`')
+                .enumerate()
+                .filter(|(index, _)| index % 2 == 1)
+                .map(|(_, label)| label.to_string())
+                .collect(),
+        )
+    }
+
+    /// The card's sentence and what `PinningPolicy::remember` stores come from one list: for
+    /// every line and every state of the store, the prefixes `bash_prefixes_to_remember` returns
+    /// are exactly the ones the `Ask` names, in the same order — and none when the card says
+    /// "Allow always" cannot remember it, or when the line is allowed outright.
+    #[test]
+    fn the_prefixes_to_remember_are_exactly_the_ones_the_card_names() {
+        let project = Path::new(PROJECT_A);
+        let lines = [
+            "rm -rf build",
+            "git push origin main",
+            "npm run dev && git push",
+            "npm run dev && git push && rm x",
+            "git push && git push origin",
+            "git push && sudo rm x",
+            "git push && rm x",
+            "FOO=1 make build",
+            "make build > log",
+            "$(x) y",
+            "git -c a=b push",
+            "cat 'unterminated",
+            "ls",
+            "git status && cat f",
+            "# just a comment",
+        ];
+        let remembered_push = FakeBashStore::holding(PROJECT_A, &[&["git", "push"]]);
+        let nothing = FakeBashStore::holding(PROJECT_A, &[]);
+        let policies = [
+            ("a store holding nothing", with_store(&nothing)),
+            ("a store holding git push", with_store(&remembered_push)),
+            ("no store", AllowlistPolicy::v1()),
+        ];
+        let mut named_at_least_once = false;
+        for (state, policy) in &policies {
+            for line in lines {
+                let to_remember: Vec<String> = policy
+                    .bash_prefixes_to_remember(line, project)
+                    .iter()
+                    .map(|prefix| prefix.join(" "))
+                    .collect();
+                match policy.decide(&bash_call(line), project) {
+                    PolicyDecision::Allow => {
+                        assert_eq!(to_remember, Vec::<String>::new(), "{line} ({state})");
+                    }
+                    PolicyDecision::Ask { summary } => match sentence_labels(&summary) {
+                        Some(named) => {
+                            named_at_least_once = true;
+                            assert!(!named.is_empty(), "{line} ({state}): {summary}");
+                            assert_eq!(to_remember, named, "{line} ({state}): {summary}");
+                        }
+                        None => {
+                            assert!(summary.ends_with(CANNOT_REMEMBER), "{summary}");
+                            assert_eq!(to_remember, Vec::<String>::new(), "{line} ({state})");
+                        }
+                    },
+                    PolicyDecision::Deny { reason } => panic!("{line}: unexpected Deny {reason}"),
+                }
+            }
+        }
+        assert!(named_at_least_once, "the table must reach the naming form");
+
+        // Spot checks, so the comparison above is not vacuous.
+        let prefixes =
+            |policy: &AllowlistPolicy, line: &str| policy.bash_prefixes_to_remember(line, project);
+        let words = |list: &[&[&str]]| -> Vec<Vec<String>> {
+            list.iter()
+                .map(|prefix| prefix.iter().map(|word| word.to_string()).collect())
+                .collect()
+        };
+        assert_eq!(
+            prefixes(
+                &with_store(&nothing),
+                "npm run dev && git push && git push origin"
+            ),
+            words(&[&["npm", "run", "dev"], &["git", "push"]])
+        );
+        assert_eq!(
+            prefixes(&with_store(&remembered_push), "git push && rm x"),
+            words(&[&["rm"]])
+        );
+        assert!(prefixes(&with_store(&nothing), "git push && sudo rm x").is_empty());
+        assert!(prefixes(&AllowlistPolicy::v1(), "git push").is_empty());
+    }
+
+    /// `ModePolicy` sits OUTSIDE the store, so a remembered prefix does not let `Plan` run what
+    /// `Plan` denies: the inner policy now says `Allow`, and `Plan`'s own list of read-only
+    /// commands still decides. `Ask` mode passes the `Allow` through.
+    #[test]
+    fn a_remembered_prefix_does_not_let_plan_run_what_plan_denies() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[&["git", "push"], &["rm"]]);
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(with_store(&store)));
+        let ask = ModePolicy::new(PermissionMode::Ask, Box::new(with_store(&store)));
+        for line in ["git push origin main", "rm -rf build"] {
+            assert_eq!(
+                with_store(&store).decide(&bash_call(line), project),
+                PolicyDecision::Allow,
+                "the inner policy allows {line}"
+            );
+            assert_eq!(
+                ask.decide(&bash_call(line), project),
+                PolicyDecision::Allow,
+                "{line}"
+            );
+            assert_eq!(
+                plan.decide(&bash_call(line), project),
+                PolicyDecision::Deny {
+                    reason: plan_denial("bash")
+                },
+                "{line}"
+            );
+        }
+    }
+
+    /// A policy that WOULD write a pin when asked to remember, to see `NoAsk` not ask it.
+    struct WritesOnRemember {
+        inner: Box<dyn Policy>,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Policy for WritesOnRemember {
+        fn decide(&self, call: &ToolCallRef, cwd: &Path) -> PolicyDecision {
+            self.inner.decide(call, cwd)
+        }
+
+        fn remember(&self, _call: &ToolCallRef, _cwd: &Path) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A child session (`NoAsk`) is `Allow`ed a remembered prefix and denied the rest, carrying the
+    /// card's summary verbatim — and its own "Allow always" writes nothing: `NoAsk::remember` is a
+    /// no-op over a policy that would otherwise write.
+    #[test]
+    fn a_child_is_allowed_a_remembered_prefix_and_its_own_allow_always_writes_nothing() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[&["git", "push"]]);
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let child = NoAsk::new(Box::new(WritesOnRemember {
+            inner: Box::new(ModePolicy::new(
+                PermissionMode::Ask,
+                Box::new(with_store(&store)),
+            )),
+            writes: Arc::clone(&writes),
+        }));
+
+        assert_eq!(
+            child.decide(&bash_call("git push origin main"), project),
+            PolicyDecision::Allow
+        );
+        let summary = ask_summary_of_inner(&with_store(&store), "git pull", project);
+        match child.decide(&bash_call("git pull"), project) {
+            PolicyDecision::Deny { reason } => assert!(
+                reason.contains(&summary),
+                "{reason:?} does not carry {summary:?}"
+            ),
+            other => panic!("expected Deny, got {other:?}"),
+        }
+
+        child.remember(&bash_call("git pull"), project);
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a child's Allow always writes nothing"
+        );
+    }
+
+    /// The `Ask` summary `policy` gives `line`.
+    fn ask_summary_of_inner(policy: &AllowlistPolicy, line: &str, cwd: &Path) -> String {
+        ask_summary(&policy.decide(&bash_call(line), cwd)).to_string()
     }
 }

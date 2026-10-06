@@ -1991,6 +1991,11 @@ impl<W: Write> App<W> {
             // no caller. It reads nothing from the answer, which names a server's variables and
             // headers and never a value.
             Response::McpServers { .. } => {}
+            // `approval/remembered`'s answer (the T2a brief): no TUI code path sends the request —
+            // what "Allow always" remembered is listed and removed from the web Settings sheet —
+            // so this is the `Response::McpServers` shape again: a forced compile-time arm with no
+            // caller.
+            Response::RememberedApprovals { .. } => {}
         }
     }
 }

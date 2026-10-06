@@ -11,6 +11,7 @@ import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
 import type { PermissionMode } from "./PermissionMode";
 import type { QuestionId } from "./QuestionId";
+import type { RememberedApproval } from "./RememberedApproval";
 import type { RepairAction } from "./RepairAction";
 import type { ScannedRootView } from "./ScannedRootView";
 import type { Seq } from "./Seq";
@@ -340,4 +341,15 @@ servers: Array<McpServerView>, } | { "type": "question_recorded",
 /**
  * The question set that was answered or dismissed.
  */
-question: QuestionId, };
+question: QuestionId, } | { "type": "remembered_approvals", 
+/**
+ * Absolute path of the file the approvals are stored in
+ * (`$HEPH_STATE_DIR/mcp-approvals.json`); an empty string when the daemon has no pin
+ * store at all, in which case `items` is empty too.
+ */
+path: string, 
+/**
+ * Everything remembered, each kind in its own order: this project's bash prefixes first,
+ * then webfetch hosts by scope, then the websearch provider.
+ */
+items: Array<RememberedApproval>, };

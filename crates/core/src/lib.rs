@@ -17,6 +17,7 @@
 
 pub mod approver;
 pub mod bash;
+pub mod bash_approvals;
 pub mod compaction;
 pub mod config;
 mod containment;
@@ -54,7 +55,8 @@ pub use approver::{
 // depend on `core`/`protocol`/`events` (`scripts/check_boundaries.py`'s `ALLOWED` map), yet
 // `Agent::new`'s signature is spelled in terms of these exact types. `core` is the one crate
 // already permitted to depend on both, so it is the one crate that can honestly re-export them.
-pub use bash::{Command, commands_invoked};
+pub use bash::{Command, approval_prefix, commands_invoked};
+pub use bash_approvals::BashApprovals;
 pub use compaction::{
     CompactionHooks, CompactionOutcome, CompactionUnavailable, Cut, NoHooks, PassRequest,
     PruneReport, Readiness, SummaryBreaker, TokenHistory, bytes_per_token, choose_cut,
@@ -118,9 +120,10 @@ pub use mcp_catalog::{
 pub use mode_prelude::{MODE_PRELUDE_ASK, MODE_PRELUDE_PLAN, mode_prelude, mode_prelude_needed};
 pub use orchestrator::{GateOutcome, gate};
 pub use policy::{
-    AllowlistPolicy, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy, PolicyDecision,
-    WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME, auto_mode_enforcement, auto_mode_unavailable_reason,
-    plan_denial, plan_fetch_denial, plan_safe_bash, plan_search_denial,
+    AllowlistPolicy, BASH_TOOL_NAME, MUTATING_TOOLS, ModePolicy, PLAN_SAFE_COMMANDS, Policy,
+    PolicyDecision, WEBFETCH_TOOL_NAME, WEBSEARCH_TOOL_NAME, auto_mode_enforcement,
+    auto_mode_unavailable_reason, plan_denial, plan_fetch_denial, plan_safe_bash,
+    plan_search_denial,
 };
 pub use prompt::{
     HARNESS_IDENTITY, PromptLayers, SUMMARIZER_PROMPT, assemble_system_prompt,

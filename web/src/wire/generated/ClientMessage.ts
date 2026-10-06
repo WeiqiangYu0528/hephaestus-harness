@@ -14,6 +14,7 @@ import type { ParentLink } from "./ParentLink";
 import type { PermissionMode } from "./PermissionMode";
 import type { QuestionAnswer } from "./QuestionAnswer";
 import type { QuestionId } from "./QuestionId";
+import type { RememberedApprovalsAction } from "./RememberedApprovalsAction";
 import type { RequestId } from "./RequestId";
 import type { Seq } from "./Seq";
 import type { SessionEndReason } from "./SessionEndReason";
@@ -248,4 +249,4 @@ question: QuestionId,
  * `null` on the wire — means the human dismissed the question set without answering,
  * which the model is told in so many words.
  */
-answers: Array<QuestionAnswer> | null, } });
+answers: Array<QuestionAnswer> | null, } } | { "method": "approval/remembered", "params": RememberedApprovalsAction });
