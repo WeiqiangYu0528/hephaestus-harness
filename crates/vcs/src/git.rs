@@ -220,6 +220,28 @@
 //!    2.50.1 was to hand, and there the promisor-remote test still passes with `GIT_NO_LAZY_FETCH`
 //!    removed, which is what 2.39 amounts to. That test is in `restore.rs`, and
 //!    `environment_matches_section_2_7_exactly` pins both variables.
+//! 7. **A planted `core.worktree` that names an ancestor of the requested root, or the root
+//!    itself (FX-b item 2, 2026-10-06).** Defect 2's ancestor check accepts a `--show-toplevel`
+//!    that is the requested root or an ANCESTOR of it, because a subdirectory session has exactly
+//!    that shape — and a repository-local `core.worktree` can name an ancestor too. The runner
+//!    then pinned `GIT_WORK_TREE` there, and `restore`'s `read-tree --reset -u` rewrote and
+//!    deleted files in the ancestor, outside the project (reproduced on git 2.50.1: root
+//!    `outer/proj`, `core.worktree=outer`). **Fix: refuse rather than judge.**
+//!    [`Git::probe_repo_location`] runs `git config --name-only --get-regexp '^core\.worktree$'`
+//!    once, under the same pin as defect 5's check, and any answer other than a clean "no
+//!    matches" (exit 1) reports [`RepoResolution::Unsupported`] — so `probe`, `capture`,
+//!    `restore` and `find_restore_snapshot`, which all start from `probe_root`, refuse the
+//!    repository whatever the setting names. The query reads every scope, not `--local`:
+//!    `extensions.worktreeConfig=true` in the local config makes git read `.git/config.worktree`
+//!    too, and a `core.worktree` there moves `--show-toplevel` exactly as one in `.git/config`
+//!    does while `git config --local` never lists it (measured; a test pins it). **Cost, stated
+//!    rather than hidden: a session inside a submodule checkout gets no snapshots, because a
+//!    submodule's git directory sets `core.worktree`** (`worktree = ../../../<path>`, measured).
+//!    A linked `git worktree add` checkout sets none and is unaffected, and so is a repository
+//!    made with `git init --separate-git-dir` (measured: it records no `core.worktree`).
+//!    `manifest` and `render` make no repository decision of their own: they compare two tree
+//!    ids with `git diff-tree` / `git diff`, which never reads a work tree, and an unsupported
+//!    repository leaves them unpinned exactly as defect 5's does.
 //!
 //! `core.attributesFile=/dev/null` + `GIT_ATTR_NOSYSTEM=1` do **not** cover an in-tree
 //! `.gitattributes` (measured, unchanged from the original finding: a planted filter still ran)
@@ -364,7 +386,8 @@ pub(crate) enum RepoResolution {
     /// --absolute-git-dir --git-common-dir --show-toplevel` succeeded, its `--show-toplevel`
     /// answer is either the canonicalized requested root itself or an ancestor of it (rejects a
     /// `core.worktree` redirect to an unrelated tree — see [`Unsupported`](Self::Unsupported)),
-    /// and its LOCAL config declares no `[include]`/`[includeIf]` (defect 5). Every subsequent
+    /// its LOCAL config declares no `[include]`/`[includeIf]` (defect 5), and no config sets
+    /// `core.worktree` at all (defect 7). Every subsequent
     /// invocation this `Git` makes pins `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` to these three
     /// paths EXACTLY as `git rev-parse` answered them — `GIT_COMMON_DIR` is no longer forced to
     /// mirror `GIT_DIR` (that used to be required to distrust a `.git/commondir` hijack, but a
@@ -390,7 +413,9 @@ pub(crate) enum RepoResolution {
     /// module's own host git: `core.worktree` silently changes `--show-toplevel`'s answer while
     /// leaving `--absolute-git-dir` alone), or the resolved repository's LOCAL config declares
     /// `[include]`/`[includeIf]` (finding 4c/defect 5), which this crate cannot prove safe
-    /// against a mid-turn rewrite of the included file. `snapshot.rs` reports `NoRepository` for
+    /// against a mid-turn rewrite of the included file, or its config sets `core.worktree` at
+    /// all (FX-b item 2/defect 7: one that names an ancestor of the root, or the root itself,
+    /// passes the ancestor check and points `restore` outside the project). `snapshot.rs` reports `NoRepository` for
     /// this variant, exactly as it does for [`NoRepository`](Self::NoRepository) itself — this
     /// crate never runs `git add -A`/`write-tree`/`commit-tree` against either shape.
     Unsupported,
@@ -600,6 +625,12 @@ impl Git {
     /// never asked to snapshot. An ordinary subdirectory session (`root` under the repository's
     /// real toplevel) is the ancestor case and stays allowed, exactly as before this fix
     /// (finding 8).
+    ///
+    /// **FX-b item 2: that ancestor case is also what a `core.worktree` naming an ancestor looks
+    /// like, so the ancestor check alone is not enough** — `restore` rewrote the ancestor. After
+    /// the include check below, this function therefore also refuses any repository whose config
+    /// sets `core.worktree`, whatever it names ([`config_sets_core_worktree`](Self::config_sets_core_worktree);
+    /// this module's top doc comment, defect 7).
     fn probe_repo_location(&self) -> RepoResolution {
         let (outcome, _) = self.spawn(
             &[
@@ -690,6 +721,13 @@ impl Git {
             return RepoResolution::Unsupported;
         }
 
+        // FX-b item 2 / defect 7: refuse a repository whose config sets `core.worktree` at all —
+        // the ancestor check above lets an ANCESTOR of the requested root through, and a planted
+        // `core.worktree` can name one. See this module's top doc comment.
+        if self.config_sets_core_worktree(pin) {
+            return RepoResolution::Unsupported;
+        }
+
         RepoResolution::Resolved {
             git_dir,
             common_dir,
@@ -711,6 +749,37 @@ impl Git {
                 OsStr::new("--name-only"),
                 OsStr::new("--get-regexp"),
                 OsStr::new("^include(if)?\\."),
+            ],
+            0,
+            &[],
+            &[],
+            &[],
+            Some(pin),
+        );
+        !matches!(outcome, Outcome::Completed { code: Some(1), .. })
+    }
+
+    /// FX-b item 2 / defect 7 (this module's top doc comment): `true` unless `git config
+    /// --name-only --get-regexp '^core\.worktree$'` cleanly reports no matches (exit 1) — a match
+    /// found (exit 0), or the check itself failing for any other reason, both answer `true`,
+    /// fail-closed, as [`local_config_declares_include`](Self::local_config_declares_include)
+    /// does. Run under the same `pin`.
+    ///
+    /// **No `--local`, on purpose.** With `extensions.worktreeConfig=true` in the local config git
+    /// reads `.git/config.worktree` as well, and a `core.worktree` there redirects
+    /// `--show-toplevel` exactly as one in `.git/config` does, while `git config --local` never
+    /// lists it (measured on git 2.50.1; `resolve_repo_refuses_a_core_worktree_set_in_the_per_
+    /// worktree_config` pins it). An attacker who can plant the one file can plant the other, so a
+    /// `--local`-only check would be closed to the first and open to the second. Reading every
+    /// scope also covers a `core.worktree` pulled in by an include of the per-worktree file, and
+    /// anything in the user's own config, which no real setup sets.
+    fn config_sets_core_worktree(&self, pin: (&Path, &Path, &Path)) -> bool {
+        let (outcome, _) = self.spawn(
+            &[
+                OsStr::new("config"),
+                OsStr::new("--name-only"),
+                OsStr::new("--get-regexp"),
+                OsStr::new("^core\\.worktree$"),
             ],
             0,
             &[],
@@ -1622,6 +1691,129 @@ mod tests {
             matches!(redirected.resolve_repo(), RepoResolution::Unsupported),
             "a core.worktree redirect to an unrelated tree must be refused, not silently pinned \
              at the redirected path"
+        );
+    }
+
+    // ---- FX-b item 2: ANY `core.worktree` refuses the repository, not just one that names an
+    // unrelated tree. The ancestor check above lets a `--show-toplevel` through when it is the
+    // requested root or an ancestor of it (a subdirectory session looks exactly like that), and a
+    // planted `core.worktree` can name an ancestor: the pinned work tree then pointed outside the
+    // project, where `restore`'s `read-tree --reset -u` rewrites and deletes files (reproduced on
+    // git 2.50.1, root `outer/proj`, `core.worktree=outer`). ----
+
+    /// A project at `<outer>/proj`, initialised, with `core.worktree` set to `value` (a path as
+    /// git is to read it: absolute, or relative to the git directory).
+    fn project_with_core_worktree(outer: &Path, value: &OsStr) -> PathBuf {
+        let project = outer.join("proj");
+        std::fs::create_dir_all(&project).expect("create the project directory");
+        let git = init_repo(&project);
+        let set_worktree = git.run(
+            &[OsStr::new("config"), OsStr::new("core.worktree"), value],
+            TEST_TIMESTAMP,
+        );
+        match set_worktree {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to plant core.worktree: {}", describe(&other)),
+        }
+        project
+    }
+
+    #[test]
+    fn resolve_repo_refuses_a_core_worktree_that_names_an_ancestor_or_the_root_itself() {
+        for spelling in [
+            "an ancestor",
+            "the root itself",
+            // A submodule's git directory spells it relative to the git directory (`worktree =
+            // ../../../lib`): the checkout itself.
+            "the root itself, relative to .git",
+        ] {
+            let outer = TempDir::new("core-worktree-ancestor");
+            let value: OsString = match spelling {
+                "an ancestor" => outer.path().as_os_str().to_owned(),
+                "the root itself" => outer.path().join("proj").into_os_string(),
+                _ => OsString::from(".."),
+            };
+            let project = project_with_core_worktree(outer.path(), &value);
+            assert!(
+                matches!(
+                    Git::new(&project).resolve_repo(),
+                    RepoResolution::Unsupported
+                ),
+                "core.worktree naming {spelling} must refuse the repository, not pin the work \
+                 tree there"
+            );
+        }
+    }
+
+    /// The same redirect through the PER-WORKTREE config: `extensions.worktreeConfig=true` in the
+    /// local config makes git read `.git/config.worktree` as well, and a `core.worktree` there
+    /// moves `--show-toplevel` exactly as one in `.git/config` does — while `git config --local`
+    /// never lists it (measured, git 2.50.1). So the check reads every scope, not `--local`, and
+    /// this test fails if it is narrowed to it.
+    #[test]
+    fn resolve_repo_refuses_a_core_worktree_set_in_the_per_worktree_config() {
+        let outer = TempDir::new("core-worktree-worktreeconfig");
+        let project = outer.path().join("proj");
+        std::fs::create_dir_all(&project).expect("create the project directory");
+        let git = init_repo(&project);
+        let enable = git.run(
+            &[
+                OsStr::new("config"),
+                OsStr::new("extensions.worktreeConfig"),
+                OsStr::new("true"),
+            ],
+            TEST_TIMESTAMP,
+        );
+        match enable {
+            Outcome::Completed { code: Some(0), .. } => {}
+            other => panic!("failed to enable worktreeConfig: {}", describe(&other)),
+        }
+        std::fs::write(
+            project.join(".git").join("config.worktree"),
+            format!("[core]\n\tworktree = {}\n", outer.path().display()),
+        )
+        .expect("write .git/config.worktree");
+
+        // Sanity, so the test proves what it says: `--local` is blind to it, and git really does
+        // move the toplevel.
+        let local = Git::new(&project).run(
+            &[
+                OsStr::new("config"),
+                OsStr::new("--local"),
+                OsStr::new("--name-only"),
+                OsStr::new("--get-regexp"),
+                OsStr::new("^core\\.worktree$"),
+            ],
+            TEST_TIMESTAMP,
+        );
+        assert!(
+            matches!(local, Outcome::Completed { code: Some(1), .. }),
+            "fixture: `git config --local` must not list a core.worktree held in config.worktree"
+        );
+        let toplevel = Git::new(&project).run(
+            &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+            TEST_TIMESTAMP,
+        );
+        match toplevel {
+            Outcome::Completed {
+                code: Some(0),
+                stdout,
+                ..
+            } => assert_eq!(
+                std::fs::canonicalize(String::from_utf8_lossy(&stdout).trim())
+                    .expect("canonicalize the toplevel"),
+                std::fs::canonicalize(outer.path()).expect("canonicalize outer"),
+                "fixture: the per-worktree core.worktree must really move the toplevel"
+            ),
+            other => panic!("rev-parse --show-toplevel failed: {}", describe(&other)),
+        }
+
+        assert!(
+            matches!(
+                Git::new(&project).resolve_repo(),
+                RepoResolution::Unsupported
+            ),
+            "a core.worktree in the per-worktree config must refuse the repository too"
         );
     }
 

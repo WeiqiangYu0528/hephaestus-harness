@@ -1397,6 +1397,163 @@ mod tests {
         assert_worktree_matches(dir.path(), &target);
     }
 
+    // ---- FX-b item 2: a planted `core.worktree` must not point a restore outside the project ----
+
+    /// The entries of `outer` (except the project at `outer/proj`) and of `outer/sibling`, each
+    /// with its bytes (`<dir>` for a directory) — the files a restore that was pointed at the
+    /// wrong tree would create, rewrite or delete. Two levels are enough for the fixture, and the
+    /// walk never enters `proj`, whose `.git` holds binary objects.
+    fn outside_the_project(outer: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for dir in [outer.to_path_buf(), outer.join("sibling")] {
+            for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                let path = entry.expect("directory entry").path();
+                let rel = path
+                    .strip_prefix(outer)
+                    .expect("entry is under outer")
+                    .to_string_lossy()
+                    .into_owned();
+                if rel == "proj" {
+                    continue;
+                }
+                let bytes = if path.is_dir() {
+                    b"<dir>".to_vec()
+                } else {
+                    std::fs::read(&path).expect("read file")
+                };
+                out.insert(rel, bytes);
+            }
+        }
+        out
+    }
+
+    /// A repository-local `core.worktree` moves `git rev-parse --show-toplevel`, and a toplevel
+    /// that is an ANCESTOR of the requested root used to pass the resolver's check (a
+    /// subdirectory session looks exactly like that). The runner then pinned the work tree there
+    /// and `read-tree --reset -u` rewrote and deleted files in the ancestor — reproduced on git
+    /// 2.50.1 with root `outer/proj` and `core.worktree=outer`. Whatever it names, `restore` and
+    /// `capture` refuse the repository, and nothing outside the project is created, changed or
+    /// deleted (a sentinel file in the ancestor, and one in a sibling, are compared whole).
+    #[test]
+    fn a_planted_core_worktree_is_refused_and_nothing_outside_the_project_moves() {
+        for spelling in [
+            "an ancestor",
+            "the root itself",
+            "the root itself, relative to .git",
+            "a sibling",
+        ] {
+            let outer = TempDir::new("core-worktree-plant");
+            let project = outer.path().join("proj");
+            std::fs::create_dir_all(&project).expect("create the project");
+            init_repo(&project);
+            write(&project, "a.txt", b"one\n");
+            // A real snapshot taken before the plant, so the refusal below can only be about the
+            // plant: the target is valid.
+            let target = capture_commit(&project, "fxb2", "1");
+            write(&project, "a.txt", b"two\n");
+            write(&project, "extra.txt", b"made after the target\n");
+            write(outer.path(), "sentinel.txt", b"outside the project\n");
+            write(outer.path(), "sibling/keep.txt", b"a sibling's file\n");
+            let outside_before = outside_the_project(outer.path());
+            let project_before = worktree_state(&project);
+
+            let named = match spelling {
+                "an ancestor" => outer.path().to_path_buf(),
+                "the root itself" => project.clone(),
+                "the root itself, relative to .git" => PathBuf::from(".."),
+                _ => outer.path().join("sibling"),
+            };
+            git_ok(
+                &project,
+                &[
+                    "config",
+                    "core.worktree",
+                    named.to_str().expect("fixture paths are UTF-8"),
+                ],
+            );
+
+            assert_eq!(
+                restore(&project, &target, "fxb2", "r1", TEST_TIMESTAMP),
+                RestoreResult::NoRepository,
+                "{spelling}"
+            );
+            assert!(
+                matches!(
+                    crate::capture(&project, "fxb2", "2", Stage::Head, TEST_TIMESTAMP),
+                    CaptureResult::NoRepository
+                ),
+                "{spelling}: capture"
+            );
+            assert!(
+                matches!(crate::probe(&project), ProbeResult::NoRepository),
+                "{spelling}: probe"
+            );
+
+            assert_eq!(
+                outside_the_project(outer.path()),
+                outside_before,
+                "{spelling}: nothing outside the project may be created, changed or deleted"
+            );
+            assert_eq!(
+                worktree_state(&project),
+                project_before,
+                "{spelling}: the refused restore left the project as it was"
+            );
+        }
+    }
+
+    /// The twin of `capture_works_in_a_linked_worktree` (`snapshot.rs`): a linked
+    /// `git worktree add` checkout has a `.git` pointer FILE but sets no `core.worktree`, so the
+    /// refusal above does not reach it — it restores as before, to its OWN root, and the main
+    /// checkout is not touched.
+    #[test]
+    fn restore_works_in_a_linked_worktree() {
+        let main = TempDir::new("linked-main");
+        init_repo(main.path());
+        write(main.path(), "f.txt", b"committed in the main checkout\n");
+        git_ok(main.path(), &["add", "f.txt"]);
+        git_ok(main.path(), &["commit", "-m", "init"]);
+        let holder = TempDir::new("linked-worktree");
+        let linked = holder.path().join("wt");
+        git_ok(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                linked.to_str().expect("fixture paths are UTF-8"),
+                "-b",
+                "fxb2-linked",
+            ],
+        );
+        assert!(
+            linked.join(".git").is_file(),
+            "sanity: a linked worktree's own `.git` must be a FILE, or this test proves nothing"
+        );
+
+        write(&linked, "g.txt", b"in the worktree, v1\n");
+        let target = capture_commit(&linked, "fxb2", "linked");
+        write(&linked, "g.txt", b"in the worktree, v2\n");
+        write(&linked, "h.txt", b"made after the target\n");
+        let main_before = worktree_state(main.path());
+
+        match restore(&linked, &target, "fxb2", "r1", TEST_TIMESTAMP) {
+            RestoreResult::Restored { root, .. } => assert_eq!(
+                std::fs::canonicalize(&root).expect("canonicalize root"),
+                std::fs::canonicalize(&linked).expect("canonicalize the worktree"),
+                "the root is the linked worktree's own, not the main checkout's"
+            ),
+            other => panic!("expected Restored in a linked worktree, got {other:?}"),
+        }
+        assert_eq!(read(&linked, "g.txt"), b"in the worktree, v1\n");
+        assert!(!exists(&linked, "h.txt"));
+        assert_worktree_matches(&linked, &target);
+        assert_eq!(
+            worktree_state(main.path()),
+            main_before,
+            "the main checkout is not touched"
+        );
+    }
+
     /// Sparse checkout is honoured on purpose (the module doc says why): the restore writes no
     /// path outside the patterns, so a directory the user sparse-excluded after the target was
     /// taken does not come back — and the next capture, which `git add -A` refuses whenever the
