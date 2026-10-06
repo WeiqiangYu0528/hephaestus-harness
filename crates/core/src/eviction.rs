@@ -870,6 +870,72 @@ mod tests {
         assert_eq!(on_disk, full_body, "the file must hold the FULL body");
     }
 
+    // ---- 7b: a session's own folder, below folders that do not exist yet ----
+
+    /// `server` gives each session its own folder inside the project's eviction folder
+    /// (`<project folder>/<session id>/`), so the folder this module is handed can be two levels
+    /// below anything that exists. The side-car still lands in it; the `Shadow` and the preview
+    /// the model reads both name exactly that path; and every missing level is made by the one
+    /// `create_dir_all` eviction always used — the same mode as a directory made the plain way,
+    /// no permissions of eviction's own.
+    #[test]
+    fn eviction_into_a_session_folder_below_missing_ones_keeps_its_path_and_plain_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = TempDir::new("session-folder");
+        let fs = hephaestus_tools::LocalFsOperations;
+        let project_folder = dir.path().join("evicted");
+        let session_folder = project_folder.join("1700000000000-000007");
+        let cfg = session_config(dir.path(), &session_folder);
+        let call = call_ref("t1", 0, "stub");
+        let step = StepId::new(2, 0);
+        let full_body = oversized(b's');
+        dispatch(&mut sink, &clock, &call, step);
+
+        record_result(
+            &mut sink,
+            &clock,
+            &fs,
+            &cfg,
+            &StubTool,
+            &call,
+            step,
+            Ok(ToolOutput::plain(full_body.clone())),
+        )
+        .unwrap();
+
+        let (path, preview) = match &sink.log().events()[3].body {
+            EventBody::Surface(SurfaceEvent::Shadow(shadow)) => {
+                match (&shadow.cause, &shadow.replacement) {
+                    (
+                        ShadowCause::OversizedOutput { path, .. },
+                        ShadowReplacement::ToolResult { content },
+                    ) => (path.clone(), joined_text(content)),
+                    other => panic!("expected an oversized-output tool result, got {other:?}"),
+                }
+            }
+            other => panic!("expected Shadow, got {other:?}"),
+        };
+        assert_eq!(Path::new(&path), session_folder.join("2-0-0.txt"));
+        assert!(
+            preview.contains(&path),
+            "the preview names the file: {preview}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("the side-car exists"),
+            full_body,
+            "the file at the named path holds the full body"
+        );
+
+        let reference = dir.path().join("a-directory-made-the-plain-way");
+        std::fs::create_dir_all(&reference).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&project_folder), mode(&reference));
+        assert_eq!(mode(&session_folder), mode(&reference));
+    }
+
     // ---- 8: grep_uses_its_hint ----
 
     #[test]

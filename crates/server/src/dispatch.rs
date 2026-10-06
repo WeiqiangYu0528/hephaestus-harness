@@ -1717,14 +1717,46 @@ impl LiveIngredients {
     /// must be given the same value, or a daemon that discovers its provider after startup would
     /// fall back to writing side-cars into the project folder.
     ///
-    /// One directory serves every session this build creates, so two sessions that evict at the
-    /// same `(turn, step, slot)` still share a file name. That collision is pre-existing and
-    /// filed (state-dir.md §7.3, §13): `build` carries no session id to key a per-session
-    /// subdirectory on.
+    /// This is the PROJECT's folder, shared by every session in it, and `build` carries no
+    /// session id to narrow it with — so each place that turns `build`'s parts into a running
+    /// session narrows `cfg.eviction_dir` itself, with `session_eviction_dir`. Without that, two
+    /// sessions that evict at the same `(turn, step, slot)` share a file name (state-dir.md §7.3,
+    /// §13), which a fork makes certain: it shares the source's project and continues the source's
+    /// turn numbering from the cut.
     pub fn with_eviction_dir(mut self, dir: PathBuf) -> Self {
         self.eviction_dir = Some(dir);
         self
     }
+}
+
+/// The folder one session saves its oversized tool output in: `base` — the project's eviction
+/// folder, from [`LiveIngredients::with_eviction_dir`] or `core`'s default — plus the session's id
+/// as one more path segment. A side-car's own name is `{turn}-{step}-{slot}.txt` with no session
+/// in it, and turn numbers restart in every session and at every fork's cut, so without this
+/// segment two sessions in one project overwrite each other's files, and a transcript's saved
+/// output turns into someone else's bytes. Every caller of [`AgentIngredients::build`] that goes
+/// on to run a session — a top-level or forked session's turn, on the inline and the threaded
+/// path, and a child session — applies it to `cfg.eviction_dir` with that session's id. Files
+/// written before this existed stay where they are, and the paths in old transcripts still
+/// resolve.
+///
+/// Store-minted ids (`<ms>-<counter>`, digits and `-`) pass through unchanged. Any other byte
+/// becomes `%XX` and an empty id is `%`, so an id read back from a database is always exactly one
+/// relative path component: never `..`, never absolute (`Path::join` replaces its base with an
+/// absolute argument), never nothing.
+pub(crate) fn session_eviction_dir(base: &Path, session: &SessionId) -> PathBuf {
+    let mut segment = String::with_capacity(session.as_str().len());
+    for byte in session.as_str().bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if segment.is_empty() {
+        segment.push('%');
+    }
+    base.join(segment)
 }
 
 impl AgentIngredients for LiveIngredients {
@@ -5882,7 +5914,7 @@ impl Server {
         // own field doc, `delegate.rs`). Handed to `TurnDelegate::new` below so `TurnDelegate::
         // detach` can reach dispatch the same way `ChannelTurnDelegate` already does.
         let ops = self.inbound_sender();
-        let (providers, mut tools, policy, approver, cfg) = match self
+        let (providers, mut tools, policy, approver, mut cfg) = match self
             .ingredients
             .build(Path::new(&summary.cwd), &summary.model)
         {
@@ -5897,6 +5929,7 @@ impl Server {
                 ));
             }
         };
+        cfg.eviction_dir = session_eviction_dir(&cfg.eviction_dir, &session);
         // The T3a brief: a detached child's own tool list leaves `ask_user` out here too — the
         // same strip `spawn_turn_thread` makes for the same child on the threaded path.
         if self.detached_children.contains(&session) {
@@ -6715,11 +6748,12 @@ impl Server {
                     // `turn/submit` makes (`dispatch_submit_turn`'s own doc on the branch point
                     // explains why calling it a second time, on dispatch, would be a defect for
                     // any `AgentIngredients` whose `build()` has a side effect).
-                    let (providers, mut tools, policy, approver, cfg) =
+                    let (providers, mut tools, policy, approver, mut cfg) =
                         match ingredients.build(&cwd, &model) {
                             Ok(parts) => parts,
                             Err(detail) => return TurnOutcome::ConstructFailed(detail),
                         };
+                    cfg.eviction_dir = session_eviction_dir(&cfg.eviction_dir, &session);
                     // The T3a brief: a DETACHED child's own tool list leaves `ask_user` out, as
                     // its `Preamble` already did (`handle_begin_child`) — a child cannot reach a
                     // human (subagents.md §5.3). `task` is left as `build()` answered: whether a
@@ -7957,7 +7991,9 @@ impl Server {
     ///
     /// 1. The source must exist and not be deleted, and must have no live turn
     ///    (`TurnInFlight { session }`).
-    /// 2. `restore_files` needs a `before_turn` (`-32602`).
+    /// 2. `restore_files` needs a `before_turn` (`-32602`), and a source whose `cwd` is inside this
+    ///    daemon's project ([`Server::rewind_scope_refusal`], `-32602`). A plain fork is not
+    ///    restricted: it touches no file.
     /// 3. The cut ([`crate::fork::fork_point`]): a turn the session never had, or a cut that falls
     ///    inside a background task's life, is `-32602`. Checked BEFORE the files are touched, so
     ///    the only thing left that can fail after a restore is the store.
@@ -8013,6 +8049,9 @@ impl Server {
                     "restore_files needs before_turn: say which message to rewind to",
                 ),
             ));
+        }
+        if restore_files && let Some(message) = self.rewind_scope_refusal(&summary.cwd) {
+            return emit(error_frame(Some(id), RpcError::invalid_params(message)));
         }
 
         // The whole log, from disk: the cut and the snapshot lookup both read it.
@@ -8138,11 +8177,12 @@ impl Server {
     ///
     /// The `session` is only the namespace the snapshot was kept under and the place to find the
     /// workspace (its `cwd`); it need not be live, or even visible. In this order: the session must
-    /// exist; any session of the daemon with a live turn refuses (`TurnInFlight`); the pair is
-    /// resolved by [`hephaestus_vcs::find_restore_snapshot`], which validates both strings as
-    /// ref-name segments and reads nothing outside `refs/hephaestus/restores/` — an unknown pair is
-    /// `-32602`, and a client never names a git object; then [`Server::restore_workspace`] with a
-    /// NEW label in the same namespace.
+    /// exist; its `cwd` must be inside this daemon's project ([`Server::rewind_scope_refusal`],
+    /// `-32602`, before any `git` runs there); any session of the daemon with a live turn refuses
+    /// (`TurnInFlight`); the pair is resolved by [`hephaestus_vcs::find_restore_snapshot`], which
+    /// validates both strings as ref-name segments and reads nothing outside
+    /// `refs/hephaestus/restores/` — an unknown pair is `-32602`, and a client never names a git
+    /// object; then [`Server::restore_workspace`] with a NEW label in the same namespace.
     ///
     /// **Runs git on the dispatch thread**, exactly as `session/fork`'s rewind does and as the
     /// per-turn snapshot already does.
@@ -8157,6 +8197,9 @@ impl Server {
             Ok(summary) => summary,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
+        if let Some(message) = self.rewind_scope_refusal(&summary.cwd) {
+            return emit(error_frame(Some(id), RpcError::invalid_params(message)));
+        }
         if let Some(busy) = self.any_turn_in_flight() {
             return emit(error_data(Some(id), busy));
         }
@@ -8222,6 +8265,30 @@ impl Server {
                 refusal.message,
             )),
         }
+    }
+
+    /// Why a rewind may not run in a session whose `cwd` is `cwd`: `Some(message)` unless that
+    /// directory is this daemon's workspace ([`Server::set_workspace`]) or lies inside it, compared
+    /// as canonical paths so that a `..`, or a symlink in the workspace that leads out of it, does
+    /// not pass as inside. A restore rewrites and deletes files, and a session's `cwd` is whatever
+    /// its creator sent to `session/create`, so nothing else limits it to the project this daemon
+    /// serves. A path that cannot be resolved cannot be shown to be inside, so it is refused too.
+    ///
+    /// `None` on a server with no workspace set (a bare test server): today's behaviour. Two
+    /// `canonicalize` calls on the dispatch thread, on a path that already runs `git` there.
+    fn rewind_scope_refusal(&self, cwd: &str) -> Option<String> {
+        let workspace = self.workspace.as_ref()?;
+        let inside = match (std::fs::canonicalize(workspace), std::fs::canonicalize(cwd)) {
+            (Ok(workspace), Ok(cwd)) => cwd.starts_with(workspace),
+            _ => false,
+        };
+        (!inside).then(|| {
+            format!(
+                "rewind works only for sessions in this daemon's project ({}); this session's \
+                 directory, {cwd}, is not inside it",
+                workspace.display()
+            )
+        })
     }
 
     /// The one place a workspace is restored — `session/fork`'s rewind and `workspace/undoRestore`
@@ -12635,6 +12702,49 @@ mod tests {
             .expect("openai dialect constructs cleanly");
 
         assert_eq!(session.eviction_dir, cwd.join(".hephaestus-evicted"));
+    }
+
+    /// A session's eviction folder is the project's plus the session's id as ONE path segment:
+    /// the ids the store mints come through unchanged, and an id that could climb out of the
+    /// folder, replace it (an absolute path) or add nothing is escaped into a single component
+    /// instead.
+    #[test]
+    fn a_sessions_eviction_dir_is_one_segment_under_the_projects() {
+        let base = Path::new("/state/projects/key/evicted");
+
+        assert_eq!(
+            session_eviction_dir(base, &SessionId::new("1791293159009-000000")),
+            base.join("1791293159009-000000"),
+            "a store-minted id is the segment as it is"
+        );
+        for id in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "/etc",
+            "a/b",
+            "x%2Fy",
+            "id with space",
+            "é",
+        ] {
+            let dir = session_eviction_dir(base, &SessionId::new(id));
+            assert_eq!(dir.parent(), Some(base), "{id:?} -> {dir:?}");
+            let segment = dir.strip_prefix(base).expect("under the base");
+            assert_eq!(segment.components().count(), 1, "{id:?} -> {dir:?}");
+            assert!(
+                matches!(
+                    segment.components().next(),
+                    Some(std::path::Component::Normal(_))
+                ),
+                "{id:?} -> {dir:?}"
+            );
+        }
+        // Two ids never share a folder, escaping included.
+        assert_ne!(
+            session_eviction_dir(base, &SessionId::new("a/b")),
+            session_eviction_dir(base, &SessionId::new("a%2Fb")),
+        );
     }
 
     /// concurrent-turns-plan.md Task 1's own required test: a compile-level assertion that

@@ -13,7 +13,7 @@
 //! Turn numbers: the brief counts turns from one, the wire from zero. "Turn 1" below is
 //! `TurnId(0)`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,8 +27,8 @@ use hephaestus_core::{
 };
 use hephaestus_events::{
     ChangeStatus, ContentBlock, DrainMode, Event, EventBody, EventLog, JournalEvent, ParentLink,
-    Seq, SessionEndReason, SessionId, StopReason, SurfaceEvent, Timestamp, ToolCallId, ToolCallRef,
-    TurnEndReason, TurnId, TurnTrigger, VcsStatus,
+    Seq, SessionEndReason, SessionId, ShadowCause, StopReason, SurfaceEvent, Timestamp, ToolCallId,
+    ToolCallRef, ToolOutcome, TurnEndReason, TurnId, TurnTrigger, VcsStatus,
 };
 use hephaestus_protocol::{
     ClientMessage, ContextView, ErrorData, EventDraft, HiddenFilter, JsonRpcVersion,
@@ -1338,6 +1338,363 @@ fn a_session_in_a_directory_that_is_not_a_repository_can_still_be_forked() {
     // And the fork works in that directory.
     let (whole, _) = expect_forked(&h.fork(&source, None, false));
     assert_eq!(whole.last_turn, Some(TurnId(1)));
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests 12-14: a rewind is limited to the daemon's own project
+// ---------------------------------------------------------------------------------------
+
+/// Every file directly in `dir` (the fixtures have no subdirectories) with its contents, and the
+/// repository's refs: what a refused rewind or undo must leave exactly as it found it.
+fn repo_state(dir: &Path) -> (BTreeMap<String, String>, String) {
+    let files = std::fs::read_dir(dir)
+        .expect("read the fixture directory")
+        .map(|entry| entry.expect("directory entry"))
+        .filter(|entry| entry.file_name() != ".git" && entry.path().is_file())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read_to_string(entry.path()).expect("read a fixture file"),
+            )
+        })
+        .collect();
+    (files, run_git(dir, &["for-each-ref"]))
+}
+
+/// Test 12. A rewind and an undo rewrite and delete files, so they run only in this daemon's
+/// project: a session whose `cwd` is another repository is refused both, as bad parameters, and
+/// nothing in that repository changes — no file, no ref, no fork. A plain fork of the same session
+/// restores no file and still works. (With no workspace set, which every other test here relies
+/// on, the first rewind below runs as it always did.)
+#[test]
+fn a_session_outside_the_daemons_project_cannot_be_rewound_or_undo_restored() {
+    let Rewind {
+        mut h, dir, source, ..
+    } = rewind_scenario();
+    h.clock.advance(100_000);
+    let (_, restored) = expect_forked(&h.fork(&source, Some(1), true));
+    let label = restored.expect("a bare server rewinds").label;
+    // Turn 2's state back by hand, so a wrongly-run rewind or undo would be visible.
+    write(&dir, "a.txt", "edited after the rewind\n");
+
+    // The daemon's project is somewhere else: the session's repository is not in it.
+    let workspace = repo(&[("project.txt", "the daemon's own\n")]);
+    h.server.set_workspace(workspace);
+    let before = repo_state(&dir);
+    let sessions = h.session_count();
+
+    h.clock.advance(1_000);
+    let refused = h.fork(&source, Some(1), true);
+    let message = &expect_bad_params(&refused).message;
+    assert!(message.contains("this daemon's project"), "{message}");
+    h.clock.advance(1_000);
+    let refused = h.undo(&source, &label);
+    let message = &expect_bad_params(&refused).message;
+    assert!(message.contains("this daemon's project"), "{message}");
+    assert_eq!(repo_state(&dir), before, "no file and no ref changed");
+    assert_eq!(h.session_count(), sessions, "no fork was created");
+
+    // A plain fork touches no file, so it is not restricted.
+    let (summary, restored) = expect_forked(&h.fork(&source, Some(1), false));
+    assert!(restored.is_none());
+    assert_eq!(
+        summary.forked_from.map(|link| link.session),
+        Some(source.clone())
+    );
+    assert_eq!(h.session_count(), sessions + 1);
+    assert_eq!(repo_state(&dir), before);
+}
+
+/// Test 13. The project is a boundary, not one directory: a session in a subdirectory of the
+/// workspace is rewound, and undone, exactly as before.
+#[test]
+fn a_session_in_a_subdirectory_of_the_workspace_can_still_be_rewound_and_undone() {
+    let dir = repo(&[("tracked.txt", "v0\n")]);
+    let sub = dir.join("sub");
+    std::fs::create_dir(&sub).expect("create the subdirectory");
+    let mut h = Bare::new(vec![
+        writes_turn(&[("c1", "a.txt", "a1\n")]),
+        writes_turn(&[("c2", "a.txt", "a2\n")]),
+    ]);
+    h.server.set_workspace(dir);
+    let source = h.create_session(&sub);
+    h.submit(&source, "turn one");
+    h.submit(&source, "turn two");
+    assert_eq!(read(&sub, "a.txt").as_deref(), Some("a2\n"));
+
+    h.clock.advance(100_000);
+    let (_, restored) = expect_forked(&h.fork(&source, Some(1), true));
+    assert_eq!(read(&sub, "a.txt").as_deref(), Some("a1\n"), "rewound");
+    let label = restored.expect("a rewind reports what it restored").label;
+
+    h.clock.advance(1_000);
+    expect_restored(&h.undo(&source, &label));
+    assert_eq!(read(&sub, "a.txt").as_deref(), Some("a2\n"), "undone");
+}
+
+/// Test 14. "Inside the project" is decided on canonical paths: a session whose `cwd` is a symlink
+/// that sits in the workspace but leads to another repository is not in the project, and the
+/// rewind that would delete that repository's file is refused.
+#[test]
+fn a_workspace_symlink_that_leads_out_of_the_project_is_not_inside_it() {
+    let outside = repo(&[("tracked.txt", "v0\n")]);
+    let workspace = unique_temp_dir("workspace");
+    let link = workspace.join("link");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink out of the workspace");
+    let mut h = Bare::new(vec![writes_turn(&[("c1", "a.txt", "a1\n")])]);
+    h.server.set_workspace(workspace);
+    let source = h.create_session(&link);
+    h.submit(&source, "turn one");
+    assert_eq!(read(&outside, "a.txt").as_deref(), Some("a1\n"));
+    let before = repo_state(&outside);
+
+    // Rewinding to before turn 1 would delete `a.txt` from the other repository.
+    let refused = h.fork(&source, Some(0), true);
+    let message = &expect_bad_params(&refused).message;
+    assert!(message.contains("this daemon's project"), "{message}");
+    assert_eq!(repo_state(&outside), before, "nothing outside changed");
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests 15-16: an oversized output is saved under its own session's folder
+// ---------------------------------------------------------------------------------------
+
+/// A file whose `read` is over the 50,000-byte eviction threshold: 70 lines of 800 bytes, each
+/// naming `marker`, so the bytes say whose they are.
+fn big_file(marker: &str) -> String {
+    (0..70)
+        .map(|line| format!("{marker} {line:03} {}\n", "x".repeat(800)))
+        .collect()
+}
+
+/// A turn that calls the real `read` tool once per `(call id, path)` — one call per step, as
+/// [`writes_turn`] does — and then ends normally.
+fn reads_turn(reads: &[(&str, &str)]) -> TurnScript {
+    let mut steps: TurnScript = reads
+        .iter()
+        .map(|(call_id, path)| {
+            vec![
+                Ok(ProviderEvent::ToolCallParsed {
+                    block: 0,
+                    call: ToolCallRef {
+                        id: ToolCallId::new(*call_id),
+                        slot: 0,
+                        name: "read".to_string(),
+                        args: serde_json::json!({ "path": path }),
+                    },
+                }),
+                Ok(ProviderEvent::Finished {
+                    stop_reason: StopReason::ToolUse,
+                    usage: usage(),
+                    cache: cache(),
+                }),
+            ]
+        })
+        .collect();
+    steps.push(
+        plain_turn()
+            .pop()
+            .expect("a plain turn is its closing step"),
+    );
+    steps
+}
+
+/// The four scripted turns of tests 15 and 16, in the order they are submitted, over four big
+/// files in `dir`: session A's turn 0, session B's turn 0 — the same `(turn, step, slot)` as A's —
+/// A's turn 1, and the turn 1 of a fork of A made at that cut, which numbers its turn 1 again.
+fn eviction_scenario(dir: &Path) -> Vec<TurnScript> {
+    for name in ["one", "two", "three", "four"] {
+        write(dir, &format!("{name}.txt"), &big_file(name));
+    }
+    vec![
+        reads_turn(&[("r1", "one.txt")]),
+        reads_turn(&[("r2", "two.txt")]),
+        reads_turn(&[("r3", "three.txt")]),
+        reads_turn(&[("r4", "four.txt")]),
+    ]
+}
+
+/// One oversized output as a session's log tells it.
+struct Evicted {
+    /// The turn of the call whose result it was.
+    turn: TurnId,
+    /// The whole text of the `ToolResult`, which the log keeps in full.
+    full: String,
+    /// The path the `Shadow` that replaced it names.
+    path: String,
+}
+
+/// Every oversized output in `events`, in order. Each `ToolResult` here is of a `read` of a big
+/// file, so each is followed by its `Shadow`, and the n-th result pairs with the n-th shadow.
+fn evicted_outputs(events: &[Event]) -> Vec<Evicted> {
+    let text = |content: &[ContentBlock]| -> String {
+        content
+            .iter()
+            .filter_map(|block| {
+                if let ContentBlock::Text { text } = block {
+                    Some(text.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let mut results = Vec::new();
+    let mut shadows = Vec::new();
+    for event in events {
+        let EventBody::Surface(surface) = &event.body else {
+            continue;
+        };
+        if let SurfaceEvent::ToolResult(result) = surface
+            && let ToolOutcome::Ok { content } = &result.outcome
+        {
+            results.push((result.step.turn, text(content)));
+        }
+        if let SurfaceEvent::Shadow(shadow) = surface
+            && let ShadowCause::OversizedOutput { path, .. } = &shadow.cause
+        {
+            shadows.push(path.clone());
+        }
+    }
+    assert_eq!(results.len(), shadows.len(), "every big result was evicted");
+    results
+        .into_iter()
+        .zip(shadows)
+        .map(|((turn, full), path)| Evicted { turn, full, path })
+        .collect()
+}
+
+/// `session`'s own oversized output of `turn`, whatever else in the same project saved one at the
+/// same `(turn, step, slot)`: its `Shadow` names `<base>/<session>/<turn>-0-0.txt`, and the file
+/// there holds this result's bytes, all of them. (A `read`'s preview does not name its side-car,
+/// so the preview's own path is pinned in `core`, with a tool that does.)
+fn assert_saved_in_its_own_folder(
+    base: &Path,
+    session: &SessionId,
+    events: &[Event],
+    turn: u32,
+    marker: &str,
+) {
+    let evicted = evicted_outputs(events)
+        .into_iter()
+        .find(|evicted| evicted.turn == TurnId(turn))
+        .unwrap_or_else(|| panic!("{session:?} evicted nothing in turn {turn}"));
+    assert!(
+        evicted.full.contains(marker),
+        "{session:?} turn {turn} did not read the file marked {marker:?}"
+    );
+    assert_eq!(
+        Path::new(&evicted.path),
+        base.join(session.as_str())
+            .join(format!("{turn}-0-0.txt"))
+            .as_path(),
+        "{session:?} turn {turn}"
+    );
+    let on_disk = std::fs::read_to_string(&evicted.path)
+        .unwrap_or_else(|e| panic!("{} must exist: {e}", evicted.path));
+    assert!(
+        on_disk == evicted.full,
+        "{session:?} turn {turn}: the file at {} holds other bytes than this session's own result",
+        evicted.path
+    );
+}
+
+/// Test 15. Two sessions in one project that save an oversized output at the same `(turn, step,
+/// slot)` keep two files, and so do a session and its fork, which shares the project and numbers
+/// its turns on from the cut: each log's `Shadow` names a file in its own session's folder, and the
+/// file holds that session's bytes. Nothing lands in the shared folder. (The bare harness runs the
+/// inline turn path.)
+#[test]
+fn oversized_outputs_are_saved_under_each_sessions_own_folder() {
+    let dir = unique_temp_dir("evicted");
+    let mut h = Bare::new(eviction_scenario(&dir));
+    let a = h.create_session(&dir);
+    let b = h.create_session(&dir);
+    h.submit(&a, "a0");
+    h.submit(&b, "b0");
+    h.submit(&a, "a1");
+    let (fork, _) = expect_forked(&h.fork(&a, Some(1), false));
+    h.submit(&fork.id, "f1");
+
+    let base = dir.join(".hephaestus-evicted");
+    assert_saved_in_its_own_folder(&base, &a, &h.events(&a), 0, "one 000");
+    assert_saved_in_its_own_folder(&base, &b, &h.events(&b), 0, "two 000");
+    assert_saved_in_its_own_folder(&base, &a, &h.events(&a), 1, "three 000");
+    assert_saved_in_its_own_folder(&base, &fork.id, &h.events(&fork.id), 1, "four 000");
+
+    assert!(
+        !base.join("0-0-0.txt").exists(),
+        "nothing in the shared folder"
+    );
+    assert!(
+        !base.join("1-0-0.txt").exists(),
+        "nothing in the shared folder"
+    );
+}
+
+/// Test 16. Test 15 on a daemon that runs its turns on threads — the path every real daemon takes,
+/// which builds each turn's agent on its own thread.
+#[test]
+fn a_threaded_daemons_oversized_outputs_are_saved_under_each_sessions_own_folder() {
+    let dir = unique_temp_dir("evicted-threaded");
+    let ingredients = QueueIngredients {
+        turns: Mutex::new(eviction_scenario(&dir).into_iter().collect()),
+    };
+
+    with_threaded_daemon(Box::new(ingredients), |client| {
+        let ended = |turn: u32| move |journal: &JournalEvent| matches!(journal, JournalEvent::TurnEnded { turn: ended, .. } if *ended == TurnId(turn));
+        let events_of = |client: &mut Client, id: u64, session: &SessionId| match client.ok(
+            id,
+            Request::GetEvents {
+                session: session.clone(),
+                from_seq: Seq(0),
+                limit: 10_000,
+                kinds: None,
+            },
+        ) {
+            Response::Events { events, .. } => events,
+            other => panic!("expected Events, got {other:?}"),
+        };
+
+        let a = client.create_session(2, &dir);
+        let b = client.create_session(3, &dir);
+        client.submit(4, &a);
+        client.wait_for(1_000, &a, ended(0));
+        client.submit(5, &b);
+        client.wait_for(2_000, &b, ended(0));
+        client.submit(6, &a);
+        client.wait_for(3_000, &a, ended(1));
+        let fork = match client.ok(
+            7,
+            Request::ForkSession {
+                session: a.clone(),
+                before_turn: Some(TurnId(1)),
+                restore_files: false,
+            },
+        ) {
+            Response::SessionForked { summary, .. } => summary.id,
+            other => panic!("expected SessionForked, got {other:?}"),
+        };
+        client.submit(8, &fork);
+        client.wait_for(4_000, &fork, ended(1));
+
+        let base = dir.join(".hephaestus-evicted");
+        let a_events = events_of(client, 5_000, &a);
+        assert_saved_in_its_own_folder(&base, &a, &a_events, 0, "one 000");
+        assert_saved_in_its_own_folder(&base, &a, &a_events, 1, "three 000");
+        let b_events = events_of(client, 5_001, &b);
+        assert_saved_in_its_own_folder(&base, &b, &b_events, 0, "two 000");
+        let fork_events = events_of(client, 5_002, &fork);
+        assert_saved_in_its_own_folder(&base, &fork, &fork_events, 1, "four 000");
+        assert!(
+            !base.join("0-0-0.txt").exists(),
+            "nothing in the shared folder"
+        );
+        assert!(
+            !base.join("1-0-0.txt").exists(),
+            "nothing in the shared folder"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------------------

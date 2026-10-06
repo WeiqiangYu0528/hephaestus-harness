@@ -457,7 +457,7 @@ impl Delegate for TurnDelegate<'_, '_> {
         // path the parent's own construction uses (subagents.md §8.4(c)'s "every setter the
         // parent gets" bullet, compaction.md §8.4 item 1): `cfg.context_window` populated, never
         // hand-rolled — see the module doc.
-        let (providers, mut tools, policy, _approver, cfg) =
+        let (providers, mut tools, policy, _approver, mut cfg) =
             match self.ingredients.build(&cwd, &summary.model) {
                 Ok(parts) => parts,
                 Err(detail) => {
@@ -467,6 +467,7 @@ impl Delegate for TurnDelegate<'_, '_> {
                     };
                 }
             };
+        cfg.eviction_dir = crate::dispatch::session_eviction_dir(&cfg.eviction_dir, child);
 
         // The SAME depth `begin` authored this child's `Preamble` at — recorded there, since
         // `run`'s own contract (never an `Err`) leaves no honest place to report a second,
@@ -1004,7 +1005,7 @@ impl Delegate for ChannelTurnDelegate {
             }
         };
         let cwd = PathBuf::from(&summary.cwd);
-        let (providers, mut tools, policy, _approver, cfg) =
+        let (providers, mut tools, policy, _approver, mut cfg) =
             match self.ingredients.build(&cwd, &summary.model) {
                 Ok(parts) => parts,
                 Err(detail) => {
@@ -1014,6 +1015,7 @@ impl Delegate for ChannelTurnDelegate {
                     };
                 }
             };
+        cfg.eviction_dir = crate::dispatch::session_eviction_dir(&cfg.eviction_dir, child);
 
         let child_depth = self
             .child_depths
