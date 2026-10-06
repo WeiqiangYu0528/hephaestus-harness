@@ -4,11 +4,18 @@
 //!
 //! Peers: codex's `request_user_input` handler (`codex-rs/core/src/tools/handlers/
 //! request_user_input.rs`) and opencode's `question` tool (`packages/opencode/src/tool/question.ts`)
-//! both park the turn on a human's answer. claude-code's `AskUserQuestion` is the schema the limits
-//! below come from. Where this tool differs from those: every way a question can end WITHOUT an
-//! answer is `Ok` and has its own words (a dismissal, nobody attached, a timeout, a cancel), because
-//! the model's next move differs for each, and the tool is never a `ToolFailure` for any of them —
-//! only malformed arguments are.
+//! both park the turn on a human's answer. claude-code's `AskUserQuestion` is the schema the counts
+//! and the header's limit below come from; the other three length limits are sized to the card
+//! (their PROVENANCE says how). Where this tool differs from those: every way a question can end
+//! WITHOUT an answer is `Ok` and has its own words (a dismissal, nobody attached, a timeout, a
+//! cancel), because the model's next move differs for each, and the tool is never a `ToolFailure`
+//! for any of them — only malformed arguments are.
+//!
+//! **What the model writes reaches a human's screen.** Every text of a call (the question, a
+//! header, a label, a description) is trimmed once, capped in characters, and refused if it holds a
+//! control character, a bidirectional control or a zero-width character (`Field`, `banned`): a
+//! client puts it on a card as written, and a direction override or an invisible character there is
+//! text the human cannot read as it is.
 //!
 //! **No policy lives here.** Whether the call may run (it always may: asking the human needs no
 //! approval from the human) is `core`'s `AllowlistPolicy`; whether anybody is there to hear it is
@@ -71,6 +78,30 @@ pub const ASK_USER_MAX_OPTIONS: usize = 4;
 /// PROVENANCE: claude-code's `AskUserQuestion` schema, as the T3a brief states it: a header of at
 /// most 12 characters, which is what fits a chip in a client's question card.
 pub const ASK_USER_MAX_HEADER_CHARS: usize = 12;
+
+/// The longest `question`, counted in characters, not bytes. Five lines of question on the card.
+///
+/// PROVENANCE: sized to the card, not taken from a peer (the FX-a brief, coordinator, 2026-10-06).
+/// The web client's transcript column is at most 800 px wide with 26 px of side padding, so 748 px
+/// of text, set in 13 px body type (`docs/plans/ui-mac-native-plan.md`, "Layout" and "Type"): about
+/// 100 characters a line, so 500 is five lines. Claude Code's `AskUserQuestion` caps only the
+/// header (12 characters), so no peer number exists for this one.
+pub const ASK_USER_MAX_QUESTION_CHARS: usize = 500;
+
+/// The longest option `label`, counted in characters, not bytes. One line beside the option's
+/// marker.
+///
+/// PROVENANCE: sized to the card, not taken from a peer (the FX-a brief, same measurement as
+/// [`ASK_USER_MAX_QUESTION_CHARS`]): 60 keeps an option on one line beside its marker. Claude
+/// Code's `AskUserQuestion` sets no number, only asks in its own words for labels of "1-5 words".
+pub const ASK_USER_MAX_LABEL_CHARS: usize = 60;
+
+/// The longest option `description`, counted in characters, not bytes. Two lines on the card.
+///
+/// PROVENANCE: sized to the card, not taken from a peer (the FX-a brief, same measurement as
+/// [`ASK_USER_MAX_QUESTION_CHARS`]): 200 is two lines of description. Claude Code's
+/// `AskUserQuestion` caps no description.
+pub const ASK_USER_MAX_DESCRIPTION_CHARS: usize = 200;
 
 /// What `Declined` says to the model. Its second sentence is the point: a human who dismissed a
 /// question did not forget to answer it.
@@ -161,15 +192,22 @@ impl Tool for AskUser {
             &[
                 (
                     "label",
-                    schema::string(
-                        "What the choice is called, a few words. Not empty, and different from \
-                         the other labels of the same question.",
+                    bounded_string(
+                        schema::string(
+                            "What the choice is called, a few words. Not empty, and different \
+                             from the other labels of the same question.",
+                        ),
+                        ASK_USER_MAX_LABEL_CHARS,
                     ),
                 ),
                 (
                     "description",
-                    schema::string(
-                        "What picking this choice means or leads to. Defaults to no description.",
+                    bounded_string(
+                        schema::string(
+                            "What picking this choice means or leads to. Defaults to no \
+                             description.",
+                        ),
+                        ASK_USER_MAX_DESCRIPTION_CHARS,
                     ),
                 ),
             ],
@@ -187,13 +225,21 @@ impl Tool for AskUser {
             &[
                 (
                     "question",
-                    schema::string("The whole question, ending with a question mark. Not empty."),
+                    bounded_string(
+                        schema::string(
+                            "The whole question, ending with a question mark. Not empty.",
+                        ),
+                        ASK_USER_MAX_QUESTION_CHARS,
+                    ),
                 ),
                 (
                     "header",
-                    schema::string(
-                        "A very short label for the question, at most 12 characters. Defaults \
-                         to no label.",
+                    bounded_string(
+                        schema::string(
+                            "A very short label for the question, at most 12 characters. \
+                             Defaults to no label.",
+                        ),
+                        ASK_USER_MAX_HEADER_CHARS,
                     ),
                 ),
                 ("options", options),
@@ -273,8 +319,120 @@ fn bounded_array(mut array: serde_json::Value, min: usize, max: usize) -> serde_
     array
 }
 
+/// `string` with `maxLength` added: `schema::string` has no bound of its own, and the limits are
+/// worth stating to the model in the shape they are enforced in (`maxLength` counts characters, as
+/// the checks below do).
+fn bounded_string(mut string: serde_json::Value, max: usize) -> serde_json::Value {
+    string["maxLength"] = serde_json::json!(max);
+    string
+}
+
+/// What one text of a call may hold. The four sit side by side so their rules can be compared.
+struct Field {
+    /// What a refusal calls it: the argument's own name.
+    name: &'static str,
+    /// The most characters it may hold.
+    max_chars: usize,
+    /// Whether it may hold line breaks. `question` and `description` are prose and may; `header`
+    /// and `label` sit on one line and may not.
+    multiline: bool,
+}
+
+/// The `question` argument's rules.
+const QUESTION: Field = Field {
+    name: "question",
+    max_chars: ASK_USER_MAX_QUESTION_CHARS,
+    multiline: true,
+};
+
+/// The `header` argument's rules.
+const HEADER: Field = Field {
+    name: "header",
+    max_chars: ASK_USER_MAX_HEADER_CHARS,
+    multiline: false,
+};
+
+/// An option's `label`'s rules.
+const LABEL: Field = Field {
+    name: "label",
+    max_chars: ASK_USER_MAX_LABEL_CHARS,
+    multiline: false,
+};
+
+/// An option's `description`'s rules.
+const DESCRIPTION: Field = Field {
+    name: "description",
+    max_chars: ASK_USER_MAX_DESCRIPTION_CHARS,
+    multiline: true,
+};
+
+impl Field {
+    /// Refuses `text`, which is already trimmed, when it is longer than the field allows or holds a
+    /// character [`banned`] names. `place` is where the field sits (`question 2`, `question 2,
+    /// option 3`), because every refusal says so. A refusal names a character by its code point
+    /// and never repeats it: the message is shown on a client's card, and the card is what the
+    /// character is being kept off.
+    fn check(&self, place: &str, text: &str) -> Result<(), ToolFailure> {
+        let chars = text.chars().count();
+        if chars > self.max_chars {
+            return Err(ToolFailure::invalid_args(format!(
+                "ask_user: {place}'s {} is {chars} characters; the limit is {}",
+                self.name, self.max_chars
+            )));
+        }
+        let found = text
+            .chars()
+            .find_map(|c| banned(c, self.multiline).map(|what| (c, what)));
+        if let Some((c, what)) = found {
+            return Err(ToolFailure::invalid_args(format!(
+                "ask_user: {place}'s {} contains U+{:04X} ({what}); remove it",
+                self.name,
+                u32::from(c)
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// What `c` is, in the words of a refusal, when a field may not hold it; `None` when it may.
+/// `multiline` says whether a line feed is welcome. Refused:
+///
+/// - every control character (`char::is_control`: NUL, ESC, the C1 range), except a line feed
+///   where `multiline`;
+/// - the bidirectional controls, which let one text reorder the text around it (U+202E turns the
+///   rest of the line backwards);
+/// - the zero-width characters, which are text a human cannot see.
+///
+/// The lists are the FX-a brief's (coordinator, 2026-10-06). Ordinary text in any script, an
+/// emoji among it, passes.
+fn banned(c: char, multiline: bool) -> Option<&'static str> {
+    match c {
+        '\n' if multiline => None,
+        '\n' => Some("a line break"),
+        _ if c.is_control() => Some("a control character"),
+        '\u{061C}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}' => Some("a text-direction control"),
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => {
+            Some("a zero-width character")
+        }
+        _ => None,
+    }
+}
+
+/// An optional text with its edges trimmed; one that is empty once trimmed is absent.
+fn present(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
 /// Parses and validates the arguments into the seam's own types. Every refusal is `invalid_args`
 /// and names the question (and option) by its 1-based position; nothing here panics.
+///
+/// Every text is trimmed here, once, and the trimmed text is what every later check reads and what
+/// the seam is handed: `"Yes"` and `"Yes "` are one label, and a `header` or `description` that is
+/// empty once trimmed is absent, as if it had not been sent.
 fn parse_questions(args: serde_json::Value) -> Result<Vec<Question>, ToolFailure> {
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ToolFailure::invalid_args(format!("ask_user: {e}")))?;
@@ -289,19 +447,17 @@ fn parse_questions(args: serde_json::Value) -> Result<Vec<Question>, ToolFailure
     let mut parsed = Vec::with_capacity(args.questions.len());
     for (index, question) in args.questions.into_iter().enumerate() {
         let number = index + 1;
-        if question.question.trim().is_empty() {
+        let place = format!("question {number}");
+        let text = question.question.trim();
+        if text.is_empty() {
             return Err(ToolFailure::invalid_args(format!(
                 "ask_user: question {number} is empty"
             )));
         }
-        if let Some(header) = &question.header {
-            let chars = header.chars().count();
-            if chars > ASK_USER_MAX_HEADER_CHARS {
-                return Err(ToolFailure::invalid_args(format!(
-                    "ask_user: question {number}'s header is {chars} characters; the limit is \
-                     {ASK_USER_MAX_HEADER_CHARS}"
-                )));
-            }
+        QUESTION.check(&place, text)?;
+        let header = present(question.header.as_deref());
+        if let Some(header) = header {
+            HEADER.check(&place, header)?;
         }
         let count = question.options.len();
         if !(ASK_USER_MIN_OPTIONS..=ASK_USER_MAX_OPTIONS).contains(&count) {
@@ -312,26 +468,32 @@ fn parse_questions(args: serde_json::Value) -> Result<Vec<Question>, ToolFailure
         }
         let mut options: Vec<QuestionOption> = Vec::with_capacity(count);
         for (position, option) in question.options.into_iter().enumerate() {
-            if option.label.trim().is_empty() {
+            let option_place = format!("{place}, option {}", position + 1);
+            let label = option.label.trim();
+            if label.is_empty() {
                 return Err(ToolFailure::invalid_args(format!(
-                    "ask_user: question {number}, option {} has an empty label",
-                    position + 1
+                    "ask_user: {option_place} has an empty label"
                 )));
             }
-            if options.iter().any(|seen| seen.label == option.label) {
+            LABEL.check(&option_place, label)?;
+            if options.iter().any(|seen| seen.label == label) {
                 return Err(ToolFailure::invalid_args(format!(
-                    "ask_user: question {number} repeats the option label {:?}",
-                    option.label
+                    "ask_user: {place} repeats the option label {label:?} (labels are compared \
+                     without their surrounding whitespace)"
                 )));
+            }
+            let description = present(option.description.as_deref());
+            if let Some(description) = description {
+                DESCRIPTION.check(&option_place, description)?;
             }
             options.push(QuestionOption {
-                label: option.label,
-                description: option.description,
+                label: label.to_string(),
+                description: description.map(str::to_string),
             });
         }
         parsed.push(Question {
-            question: question.question,
-            header: question.header,
+            question: text.to_string(),
+            header: header.map(str::to_string),
             options,
             multiple: question.multiple.unwrap_or(false),
         });
@@ -477,6 +639,136 @@ mod tests {
             .map(|i| serde_json::json!({ "label": format!("option {i}") }))
             .collect();
         serde_json::Value::Array(list)
+    }
+
+    /// The four texts a call carries, for the tests that put one case through each of them.
+    #[derive(Clone, Copy, Debug)]
+    enum Slot {
+        Question,
+        Header,
+        Label,
+        Description,
+    }
+
+    const SLOTS: [Slot; 4] = [Slot::Question, Slot::Header, Slot::Label, Slot::Description];
+
+    /// Each slot with its limit in characters: the numbers the FX-a brief fixes, written out here
+    /// rather than read from the constants so a changed constant fails a test.
+    const LIMITS: [(Slot, usize); 4] = [
+        (Slot::Question, 500),
+        (Slot::Header, 12),
+        (Slot::Label, 60),
+        (Slot::Description, 200),
+    ];
+
+    impl Slot {
+        /// The word a refusal names it by.
+        fn name(self) -> &'static str {
+            match self {
+                Slot::Question => "question",
+                Slot::Header => "header",
+                Slot::Label => "label",
+                Slot::Description => "description",
+            }
+        }
+
+        /// Where a refusal says it is, in a [`with_text`] call: question 2, or option 2 of it.
+        fn place(self) -> &'static str {
+            match self {
+                Slot::Question | Slot::Header => "question 2",
+                Slot::Label | Slot::Description => "question 2, option 2",
+            }
+        }
+
+        /// Whether it may hold a line break: the two that are prose may, the two that sit on one
+        /// line may not.
+        fn multiline(self) -> bool {
+            matches!(self, Slot::Question | Slot::Description)
+        }
+    }
+
+    /// A call of two questions with `text` in `slot` of the SECOND (of its second option, for a
+    /// label or a description) and plain words everywhere else, so a refusal has to get the
+    /// position right.
+    fn with_text(slot: Slot, text: &str) -> serde_json::Value {
+        let mut second = serde_json::json!({
+            "question": "second?",
+            "options": [{ "label": "one" }, { "label": "two" }]
+        });
+        match slot {
+            Slot::Question => second["question"] = text.into(),
+            Slot::Header => second["header"] = text.into(),
+            Slot::Label => second["options"][1]["label"] = text.into(),
+            Slot::Description => second["options"][1]["description"] = text.into(),
+        }
+        serde_json::json!({ "questions": [
+            { "question": "first?", "options": options(2) },
+            second
+        ] })
+    }
+
+    /// What the seam received in `slot` of a [`with_text`] call's second question.
+    fn received(slot: Slot, calls: &[Vec<Question>]) -> Option<String> {
+        let second = &calls[0][1];
+        match slot {
+            Slot::Question => Some(second.question.clone()),
+            Slot::Header => second.header.clone(),
+            Slot::Label => Some(second.options[1].label.clone()),
+            Slot::Description => second.options[1].description.clone(),
+        }
+    }
+
+    /// Runs a [`with_text`] call that must be accepted; returns what the seam received in `slot`.
+    fn accepted(slot: Slot, text: &str) -> Option<String> {
+        let (result, calls) = run(with_text(slot, text), AskOutcome::Cancelled);
+        result.unwrap_or_else(|f| {
+            panic!(
+                "{slot:?} text of {} characters must be accepted: {f:?}",
+                text.chars().count()
+            )
+        });
+        received(slot, &calls)
+    }
+
+    /// Runs a [`with_text`] call that must be refused with a message that names the position, the
+    /// field and every one of `needles`, and that is plain ASCII (so it cannot carry the text it
+    /// refuses onto a client's card). Returns the message.
+    fn refused_naming(slot: Slot, text: &str, needles: &[&str]) -> String {
+        let message = refusal(with_text(slot, text)).message().to_string();
+        for needle in [slot.place(), slot.name()]
+            .into_iter()
+            .chain(needles.iter().copied())
+        {
+            assert!(
+                message.contains(needle),
+                "{slot:?}: {needle:?} missing from {message:?}"
+            );
+        }
+        assert!(message.is_ascii(), "{slot:?}: not plain ASCII: {message:?}");
+        message
+    }
+
+    /// `slot` holds `limit` characters and no more. The limit is inclusive, it counts characters
+    /// not bytes (a 3-byte character fills it exactly as an ASCII one does), and a refusal names
+    /// the count and the limit.
+    fn assert_limit(slot: Slot, limit: usize) {
+        for unit in ["a", "\u{65e5}"] {
+            let at_the_limit = unit.repeat(limit);
+            assert_eq!(
+                accepted(slot, &at_the_limit),
+                Some(at_the_limit.clone()),
+                "{slot:?}: {limit} characters of {unit:?} is the limit, inclusive"
+            );
+            let one_over = unit.repeat(limit + 1);
+            refused_naming(
+                slot,
+                &one_over,
+                &[
+                    &format!("is {} characters", limit + 1),
+                    &format!("the limit is {limit}"),
+                ],
+            );
+        }
     }
 
     // ---- arguments reach the seam as the model wrote them ----
@@ -688,6 +980,187 @@ mod tests {
             AskOutcome::Cancelled,
         );
         result.expect("labels need only be unique within their own question");
+    }
+
+    // ---- every text is trimmed once, then measured and screened (FX-a) ----
+
+    #[test]
+    fn a_question_of_500_characters_is_accepted_and_501_is_not() {
+        assert_limit(Slot::Question, 500);
+    }
+
+    #[test]
+    fn a_label_of_60_characters_is_accepted_and_61_is_not() {
+        assert_limit(Slot::Label, 60);
+    }
+
+    #[test]
+    fn a_description_of_200_characters_is_accepted_and_201_is_not() {
+        assert_limit(Slot::Description, 200);
+    }
+
+    /// Padding is not part of the text: a text at its limit, padded on both sides, is accepted,
+    /// and the seam gets it without the padding.
+    #[test]
+    fn the_limits_measure_the_trimmed_text_not_the_text_as_sent() {
+        for (slot, limit) in LIMITS {
+            let text = "a".repeat(limit);
+            let padded = format!(" \n\t{text} \n");
+            assert_eq!(
+                accepted(slot, &padded),
+                Some(text),
+                "{slot:?}: padding is neither counted nor handed on"
+            );
+        }
+    }
+
+    /// Refuses `chars` in every field, naming the code point, wherever in the text it sits.
+    /// Whitespace at either edge is trimmed away before anything is checked, so a character that
+    /// is whitespace is only tried in the middle; the rest are tried at both edges as well.
+    fn assert_refused_in_every_field(chars: &[char]) {
+        for slot in SLOTS {
+            for &c in chars {
+                if c == '\n' && slot.multiline() {
+                    continue; // allowed there, see `a_line_break_is_allowed_in_a_question_...`
+                }
+                let code = format!("U+{:04X}", c as u32);
+                let mut texts = vec![format!("ab{c}cd")];
+                if !c.is_whitespace() {
+                    texts.push(format!("{c}abcd"));
+                    texts.push(format!("abcd{c}"));
+                }
+                for text in texts {
+                    let message = refused_naming(slot, &text, &[&code]);
+                    assert!(
+                        !message.contains(c),
+                        "{slot:?} {code}: the refusal must name the character, not repeat it: \
+                         {message:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_control_character_is_refused_in_every_field() {
+        // C0 (U+0000 to U+001F) and DEL with C1 (U+007F to U+009F): all of `char::is_control`.
+        let controls: Vec<char> = ('\u{0}'..='\u{1f}').chain('\u{7f}'..='\u{9f}').collect();
+        assert!(controls.iter().all(|c| c.is_control()));
+        assert_refused_in_every_field(&controls);
+    }
+
+    #[test]
+    fn a_direction_control_is_refused_in_every_field() {
+        // U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069.
+        let bidi = [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        assert_refused_in_every_field(&bidi);
+    }
+
+    #[test]
+    fn a_zero_width_character_is_refused_in_every_field() {
+        let zero_width = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'];
+        assert_refused_in_every_field(&zero_width);
+    }
+
+    #[test]
+    fn a_line_break_is_allowed_in_a_question_and_a_description_but_not_in_a_label_or_a_header() {
+        // Short enough for the header's limit, so the line break is the only thing wrong with it.
+        let text = "one\ntwo";
+        for slot in SLOTS {
+            if slot.multiline() {
+                assert_eq!(
+                    accepted(slot, text),
+                    Some(text.to_string()),
+                    "{slot:?} may span lines, and keeps its breaks"
+                );
+            } else {
+                refused_naming(slot, text, &["U+000A"]);
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_accents_and_an_emoji_are_accepted_unchanged_in_every_field() {
+        // Ten characters, so the header's limit of twelve holds it too.
+        let text = "数据库 café 🚀";
+        assert_eq!(text.chars().count(), 10);
+        for slot in SLOTS {
+            assert_eq!(accepted(slot, text), Some(text.to_string()), "{slot:?}");
+        }
+    }
+
+    #[test]
+    fn labels_that_differ_only_in_surrounding_whitespace_are_duplicates() {
+        for (first, second) in [
+            ("Yes", "Yes "),
+            ("Yes ", "Yes"),
+            (" Yes", "Yes"),
+            ("Yes", "\tYes\n"),
+            ("  Yes", "Yes  "),
+        ] {
+            let failure = refusal(serde_json::json!({ "questions": [{
+                "question": "q?",
+                "options": [{ "label": first }, { "label": second }]
+            }] }));
+            assert!(
+                failure.message().contains("question 1") && failure.message().contains("\"Yes\""),
+                "{first:?} and {second:?}: {}",
+                failure.message()
+            );
+        }
+    }
+
+    #[test]
+    fn every_text_reaches_the_seam_trimmed() {
+        let args = serde_json::json!({ "questions": [{
+            "question": "  \n Which\ndatabase?\n\n",
+            "header": "  Database ",
+            "options": [
+                { "label": " SQLite  ", "description": "\tone file \n" },
+                { "label": "\nPostgres\t" }
+            ]
+        }] });
+        let (result, calls) = run(args, AskOutcome::Cancelled);
+        result.expect("padding is trimmed, not refused");
+        assert_eq!(
+            calls,
+            vec![vec![Question {
+                // Only the edges are trimmed: a line break inside the text stays.
+                question: "Which\ndatabase?".to_string(),
+                header: Some("Database".to_string()),
+                options: vec![
+                    QuestionOption {
+                        label: "SQLite".to_string(),
+                        description: Some("one file".to_string()),
+                    },
+                    QuestionOption {
+                        label: "Postgres".to_string(),
+                        description: None,
+                    },
+                ],
+                multiple: false,
+            }]]
+        );
+    }
+
+    #[test]
+    fn a_description_or_header_that_is_blank_after_trimming_reaches_the_seam_as_none() {
+        for blank in ["", "   ", " \n\t "] {
+            let args = serde_json::json!({ "questions": [{
+                "question": "q?",
+                "header": blank,
+                "options": [{ "label": "a", "description": blank }, { "label": "b" }]
+            }] });
+            let (result, calls) = run(args, AskOutcome::Cancelled);
+            result.unwrap_or_else(|f| {
+                panic!("{blank:?}: a blank optional text is absent, not refused: {f:?}")
+            });
+            assert_eq!(calls[0][0].header, None, "{blank:?}");
+            assert_eq!(calls[0][0].options[0].description, None, "{blank:?}");
+        }
     }
 
     // ---- unknown and malformed arguments are the crate's ordinary invalid-args failure ----
@@ -924,6 +1397,19 @@ mod tests {
         let option = &options["items"];
         assert_eq!(option["additionalProperties"], serde_json::json!(false));
         assert_eq!(option["required"], serde_json::json!(["label"]));
+
+        // The four text limits, as `maxLength` (characters, which is how the checks count them).
+        for (slot, limit) in LIMITS {
+            let property = match slot {
+                Slot::Question | Slot::Header => &question["properties"][slot.name()],
+                Slot::Label | Slot::Description => &option["properties"][slot.name()],
+            };
+            assert_eq!(
+                property["maxLength"],
+                serde_json::json!(limit),
+                "{slot:?} must state its limit"
+            );
+        }
     }
 
     /// Every optional property, at every level, says what it defaults to — the rule
@@ -1007,6 +1493,10 @@ mod tests {
             serde_json::json!({ "questions": [{ "question": "q?", "header": "x".repeat(20), "options": options(2) }] }),
             serde_json::json!({ "questions": [{ "question": "", "options": options(2) }] }),
             serde_json::json!({ "questions": [{ "question": "q?", "options": [{ "label": "" }, { "label": "b" }] }] }),
+            serde_json::json!({ "questions": [{ "question": "q".repeat(501), "options": options(2) }] }),
+            serde_json::json!({ "questions": [{ "question": "q?", "options": [{ "label": "a".repeat(61) }, { "label": "b" }] }] }),
+            serde_json::json!({ "questions": [{ "question": "q?", "options": [{ "label": "a\u{202e}b" }, { "label": "b" }] }] }),
+            serde_json::json!({ "questions": [{ "question": "q?", "options": [{ "label": "Yes" }, { "label": "Yes " }] }] }),
         ] {
             let message = refusal(args).message().to_string();
             assert!(message.is_ascii(), "not plain ASCII: {message:?}");
@@ -1100,8 +1590,8 @@ mod tests {
             );
         }
         assert_eq!(
-            checked, 5,
-            "expected the tool name and the four limits, found {checked} `pub const`s"
+            checked, 8,
+            "expected the tool name and the seven limits, found {checked} `pub const`s"
         );
     }
 }

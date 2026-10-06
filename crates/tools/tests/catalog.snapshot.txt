@@ -270,6 +270,7 @@
             "properties": {
               "header": {
                 "description": "A very short label for the question, at most 12 characters. Defaults to no label.",
+                "maxLength": 12,
                 "type": "string"
               },
               "multiple": {
@@ -283,10 +284,12 @@
                   "properties": {
                     "description": {
                       "description": "What picking this choice means or leads to. Defaults to no description.",
+                      "maxLength": 200,
                       "type": "string"
                     },
                     "label": {
                       "description": "What the choice is called, a few words. Not empty, and different from the other labels of the same question.",
+                      "maxLength": 60,
                       "type": "string"
                     }
                   },
@@ -301,6 +304,7 @@
               },
               "question": {
                 "description": "The whole question, ending with a question mark. Not empty.",
+                "maxLength": 500,
                 "type": "string"
               }
             },
