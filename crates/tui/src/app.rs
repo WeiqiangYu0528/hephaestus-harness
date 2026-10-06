@@ -126,8 +126,9 @@ pub enum Effect {
     /// per call and only while the in-flight slot is empty (spec §3.1), so the send cannot
     /// be refused.
     Send(Request),
-    /// Send this CONTROL request — `approval/respond`, `turn/steer`, `turn/interrupt` —
-    /// **bypassing the single in-flight slot**: `run` calls `Client::send_control` with it.
+    /// Send this CONTROL request — `approval/respond`, `question/respond`, `turn/steer`,
+    /// `turn/interrupt` — **bypassing the single in-flight slot**: `run` calls
+    /// `Client::send_control` with it.
     ///
     /// The narrowing of spec §3.1, dated 2026-08-22, is ruled at
     /// [`crate::client::Client::send_control`] and rests on server-crate.md §6.4.3
@@ -697,6 +698,13 @@ impl<W: Write> App<W> {
     /// may already be typing while `session/create` is in flight, and installing the reply
     /// must not eat the draft.
     pub fn set_session(&mut self, summary: SessionSummary) {
+        // A question names the session whose turn it parks, and this screen answers only the one
+        // it shows: a switch drops the queue's other sessions' entries rather than leave a
+        // question over a transcript it is not about. The server sends it again to whoever
+        // subscribes while it is open, so coming back to that session brings it back.
+        self.ui
+            .questions
+            .retain(|pending| pending.session == summary.id);
         self.session = Some(summary);
         self.turn = TurnState::Idle;
         self.queued_submit = None;
@@ -858,6 +866,7 @@ impl<W: Write> App<W> {
                 // keyboard: the server's own `Disconnected` path denies the call as
                 // `Cancelled` (server spec §6.4.5a).
                 self.ui.approvals.clear();
+                self.ui.questions.clear();
                 self.answered_approvals.clear();
                 self.steers_in_flight.clear();
                 self.push_banner("server closed the connection");
@@ -1327,12 +1336,70 @@ impl<W: Write> App<W> {
                 // rejected-alternative 3), so an unmatched id is not an error condition.
                 self.ui.approvals.retain(|p| p.approval != approval);
             }
-            // The ask_user spec (2026-10-06): a compile-forced arm, deliberately a no-op for
-            // now — the question modal is a later task's, and until it lands a `question/request`
-            // is not shown. NOT auto-dismissed either: the server holds the question until a
-            // `question/respond`, an interrupt or its timeout settles it, and a second attached
-            // client (the web client, say) may be the one answering.
-            Notification::QuestionRequest { .. } | Notification::QuestionResolved { .. } => {}
+            // THE QUESTION MODAL (the ask_user spec, 2026-10-06; docs/design/ask-user.md §7's TUI
+            // twin, `screens/question.rs`): the model's turn is parked on the human's answer, so
+            // the set opens over the transcript and owns the keyboard — below an approval, above
+            // the overlays.
+            //
+            // THE §4 GATE, ON THE INBOUND PATH AS ON THE OUTBOUND (the approval arms above were
+            // once found missing it, in review, 2026-08-22): `question/respond` is the
+            // `Approvals` capability's, so a server that never advertised it has no business
+            // driving a modal over this transcript. Refuse loudly and never open it.
+            Notification::QuestionRequest {
+                question,
+                session,
+                questions,
+            } => {
+                if !self.connected.capabilities.serves(Capability::Approvals) {
+                    self.push_banner(format!(
+                        "server sent question/request for {} without advertising the Approvals capability — refusing to prompt (tui-crate.md §4)",
+                        question.0
+                    ));
+                    return;
+                }
+                // A question names the session whose turn it parks; only the session this
+                // screen shows is this screen's to ask about. (This connection holds one
+                // subscription, so another session's question is a notification in flight across
+                // a switch — the server sends it again to whoever subscribes while it is open.)
+                if self
+                    .session
+                    .as_ref()
+                    .is_none_or(|summary| summary.id != session)
+                {
+                    return;
+                }
+                // The tool guarantees one to four prompts; a set with none has nothing to ask,
+                // and a modal over nothing would only take the keyboard.
+                if questions.is_empty() {
+                    self.push_banner(format!(
+                        "server sent question/request for {} with no questions — ignoring it",
+                        question.0
+                    ));
+                    return;
+                }
+                screens::question::open(&mut self.ui.questions, question, session, questions);
+            }
+            // `session` is unchecked for the same reason `ApprovalResolved`'s is: the id alone
+            // names the entry, and a `resolved` may name one this screen never queued.
+            Notification::QuestionResolved {
+                question,
+                session: _,
+            } => {
+                // THE SAME GATE, MIRRORED: an unadvertising server cannot dismiss a modal either.
+                if !self.connected.capabilities.serves(Capability::Approvals) {
+                    self.push_banner(format!(
+                        "server sent question/resolved for {} without advertising the Approvals capability — refusing to dismiss (tui-crate.md §4)",
+                        question.0
+                    ));
+                    return;
+                }
+                // Over for everyone — answered here or elsewhere, dismissed, timed out, or
+                // cancelled by an interrupt. Removal by id: an unknown id is a silent no-op, and
+                // the next queued question, if any, is on screen.
+                self.ui
+                    .questions
+                    .retain(|pending| pending.question != question);
+            }
         }
     }
 
@@ -1450,7 +1517,11 @@ impl<W: Write> App<W> {
                         let text = self.steers_in_flight.remove(0);
                         self.chat.fail_pending_echo_matching(&text);
                     }
-                    self.push_error(error);
+                    if pending.method == "question/respond" {
+                        self.on_question_refused(error);
+                    } else {
+                        self.push_error(error);
+                    }
                 }
             }
             return Vec::new();
@@ -1577,6 +1648,27 @@ impl<W: Write> App<W> {
             _ => {}
         }
         effects
+    }
+
+    /// A `question/respond` the server answered with an error (the ask_user spec, 2026-10-06).
+    ///
+    /// `ErrorData::Question` says the set is gone — unknown, already resolved (another client
+    /// answered first, the wait ran out, an interrupt cancelled it): the modal closes and the next
+    /// queued question, if any, takes the screen, and the error is shown in the chat like any other
+    /// refused control request. Every other error — the `-32602` for answers the server will not
+    /// take, with a message starting `question/respond: ` — leaves the question PENDING on the
+    /// server, so the modal stays and shows the server's own words, free to be answered again. If
+    /// nothing was waiting on an answer any more (it was resolved meanwhile), the chat says it.
+    fn on_question_refused(&mut self, error: RpcError) {
+        if let Some(ErrorData::Question { question }) = &error.data {
+            let question = *question;
+            self.ui
+                .questions
+                .retain(|pending| pending.question != question);
+            self.push_error(error);
+        } else if !screens::question::refuse(&mut self.ui.questions, error.message.clone()) {
+            self.push_error(error);
+        }
     }
 
     /// Consume the pending intent into the concrete request it stands for, possibly
@@ -1852,9 +1944,16 @@ impl<W: Write> App<W> {
                      (a running tool finishes first; server-crate.md §6.4.5c)",
                 );
             }
-            // The ask_user spec (2026-10-06): compile-forced, and unreachable until the question
-            // modal exists — nothing in this client sends `question/respond` yet.
-            Response::QuestionRecorded { .. } => {}
+            // The ask_user spec (2026-10-06): the answer — or the dismissal — was heard. The modal
+            // stays up until now (a refusal has to find it still there), so this is what closes
+            // it; the `question/resolved` that follows (or came first) removes by id the same
+            // way, and whichever lands second finds nothing to do. No notice: what the human
+            // said is the tool's result in the chat.
+            Response::QuestionRecorded { question } => {
+                self.ui
+                    .questions
+                    .retain(|pending| pending.question != question);
+            }
             Response::ApprovalRecorded { approval } => {
                 // Name the decision we sent (the reply carries only the id). Closing here
                 // is defensive — the modal already closed when the key was pressed — and
@@ -2006,13 +2105,18 @@ impl<W: Write> App<W> {
 }
 
 /// Whether `method` is one of server-crate.md §6.4.4's three CONTROL frames — the methods
-/// dispatch consumes MID-TURN at the turn's seams, and therefore the ones this client sends
-/// off the single in-flight slot ([`crate::client::Client::send_control`]).
+/// dispatch consumes MID-TURN at the turn's seams — or `question/respond`, the fourth (the
+/// ask_user spec, 2026-10-06: "a control method, exactly like `approval/respond`"), and
+/// therefore the ones this client sends off the single in-flight slot
+/// ([`crate::client::Client::send_control`]).
 ///
 /// One list, consulted by the reply router; `Request::method()`'s strings are the same
 /// constants the server matches on.
 pub fn is_control_method(method: &str) -> bool {
-    matches!(method, "approval/respond" | "turn/steer" | "turn/interrupt")
+    matches!(
+        method,
+        "approval/respond" | "question/respond" | "turn/steer" | "turn/interrupt"
+    )
 }
 
 /// The roster position whose `name` — or, when no name matches, whose `model_tag` —

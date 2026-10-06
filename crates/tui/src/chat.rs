@@ -827,11 +827,17 @@ fn truncate_summary(text: &str) -> String {
 
 /// The per-tool args digest a card shows (spec §5 (v2)): `bash` → its `command`,
 /// `read`/`write`/`edit` → their `path`, `webfetch` → its `url` (webfetch.md §9.3), `websearch` →
-/// its `query` (docs/design/websearch.md), anything else → compact JSON truncated to
-/// [`SUMMARY_MAX_CHARS`]. Matching is on the tool NAME because the args are opaque JSON — the one
-/// place in the crate where a string, not a type, selects behavior; an unknown name falls to the
-/// JSON arm, never to a panic.
+/// its `query` (docs/design/websearch.md), `ask_user` → its first question
+/// ([`ask_user_summary`]), anything else → compact JSON truncated to [`SUMMARY_MAX_CHARS`].
+/// Matching is on the tool NAME because the args are opaque JSON — the one place in the crate
+/// where a string, not a type, selects behavior; an unknown name falls to the JSON arm, never to
+/// a panic.
 pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
+    if name == "ask_user"
+        && let Some(summary) = ask_user_summary(args)
+    {
+        return truncate_summary(&summary);
+    }
     let picked = match name {
         "bash" => args.get("command").and_then(|v| v.as_str()),
         "read" | "write" | "edit" => args.get("path").and_then(|v| v.as_str()),
@@ -851,6 +857,27 @@ pub fn args_summary(name: &str, args: &serde_json::Value) -> String {
             }
         }
     }
+}
+
+/// What an `ask_user` card says (docs/design/ask-user.md): the first question's text, or
+/// `N questions: ` and then that text when the call asks several. The question is the model's
+/// prose and may hold line breaks; every run of whitespace becomes one space (the tool's own
+/// `render_call` flattens the same way), so the line is one line without `truncate_summary`'s `⏎`
+/// — a character the web card flags as non-ASCII, as it does the `…` that cutting the generic
+/// JSON arm always appended to this tool's calls. `None` — so the caller falls to the JSON arm —
+/// when `questions` is not a list, is empty, or its first entry has no question text.
+fn ask_user_summary(args: &serde_json::Value) -> Option<String> {
+    let questions = args.get("questions")?.as_array()?;
+    let first = questions.first()?.get("question")?.as_str()?;
+    let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if first.is_empty() {
+        return None;
+    }
+    Some(if questions.len() > 1 {
+        format!("{} questions: {first}", questions.len())
+    } else {
+        first
+    })
 }
 
 /// The `Ok` outcome's preview lines (spec §5 (v2)): `read` digests to `"N lines"`; every
@@ -1870,6 +1897,84 @@ mod tests {
         assert_eq!(
             args_summary("grep", &json!({"query": "rust"})),
             r#"{"query":"rust"}"#
+        );
+    }
+
+    // `ask_user` → its first question's text, `N questions: ` ahead of it when there are several
+    // (docs/design/ask-user.md): the question is the thing a human scans the card for, and the
+    // generic arm's compact JSON is always cut with `…`, which the web card flags as non-ASCII on
+    // every question. The web client's `argsSummary` carries the identical arm.
+    #[test]
+    fn args_summary_shows_the_first_question_of_an_ask_user_call() {
+        let one = json!({"questions": [{
+            "question": "Which database should the project use?",
+            "header": "Database",
+            "options": [{"label": "SQLite"}, {"label": "Postgres"}]
+        }]});
+        let summary = args_summary("ask_user", &one);
+        assert_eq!(summary, "Which database should the project use?");
+        assert!(
+            summary.is_ascii(),
+            "nothing here may trip the web card's non-ASCII flag"
+        );
+        // Several questions: the count, then the first.
+        let many = json!({"questions": [
+            {"question": "Which database?", "options": [{"label": "a"}, {"label": "b"}]},
+            {"question": "Which cache?", "options": [{"label": "a"}, {"label": "b"}]},
+            {"question": "Which queue?", "options": [{"label": "a"}, {"label": "b"}]}
+        ]});
+        assert_eq!(
+            args_summary("ask_user", &many),
+            "3 questions: Which database?"
+        );
+        // Line breaks are legal in a question; they become spaces, so the one line stays ASCII
+        // (`⏎`, the other arms' flattening, is not).
+        let broken = json!({"questions": [{"question": "Pick one.\n\nBe quick about it."}]});
+        assert_eq!(
+            args_summary("ask_user", &broken),
+            "Pick one. Be quick about it."
+        );
+        // The same ~60-char budget as every other summary, the count included in it.
+        let long = json!({"questions": [
+            {"question": "q".repeat(80)},
+            {"question": "second"}
+        ]});
+        let summary = args_summary("ask_user", &long);
+        assert_eq!(summary.chars().count(), SUMMARY_MAX_CHARS + 1);
+        assert!(summary.starts_with("2 questions: qqq"), "{summary}");
+        assert!(summary.ends_with('…'));
+    }
+
+    // An `ask_user` call with no usable first question falls to the JSON arm — never a panic,
+    // never an invented question (the `webfetch` precedent above).
+    #[test]
+    fn args_summary_ask_user_without_a_usable_first_question_falls_back_to_json() {
+        assert_eq!(
+            args_summary("ask_user", &json!({"questions": []})),
+            r#"{"questions":[]}"#
+        );
+        assert_eq!(
+            args_summary("ask_user", &json!({"questions": [{"question": 7}]})),
+            r#"{"questions":[{"question":7}]}"#
+        );
+        assert_eq!(
+            args_summary("ask_user", &json!({"questions": [{"question": "  \n "}]})),
+            r#"{"questions":[{"question":"  \n "}]}"#
+        );
+        assert_eq!(
+            args_summary("ask_user", &json!({"questions": "Which?"})),
+            r#"{"questions":"Which?"}"#
+        );
+        // Empty args carry no summary, as for every other tool.
+        assert_eq!(args_summary("ask_user", &json!({})), "");
+    }
+
+    // Only `ask_user` takes the question arm: another tool's `questions` argument is just JSON.
+    #[test]
+    fn args_summary_only_ask_user_takes_the_question_arm() {
+        assert_eq!(
+            args_summary("grep", &json!({"questions": [{"question": "Which?"}]})),
+            r#"{"questions":[{"question":"Which?"}]}"#
         );
     }
 

@@ -49,9 +49,33 @@ export function truncateSummary(text: string): string {
   return oneLine;
 }
 
+/** What an `ask_user` card says: the first question's text, or `N questions: ` and then that text
+ * when the call asks several (the port of `ask_user_summary` in `crates/tui/src/chat.rs`). The
+ * question is the model's prose and may hold line breaks; every run of whitespace becomes one
+ * space, so the line is one line without `truncateSummary`'s `⏎` -- a character this card's
+ * sanitizer flags as non-ASCII, as it does the `…` that cutting the generic JSON arm always
+ * appended to this tool's calls. `undefined` -- so `argsSummary` falls to the JSON arm -- when
+ * `questions` is not a list, is empty, or its first entry has no question text. */
+function askUserSummary(args: unknown): string | undefined {
+  if (!isRecord(args) || !Array.isArray(args.questions)) {
+    return undefined;
+  }
+  const questions: unknown[] = args.questions;
+  const first = questions[0];
+  if (!isRecord(first) || typeof first.question !== "string") {
+    return undefined;
+  }
+  const text = first.question.split(/\s+/).filter((word) => word !== "").join(" ");
+  if (text === "") {
+    return undefined;
+  }
+  return questions.length > 1 ? `${questions.length} questions: ${text}` : text;
+}
+
 /** The per-tool args digest a card shows (`chat.rs:630-647`'s `args_summary`): `bash` -> its
  * `command`, `read`/`write`/`edit` -> their `path`, `webfetch` -> its `url`, `websearch` -> its
- * `query`, anything else -> compact JSON truncated to [`SUMMARY_MAX_CHARS`]. Matching is on the
+ * `query`, `ask_user` -> its first question, anything else -> compact JSON truncated to
+ * [`SUMMARY_MAX_CHARS`]. Matching is on the
  * tool NAME, exactly as the
  * Rust source does, because the args are opaque JSON -- an unknown name falls to the JSON arm,
  * never throws.
@@ -64,11 +88,16 @@ export function truncateSummary(text: string): string {
  *
  * The `websearch` arm is the port of the `"websearch"` arm `args_summary` gains in
  * `crates/tui/src/chat.rs` (`args.get("query")`), landed together for the same drift reason: the
- * query is shown as the model wrote it, flattened to one line and cut to the same budget. */
+ * query is shown as the model wrote it, flattened to one line and cut to the same budget.
+ *
+ * The `ask_user` arm is the port of `ask_user_summary`, the arm `args_summary` gains in the same
+ * file (docs/design/ask-user.md): see {@link askUserSummary}. */
 export function argsSummary(name: string, args: unknown): string {
   let picked: string | undefined;
   if (name === "bash" && isRecord(args) && typeof args.command === "string") {
     picked = args.command;
+  } else if (name === "ask_user") {
+    picked = askUserSummary(args);
   } else if (
     (name === "read" || name === "write" || name === "edit") &&
     isRecord(args) &&

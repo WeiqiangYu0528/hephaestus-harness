@@ -29,6 +29,7 @@ use crate::render;
 use crate::screens::approval::{self, PendingApproval};
 use crate::screens::model_picker::{self, ModelPickerState};
 use crate::screens::overlay::{self, OverlayState};
+use crate::screens::question::{self, PendingQuestion};
 use crate::screens::skills::{self, SkillEntry, SkillsOverlayState};
 use crate::theme;
 use crate::trace_stats::{self, NO_TIMING_YET};
@@ -71,6 +72,13 @@ pub struct SessionState {
     /// it outranks them for the keyboard: the other two are waiting on a human, this one has
     /// a turn waiting on it.
     pub approvals: Vec<PendingApproval>,
+    /// Questions the model has put to the human (`ask_user`), oldest first, the front one on
+    /// screen. Opened by the SERVER like an approval — a `Notification::QuestionRequest` for the
+    /// session this screen shows, with a turn parked on the answer — so it outranks the three
+    /// overlays for the keyboard; a pending APPROVAL outranks it, and the question's draft waits
+    /// in its own entry meanwhile (`screens/question.rs`). Only the attached session's questions
+    /// are ever queued.
+    pub questions: Vec<PendingQuestion>,
 }
 
 /// Handle one key on the session screen: `Ctrl+C` quits from anywhere (spec §5 (v2)); an
@@ -91,6 +99,11 @@ pub fn handle_key<W: Write>(app: &mut App<W>, key: KeyEvent) -> Vec<Effect> {
     // on a human.
     if !app.ui().approvals.is_empty() {
         return approval::handle_key(app, key);
+    }
+    // A question is the same kind of gate — a turn parked on a human — one step below an
+    // approval, and above the overlays for the same reason the approval is.
+    if !app.ui().questions.is_empty() {
+        return question::handle_key(app, key);
     }
     if app.ui().overlay.is_some() {
         return overlay::handle_key(app, key);
@@ -147,7 +160,7 @@ fn submit<W: Write>(app: &mut App<W>) -> Vec<Effect> {
 }
 
 /// `Esc` (spec §5 (v2)), precedence UNCHANGED — modal → composer-clear → interrupt: the
-/// modal cases (approval, `/sessions`, `/model`) are handled before this is reached, so
+/// modal cases (approval, question, `/sessions`, `/model`) are handled before this is reached, so
 /// here it clears a non-empty composer, and only with nothing to clear does it reach the
 /// turn.
 ///
@@ -575,10 +588,16 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     .areas(area);
 
     let current = app.session().map(|s| s.id.as_str().to_string());
+    // Whether the question modal is the one on screen: it draws below an approval, and it is the
+    // modal that owns a caret of its own (the "Other" row), so the composer's cursor yields.
+    let question_modal = app.ui().approvals.is_empty() && !app.ui().questions.is_empty();
     if !app.ui().approvals.is_empty() {
         // The approval modal takes the transcript area, ahead of the other two — same
         // precedence as `handle_key`'s, for the same reason (server-crate.md §6.4.5a).
         approval::draw(frame, app, transcript_area);
+    } else if question_modal {
+        // The question modal is next: same precedence as `handle_key`'s, same reason.
+        question::draw(frame, app, transcript_area);
     } else if app.ui().overlay.is_some() {
         // The modal overlay owns the transcript area while open (spec §5 (v2)); the
         // composer and status bar stay visible beneath it.
@@ -675,8 +694,12 @@ pub fn draw<W: Write>(frame: &mut Frame<'_>, app: &mut App<W>) {
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
     // The composer cursor (spec §5.2), inside the border: the box's inner origin plus the
     // 2-char prompt. Char == column holds for the ASCII editor content; wide-glyph
-    // columns arrive with a measured need (spec §12 Q1's instinct).
-    frame.set_cursor_position((inner.x + 2 + cursor.min(u16::MAX as usize) as u16, inner.y));
+    // columns arrive with a measured need (spec §12 Q1's instinct). Not set under the question
+    // modal, which owns the keyboard: a cursor blinking in the composer would say the typing
+    // goes there, when it goes to the modal's "Other" row (which draws its own caret).
+    if !question_modal {
+        frame.set_cursor_position((inner.x + 2 + cursor.min(u16::MAX as usize) as u16, inner.y));
+    }
 
     // The v2 status bar (spec §5 (v2)): turn state · heat gauge · model (or "no provider") ·
     // short session id · token totals · /help. The capability roster and versions moved to
@@ -2214,6 +2237,28 @@ mod tests {
         });
         assert!(app.update(key(KeyCode::BackTab)).is_empty());
         app.ui_mut().approvals.clear();
+
+        app.ui_mut().questions.push(PendingQuestion::new(
+            hephaestus_protocol::QuestionId(0),
+            SessionId::new("s1"),
+            vec![hephaestus_protocol::QuestionPrompt {
+                question: "Which database?".to_string(),
+                header: None,
+                options: vec![
+                    hephaestus_protocol::QuestionOption {
+                        label: "SQLite".to_string(),
+                        description: None,
+                    },
+                    hephaestus_protocol::QuestionOption {
+                        label: "Postgres".to_string(),
+                        description: None,
+                    },
+                ],
+                multiple: false,
+            }],
+        ));
+        assert!(app.update(key(KeyCode::BackTab)).is_empty());
+        app.ui_mut().questions.clear();
 
         app.ui_mut().overlay = Some(OverlayState::default());
         assert!(app.update(key(KeyCode::BackTab)).is_empty());

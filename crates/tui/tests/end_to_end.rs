@@ -2652,3 +2652,189 @@ fn enter_mid_turn_steers_the_running_turn_and_the_drain_reconciles_the_echo() {
     shut_down_and_assert_clean(harness);
     remove_db(&db_path);
 }
+
+// ---------------------------------------------------------------------------------------
+// (8) `ask_user`: the model stops mid-turn to ask, the modal answers (docs/design/ask-user.md;
+//     the T3c brief, 2026-10-06)
+// ---------------------------------------------------------------------------------------
+//
+// The same controls-bearing server as section (7), whose threaded turn installs the real
+// `ThreadedUser`: the turn thread parks inside the tool, the dispatch thread records the question
+// and sends `question/request`, and nothing else moves until `question/respond` arrives. The TUI
+// here is the only connection, so the answer goes back on the very connection that was sent the
+// question — the one the server accepts it from. As in (A) and (B) the server's own wait is what
+// synchronizes the test: no sleep, and nothing can arrive between the notification and the key.
+
+/// One model step that calls `ask_user` with `args` and stops for its result.
+fn ask_user_step(call_id: &str, args: serde_json::Value) -> StepScript {
+    vec![
+        Ok(ProviderEvent::ToolCallParsed {
+            block: 0,
+            call: ToolCallRef {
+                id: ToolCallId::new(call_id),
+                slot: 0,
+                name: "ask_user".to_string(),
+                args,
+            },
+        }),
+        Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::ToolUse,
+            usage: usage(),
+            cache: cache(),
+        }),
+    ]
+}
+
+/// The turn both `ask_user` tests run: one question with three options, then the closing step.
+fn ask_user_turn() -> TurnPlan {
+    TurnPlan::scripted(vec![
+        ask_user_step(
+            "ask1",
+            json!({"questions": [{
+                "question": "Which database should the project use?",
+                "header": "Database",
+                "options": [
+                    {"label": "SQLite", "description": "One file, no server to run."},
+                    {"label": "Postgres", "description": "A server, built for several writers."},
+                    {"label": "DuckDB"}
+                ]
+            }]}),
+        ),
+        end_turn_script(),
+    ])
+}
+
+/// The text of `call`'s `ToolResult`, as the model reads it.
+fn tool_result_text(harness: &Harness, call: &str) -> String {
+    let outcome = harness
+        .events()
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Surface(SurfaceEvent::ToolResult(result))
+                if result.call == ToolCallId::new(call) =>
+            {
+                Some(result.outcome.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{call} got no ToolResult"));
+    match outcome {
+        ToolOutcome::Ok { content } => content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("{call} did not end Ok: {other:?}"),
+    }
+}
+
+/// **(E) Answering.** A scripted turn calls `ask_user`; the modal opens on the `question/request`
+/// and renders the question; digit `2` jumps to Postgres and `Enter` — it is the only question —
+/// sends `question/respond` on the CONTROL path; the server records it, the modal closes, the
+/// `ToolResult` carries the chosen label, and the turn completes.
+#[test]
+fn an_ask_user_question_is_answered_from_the_modal_and_the_tool_result_carries_the_label() {
+    let db_path = unique_temp_path("ask-user-answer", "db");
+    let mut harness = start_controls(&db_path, vec![ask_user_turn()]);
+
+    harness.feed_line("pick a database for me");
+    harness.pump_until("the question/request that parks the turn", |app| {
+        !app.ui().questions.is_empty()
+    });
+
+    // The turn is parked inside the tool, and the modal shows what the model asked.
+    assert!(matches!(harness.app.turn(), TurnState::Running { .. }));
+    let screen = harness.snapshot().join("\n");
+    for needle in [
+        "Database",
+        "Which database should the project use?",
+        "1. SQLite",
+        "One file, no server to run.",
+        "2. Postgres",
+        "3. DuckDB",
+        "4. Other:",
+        "Esc dismiss all",
+    ] {
+        assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
+    }
+
+    // Jump to row 2 and pick it: the answer leaves on the control path at the keypress.
+    harness.press_keys(vec![key(KeyCode::Char('2')), key(KeyCode::Enter)]);
+    assert_eq!(
+        harness.app.client().control_in_flight(),
+        1,
+        "`question/respond` went out on the control path"
+    );
+    assert_eq!(
+        harness.app.ui().questions.len(),
+        1,
+        "the modal waits for the server's word before it closes"
+    );
+
+    harness.settle();
+
+    assert!(
+        harness.app.ui().questions.is_empty(),
+        "the reply and the `question/resolved` closed it"
+    );
+    assert_eq!(harness.app.client().control_in_flight(), 0);
+    let text = tool_result_text(&harness, "ask1");
+    assert!(
+        text.contains("Q1: Which database should the project use?")
+            && text.contains("A1: Postgres"),
+        "the tool result carries the chosen label: {text}"
+    );
+    // The card says the question, not the JSON of the call.
+    let card = harness.tool_card("ask1").expect("the ask_user card exists");
+    assert_eq!(card.summary, "Which database should the project use?");
+    assert!(
+        matches!(card.state, ToolCardState::Ok { .. }),
+        "{:?}",
+        card.state
+    );
+    // The turn completed, with nothing refused along the way.
+    assert_eq!(harness.app.turn(), TurnState::Idle);
+    assert!(harness.chat_texts().iter().any(|t| t == "done"));
+    assert!(
+        !harness
+            .app
+            .chat()
+            .items()
+            .iter()
+            .any(|item| matches!(item, ChatItem::TurnNote { .. } | ChatItem::Error(_))),
+        "{:?}",
+        harness.app.chat().items()
+    );
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}
+
+/// **(F) Dismissing.** The same question, answered `Esc`: `question/respond { answers: null }`
+/// goes out, and the model is told in so many words that the human dismissed it.
+#[test]
+fn esc_dismisses_an_ask_user_question_and_the_model_is_told() {
+    let db_path = unique_temp_path("ask-user-dismiss", "db");
+    let mut harness = start_controls(&db_path, vec![ask_user_turn()]);
+
+    harness.feed_line("pick a database for me");
+    harness.pump_until("the question/request that parks the turn", |app| {
+        !app.ui().questions.is_empty()
+    });
+
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.client().control_in_flight(), 1);
+    harness.settle();
+
+    assert!(harness.app.ui().questions.is_empty());
+    let text = tool_result_text(&harness, "ask1");
+    assert!(text.contains("dismissed"), "{text}");
+    assert_eq!(harness.app.turn(), TurnState::Idle);
+    assert!(harness.chat_texts().iter().any(|t| t == "done"));
+
+    shut_down_and_assert_clean(harness);
+    remove_db(&db_path);
+}

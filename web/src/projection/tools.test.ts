@@ -88,6 +88,51 @@ describe("argsSummary", () => {
     expect(argsSummary("bash", { query: "rust" })).toBe('{"query":"rust"}');
   });
 
+  // docs/design/ask-user.md: the question is the thing a person scans an `ask_user` card for, and
+  // the generic arm's compact JSON is always cut with `…`, which this card's sanitizer flags as
+  // non-ASCII on every question. Mirrors the `ask_user` arm added to `args_summary` in
+  // `crates/tui/src/chat.rs`.
+  it("picks ask_user's first question, which is plain ASCII when the question is", () => {
+    const one = {
+      questions: [{ question: "Which database should the project use?", header: "Database", options: [{ label: "SQLite" }, { label: "Postgres" }] }],
+    };
+    const summary = argsSummary("ask_user", one);
+    expect(summary).toBe("Which database should the project use?");
+    expect(/^[\x20-\x7e]*$/.test(summary)).toBe(true);
+  });
+
+  it("puts the count ahead of the first question when ask_user asks several", () => {
+    const options = [{ label: "a" }, { label: "b" }];
+    const many = {
+      questions: [
+        { question: "Which database?", options },
+        { question: "Which cache?", options },
+        { question: "Which queue?", options },
+      ],
+    };
+    expect(argsSummary("ask_user", many)).toBe("3 questions: Which database?");
+  });
+
+  it("turns a question's line breaks into spaces rather than the ⏎ marker, and cuts it at the shared budget with the count included", () => {
+    expect(argsSummary("ask_user", { questions: [{ question: "Pick one.\n\nBe quick about it." }] })).toBe("Pick one. Be quick about it.");
+    const long = argsSummary("ask_user", { questions: [{ question: "q".repeat(SUMMARY_MAX_CHARS + 20) }, { question: "second" }] });
+    expect(long).toBe(`2 questions: ${"q".repeat(SUMMARY_MAX_CHARS - "2 questions: ".length)}…`);
+    expect(Array.from(long).length).toBe(SUMMARY_MAX_CHARS + 1);
+  });
+
+  it("falls back to compact JSON for an ask_user call with no usable first question", () => {
+    expect(argsSummary("ask_user", { questions: [] })).toBe('{"questions":[]}');
+    expect(argsSummary("ask_user", { questions: [{ question: 7 }] })).toBe('{"questions":[{"question":7}]}');
+    expect(argsSummary("ask_user", { questions: [{ question: "  \n " }] })).toBe('{"questions":[{"question":"  \\n "}]}');
+    expect(argsSummary("ask_user", { questions: "Which?" })).toBe('{"questions":"Which?"}');
+    expect(argsSummary("ask_user", {})).toBe("");
+    expect(argsSummary("ask_user", null)).toBe("");
+  });
+
+  it("only ask_user takes the question arm: any other tool's questions argument is just JSON", () => {
+    expect(argsSummary("grep", { questions: [{ question: "Which?" }] })).toBe('{"questions":[{"question":"Which?"}]}');
+  });
+
   it("falls back to compact JSON for an unknown tool name", () => {
     expect(argsSummary("grep", { pattern: "x" })).toBe('{"pattern":"x"}');
   });
