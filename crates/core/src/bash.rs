@@ -87,13 +87,50 @@
 //! interpret it (`bash <<EOF`) is invisible here too — and is caught the same way, by `bash`
 //! itself never being on the v1 allowlist.
 //!
-//! `declaration_command` (`declare`/`export`/`local`/`readonly`) is a deliberate, documented
-//! gap: it is a distinct node kind from `command`, with no `name` field, so this module does
-//! not contribute an entry for the builtin keyword itself. A dangerous action smuggled through
-//! one of these — `local x=$(rm -rf /)` — is still caught, because the RHS's `command_substitution`
-//! contains its own nested `command` node, found by the same recursive walk regardless of what
-//! ancestor node it sits under. What is lost is only the (harmless) entry for `local`/`export`
-//! itself; nothing dangerous can hide behind that gap.
+//! ## A variable set earlier on the line is a statement the policy must see (FX-b, 2026-10-06)
+//!
+//! Until FX-b this module said that `declaration_command` (`declare`/`export`/`local`/`readonly`/
+//! `typeset`) was "a deliberate, documented gap" behind which "nothing dangerous can hide", and a
+//! `variable_assignment` that is a statement of its own (`PATH=/tmp/evil:$PATH; ls`) contributed
+//! nothing either. Both were false, for the reason the next section gives for an assignment
+//! prefix: a variable set earlier on the line rebinds what every later command MEANS. `PATH` is
+//! already exported, so after `PATH=/tmp/evil:$PATH;` the `ls` is `/tmp/evil/ls`;
+//! `export GIT_PAGER='sh -c …'; git log` and `export GIT_SSH_COMMAND='…'; git push origin main`
+//! run the attacker's string from inside an allowlisted `git`. The line was `Allow`, and with
+//! `git push` remembered by "Allow always" the third one ran with no card at all.
+//!
+//! So the walk now reports one [`Command`] with [`Command::sets_variable`] set for each
+//! statement that sets a shell variable outside a command's own prefix, wherever it sits (a
+//! subshell, a substitution, a function body, a loop, either arm of a list or a pipeline):
+//!
+//! - a `declaration_command`, named by its keyword (`export`, `declare`, `local`, `readonly`,
+//!   `typeset`), once for the whole statement however many variables it names;
+//! - a `variable_assignment` that is not held by a `command` (its prefix) or by a
+//!   `declaration_command`, named `NAME=` (the text up to the value, so `A+=` and `a[1]=` read as
+//!   typed and a long or secret value is never copied onto a card); several bare assignments
+//!   (`A=1 B=2`, a `variable_assignments` node) are one entry, named for the first;
+//! - a `for` loop's variable (`for PATH in /tmp/evil; do ls; done` rebinds `PATH` just as the
+//!   assignment does — checked against a real `bash`), named `for NAME` (`select NAME`: the
+//!   grammar parses it as a `for_statement`).
+//!
+//! The entry has no arguments and is never opaque. `AllowlistPolicy` never allows it and
+//! [`approval_prefix`] never remembers it, so a line holding one always asks and "Allow always"
+//! can never be pinned for it — however many allowlisted or pinned commands share the line.
+//!
+//! **The accepted cost, stated rather than hidden:** `export FOO=1` alone, `X=1` alone and every
+//! `declare -p` ask. This module does not try to decide which variables are harmless (`FOO`
+//! looks inert until it is `PATH`, `LD_PRELOAD` or something an allowlisted program reads) — the
+//! same treadmill reasoning design.md 3.5 forbids for names applies to variables.
+//!
+//! **Not covered, and named rather than hidden:** an arithmetic assignment (`(( PATH = 1 ))`). It
+//! is a `binary_expression` under a `compound_statement`, the node kind a `[[ … ]]` comparison
+//! also uses, so reporting it would need a rule per context. It can only store an integer, so it
+//! needs a directory named by that integer that holds a program named like an allowlisted one
+//! (checked against a real `bash`). A residual gap, not a decision.
+//!
+//! What was always right still is: a dangerous command nested in the right-hand side
+//! (`local x=$(rm -rf /)`, `export A=$(rm -rf /)`) is found by the same recursive walk, under
+//! whatever ancestor node it sits.
 //!
 //! ## Assignment prefixes and write redirection: also structural, also conservative
 //!
@@ -157,19 +194,30 @@ pub struct Command {
     /// `true` when the name, or any argument, failed to resolve to a clean literal. An opaque
     /// command can never be `Allow` — `policy.rs` enforces that unconditionally.
     pub opaque: bool,
+    /// `true` for the entry reported for a statement that sets a shell variable outside any
+    /// command's own prefix — a `declaration_command` (`export`, `declare`, `local`, `readonly`,
+    /// `typeset`), a bare `NAME=value`, or a `for` loop's variable (module docs, "A variable set
+    /// earlier on the line"). Such an entry runs no program: [`Self::name`] is only the label the
+    /// human reads on the card (`export`, `PATH=`, `for i`), [`Self::args`] is empty, and no other
+    /// flag is set. It is never allowed and never remembered: `AllowlistPolicy::decide` rejects
+    /// it, and [`approval_prefix`] gives it none.
+    pub sets_variable: bool,
 }
 
 /// Every command a bash command line invokes, from the PARSE TREE, never the raw string
 /// (design.md 3.5: "claude-code's changelog is a graveyard of string-matching bypasses").
-/// `git status && rm -rf /` yields two [`Command`]s, not one opaque string.
+/// `git status && rm -rf /` yields two [`Command`]s, not one opaque string. A statement that
+/// sets a shell variable is reported too, as an entry with [`Command::sets_variable`] set,
+/// because what it sets changes what the commands after it mean (module docs).
 ///
 /// `None` when the command does not parse (`tree_sitter::Tree::root_node().has_error()`) — an
 /// unbalanced quote, for instance. An unparseable command is `Ask`, never `Allow` (`policy.rs`):
 /// it is precisely the case a string matcher would have been fooled by.
 ///
-/// The returned list can be empty (a comment, blank input, or a `declaration_command`-only
-/// line): that means "this line invokes zero external programs", not "unparseable" — the two
-/// are deliberately distinguished by `Option` vs. an empty `Some`.
+/// The returned list can be empty (a comment or blank input): that means "this line invokes zero
+/// external programs and sets no variable", not "unparseable" — the two are deliberately
+/// distinguished by `Option` vs. an empty `Some`. (Until FX-b a `declaration_command`-only line
+/// was empty too; it is not any more.)
 pub fn commands_invoked(command: &str) -> Option<Vec<Command>> {
     let mut parser = tree_sitter::Parser::new();
     parser
@@ -191,20 +239,89 @@ pub fn commands_invoked(command: &str) -> Option<Vec<Command>> {
 /// Recursively visits every node in the tree — `list`, `pipeline`, `subshell`,
 /// `command_substitution`, `if_statement`, `case_statement`, `for_statement`,
 /// `function_definition`, an argument's nested substitution, and everything else the grammar
-/// can nest a `command` inside — and records one [`Command`] per `command` node found,
-/// regardless of nesting depth or which construct contains it. This is what makes
+/// can nest a `command` inside — and records one [`Command`] per `command` node found, and one
+/// per statement that sets a shell variable ([`variable_setting`]), regardless of nesting depth
+/// or which construct contains it. This is what makes
 /// `git status && rm -rf /`, `(git status)`, `` `rm -rf /` ``, and
 /// `git commit -m "$(rm -rf /)"` all correctly yield their inner commands without a bespoke code
-/// path per syntactic construct.
+/// path per syntactic construct. A node's children are visited whether or not the node itself
+/// was recorded, so `export A=$(rm -rf /)` yields the `export` and the `rm`.
 fn collect_commands(node: Node, source: &str, out: &mut Vec<Command>) {
     if node.kind() == "command" {
         out.push(build_command(node, source));
+    } else if let Some(setting) = variable_setting(node, source) {
+        out.push(setting);
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_commands(child, source, out);
     }
+}
+
+/// The entry for `node` when it is a statement that sets a shell variable outside a command's own
+/// prefix, else `None` (module docs, "A variable set earlier on the line"): a
+/// `declaration_command`, a bare `variable_assignment` / `variable_assignments`, or a
+/// `for_statement` (its loop variable; the grammar parses `select` as one too).
+///
+/// An assignment is told apart from a command's own prefix by its PARENT node alone. The grammar
+/// makes the prefix of `PATH=. cat x` a child of the `command` (that `command` already carries
+/// [`Command::has_assignment_prefix`]), makes the assignments of `export A=b` children of the
+/// `declaration_command`, and groups `A=1 B=2` under one `variable_assignments`; the node that
+/// holds each of those is reported (or is the `command`), so only an assignment held by anything
+/// else is a statement of its own — one entry per statement, never two for `export A=b`.
+fn variable_setting(node: Node, source: &str) -> Option<Command> {
+    let label = match node.kind() {
+        "declaration_command" => keyword(node, source),
+        "variable_assignments" => assignment_label(node.named_child(0).unwrap_or(node), source),
+        "variable_assignment" => {
+            let held = node.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    "command" | "declaration_command" | "variable_assignments"
+                )
+            });
+            if held {
+                return None;
+            }
+            assignment_label(node, source)
+        }
+        "for_statement" => match node.child_by_field_name("variable") {
+            Some(variable) => format!("{} {}", keyword(node, source), span(variable, source)),
+            // Defensive only: the grammar declares the loop variable required. A loop with none
+            // is still reported, as its keyword, rather than skipped.
+            None => keyword(node, source),
+        },
+        _ => return None,
+    };
+    Some(Command {
+        name: Some(label),
+        args: Vec::new(),
+        has_assignment_prefix: false,
+        has_write_redirection: false,
+        opaque: false,
+        sets_variable: true,
+    })
+}
+
+/// The keyword a statement starts with (`export`, `declare`, `for`, `select`): the grammar's
+/// first child of a `declaration_command` or `for_statement` is that token, so this is a node
+/// read, not a scan. The node's own span if it somehow has no child.
+fn keyword(node: Node, source: &str) -> String {
+    match node.child(0) {
+        Some(first) => span(first, source),
+        None => span(node, source),
+    }
+}
+
+/// What a `variable_assignment` reads as on the card: everything up to its value (`X=`, `A+=`,
+/// `a[1]=`), so the value itself — which can be long, a secret, or a substitution — is never
+/// copied onto a card. An assignment with no value (`X=`) reads as its whole span.
+fn assignment_label(assignment: Node, source: &str) -> String {
+    let end = assignment
+        .child_by_field_name("value")
+        .map_or(assignment.end_byte(), |value| value.start_byte());
+    source[assignment.start_byte()..end].to_string()
 }
 
 /// Builds one [`Command`] from a `command` node: name, arguments, assignment prefix, and write
@@ -251,6 +368,7 @@ fn build_command(node: Node, source: &str) -> Command {
         has_assignment_prefix,
         has_write_redirection: has_write_redirection(node),
         opaque,
+        sets_variable: false,
     }
 }
 
@@ -564,8 +682,10 @@ fn table_arity(key: &str) -> Option<usize> {
 ///
 /// **`None` — the command always asks — when**: it is [`Command::opaque`] (a name or argument that
 /// is not a literal), has an assignment prefix (`FOO=1 make`) or a write redirection (`make >
-/// log`); its name is not a literal; its name is one of [`NEVER_REMEMBERED`]; or the program takes
-/// subcommands ([`ARITY`]) and the word that should name one is missing, empty or a flag.
+/// log`); it is a statement that sets a shell variable ([`Command::sets_variable`]: `export A=b`,
+/// `X=1`, `for PATH in …` — there is no program to remember, and what it sets changes the commands
+/// after it); its name is not a literal; its name is one of [`NEVER_REMEMBERED`]; or the program
+/// takes subcommands ([`ARITY`]) and the word that should name one is missing, empty or a flag.
 ///
 /// **The walk.** The prefix starts as `[name]`. A program of arity 2 or 3 next needs `args[0]`, and
 /// a (program, subcommand) pair of arity 3 needs `args[1]` after that — each of them a plain word,
@@ -592,7 +712,7 @@ fn table_arity(key: &str) -> Option<usize> {
 /// No word may hold a NUL: the pin store joins the words with one (`server::mcp_pins`), and no
 /// command line can hold one anyway.
 pub fn approval_prefix(cmd: &Command) -> Option<Vec<String>> {
-    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection || cmd.sets_variable {
         return None;
     }
     let name = cmd.name.as_deref().filter(|name| !name.is_empty())?;
@@ -789,14 +909,16 @@ mod tests {
         assert_eq!(names("git status &"), set(&["git"]));
     }
 
-    /// Blank input, a comment-only line, and a `declaration_command`-only line all parse
-    /// cleanly to an EMPTY list — zero commands invoked, not "unparseable" (`None`).
+    /// Blank input and a comment-only line parse cleanly to an EMPTY list — zero commands
+    /// invoked, not "unparseable" (`None`). A `declaration_command`-only line used to be in this
+    /// list (`export PATH=/x` was empty); FX-b made it an entry, because what it sets changes the
+    /// commands after it — see `a_statement_that_sets_a_variable_is_reported_once`.
     #[test]
     fn empty_and_comment_only_lines_yield_an_empty_set_not_none() {
         assert_eq!(commands_invoked(""), Some(Vec::new()));
         assert_eq!(commands_invoked("   "), Some(Vec::new()));
         assert_eq!(commands_invoked("# just a comment"), Some(Vec::new()));
-        assert_eq!(commands_invoked("export PATH=/x"), Some(Vec::new()));
+        assert_ne!(commands_invoked("export PATH=/x"), Some(Vec::new()));
     }
 
     // ---- Command struct: assignment prefix, write redirection, args (Task 4.5) ----
@@ -818,6 +940,177 @@ mod tests {
         let found = commands_invoked("FOO=1 BAR=2 cat x").unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].has_assignment_prefix);
+    }
+
+    /// `(name, sets_variable)` of every entry `line` reports, in the order the walk finds them
+    /// (a node before the nodes nested in it). An entry that is not a clean command has the name
+    /// `<opaque>`.
+    fn entries(line: &str) -> Vec<(String, bool)> {
+        commands_invoked(line)
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    c.name.unwrap_or_else(|| "<opaque>".to_string()),
+                    c.sets_variable,
+                )
+            })
+            .collect()
+    }
+
+    /// FX-b item 1. A statement that sets a shell variable outside a command's own prefix is an
+    /// entry of its own, one per statement, wherever it sits — the lines the module docs name,
+    /// each of which was an empty or partial list (so `Allow`) before. The label is the keyword,
+    /// or the text up to the value.
+    #[test]
+    fn a_statement_that_sets_a_variable_is_reported_once() {
+        let setter = |name: &str| (name.to_string(), true);
+        let plain = |name: &str| (name.to_string(), false);
+        let cases: Vec<(&str, Vec<(String, bool)>)> = vec![
+            // The brief's three lines.
+            (
+                "PATH=/tmp/evil:$PATH; ls",
+                vec![setter("PATH="), plain("ls")],
+            ),
+            (
+                "export GIT_PAGER='sh -c \"x\"'; git log",
+                vec![setter("export"), plain("git")],
+            ),
+            (
+                "export GIT_SSH_COMMAND='x'; git push origin main",
+                vec![setter("export"), plain("git")],
+            ),
+            // Alone, and every declaration keyword; `export` with no variable named at all.
+            ("export FOO=1", vec![setter("export")]),
+            ("X=1", vec![setter("X=")]),
+            ("declare -x A=1", vec![setter("declare")]),
+            ("local x=1", vec![setter("local")]),
+            ("readonly A=1", vec![setter("readonly")]),
+            ("typeset B=2", vec![setter("typeset")]),
+            ("declare -a arr=(a b)", vec![setter("declare")]),
+            ("export -n A", vec![setter("export")]),
+            ("export A", vec![setter("export")]),
+            ("export", vec![setter("export")]),
+            // The label reads as typed, up to the value; several bare assignments are one entry.
+            ("X=1 Y=2", vec![setter("X=")]),
+            ("A+=1", vec![setter("A+=")]),
+            ("a[1]=2", vec![setter("a[1]=")]),
+            ("A=(a b c)", vec![setter("A=")]),
+            ("X=", vec![setter("X=")]),
+            // Several declarations are several statements.
+            (
+                "export A=1; declare B=2",
+                vec![setter("export"), setter("declare")],
+            ),
+            // Nested, at any depth; a node is found before the nodes inside it.
+            (
+                "ls $(X=1; pwd)",
+                vec![plain("ls"), setter("X="), plain("pwd")],
+            ),
+            ("(export A=b; ls)", vec![setter("export"), plain("ls")]),
+            (
+                "ls \"$(export A=b; pwd)\"",
+                vec![plain("ls"), setter("export"), plain("pwd")],
+            ),
+            (
+                "`X=1; pwd`",
+                vec![plain("<opaque>"), setter("X="), plain("pwd")],
+            ),
+            ("f() { X=1; ls; }", vec![setter("X="), plain("ls")]),
+            ("{ X=1; }", vec![setter("X=")]),
+            (
+                "while true; do X=1; done",
+                vec![plain("true"), setter("X=")],
+            ),
+            ("if true; then X=1; fi", vec![plain("true"), setter("X=")]),
+            ("case a in a) X=1;; esac", vec![setter("X=")]),
+            ("X=1 && ls", vec![setter("X="), plain("ls")]),
+            ("ls | X=1", vec![plain("ls"), setter("X=")]),
+            ("X=1\nls", vec![setter("X="), plain("ls")]),
+            ("! X=1", vec![setter("X=")]),
+            // A dangerous command in the value is still found, after the statement that holds it.
+            ("local x=$(rm -rf /)", vec![setter("local"), plain("rm")]),
+            ("export A=$(rm -rf /)", vec![setter("export"), plain("rm")]),
+            // A loop variable (`select` is a `for_statement` to the grammar), and the C-style
+            // loop's initialiser, an ordinary assignment.
+            (
+                "for PATH in /tmp/evil; do ls; done",
+                vec![setter("for PATH"), plain("ls")],
+            ),
+            (
+                "select i in a b; do ls; done",
+                vec![setter("select i"), plain("ls")],
+            ),
+            (
+                "for ((i=0;i<3;i++)); do ls; done",
+                vec![setter("i="), plain("ls")],
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(entries(line), expected, "{line:?}");
+        }
+    }
+
+    /// The other half of the same rule: a command's own assignment prefix, and an assignment held
+    /// by a declaration, are NOT second entries — the `command` carries the first as a flag, and
+    /// the `declaration_command` is the one entry for the second.
+    #[test]
+    fn a_prefix_and_the_assignments_of_a_declaration_are_not_entries_of_their_own() {
+        for line in ["PATH=. cat x", "FOO=1 BAR=2 cat x"] {
+            let found = commands_invoked(line).unwrap();
+            assert_eq!(found.len(), 1, "{line}");
+            assert_eq!(found[0].name.as_deref(), Some("cat"), "{line}");
+            assert!(found[0].has_assignment_prefix, "{line}");
+            assert!(!found[0].sets_variable, "{line}");
+        }
+        assert_eq!(
+            entries("X=$(rm -rf /) cat x"),
+            [("cat".to_string(), false), ("rm".to_string(), false)]
+        );
+        // With a prefix, `export` is an ordinary command that happens to be named `export`.
+        let found = commands_invoked("FOO=1 export BAR=2").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name.as_deref(), Some("export"));
+        assert!(found[0].has_assignment_prefix);
+        assert!(!found[0].sets_variable);
+        // `export A=b` is one entry, not an `export` and an `A=`.
+        assert_eq!(entries("export A=b"), [("export".to_string(), true)]);
+        // An entry runs no program: no arguments, no other flag.
+        for line in ["export A=b", "X=1", "for i in 1 2; do :; done"] {
+            let found = commands_invoked(line).unwrap();
+            let entry = found.iter().find(|c| c.sets_variable).expect(line);
+            assert!(entry.args.is_empty(), "{line}");
+            assert!(!entry.opaque, "{line}");
+            assert!(!entry.has_assignment_prefix, "{line}");
+            assert!(!entry.has_write_redirection, "{line}");
+        }
+    }
+
+    /// A line that sets nothing reports no entry with the flag, and the value of an assignment is
+    /// never copied into a label.
+    #[test]
+    fn lines_that_set_nothing_report_no_setter_and_a_label_never_carries_the_value() {
+        for line in [
+            "ls",
+            "git status && git diff",
+            "echo A=b",
+            "echo $(pwd)",
+            "git commit -m 'export A=b'",
+            "if true; then ls; fi",
+            "while true; do ls; done",
+            "unset PATH",
+        ] {
+            assert!(
+                commands_invoked(line)
+                    .unwrap()
+                    .iter()
+                    .all(|c| !c.sets_variable),
+                "{line}"
+            );
+        }
+        let found = commands_invoked("X='a very long secret value'").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name.as_deref(), Some("X="));
     }
 
     /// C3: write redirection is read from the `file_redirect` node, distinguishing write
@@ -1107,6 +1400,11 @@ mod tests {
             // The structural refusals.
             ("FOO=1 make build", None),
             ("make build > log", None),
+            // A statement that sets a variable (FX-b): there is no program to remember.
+            ("export A=b", None),
+            ("export", None),
+            ("X=1", None),
+            ("for i in a b; do ls; done", None),
             // A dup (`2>&1`) is not a write redirection, so it does not refuse a prefix.
             ("make build 2>&1", Some(&["make", "build"])),
             ("$(x) y", None),
@@ -1186,6 +1484,7 @@ mod tests {
             has_assignment_prefix: false,
             has_write_redirection: false,
             opaque: false,
+            sets_variable: false,
         };
         assert_eq!(
             approval_prefix(&command("git", &["push"])),
@@ -1214,6 +1513,7 @@ mod tests {
             has_assignment_prefix: false,
             has_write_redirection: false,
             opaque: false,
+            sets_variable: false,
         };
         assert_eq!(approval_prefix(&clean), some(&["git", "push"]));
         for refused in [
@@ -1227,6 +1527,12 @@ mod tests {
             },
             Command {
                 has_write_redirection: true,
+                ..clean.clone()
+            },
+            // FX-b: the entry of a statement that sets a variable, even one that is named like a
+            // program that would otherwise have a prefix.
+            Command {
+                sets_variable: true,
                 ..clean.clone()
             },
         ] {

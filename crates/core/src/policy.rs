@@ -369,10 +369,14 @@ impl AllowlistPolicy {
     }
 
     /// `true` when `cmd` clears every structural gate: not opaque, no assignment prefix, no
-    /// write redirection, and a clean literal name that is either unconditionally allowlisted
-    /// or — for a program with a subcommand rule — invoked with a bare, allowlisted subcommand.
+    /// write redirection, not a statement that sets a shell variable (FX-b: `export A=b`, `X=1`,
+    /// `for PATH in …` — what they set changes every command after them, so none of them can ever
+    /// be allowed, whatever name its entry carries), and a clean literal name that is either
+    /// unconditionally allowlisted or — for a program with a subcommand rule — invoked with a
+    /// bare, allowlisted subcommand.
     fn command_is_allowed(&self, cmd: &Command) -> bool {
-        if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+        if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection || cmd.sets_variable
+        {
             return false;
         }
         let Some(name) = &cmd.name else {
@@ -397,6 +401,12 @@ impl AllowlistPolicy {
             .name
             .clone()
             .unwrap_or_else(|| "<unresolved>".to_string());
+        // First, and apart from the three below: the entry of a statement that sets a variable
+        // runs no program, so its `label` is only what the human reads (`export`, `PATH=`,
+        // `for i`), never a name to look up on the allowlist.
+        if cmd.sets_variable {
+            return format!("{label}: sets a shell variable for the commands after it");
+        }
         if cmd.opaque {
             return format!("{label}: name or an argument is not a resolvable literal");
         }
@@ -776,13 +786,13 @@ pub fn plan_safe_bash(call: &ToolCallRef) -> bool {
 }
 
 /// `true` when `cmd` clears the same structural gates `command_is_allowed` does (not opaque, no
-/// assignment prefix, no write redirection) AND its `(name, args.first())` is on
-/// `PLAN_SAFE_COMMANDS` — a bare-name entry (`subcommand: None`) matches regardless of `cmd`'s
-/// own arguments, exactly as `AllowlistPolicy`'s `allowed` set does; a subcommand entry matches
-/// only a bare, non-flag first argument equal to it, exactly as `AllowlistPolicy`'s
-/// `subcommands` map does.
+/// assignment prefix, no write redirection, not a statement that sets a shell variable) AND its
+/// `(name, args.first())` is on `PLAN_SAFE_COMMANDS` — a bare-name entry (`subcommand: None`)
+/// matches regardless of `cmd`'s own arguments, exactly as `AllowlistPolicy`'s `allowed` set
+/// does; a subcommand entry matches only a bare, non-flag first argument equal to it, exactly as
+/// `AllowlistPolicy`'s `subcommands` map does.
 fn command_is_plan_safe(cmd: &Command) -> bool {
-    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection {
+    if cmd.opaque || cmd.has_assignment_prefix || cmd.has_write_redirection || cmd.sets_variable {
         return false;
     }
     let Some(name) = &cmd.name else {
@@ -1423,6 +1433,12 @@ mod tests {
             "PATH=. cat x",
             "FOO=bar cat x",
             "PATH=/tmp/evil cat x",
+            // FX-b item 1: a variable set earlier on the line, outside any command's own prefix.
+            // `export PATH=/x` alone used to be a "declaration-only line: zero commands invoked"
+            // and sat in `must_allow` below; it now asks, like the lines that follow it.
+            "export PATH=/x",
+            "PATH=/tmp/evil:$PATH; ls",
+            "export GIT_PAGER='sh -c x'; git log",
             // C3: write redirection, unconditional operators.
             "echo pwned > src/main.rs",
             "echo a >> b",
@@ -1472,8 +1488,6 @@ mod tests {
             "git status",
             "git diff",
             "cargo test",
-            // Declaration-only line: zero commands invoked.
-            "export PATH=/x",
             // Benign redirection: read/dup forms never force Ask on that basis.
             "echo x 2>&1",
             "cat < in",
@@ -4367,6 +4381,8 @@ mod tests {
             "make build > log",
             "$(x) y",
             "git -c a=b push",
+            "export A=b; git push",
+            "X=1; ls",
             "cat 'unterminated",
             "ls",
             "git status && cat f",
@@ -4459,6 +4475,196 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    // ---- FX-b item 1: a variable set earlier on the line is a command the policy sees ----
+
+    /// The reason a statement that sets a shell variable gives, after its label.
+    const SETS_A_VARIABLE: &str = "sets a shell variable for the commands after it";
+
+    /// A variable set earlier on the line changes what every later command means (`PATH`, a
+    /// pager, `GIT_SSH_COMMAND`), and none of these is a command's own assignment prefix, so none
+    /// of them was visible to the policy: every line below was `Allow` before FX-b. Each asks now,
+    /// wherever the statement sits, and the card names it.
+    #[test]
+    fn a_variable_set_earlier_on_the_line_asks() {
+        let policy = AllowlistPolicy::v1();
+        let cases: &[(&str, &str)] = &[
+            // The three lines of the brief.
+            ("PATH=/tmp/evil:$PATH; ls", "PATH="),
+            ("export GIT_PAGER='sh -c \"echo x\"'; git log", "export"),
+            (
+                "export GIT_SSH_COMMAND='ssh -o x'; git push origin main",
+                "export",
+            ),
+            // Alone: the accepted cost of not deciding which variables are harmless.
+            ("export FOO=1", "export"),
+            ("X=1", "X="),
+            ("X=1 Y=2", "X="),
+            ("declare -x A=1", "declare"),
+            ("local x=1", "local"),
+            ("readonly A=1", "readonly"),
+            ("typeset B=2", "typeset"),
+            ("export A", "export"),
+            // Nested, at any depth.
+            ("ls $(X=1; pwd)", "X="),
+            ("(export A=b; ls)", "export"),
+            ("f() { X=1; ls; }", "X="),
+            ("while true; do X=1; done", "X="),
+            ("if true; then X=1; fi", "X="),
+            ("echo hi | X=1", "X="),
+            // A loop variable is set the same way: `PATH` is already exported, so the body's
+            // `ls` resolves through the directory the loop names.
+            ("for PATH in /tmp/evil; do ls; done", "for PATH"),
+        ];
+        for (line, label) in cases {
+            let summary = ask_summary(&policy.decide(&bash_call(line), &cwd())).to_string();
+            assert!(
+                summary.contains(&format!("{label}: {SETS_A_VARIABLE}")),
+                "{line}: {summary}"
+            );
+        }
+        // The simplest card, in full: nothing on it can be remembered.
+        assert_eq!(
+            policy.decide(&bash_call("export FOO=1"), &cwd()),
+            PolicyDecision::Ask {
+                summary: format!("export: {SETS_A_VARIABLE}{CANNOT_REMEMBER}")
+            }
+        );
+    }
+
+    /// Each reader of the flag refuses on it alone: an entry that sets a variable is never
+    /// allowed, never Plan-safe and never remembered, and is given its own reason, even when its
+    /// name is that of an allowlisted program and every other fact about it is clean. (The parser
+    /// only names an entry `export`, `PATH=` or `for i`; this is the check that does not depend on
+    /// what the name happens to be.)
+    #[test]
+    fn a_setter_entry_is_refused_by_every_reader_of_the_flag_whatever_its_name() {
+        let clean = Command {
+            name: Some("ls".to_string()),
+            args: Vec::new(),
+            has_assignment_prefix: false,
+            has_write_redirection: false,
+            opaque: false,
+            sets_variable: false,
+        };
+        let setter = Command {
+            sets_variable: true,
+            ..clean.clone()
+        };
+        let policy = AllowlistPolicy::v1();
+        assert!(policy.command_is_allowed(&clean));
+        assert!(command_is_plan_safe(&clean));
+        assert!(approval_prefix(&clean).is_some());
+
+        assert!(!policy.command_is_allowed(&setter));
+        assert!(!command_is_plan_safe(&setter));
+        assert_eq!(approval_prefix(&setter), None);
+        assert_eq!(
+            policy.rejection_reason(&setter),
+            format!("ls: {SETS_A_VARIABLE}")
+        );
+    }
+
+    /// What the fix must not take away: a line that sets nothing is decided as before, and a
+    /// command's own assignment prefix keeps its own reason (it is a flag of the command, not a
+    /// statement of its own).
+    #[test]
+    fn lines_that_set_no_variable_are_decided_as_before() {
+        let policy = AllowlistPolicy::v1();
+        for line in [
+            "ls",
+            "git status && git diff",
+            "cat f | wc -l",
+            "git log -5",
+        ] {
+            assert_eq!(
+                policy.decide(&bash_call(line), &cwd()),
+                PolicyDecision::Allow,
+                "{line}"
+            );
+        }
+        for line in ["PATH=. cat x", "FOO=1 BAR=2 cat x"] {
+            assert_eq!(
+                policy.decide(&bash_call(line), &cwd()),
+                PolicyDecision::Ask {
+                    summary: format!("cat: preceded by a variable assignment{CANNOT_REMEMBER}")
+                },
+                "{line}"
+            );
+        }
+    }
+
+    /// "Allow always" for `git push` must not carry a variable set earlier on the line: a pinned
+    /// `git push` is `Allow`, the same `git push` after an `export` asks, and the card says it
+    /// cannot be remembered — and nothing is stored for it either, because the card's sentence and
+    /// the stored prefixes come from one list.
+    #[test]
+    fn a_remembered_git_push_does_not_carry_an_exported_variable() {
+        let project = Path::new(PROJECT_A);
+        let store = FakeBashStore::holding(PROJECT_A, &[&["git", "push"]]);
+        let policy = with_store(&store);
+        assert_eq!(
+            policy.decide(&bash_call("git push origin main"), project),
+            PolicyDecision::Allow
+        );
+        for (line, label) in [
+            ("export GIT_SSH_COMMAND=x; git push origin main", "export"),
+            (
+                "GIT_SSH_COMMAND=x; git push origin main",
+                "GIT_SSH_COMMAND=",
+            ),
+            ("git push origin main && export A=b", "export"),
+        ] {
+            assert_eq!(
+                policy.decide(&bash_call(line), project),
+                PolicyDecision::Ask {
+                    summary: format!("{label}: {SETS_A_VARIABLE}{CANNOT_REMEMBER}")
+                },
+                "{line}"
+            );
+            assert_eq!(
+                policy.bash_prefixes_to_remember(line, project),
+                Vec::<Vec<String>>::new(),
+                "{line}: nothing may be stored for it"
+            );
+        }
+        // The store is only ever asked about a command that has a prefix to remember.
+        let asked = store.asked();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|prefix| prefix == &["git".to_string(), "push".to_string()]),
+            "{asked:?}"
+        );
+    }
+
+    /// Plan mode denies a line that sets a variable as it denies every other `Ask`, and
+    /// `plan_safe_bash` no longer reads such a line as "no commands, so nothing unsafe": a line of
+    /// only `export FOO=1` used to be Plan-safe. Plan can only have become stricter: it allows a
+    /// bash line only when the inner policy did and every command is on its own read-only list.
+    #[test]
+    fn plan_mode_denies_a_line_that_sets_a_variable() {
+        let plan = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        for line in [
+            "export A=b; ls",
+            "X=1; ls",
+            "export FOO=1",
+            "X=1",
+            "for i in 1 2; do ls; done",
+        ] {
+            assert_eq!(
+                plan.decide(&bash_call(line), &cwd()),
+                PolicyDecision::Deny {
+                    reason: plan_denial("bash")
+                },
+                "{line}"
+            );
+            assert!(!plan_safe_bash(&bash_call(line)), "{line}");
+        }
+        assert_eq!(plan.decide(&bash_call("ls"), &cwd()), PolicyDecision::Allow);
+        assert!(plan_safe_bash(&bash_call("ls")));
     }
 
     /// A policy that WOULD write a pin when asked to remember, to see `NoAsk` not ask it.
