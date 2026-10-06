@@ -139,6 +139,18 @@ with the detail.
 §13.2, §13.5 and §13.6 stay recorded gaps with no follow-up. `docs/design/webfetch.md:377` still names
 `.hephaestus-evicted/`; that one is the webfetch pipeline's to fix.
 
+**F1 closed 2026-10-06 (FX-c).** Each session saves its oversized tool outputs in its own folder: the
+session id is one more path segment under the project's eviction folder,
+`projects/<key>/evicted/<session id>/<t>-<s>-<slot>.txt`. A fork made the collision certain: it shares the
+source's project and numbers its turns on from the cut, so its turn N replaced the file the source's turn
+N had saved. The repair is not the one F1 proposed. `AgentIngredients::build` is unchanged, and
+`session_eviction_dir` (`crates/server/src/dispatch.rs`) narrows `cfg.eviction_dir` in the four places that
+go on to `Agent::new`: the inline and the threaded turn (top-level, forked and detached-child sessions) and
+`TurnDelegate::run` and `ChannelTurnDelegate::run` in `delegate.rs` (blocking children). Store-minted ids
+pass through unchanged, any other byte becomes `%XX` and an empty id `%`, so an id read back from a
+database is always one relative path component. Nothing was moved or deleted: old side-cars stay where they
+are and old transcripts' paths still resolve. The two `delegate.rs` call sites have no test of their own.
+
 **§12.8 as applied.** README's "Where state lives" adds two things to §12.8's text, both from §1:
 the `<key>.log` beside the registry record, and one sentence naming what stays in the project
 (`hephaestus.toml`, `.mcp.json`, `.hephaestus/`). Without the second, "keeps its own state out of your
@@ -159,6 +171,11 @@ project folder" would mislead anyone who finds `.hephaestus/MEMORY.md` in their 
 | `.git/refs/hephaestus/turns/…` and their objects | the repo's own `.git` | **unchanged** | they are that repository's git objects (diffs.md §2.5), not working-tree files |
 | `$HEPH_STATE_DIR/{mcp.json, hooks.json, mcp-approvals.json}` | state dir | **unchanged** | already there |
 | an existing `./hephaestus.db` (+`-wal`/`-shm`) and `./.hephaestus-evicted/` | — | **never opened, moved or deleted** unless `--db` names the database | the ruling: no migration. Old sessions' eviction notices name absolute paths, so they keep resolving (§7.4) |
+
+*Two additions, 2026-10-06. The `evicted/` row now has the session id before the file name,
+`evicted/<session id>/<t>-<s>-<slot>.txt` (§7.3, FX-c). And a rewind's safety snapshots are refs beside the
+turn refs, under `.git/refs/hephaestus/restores/` ([rewind.md](rewind.md) §5): the repository's own
+objects, like the turn refs.*
 
 **The rule this table enforces:** the project folder holds only files a human wrote or curates,
 plus whatever the agent's tools are asked to edit. Hephaestus's own bookkeeping lives under one
@@ -723,6 +740,11 @@ needs a session-scoped path: a session id in `eviction_dir`, which the server kn
 crosses the `core`/`server` seam, which this change deliberately does not touch. **Filed as a
 follow-up (§13), not fixed here.**
 
+*Closed 2026-10-06 (FX-c; §0.1's F1 has the detail).* Each session now saves under its own folder,
+`evicted/<session id>/`. `session_eviction_dir` appends the id in the four places that turn `build`'s parts
+into a running session, so §7.2's "no call site changes" no longer holds for those four, and `build`'s
+signature did not change. The text above is the state of 2026-10-02.
+
 ### 7.4 Old side-cars
 
 `./.hephaestus-evicted/` is left untouched, like the old database. Old sessions' `Shadow`s name
@@ -1069,7 +1091,7 @@ repository's `.git` under `refs/hephaestus/`.
 ## 13. Named gaps and follow-ups
 
 1. **Cross-session eviction file collision** (§7.3). Pre-existing, unchanged in practice by this
-   move. Follow-up: a session-scoped side-car path.
+   move. Follow-up: a session-scoped side-car path. **Closed 2026-10-06 (FX-c):** §7.3, §0.1's F1.
 2. **`--no-daemon`, `repl` and `serve` on stdio never consult the registry,** so any of them
    beside a daemon on the same `--db` is two writers. Pre-existing (gateway Q10's family) and not
    widened.

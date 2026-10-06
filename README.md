@@ -31,8 +31,8 @@ Hephaestus keeps its own state out of your project folder, under `$HEPH_STATE_DI
 (default `~/.hephaestus`):
 
 - `projects/<key>/hephaestus.db` — the event log for one project folder (`<key>` is the folder's
-  path with `/` → `-`, plus a hash), with SQLite's `-wal`/`-shm` and `evicted/` (full bodies of
-  oversized tool outputs) beside it.
+  path with `/` → `-`, plus a hash), with SQLite's `-wal`/`-shm` and `evicted/<session id>/` (full
+  bodies of oversized tool outputs, one folder per session) beside it.
 - `daemons/<key>.json` — the running daemon's registry record (mode 0600), with its `<key>.log`
   beside it.
 - `mcp.json`, `hooks.json`, `mcp-approvals.json` — user-scope config, and what you approved with
@@ -43,7 +43,9 @@ Files you write or curate stay in the project: `hephaestus.toml`, `.mcp.json`, a
 
 `--db PATH` overrides the database. An older `./hephaestus.db` is left untouched; run with
 `--db ./hephaestus.db` to keep using it. In a git repository, turn snapshots live in that
-repository's `.git` under `refs/hephaestus/`.
+repository's `.git` under `refs/hephaestus/`. So does the copy of your files that a rewind saves before
+it puts them back (`refs/hephaestus/restores/`): the web client can fork a session from any message and,
+in a git repository, rewind the project's files to it, with an Undo (docs/design/rewind.md).
 
 ## Development
 

@@ -608,6 +608,10 @@ method is unknown and make capability negotiation a lie — hence the dedicated 
 | `blob/get` | `Blobs` | no — session-less, content-addressed | served |
 | `skill/list` | `Skills` | no — it reads the session *summary*'s cwd, then the filesystem | served (both splits, skills-plan.md Task 11/12) |
 | `mcp/servers` | `Models` | no — daemon-level; reads the three MCP scope files and, for `save`/`remove`, writes the user-scope `mcp.json` | served (both splits; docs/design/mcp.md §14, 2026-10-05) |
+| `question/respond` | `Approvals` | no — it names no session; a control method (§6.4), accepted while a turn runs | served (docs/design/ask-user.md §5, 2026-10-06) |
+| `approval/remembered` | `Approvals` | no — daemon-level; `list` answers from the pin store's memory, `remove` rewrites the pin file | served (docs/design/bash-approvals.md §6, 2026-10-06) |
+| `session/fork` | `Sessions` | no — it reads the source's rows from SQL, and the fork it makes is loaded | served (docs/design/rewind.md §6, 2026-10-06) |
+| `workspace/undoRestore` | `Diffs` | no — it reads the session *summary* (for its `cwd`), never the log, so the session need not be live | served (docs/design/rewind.md §6, 2026-10-06) |
 
 *(Table amended for Task 18: `session/delete`'s residency cell — "no — it loads on demand" —
 is the first cell in this table that is neither a flat yes/no/SQL-only. `hide_session` (Ruling
@@ -667,6 +671,12 @@ this clause is closed**; see §4.2a's own resolution note.)*
 streamed replacement `log/export` was always going to need already existed under a different
 name: `log/events`. A client now exports by paging it from `Seq(0)` and writing the file
 itself. See §10 Q7.)*
+
+*(Table amended 2026-10-06: four rows for methods that landed after the last amendment, each in its own
+spec. `question/respond` and `approval/remembered` join `Approvals`. `session/fork` joins `Sessions` and
+`workspace/undoRestore` joins `Diffs`. None needs a loaded session: a fork reads its source from disk
+(`SessionStore::fork_session`), and an undo reads only the session's summary. The table still has no rows
+for `turn/diff`, `session/setMode` and `websearch/key`.)*
 
 **Residency is a real precondition, and it must be visible.** A session on disk is not
 automatically in memory: only `session/resume` loads one. Methods marked "yes" answer `-32001`

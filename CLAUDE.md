@@ -129,7 +129,7 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
 | `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md) / ask_user (docs/design/ask-user.md; always advertised, reaching the human only through the `UserOperations` seam `server` implements) / websearch (docs/design/websearch.md), config-gated: advertised only when a search key is configured, reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto) | — |
-| `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
+| `vcs` | git snapshot capture, unified-diff rendering and restore (a rewind to a snapshot: the one entry point that writes the user's files, docs/design/rewind.md); drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
 | `hooks` | Hook runner: one child process per invocation, claude-code's contract adopted unchanged (`hooks.json`, JSON on stdin, exit code + optional structured stdout back); spawn/stdin/bounded-wait/kill-and-reap plus the detached-observer reaper, the config loader, the payload builders and the §5.4 tool-name table — no runtime, no regex crate (docs/design/hooks.md §1.1) | events |
 | `fetch` | webfetch's HTTP client: the one URL parser, the address guard (refuses loopback, private, link-local and metadata addresses, pinning the resolved IP), one hop at a time over `ureq` with redirects handed back to the model, the HTML-to-markdown converter, the HTTP(S) proxy route (docs/design/webfetch.md), and one key-bearing JSON POST for search providers (https only, never follows a redirect) | — |
@@ -309,6 +309,16 @@ real daemon takes that path any more.
    every existing `handle` test stays pure. A turn thread's own "Allow always" write
    (`PinStore::pin_bash` and its siblings, inside `Policy::remember`) is not this entry: it runs
    on the turn thread. The rest is in docs/design/bash-approvals.md.
+6. `session/fork` and `workspace/undoRestore` (`SessionStore::fork_session` and
+   `hephaestus_vcs::{restore, find_restore_snapshot, manifest}`, `crates/server/src/dispatch.rs`,
+   2026-10-06) — git on the dispatch thread, as the per-turn snapshot does. A rewind (`session/fork` with
+   `restore_files`) and an undo each run over a dozen `git` children (probes, `cat-file`, `add`,
+   `write-tree`, `commit-tree`, `update-ref`, `read-tree` and two `diff-tree`), each bounded by the
+   5-second `SNAPSHOT_TIMEOUT`. A plain fork runs no git, but it copies the source's whole log there: it
+   reads the log twice, checks every copied event twice and writes one SQLite transaction, with no bound
+   on the log's length. Both block only the append server, between other sessions' turn appends, and
+   never run inside a turn. A rewind and an undo are refused while any session has a live turn, a fork
+   while its source has one. The rest is in docs/design/rewind.md.
 
 **What this list still does not enumerate, named rather than left implicit (concurrent-turns-
 plan.md Task 4, Global Constraint 5): `vcs` capture — twice per turn, `Baseline` at `turn/submit`
@@ -363,7 +373,15 @@ split: a turn's events stream at append time, and `Steering` (mid-turn
 timeout) are **served** everywhere. A genuine `Ask` with nobody attached to hear it — no
 control writer and an idle `Connections` — no longer waits out that timeout: `ChannelApprover`
 falls back to the ingredients-built approver (`DenyingApprover` unless a real one is configured)
-and returns its decision immediately, minting no `ApprovalId`. `Blobs` (`blob/put`/`blob/get`),
+and returns its decision immediately, minting no `ApprovalId`. *(Corrected 2026-10-06: that holds for the
+stdio server only. On a gateway daemon a control writer stays attached for the daemon's life: `gateway`
+attaches each admitted connection's writer (`Server::attach_control_writer`) and nothing clears it, because
+`Server::nobody_can_hear` needs `local_writer` absent and `Inbound::Disconnected` clears it only for
+`ConnectionId::LOCAL`, which `gateway` never uses. So an approval or a question asked while no client is
+connected waits for one, up to 30 minutes, and is sent again to a client that subscribes
+(`replay_threaded_pending_approval`, `replay_pending_questions`). This is kept on purpose for the GUI
+clients, so that a page that reloads finds the prompt still waiting: docs/design/ask-user.md §9.)*
+`Blobs` (`blob/put`/`blob/get`),
 `Models` (`models/list`), `Diffs` (`turn/diff`) and — since 2026-09-02 — `Compaction`
 (`turn/compact`) were already served in BOTH of the old capability splits unconditionally, since
 none depended on the control inbox — a blob is content-addressed and session-less, the model
@@ -1038,18 +1056,21 @@ rules in short form.)
   build's daemon still serves; remove it at 1.0, or once the maintainer rules no pre-change daemon
   can still run. **Version cost:** `SCHEMA_VERSION`/`PROTOCOL_VERSION`/`DB_SCHEMA_VERSION` +0,
   `DaemonRecord` +0 fields (its file name changed), zero lines of code in `core` and `web/`.
-  **Gaps (§13):** a cross-session eviction collision, no Electron notice, no retention sweep.
+  **Gaps (§13):** a cross-session eviction collision, no Electron notice, no retention sweep. *(The
+  first is closed 2026-10-06, FX-c: each session saves oversized tool output in its own folder,
+  `evicted/<session id>/`, state-dir.md §7.3.)*
 
   **The `ask_user` tool has landed** (2026-10-06) — spec [ask-user.md](docs/design/ask-user.md).
   Mid-turn the model asks the human one to four multiple-choice questions, and the answers return as
   the tool result. A threaded turn holds a `ThreadedUser` that parks the turn thread while the
   dispatch thread records the question and never blocks. The inline test path and every child
-  session get `NoUser`, and a child is never offered the tool. **Version cost:**
+  session get `NoUser`, and a child is never offered the tool. The TUI shows a question in its own
+  modal (`crates/tui/src/screens/question.rs`, 2026-10-06). **Version cost:**
   `PROTOCOL_VERSION` 25 → 26, `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, `catalog()` +1, no new
   crate, dependency or `Capability` arm. **Gaps (§9):** on a gateway daemon "nobody to ask" never
-  fires, so a question with no client connected waits up to 30 minutes; the TUI has no modal yet;
-  the Mac app's Approve menu does nothing for a question; a half-filled web card resets when the
-  session changes.
+  fires, so a question with no client connected waits up to 30 minutes; the TUI modal cannot go back
+  to an earlier question; the Mac app's Approve menu does nothing for a question; a half-filled web
+  card resets when the session changes.
 
   **"Allow always" for bash has landed** (2026-10-06) — spec
   [bash-approvals.md](docs/design/bash-approvals.md). It used to remember nothing for `bash`. It now
@@ -1061,8 +1082,33 @@ rules in short form.)
   `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, `catalog()` +0, no new crate, dependency or `Capability`
   arm, one dispatch-thread IO entry (5, above). **Gaps (§9):** a remembered bare name such as `rm`
   is broad; MCP approvals are not listed in Settings; a daemon keeps its own in-memory copy of the
-  pin file; a numeric argument is now a clean literal, and a follow-up to keep a `number` that
-  holds an expansion opaque was in flight.
+  pin file; a numeric argument is now a clean literal, and a `number` that holds an expansion stays
+  opaque (`74a505c`, the same day).
+
+  **Fork and rewind have landed** (2026-10-06) — spec [rewind.md](docs/design/rewind.md).
+  `session/fork` copies a session's log up to a message into a new session, every event on the `Seq` it
+  had. With `restore_files` it first puts the project's files back to how they were when that message was
+  sent, after saving the current state under `refs/hephaestus/restores/`. `workspace/undoRestore` reverses
+  a restore and can itself be undone. A rewind needs a git repository and a session inside the daemon's
+  own project, and is refused while any session has a live turn; other projects get fork only. The web
+  client has both and the TUI neither. **Version cost:** `PROTOCOL_VERSION` 27 → 28,
+  `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0 (a restore is recorded only by its git ref, so Undo lasts until
+  the page reloads), `catalog()` +0, no new crate, dependency or `Capability` arm, one dispatch-thread IO
+  entry (6, above). **Gaps (§11):** the restore covers the whole repository and is not atomic; a path
+  ignored now but tracked in the snapshot is overwritten without a copy; a session inside a submodule
+  checkout gets no snapshots; a fork copies the whole log on the dispatch thread with no bound.
+
+  **Security fixes, 2026-10-06.** Fix batches FX-a, FX-b and FX-c closed holes found in the day's own
+  work. `50b9502`: a line that sets or exports a shell variable (`PATH=/tmp/evil:$PATH; ls`) was `Allow`;
+  it now always asks and is never remembered (the hole is older than "Allow always"). `74a505c` and FX-c:
+  a `>&` operand is a descriptor only when it is plain digits, so `>&10#12`, `>&0x1` and `>&16#$(cmd)`
+  are file writes that ask. `d24dfee` and `9b5d2db`: `vcs` refuses a repository whose config sets
+  `core.worktree` (a restore rewrote files outside the project) and sets `GIT_NO_LAZY_FETCH` and
+  `GIT_ALLOW_PROTOCOL` on every call (a planted promisor remote ran a command). `7aabafb`: one spelling of
+  the project keys, looks up and lists a bash pin, and a file lock closes the read-modify-write window on
+  the pin file. `bb977e2`: only a connection shown a question may answer it. `14803ca` and `2d87788`:
+  every `ask_user` text is trimmed, capped and screened. FX-c also gave each session its own eviction
+  folder and limited rewind and undo to the daemon's own project.
 
 ## Where the docs are
 

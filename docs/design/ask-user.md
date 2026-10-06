@@ -1,7 +1,8 @@
 # `ask_user` — the model asks the human a question, mid-turn
 
 Status: **LANDED 2026-10-06** on branch `gui-design`. The Rust half is `ca64288` (`PROTOCOL_VERSION`
-26). The web card is `d8372dd`. The TUI modal is a separate task and has not landed. Parent
+26). The web card is `d8372dd`. The TUI modal is `a66df55` (§7.1). Fixes landed the same day:
+`14803ca` and `2d87788` (the tool's text rules, §2) and `bb977e2` (who may answer, §5). Parent
 decisions: [subagents.md](subagents.md) §5.3, [permission-modes.md](permission-modes.md) §3.2,
 [hooks.md](hooks.md) §5.4.
 
@@ -26,9 +27,22 @@ empty), `header` (optional, at most 12 characters), `options` (2 to 4 entries, t
 first) and `multiple` (optional, default false: may the human pick more than one option; `null`
 counts as not set). Each option has a `label` (required, not empty, unique within its question, and
 named exactly by an answer) and an optional `description`. An unknown argument at any level fails,
-and so does any rule above. Each failure is `invalid_args`, and a rule about one question or
-option names it by its 1-based position. These are the only ways the tool fails. The human can
-always type an answer instead of picking an option.
+and so does any rule above or in the next paragraph. Each failure is `invalid_args`, and a rule
+about one question or option names it by its 1-based position. These are the only ways the tool
+fails. The human can always type an answer instead of picking an option.
+
+**Every text is trimmed, capped and screened** (`14803ca`, `2d87788`), because what the model writes
+reaches a human's screen. Trimming comes first. Every later check, and the `UserOperations` seam, sees
+the trimmed text, so `"Yes"` and `"Yes "` are one label, and a `header` or `description` that is empty
+once trimmed is absent. The caps count characters: `question` 500, `label` 60, `description` 200 and
+`header` 12. The 12 is Claude Code's. The other three are sized to the web card (five lines, one line,
+two lines), and no peer sets one. A text may not hold a control character (a line feed is allowed in
+`question` and `description`, not in `header` or `label`), a text-direction control (U+061C, U+200E,
+U+200F, U+202A to U+202E, U+2066 to U+2069) or an invisible zero-width character (U+200B, U+2060,
+U+FEFF). The two joiners, U+200C and U+200D, pass: they join letters in Persian and Indic scripts, and
+U+200D builds emoji such as a woman and a laptop. A refusal names the question (and option) by
+position, the field and the fault, and names a character by its code point without repeating it.
+`input_schema` states each cap as `maxLength`.
 
 Every other ending is a normal result with its own text:
 
@@ -88,12 +102,24 @@ with a `parent` link is not a child.
 option `{label, description | null}`. `answers` is a list of `QuestionAnswer`, `{selected, text |
 null}`: the labels picked, spelled as the prompt spelled them, and the text typed. `question` is a
 `QuestionId`, a `u64` the server mints. It is strictly increasing for the process's life and never
-reused. Every connection is told the same id, and any of them may answer it.
+reused. Every connection that is shown the question is told the same id, and any of those may answer
+it, and no other (below).
 
 | Error | When | The question afterwards |
 |---|---|---|
-| `-32007`, `ErrorData::Question { question }` | The id is unknown or already resolved. That includes a second answer after the first won, and an answer that arrives after the turn gave up. | Gone. |
+| `-32007`, `ErrorData::Question { question }` | The id is unknown or already resolved. That includes a second answer after the first won, and an answer that arrives after the turn gave up. It is also what a connection gets that was never shown the question. | Gone. For a connection that was never shown it: unchanged, still pending. |
 | `-32602`, with a sentence naming the fault | The answers break a rule below. | Still pending, so the client can fix them and resend. |
+
+**Only a connection that was shown a question may answer it** (`bb977e2`, 2026-10-06).
+`question/respond` names only a number, and the numbers are sequential. Before this fix any attached
+client could answer or dismiss a question it was never shown, and its text then entered that session's
+model context. Now `dispatch_question_response` takes the answering connection and accepts it only if it
+is in the question's `told` list: the connections `handle_ask` sent the request to, plus each late
+subscriber the server re-sent it to (`replay_pending_questions`). A connection that is attached but not
+subscribed is not on the list until it subscribes. Anyone else gets the error an unknown id gets, before
+the answers are looked at, so the number does not show that a question is live, and the question stays
+pending for the connections that can answer. The in-process local connection is an ordinary member of
+`told`.
 
 The rules `validate_answers` applies, all of them: one answer per question; each answer has at
 least one label or text that is not blank; every label is exactly one of that question's labels,
@@ -151,9 +177,44 @@ must already be waiting, or the turn would take one more step.
   subscriber). `question/respond` is a `CONTROL` method in `runtime/methods.ts`. Transport loss
   clears the queue, and the server's re-send brings the question back.
 
-The TUI has compile-forced no-op arms and shows nothing: its modal is a separate task that has
-not landed. Until it does, a question reaching a TUI waits for another client, an interrupt or the
-30 minutes.
+The TUI has its own modal (§7.1). Both clients draw the call's line in the transcript the same way
+(§7.2).
+
+### 7.1 The TUI modal
+
+`crates/tui/src/screens/question.rs` (`a66df55`, 2026-10-06) is the twin of the approval modal. Until
+it landed the TUI ignored `question/request`, and a terminal user's turn hung until the 30 minutes ran
+out.
+
+- **Where.** It opens over the transcript for a question of the session on screen, and owns the
+  keyboard. A pending approval outranks it for keys and screen, and the question's draft waits in its
+  own queue entry, so it comes back untouched. Another session's question is not queued, and switching
+  session drops the queue: the server sends a question again to a client that subscribes while it is open.
+- **What it shows.** One question at a time ("Question 2 of 3", "(+N queued)"): the header, the question
+  (line breaks kept, wrapped, never cut), the options numbered from 1 with dimmed descriptions, and a last
+  "Other: " row that takes typed text.
+- **Keys.** Up and Down move, clamped. A digit 1 to 9 jumps to that row. In a single choice, Enter picks
+  the highlighted row and moves on. In a multiple choice, Space toggles and Enter confirms, and Enter
+  with nothing toggled and nothing typed says so and waits. On the "Other" row every printable key is
+  text, digits and Space included, and Enter confirms a non-blank text. Enter on the last question sends
+  every answer. Esc sends `answers: null`, which dismisses the whole set (the web card ignores Escape).
+  Answers go out in option order, with trimmed text or none. In a single choice a picked option and typed
+  text are rivals, and the pick is what is sent.
+- **Sending.** `question/respond` is a control request, so it goes off the single in-flight slot (the
+  turn it answers holds the slot). Every key is inert until the server answers. The modal stays up until
+  then: `-32602` keeps it and shows the server's message, and `ErrorData::Question` or `question/resolved`
+  closes it and opens the next queued question.
+- **Gate.** It needs `Capability::Approvals`. A request or a resolved from a server that did not
+  advertise it is refused with a banner, and nothing is sent against such a server.
+
+### 7.2 The call's summary line, in both clients
+
+A card for an `ask_user` call shows the first question's text, or `N questions: <first>` when the call
+asks several. Whitespace is collapsed and the line is cut at the same 60 characters as every summary
+(`args_summary` in `crates/tui/src/chat.rs`, `argsSummary` in `web/src/projection/tools.ts`; `a66df55`).
+Before, the generic arm showed JSON cut with an ellipsis, which the web card flags as non-ASCII on every
+question. When `questions` is not a list, is empty or its first entry has no question text, both fall back
+to that JSON arm.
 
 ## 8. Version cost
 
@@ -165,7 +226,10 @@ not landed. Until it does, a question reaching a TUI waits for another client, a
 - `catalog()` +1: `ask_user`, appended last, after `webfetch`. Every `catalog_with` set carries it.
 - The hooks tool-name table's `PASS_THROUGH` list 5 → 6 (`crates/hooks/src/names.rs`, hooks.md
   §5.4): `AskUserQuestion` is a namesake, not a counterpart, so hooks must not match it by name.
-- `crates/tui` and `crates/cli` took compile-forced arms for the new variants. The TUI's are no-ops.
+- `crates/tui` and `crates/cli` took compile-forced arms for the new variants. The TUI's were no-ops
+  until `a66df55` (§7.1).
+- The same-day fixes cost no version. `14803ca` adds four `maxLength` lines to each of the three
+  catalog snapshots in `crates/tools/tests/`. `bb977e2` and `a66df55` change no wire type.
 
 ## 9. Known gaps
 
@@ -175,7 +239,8 @@ not landed. Until it does, a question reaching a TUI waits for another client, a
   asked while no client is connected waits up to 30 minutes for one to come back, instead of
   answering "nobody to ask" at once, and the last-listener row of §6 never fires. Approvals share
   the test and the gap. The wait has a use: a web page that reloads is sent the pending question
-  again, where an instant answer would have decided for the human.
+  again, where an instant answer would have decided for the human. It is kept on purpose for the GUI
+  clients, and CLAUDE.md's "Server and client" says so (corrected 2026-10-06).
 - **The Mac app's Approve menu does nothing while a question is pending.** Its items (Allow Once,
   Allow Always, Deny) are enabled whenever `data-approval` is not `none`, and a question sets it.
   Each item clicks a `data-approval-decision` button, and the question card has none.
@@ -184,3 +249,5 @@ not landed. Until it does, a question reaching a TUI waits for another client, a
   does the same.
 - **There is no dedicated capability.** `question/respond` rides `Approvals`, so a build cannot
   advertise approvals without questions, or the reverse.
+- **The TUI modal cannot go back.** It asks one question at a time and has no key that returns to an
+  earlier one. Esc dismisses the whole set. The web card shows every question at once.

@@ -1,9 +1,11 @@
 # "Allow always" for bash — remember a command prefix, per project
 
 Status: **LANDED 2026-10-06** on branch `gui-design`. The Rust half is `52fb8ed`
-(`PROTOCOL_VERSION` 27). The Settings section is `f0e0767`. Parent decisions: [mcp.md](mcp.md)
-§6.4–§6.5 (the pin store, `Policy::remember`), [permission-modes.md](permission-modes.md) §3.2,
-[subagents.md](subagents.md) §5.3.
+(`PROTOCOL_VERSION` 27). The Settings section is `f0e0767`. Four fixes landed the same day: `50b9502` (a
+line that sets a variable asks, §2), `74a505c` (a numeric argument, §9), `7aabafb` (one spelling of the
+project, and a lock on the file, §4) and "FX-c" (the `>&` operand, §2). Parent decisions:
+[mcp.md](mcp.md) §6.4–§6.5 (the pin store, `Policy::remember`),
+[permission-modes.md](permission-modes.md) §3.2, [subagents.md](subagents.md) §5.3.
 
 ---
 
@@ -48,6 +50,37 @@ core.sshCommand=evil push` has a flag that carries its own code. It must not rid
 remembered `git push`, and it must not become the prefix `git`, which would approve every git
 command. So it has no prefix. `AllowlistPolicy::command_is_allowed` closes the same hole for the
 built-in `git` and `cargo` entries with its `args[0]` rule.
+
+**A variable set earlier on the line always asks** (`50b9502`, 2026-10-06). A statement that sets a shell
+variable used to add no command to the parse walk, so only the commands after it were judged.
+`PATH=/tmp/evil:$PATH; ls` was `Allow`: `PATH` is already exported, so after the first statement the `ls`
+is `/tmp/evil/ls`. `export GIT_PAGER='sh -c …'; git log` was `Allow` too, and runs the attacker's string
+from inside an allowlisted `git`. The hole is older than "Allow always". With `git push` remembered,
+`export GIT_SSH_COMMAND=…; git push origin main` also ran with no card at all.
+
+The walk now reports one entry for each such statement, wherever it sits (a subshell, a substitution, a
+function body, a loop, either side of `&&` or `|`): an `export`, `declare`, `local`, `readonly` or
+`typeset`; a bare `NAME=value`; and the variable of a `for` or `select` loop. The entry runs no program.
+It is named for the human (`export`, `PATH=`, `for PATH`), and it is never allowed and never remembered.
+So the whole line asks, however many allowlisted or remembered commands share it. The card says "`export`:
+sets a shell variable for the commands after it", and that "Allow always" cannot remember the line. A
+command's own prefix (`PATH=. cat x`) is not a second entry: it keeps its own reason, "preceded by a
+variable assignment".
+
+**The accepted cost:** a bare `export FOO=1`, `X=1` alone and every `declare -p` ask. The code does not
+try to say which variables are harmless, because `FOO` looks inert until it is `PATH` or `LD_PRELOAD`. In
+Plan mode this only gets stricter (Ask becomes Deny there, and a line of only `export` is no longer
+Plan-safe by default). **Not covered:** an arithmetic assignment such as `(( PATH = 1 ))`.
+
+**A `>&` operand is a descriptor only when it is plain digits** (FX-c, 2026-10-06). `>&WORD` duplicates a
+descriptor only when `WORD` is a digit string. Any other word is a file name, and the redirect writes it.
+The grammar's `number` is wider than digits: `0x1`, `10#12` and `16#foo` are `number`s too, and bash
+creates a file with each of those names after `>&` (checked against bash 3.2.57). Until FX-c the parser took every `number` as a
+descriptor, so `echo x >&10#12` was `Allow` and wrote a file with no card. Now the operand must be a
+`number` whose own text is only decimal digits (`is_fd_number`). Everything else is a write redirection:
+the line asks and cannot be remembered. `2>&1`, `>&2` and `>&-` still write nothing. A leading minus
+(`>&-1`) counts as a write: bash closes the descriptor for it, so that can only ask once more than needed.
+(An operand that carries an expansion, `>&16#$(cmd)`, has been a write since `74a505c`.)
 
 **Matching is exact equality of derived prefixes, never starts-with.** A command passes only when
 its own prefix equals a remembered one for the same project. A remembered `git push` says nothing
@@ -104,13 +137,34 @@ value is `{"project", "prefix", "pinned_at"}`. The project is the `cwd` the poli
 so the same words in another directory are another pin. A pin that cannot be keyed (an empty
 prefix, a NUL in a word, a path that is not UTF-8) is not remembered, and it is not an error.
 
+**One spelling of the project is used to store, look up and list a prefix** (`7aabafb`, 2026-10-06).
+The project is keyed as its canonical path, or as given when that cannot be resolved
+(`project_spelling`). The same helper serves `pin_bash`, `BashApprovals::remembered` and
+`remembered_list`. Before, a pin was stored and looked up under the spelling the session used (`/work/p/`,
+a symlink) but listed under the daemon's canonical workspace, so it was honoured and never listed, and
+the person could not remove it. The file system is touched once per key built: after an "Allow always",
+on a click in Settings, and in `remembered` only for a command the allowlist already rejected and only
+while the store holds a bash pin. The answer is not cached, because a cached one would keep applying a
+pin to whatever a re-pointed symlink now names. A pin written earlier under a spelling that is not
+canonical stays in the file, unmatched and unlisted: the command asks again, and the new approval is keyed
+canonically.
+
 **`persist` became read-modify-write.** One pin file is shared by every project's daemon, and each
 daemon has its own `PinStore`. The old `persist` wrote this process's whole in-memory map with
 `fs::write`, so the second daemon to pin anything dropped what the first had pinned since it
 started. Now every change goes through `PinStore::mutate`. It re-reads the file as it is now,
 applies one insert or one remove, writes atomically (`write_private_file`: a scratch file, then a
-rename), and makes the same change in memory. One window remains: there is no lock between the
-read and the rename, so two daemons pinning in the same few milliseconds could still lose one.
+rename), and makes the same change in memory.
+
+**The window between the read and the rename is closed by a file lock** (`7aabafb`, 2026-10-06). The
+whole write runs under an exclusive lock (`File::try_lock`) on a sidecar file, `<file>.lock` (mode `0600`,
+never deleted). It is not a lock on the pin file itself, which every write replaces by rename. Before it,
+a daemon that had read the file just before another removed a pin wrote that pin back, and two daemons
+writing at once could drop one change. The wait is bounded and never blocks: the lock is tried every 5 ms
+for up to 2 s (`FILE_LOCK_WAIT`, 140 times the worst of 240 measured writes), because
+`approval/remembered`'s `remove` writes on the dispatch thread. A lock that cannot be taken in time is a
+failed write like any other: the pin still holds in memory, and `remove` says it was not saved. The lock
+covers every write to the file, MCP, web and search pins included.
 
 ## 5. The lattice
 
@@ -184,7 +238,11 @@ below "MCP servers". `ui/rememberedModel.ts` holds its pure decisions.
 - **One parser change rode along: a numeric argument is now a clean literal.** `head -n 3 f` and
   `git log -5` no longer ask, and `npm run dev -- --port 3000` can be remembered. The grammar's
   `number` has a second form, a base then `${…}` or `$(…)` (`10#${X}`), whose value is not known.
-  At `52fb8ed` it is read as a literal. A follow-up to keep it opaque was in flight on
-  2026-10-06.
+  At `52fb8ed` it was read as a literal. **Fixed the same day, `74a505c`:** a `number` is a clean
+  literal only when it has no expansion inside (no named child, `is_literal_number`). The second form is
+  opaque, like a bare `${X}`, and the command inside it is still collected. The same test decides a `>&`
+  operand (§2). The bare `10#$X` is not a `number` at all: the grammar fails to parse it, and a line that
+  does not parse asks.
 - **A failed write is silent.** `PinningPolicy::remember` drops a write error. The pin holds until
-  the daemon restarts, and the file does not have it.
+  the daemon restarts, and the file does not have it. A lock that cannot be taken in 2 s (§4) is such
+  an error.

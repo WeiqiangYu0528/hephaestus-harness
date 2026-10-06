@@ -46,6 +46,11 @@ the workspace and the conversation — `reports/t3code.md` §7). Per-step snapsh
 with a trigger). A TUI diff view (§10 Q10). Anything about `fs/*` — gui.md §7.5 refuses a file
 API and this spec does not reopen it.
 
+*Note 2026-10-06: revert/undo is now decided, outside this spec. A turn-level restore exists:
+`session/fork` with `restore_files`, and `workspace/undoRestore` ([rewind.md](rewind.md)). It restores a
+turn's `base` snapshot, which §2.5 already captures at every turn, so none of this document's decisions
+changed. Per-step snapshots are still deferred (§2.3).*
+
 ### 0.1 The hypothesis, and what would falsify it
 
 design.md 1.7 makes every capability beyond the v1 cut-line an experiment with a written
@@ -179,14 +184,22 @@ routing a v1 subsystem through an unbuilt one is how a deferral becomes a depend
 
 ```
 crates/vcs/
-  src/lib.rs        the public surface: `probe`, `capture`, `manifest`, `render`
+  src/lib.rs        the public surface: `probe`, `capture`, `manifest`, `render`, `restore`,
+                    `find_restore_snapshot`
   src/git.rs        the `Git` runner: argv construction, env scrubbing, timeouts, exit handling
-  src/snapshot.rs   isolated-index capture -> ObjectId; the private ref namespace
+  src/snapshot.rs   isolated-index capture -> ObjectId; the private ref namespace; `commit_worktree`,
+                    the capture steps `restore` shares
+  src/restore.rs    `restore` (rewrite the worktree to a snapshot) and `find_restore_snapshot`
   src/manifest.rs   `--numstat`/`--name-status` parsing -> Vec<FileChange>
   src/render.rs     the unified-diff render, and file-boundary truncation
   src/status.rs     `VcsStatus` — the honesty label (§3)
   src/config.rs     the constants and their provenance, with the provenance test
 ```
+
+*Amended 2026-10-06 ([rewind.md](rewind.md) §5): `restore.rs` and its two entry points are new.
+`restore` is the one entry point that writes the user's files; the other five only read them.
+`snapshot.rs`'s capture steps became one function, `commit_worktree`, which `restore` runs for its
+safety snapshot.*
 
 `config.rs` copies `core::config` exactly, including its self-reading test: every `pub const` in
 the file carries a comment containing the literal `PROVENANCE:`, and
@@ -238,6 +251,12 @@ alone:
 > per-step tree hash worth its cost, and it is also the thing that would move this subsystem's
 > home from `server` to a `core` seam (§1.1) — because a per-step hook has to run *inside*
 > `run_turn`, where only `core` is.
+
+*Note 2026-10-06: a turn-level restore now exists, under other names: `session/fork` with
+`restore_files`, and `workspace/undoRestore` ([rewind.md](rewind.md)). It restores a turn's `base`, the
+Baseline capture §2.5 already takes at every turn. So the trigger above has not fired: per-step capture
+is still not needed, and still deferred. A step-level rewind ("back to just after this tool call") would
+be the trigger now.*
 
 ### 2.4 Why not codex's content tracker
 
@@ -297,6 +316,16 @@ Four invocations, all run with `-C <cwd>` and the environment of §2.7:
 > walk the same two trees in the same order. A count mismatch between the two outputs fails
 > loudly (`VcsStatus::Failed`) rather than silently misaligning a rename against the wrong line
 > count. Cited: `crates/vcs/src/manifest.rs`.*
+
+> *Amended 2026-10-06, [rewind.md](rewind.md) §5: a fifth entry point, **restore**, joins these four,
+> and it is the only one that writes the user's files. In order: the probe above; `git cat-file -t` on
+> the target (it must be a commit); a **safety snapshot**, step 2's own commands, now one function
+> (`commit_worktree`) shared with `capture`, anchored at `refs/hephaestus/restores/<session>/<label>` by
+> `git update-ref <ref> <commit> <all-zero id>`, which creates the ref and fails if it exists; then
+> `GIT_INDEX_FILE=<that same private index> git read-tree --reset -u --no-recurse-submodules <target>`.
+> The real index, `HEAD` and every other ref are untouched. The file list a restore reports is step 3,
+> run from the safety snapshot to the target. A sixth entry point, `find_restore_snapshot`, reads one ref
+> back with `git rev-parse --verify --quiet <ref>^{commit}`.*
 
 **Why `commit-tree` and a ref, when a bare tree id would do.** A tree object with nothing
 pointing at it is unreachable and `git gc` will drop it, which would make a diff evaporate
@@ -379,6 +408,22 @@ code execution:
 
 `GIT_CONFIG_NOSYSTEM` is still not set, for the reason above: the exec keys are now neutralized
 explicitly instead.
+
+*Amended 2026-10-06 (`9b5d2db` and `d24dfee`; `crates/vcs/src/git.rs`'s module doc, defects 6 and 7).*
+Two more variables are set on every call, and one more repository shape is refused:
+- `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none`. A planted promisor remote
+  (`extensions.partialClone` and `remote.<name>.promisor=true`) made `git cat-file -t <unknown id>` fetch
+  the object by running `remote.<name>.uploadpack` as a command. `restore` runs that on an id its caller
+  chose, and `manifest` and `render` take caller-chosen ids too. The first variable turns the on-demand
+  fetch off (git 2.44 and later). The second makes any fetch that does start fail before it spawns
+  anything, on every git. Measured on git 2.50.1 only, not re-measured on 2.39;
+- a repository whose config, in any scope, sets `core.worktree` is refused, as one with `[include]` is. A
+  `core.worktree` that names an ancestor of the root passes the ancestor check above (a subdirectory
+  session looks the same), and `restore`'s `read-tree` then rewrote and deleted files outside the project
+  (reproduced on git 2.50.1). The query has no `--local`: with `extensions.worktreeConfig=true`, a
+  `core.worktree` in `.git/config.worktree` moves the toplevel the same way. Cost: a session inside a
+  submodule checkout gets no snapshots, because a submodule's git directory sets `core.worktree`. A linked
+  `git worktree add` checkout is unaffected.
 
 **In Auto, earlier-turn `turn/diff` can be lost** (auto-mode.md §7, §12 Q5). A sandboxed
 `rm -rf .git` deletes `refs/hephaestus/turns/*` with the rest of history (measured, both

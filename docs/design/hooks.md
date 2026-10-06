@@ -1066,6 +1066,8 @@ generalizes. That is the wrong finding to buy.
 | Hephaestus | On the wire |
 |---|---|
 | `read` / `write` / `edit` / `bash` / `grep` / `glob` | `Read` / `Write` / `Edit` / `Bash` / `Grep` / `Glob` |
+| `webfetch` (added to `MAPPED` by webfetch-plan.md Task 13, [webfetch.md](webfetch.md) §9.1) | `WebFetch`. claude-code has a counterpart, so its spelling is the honest one. The arguments travel as written, so a claude-code hook that reads `tool_input.url` works unchanged |
+| `websearch` (added to `MAPPED` with the tool, [websearch.md](websearch.md), 2026-10-03) | `WebSearch`, for the same reason. `tool_input.query` is claude-code's own field name |
 | `todo`, `memory`, `ask_user`, `task`, `mcp_search`, `mcp_call` | unchanged — no claude-code counterpart exists, and inventing one would be a lie about compatibility. `ask_user` is a namesake, not a counterpart (added 2026-10-06, [ask-user.md](ask-user.md)): claude-code's `AskUserQuestion` takes different arguments (ours has `multiple`, theirs `multiSelect`), so a hook written for that tool must not match this one by name |
 
 **This is not a per-surface special case; it is the same move mcp.md already made and named.**
@@ -1084,7 +1086,9 @@ someone buckets it deliberately. That is `web/src/runtime/methods.ts`'s partitio
 
 **Recorded honestly: this makes the interop measurement partly a measurement of this table.** If
 half 1 holds, the write-up must say that it holds *given a six-row name table*, and that the table
-is a cost the row's hypothesis did not predict.
+is a cost the row's hypothesis did not predict. *(Added 2026-10-06: the two rows for `webfetch` and
+`websearch` above came later, so `MAPPED` in `crates/hooks/src/names.rs` has eight entries and
+`PASS_THROUGH` six. The measurement was made with six.)*
 
 ### 5.5 The child's environment
 
