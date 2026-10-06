@@ -40,10 +40,13 @@ type DecodedNotification = Extract<DecodedFrame, { type: "notification" }>["valu
  * that match. */
 export type RoutableFrame = Exclude<DecodedFrame, BadFrame>;
 
-/** `client.rs:1150-1152`'s `is_control_method`, unchanged: the three control methods that
- * bypass the slot entirely (Global Constraint 7). */
+/** `client.rs:1150-1152`'s `is_control_method`, plus `question/respond` (the ask_user spec,
+ * 2026-10-06): the control methods that bypass the slot entirely (Global Constraint 7). The reply
+ * of every one of them is routed back as a `control_reply`, never an `rpc_reply`, so a method
+ * missing here would have its answer mistaken for the one the ordinary slot is waiting on. The
+ * list is `runtime/methods.ts`'s `CONTROL`, and `slot.test.ts` holds the two equal. */
 export function isControlMethod(method: string): boolean {
-  return method === "approval/respond" || method === "turn/steer" || method === "turn/interrupt";
+  return method === "approval/respond" || method === "question/respond" || method === "turn/steer" || method === "turn/interrupt";
 }
 
 /** `client.rs:182-193`'s refusal: thrown by `Slot.send` when the slot is occupied. Carries both

@@ -32,6 +32,8 @@ import {
   resolveApproval,
 } from "./approvals";
 import type { ApprovalQueue, PendingApproval } from "./approvals";
+import { beginAnswer, initialQuestionQueue, questionsOfSession, refuseAnswer, requestQuestion, resolveQuestion } from "./questions";
+import type { PendingQuestion, QuestionQueue } from "./questions";
 import { shouldSteer, steeringServed } from "./steering";
 import type { Outcome, RequestBody } from "./slot";
 import { resolveModel } from "./commands";
@@ -59,6 +61,9 @@ import type { HiddenFilter } from "../wire/generated/HiddenFilter";
 import type { McpServersAction } from "../wire/generated/McpServersAction";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
+import type { QuestionAnswer } from "../wire/generated/QuestionAnswer";
+import type { QuestionId } from "../wire/generated/QuestionId";
+import type { QuestionPrompt } from "../wire/generated/QuestionPrompt";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { ScannedRootView } from "../wire/generated/ScannedRootView";
@@ -369,6 +374,15 @@ export interface AppState {
    * array (Global Constraint 9), scanned linearly -- it holds at most a couple of entries at
    * once, the same shape `client.rs`'s own control list keeps for the same reason. */
   readonly answeredApprovals: readonly (readonly [ApprovalId, ApprovalDecision])[];
+  /** The `ask_user` questions the server is waiting on, oldest first (the ask_user spec,
+   * 2026-10-06; `runtime/questions.ts`). The approval queue's sibling, and kept whole across a
+   * session switch for the same reason: a question for a session the human is not looking at is
+   * still outstanding, so the READERS filter ({@link questionsForActiveSession}) and nothing is
+   * dropped. UNLIKE an approval, an entry leaves only when `question/resolved` arrives -- the card
+   * stays up through the round trip of its own answer, `sending`, so a refusal has somewhere to
+   * show. Cleared by transport loss: the server re-sends a pending request to a client that
+   * reconnects, so a card that could not be answered meanwhile is better gone than stale. */
+  readonly questions: QuestionQueue;
   /** Task 14's own queue slot (`App::queued_submit`, `app.rs:738-784`): the ONE line waiting for
    * the ordinary slot to free, already echoed at queue time. `null` when nothing is queued --
    * spec §8.2's own ruling, "the queue is visible or it does not exist," applied to this field
@@ -709,9 +723,22 @@ export type AppEvent =
   /** The takeover's own `a`/`A`/`d`/`Esc` (or an equivalent button click) answering the FRONT
    * prompt (`approval.rs:73-85`'s `answer`, ported). */
   | { readonly type: "approval_decide"; readonly decision: ApprovalDecision }
-  /** One CONTROL reply landed (`approval/respond` | `turn/steer` | `turn/interrupt` -- Global
-   * Constraint 7's three control methods, which bypass the ordinary slot entirely and therefore
-   * never reach `rpc_reply`). */
+  /** A `question/request` notification arrived (the ask_user spec, 2026-10-06): queued at the
+   * tail. The same id again -- the server re-sends a pending question to a client that reconnects
+   * or subscribes late -- is harmless. */
+  | { readonly type: "question_request"; readonly question: QuestionId; readonly session: SessionId; readonly questions: readonly QuestionPrompt[] }
+  /** A `question/resolved` notification arrived: answered here or elsewhere, dismissed, timed
+   * out, cancelled by an interrupt, or the turn ended. Removes the matching id (a silent no-op
+   * for one this client never held). */
+  | { readonly type: "question_resolved_notification"; readonly question: QuestionId; readonly session: SessionId }
+  /** The question card's Send: `question/respond` on the CONTROL path with one answer per
+   * question. The question stays queued, `sending`, until `question/resolved` removes it. */
+  | { readonly type: "question_answer"; readonly question: QuestionId; readonly answers: QuestionAnswer[] }
+  /** The question card's Skip: the same request with `answers: null`. */
+  | { readonly type: "question_dismiss"; readonly question: QuestionId }
+  /** One CONTROL reply landed (`approval/respond` | `question/respond` | `turn/steer` |
+   * `turn/interrupt` -- Global Constraint 7's control methods, which bypass the ordinary slot
+   * entirely and therefore never reach `rpc_reply`). */
   | { readonly type: "control_reply"; readonly method: string; readonly outcome: Outcome }
   /** The Retry-now button's intent (spec §8.4's `cannot_connect` sentence). */
   | { readonly type: "retry_now" }
@@ -1130,6 +1157,7 @@ export function initialState(): AppState {
     seqHigh: null,
     approvals: initialApprovalQueue(),
     answeredApprovals: [],
+    questions: initialQuestionQueue(),
     turnBySession: new Map(),
     queuedSubmit: null,
     queuedBeforeReady: null,
@@ -2215,10 +2243,30 @@ export function approvalsForActiveSession(state: Pick<AppState, "approvals" | "e
   return state.approvals.filter((pending) => pending.session === active);
 }
 
+/** THE QUESTION QUEUE, SCOPED TO THE SESSION ON SCREEN -- {@link approvalsForActiveSession}'s
+ * sibling, for the same reason: the queue stays whole when the human switches away (a question for
+ * another session is still outstanding) and the READERS filter. Oldest first; empty before
+ * `entry.kind === "ready"`. */
+export function questionsForActiveSession(state: Pick<AppState, "questions" | "entry">): readonly PendingQuestion[] {
+  if (state.entry.kind !== "ready") {
+    return [];
+  }
+  return questionsOfSession(state.questions, state.entry.summary.id);
+}
+
+/** Whether the session on screen is waiting on the human: an approval, or an `ask_user` question.
+ * The ONE test behind every "needs you" signal -- the sidebar card's status and the header chip
+ * (through {@link sessionStatus}) and the `data-approval` attribute the Mac app's dock badge reads
+ * (`ui/App.tsx`'s `dataAttributesFor`) -- so a pending question raises exactly the signals a
+ * pending approval does, for exactly the session an approval would. */
+export function awaitingHuman(state: Pick<AppState, "approvals" | "questions" | "entry">): boolean {
+  return approvalsForActiveSession(state).length > 0 || questionsForActiveSession(state).length > 0;
+}
+
 export function sessionStatus(
-  state: Pick<AppState, "approvals" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed" | "awaitingTurnStart">,
+  state: Pick<AppState, "approvals" | "questions" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed" | "awaitingTurnStart">,
 ): SessionStatus {
-  if (approvalsForActiveSession(state).length > 0) {
+  if (awaitingHuman(state)) {
     return "approval";
   }
   const running = turnIsRunning(state);
@@ -2355,6 +2403,11 @@ function applyTransportLoss(state: AppState): AppState {
     queuedSubmit: null,
     queuedBeforeReady: null,
     approvals: [],
+    // The question queue closes with the connection too, but silently: unlike an approval its
+    // id outlives the connection, and the server re-sends a pending question to a client that
+    // reattaches (`replay_pending_questions`), so the card comes back with the session. Leaving
+    // it up meanwhile would offer a Send whose frame has no socket to ride.
+    questions: [],
     pendingIntent: null,
     queuedSkillSubmit: null,
     // The `list` the Settings sheet deferred behind the key row's request ({@link
@@ -2407,6 +2460,28 @@ function awaitingTurnStartAfter(after: AppState, effects: readonly Effect[]): Se
   // `installSessionForSwitch`, `applyTransportLoss`) have all already run by the time this is
   // called.
   return after.awaitingTurnStart;
+}
+
+/** What the transcript says when the question card a person was looking at closes without their
+ * answer -- `question/resolved` arrived for it, and this client had not sent one. */
+const QUESTION_CLOSED_NOTICE = "this question was closed — answered elsewhere, cancelled or timed out";
+
+/** What the transcript says when the server refuses an answer because it no longer knows the
+ * question: the answer arrived after the question had already ended. */
+const QUESTION_STALE_NOTICE = "your answer arrived after the question was closed, so it was not used";
+
+/** `question_answer` and `question_dismiss`, which differ only in what they put in `answers`
+ * (`null` is a dismissal): marks the question `sending` and puts `question/respond` on the CONTROL
+ * path -- never refused by an occupied slot, since the turn is parked inside `ask_user` waiting
+ * for exactly this frame. Nothing is sent for a question that is not queued or whose answer is
+ * already out. */
+function respondToQuestion(state: AppState, question: QuestionId, answers: QuestionAnswer[] | null): [AppState, Effect[]] {
+  const applied = { ...state, appliedCount: state.appliedCount + 1 };
+  const questions = beginAnswer(state.questions, question);
+  if (questions === null) {
+    return [applied, []];
+  }
+  return [{ ...applied, questions }, controlEffect({ method: "question/respond", params: { question, answers } })];
 }
 
 export function update(state: AppState, event: AppEvent): [AppState, Effect[]] {
@@ -3282,9 +3357,58 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       ];
     }
 
+    // The ask_user spec (2026-10-06). A question has no capability gate of its own to refuse
+    // on (`runtime/questions.ts`'s header), so a request is simply queued; a repeat of an id
+    // already queued changes nothing.
+    case "question_request": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return [{ ...applied, questions: requestQuestion(state.questions, event.question, event.session, event.questions) }, []];
+    }
+
+    case "question_resolved_notification": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      // The card ON SCREEN going away under a person who had not answered it is the one case
+      // worth a line (an approval says "decided elsewhere" the same way): it was answered in
+      // another window, timed out, was cancelled by an interrupt, or its turn ended. A question
+      // behind an approval, or for another session, was never in front of them; and one this
+      // client answered itself is just the reply it was waiting for.
+      const open = approvalsForActiveSession(state).length === 0 ? questionsForActiveSession(state)[0] : undefined;
+      if (open !== undefined && open.question === event.question && !open.sending) {
+        state.chat.push({ kind: "notice", text: QUESTION_CLOSED_NOTICE });
+      }
+      return [{ ...applied, questions: resolveQuestion(state.questions, event.question) }, []];
+    }
+
+    case "question_answer":
+      return respondToQuestion(state, event.question, event.answers);
+
+    case "question_dismiss":
+      return respondToQuestion(state, event.question, null);
+
     case "control_reply": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       switch (event.method) {
+        case "question/respond": {
+          if (event.outcome.ok) {
+            // `question_recorded`: the answer was heard. The entry is NOT removed here -- it
+            // leaves with `question/resolved`, which follows on the same socket.
+            return [applied, []];
+          }
+          const { error } = event.outcome;
+          if (error.data !== null && error.data.kind === "question") {
+            // -32007: the server no longer knows this id (answered elsewhere, timed out, or the
+            // turn ended an instant before this answer arrived). The card is dead; say so only if
+            // it was still up -- `question/resolved` may have taken it already.
+            const stale = error.data.question;
+            if (state.questions.some((pending) => pending.question === stale)) {
+              state.chat.push({ kind: "notice", text: QUESTION_STALE_NOTICE });
+            }
+            return [{ ...applied, questions: resolveQuestion(state.questions, stale) }, []];
+          }
+          // Anything else -- chiefly the -32602 for answers the server will not take -- leaves the
+          // question pending, so the card stays and says why.
+          return [{ ...applied, questions: refuseAnswer(state.questions, error.message) }, []];
+        }
         case "approval/respond": {
           if (event.outcome.ok && event.outcome.value.type === "approval_recorded") {
             const approvalId = event.outcome.value.approval;
@@ -3334,8 +3458,9 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
           return [drained, []];
         }
         default:
-          // `is_control_method`'s set is exactly these three (`client.rs:1150-1152`) -- a
-          // fourth method here would be a routing defect elsewhere, not something to render.
+          // `is_control_method`'s set is exactly the four above (`client.rs:1150-1152`, plus
+          // `question/respond`) -- a fifth method here would be a routing defect elsewhere, not
+          // something to render.
           return [applied, []];
       }
     }

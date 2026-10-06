@@ -1,0 +1,36 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["I need one decision from you before I go on."],
+          "tool_calls": [
+            {
+              "id": "q1",
+              "name": "ask_user",
+              "args": {
+                "questions": [
+                  {
+                    "question": "Which database should the project use?",
+                    "header": "Database",
+                    "options": [
+                      { "label": "SQLite", "description": "One file, no server to run." },
+                      { "label": "Postgres", "description": "A server, built for several writers." },
+                      { "label": "DuckDB" }
+                    ]
+                  }
+                ]
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Thanks, carrying on from your answer."],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

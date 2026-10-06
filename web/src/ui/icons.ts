@@ -46,6 +46,7 @@ export {
   Check as IconCheck,
   X as IconClose,
   TriangleAlert as IconWarning,
+  CircleQuestionMark as IconQuestion,
   LoaderCircle as IconSpinner,
   Folder as IconFolder,
   Image as IconImage,

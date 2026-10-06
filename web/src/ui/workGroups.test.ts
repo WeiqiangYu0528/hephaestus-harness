@@ -232,6 +232,19 @@ describe("workLabel -- one verb phrase per kind of work, in order of first appea
     expect(label("grep", "websearch", "glob")).toBe("Searched, Searched the web");
   });
 
+  // The ask_user spec (2026-10-06): the tool card itself stays generic, but its collapsed row has
+  // a verb of its own instead of "Used ask_user".
+  it("ask_user: 'Asked you a question' for one call, 'Asked you questions' for several", () => {
+    expect(label("ask_user")).toBe("Asked you a question");
+    expect(label("ask_user", "ask_user")).toBe("Asked you questions");
+    expect(label("ask_user", "ask_user", "ask_user")).toBe("Asked you questions");
+  });
+
+  it("ask_user is its own bucket: beside other work it keeps first-appearance order and counts alone", () => {
+    expect(label("read", "ask_user")).toBe("Read a file, Asked you a question");
+    expect(label("ask_user", "bash", "ask_user")).toBe("Asked you questions, Ran a command");
+  });
+
   it("any other tool is 'Used <name>' for one call and 'Used tools' once there are several", () => {
     expect(label("frobnicate")).toBe("Used frobnicate");
     expect(label("frobnicate", "frobnicate")).toBe("Used tools");
@@ -326,6 +339,12 @@ describe("workLabel -- present participle while the group runs", () => {
     expect(present("websearch", "webfetch")).toBe("Searching the web, Fetching a page");
     expect(present("webfetch", "websearch")).toBe("Fetching a page, Searching the web");
     expect(present("webfetch", "websearch", "webfetch", "websearch")).toBe("Fetching pages, Running web searches");
+  });
+
+  it("ask_user: 'Asking you a question' for one call, 'Asking you questions' for several -- the tense it wears while the person has not answered", () => {
+    expect(present("ask_user")).toBe("Asking you a question");
+    expect(present("ask_user", "ask_user")).toBe("Asking you questions");
+    expect(present("read", "ask_user")).toBe("Reading a file, Asking you a question");
   });
 
   it("any other tool is 'Using <name>' for one call and 'Using tools' once there are several", () => {

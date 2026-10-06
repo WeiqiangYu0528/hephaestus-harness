@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import type { ApprovalId } from "../wire/generated/ApprovalId";
+import type { QuestionId } from "../wire/generated/QuestionId";
 import type { Response } from "../wire/generated/Response";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { TurnId } from "../wire/generated/TurnId";
-import { RequestInFlightError, type RoutableFrame, Slot, type WireWriter } from "./slot";
+import { REQUEST_METHODS } from "../wire/generated/kinds";
+import { CONTROL } from "./methods";
+import { isControlMethod, RequestInFlightError, type RoutableFrame, Slot, type WireWriter } from "./slot";
 
 // Test-only smart constructors -- see `wire/codec.ts`'s own file header for why production code
 // never does this blindly; a hand-picked literal in a test fixture is a different claim than
@@ -34,6 +37,20 @@ function errorReplyFrame(id: bigint, error: RpcError): RoutableFrame {
 }
 
 const listSessions = { method: "session/list", params: { limit: 20, cwd: null, hidden: "exclude" } } as const;
+
+describe("isControlMethod", () => {
+  it("is exactly runtime/methods.ts's CONTROL over every request method: the two lists say the same thing, question/respond included", () => {
+    const control: readonly string[] = CONTROL;
+    for (const method of REQUEST_METHODS) {
+      expect(isControlMethod(method), method).toBe(control.includes(method));
+    }
+    expect(isControlMethod("question/respond")).toBe(true);
+    // Notifications are not requests: none of them is a control method.
+    for (const notification of ["approval/request", "question/request", "question/resolved"]) {
+      expect(isControlMethod(notification), notification).toBe(false);
+    }
+  });
+});
 
 describe("Slot", () => {
   it("ids mint sequentially, and a refused send burns no id", () => {
@@ -97,6 +114,27 @@ describe("Slot", () => {
     // it never reaches the wire.
     expect(() => slot.send(listSessions)).toThrow(RequestInFlightError);
     expect(lines).toHaveLength(2);
+  });
+
+  it("question/respond is a control send: it reaches the wire while a turn holds the slot, and its reply is routed back with its own method name", () => {
+    const { writer, lines } = fakeWriter();
+    const slot = new Slot(writer);
+    slot.send({ method: "turn/submit", params: { session: sessionId("s1"), content: [] } });
+
+    const id = slot.sendControl({ method: "question/respond", params: { question: 4 as QuestionId, answers: null } });
+    expect(id).toBe(2n);
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[1] ?? "{}")).toMatchObject({ method: "question/respond", params: { question: 4, answers: null } });
+    expect(slot.controlInFlight()).toBe(1);
+
+    const routed = slot.route(replyFrame(2n, { type: "question_recorded", question: 4 as QuestionId }));
+    expect(routed.type).toBe("reply");
+    if (routed.type !== "reply") {
+      throw new Error("expected a reply");
+    }
+    expect(routed.pending.method).toBe("question/respond");
+    expect(isControlMethod(routed.pending.method)).toBe(true);
+    expect(slot.inFlight()?.method).toBe("turn/submit"); // the main slot survived the detour untouched
   });
 
   it("route resolves a control answer while the main slot is occupied, leaving the slot exactly as it was", () => {

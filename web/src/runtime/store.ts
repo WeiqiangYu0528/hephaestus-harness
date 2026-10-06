@@ -22,6 +22,7 @@ export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, 
 export {
   approvalsForActiveSession,
   attemptsOf,
+  awaitingHuman,
   bannerFor,
   blobsServed,
   canStopButton,
@@ -30,6 +31,7 @@ export {
   isOrdinarySlotBusy,
   mcpServersBusy,
   noComposerNoticeFor,
+  questionsForActiveSession,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
@@ -68,6 +70,10 @@ export { NON_ASCII_WARNING, escapedNoticeFor, mergeSanitizeFlags, sanitize } fro
 export type { ApprovalQueue, PendingApproval } from "./approvals";
 export { ARGUMENT_BLOCK_STYLE, argumentLines, decisionForKey, decisionForKeyEvent, decisionLabel, singleArgumentText, wrap } from "./approvals";
 export type { KeyModifiers } from "./approvals";
+// The ask_user question card's own queue type (the T3b brief): `ui/QuestionTakeover.tsx` renders
+// one `PendingQuestion`, and the selector that picks it is exported above -- the same
+// Constraint-14 reason as the approval rows just above.
+export type { PendingQuestion } from "./questions";
 // Task 14's own steering/interrupt domain, the same shape again.
 export { escapeIntent, steeringServed, turnRunningPlaceholder } from "./steering";
 export type { EscapeIntent } from "./steering";

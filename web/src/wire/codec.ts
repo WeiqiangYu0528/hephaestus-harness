@@ -23,6 +23,9 @@ import type { ApprovalPrompt } from "./generated/ApprovalPrompt";
 import type { Event } from "./generated/Event";
 import type { JsonRpcNotification } from "./generated/JsonRpcNotification";
 import type { JsonRpcResponse } from "./generated/JsonRpcResponse";
+import type { QuestionId } from "./generated/QuestionId";
+import type { QuestionOption } from "./generated/QuestionOption";
+import type { QuestionPrompt } from "./generated/QuestionPrompt";
 import type { RequestId } from "./generated/RequestId";
 import type { Response } from "./generated/Response";
 import type { RpcError } from "./generated/RpcError";
@@ -78,6 +81,29 @@ function isApprovalPromptShaped(value: unknown): value is ApprovalPrompt {
     "args" in value &&
     typeof value.summary === "string" &&
     typeof value.policy === "string"
+  );
+}
+
+/** `QuestionId` is a branded `number`, the `ApprovalId` shape. */
+function isQuestionIdShaped(value: unknown): value is QuestionId {
+  return typeof value === "number" && Number.isInteger(value);
+}
+
+function isQuestionOptionShaped(value: unknown): value is QuestionOption {
+  return isRecord(value) && typeof value.label === "string" && "description" in value && (value.description === null || typeof value.description === "string");
+}
+
+/** One `QuestionPrompt` as `question/request` carries it. `header` and `description` are
+ * `Option<String>` on the Rust side and arrive as `null` when absent, never as a missing key. */
+function isQuestionPromptShaped(value: unknown): value is QuestionPrompt {
+  return (
+    isRecord(value) &&
+    typeof value.question === "string" &&
+    "header" in value &&
+    (value.header === null || typeof value.header === "string") &&
+    Array.isArray(value.options) &&
+    value.options.every(isQuestionOptionShaped) &&
+    typeof value.multiple === "boolean"
   );
 }
 
@@ -176,10 +202,10 @@ function decodeNotification(raw: string, parsed: Record<string, unknown>): Decod
     return badFrame(raw, `${method} params is not an object`);
   }
 
-  // Exhaustive over `NOTIFICATION_METHODS` (exactly three entries, checked above against the
-  // generated array) -- a fourth notification method landing in `kinds.ts` without a
-  // corresponding branch here is this file's own maintenance debt, not a silent pass-through:
-  // it would fall through every `if` below to the final `badFrame`.
+  // Exhaustive over `NOTIFICATION_METHODS` (checked above against the generated array) -- a
+  // notification method landing in `kinds.ts` without a corresponding branch here is this file's
+  // own maintenance debt, not a silent pass-through: it would fall through every `if` below to
+  // the final `badFrame`.
   if (method === "stream/event") {
     if (!isSessionIdShaped(params.session)) {
       return badFrame(raw, "stream/event params.session is not a string");
@@ -219,6 +245,30 @@ function decodeNotification(raw: string, parsed: Record<string, unknown>): Decod
       jsonrpc: "2.0",
       method: "approval/resolved",
       params: { approval: params.approval, session: params.session },
+    };
+    return { type: "notification", value };
+  }
+
+  if (method === "question/request") {
+    if (!isQuestionIdShaped(params.question) || !isSessionIdShaped(params.session) || !Array.isArray(params.questions) || !params.questions.every(isQuestionPromptShaped)) {
+      return badFrame(raw, "question/request params malformed");
+    }
+    const value: JsonRpcNotification = {
+      jsonrpc: "2.0",
+      method: "question/request",
+      params: { question: params.question, session: params.session, questions: params.questions },
+    };
+    return { type: "notification", value };
+  }
+
+  if (method === "question/resolved") {
+    if (!isQuestionIdShaped(params.question) || !isSessionIdShaped(params.session)) {
+      return badFrame(raw, "question/resolved params malformed");
+    }
+    const value: JsonRpcNotification = {
+      jsonrpc: "2.0",
+      method: "question/resolved",
+      params: { question: params.question, session: params.session },
     };
     return { type: "notification", value };
   }

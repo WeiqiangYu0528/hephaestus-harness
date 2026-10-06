@@ -74,14 +74,15 @@ export function groupWork(items: readonly ChatItem[]): RenderUnit[] {
   return units;
 }
 
-type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "web" | "websearch" | "other";
+type Bucket = "read" | "edit" | "bash" | "search" | "todo" | "memory" | "mcp" | "web" | "websearch" | "ask" | "other";
 
 /** Tool name -> the bucket whose phrase names it. A `Map`, not an object: a tool name is
  * model-chosen text, and `"constructor"` must not resolve to `Object`'s own property. `web` holds
  * the one tool, `webfetch` (webfetch.md §9.2), and `websearch` holds the one tool `websearch`
  * (docs/design/websearch.md) -- its own bucket, because a run that searched and then fetched should
  * say both: the client keys on the tool's NAME string and nothing else, so this needs no wire type
- * and no other file. */
+ * and no other file. `ask` holds the one tool `ask_user` (the ask_user spec, 2026-10-06), the same
+ * way: a tool name restated here, never a Rust constant shared with it. */
 const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["read", "read"],
   ["write", "edit"],
@@ -95,6 +96,7 @@ const BUCKET_OF: ReadonlyMap<string, Exclude<Bucket, "other">> = new Map([
   ["mcp_call", "mcp"],
   ["webfetch", "web"],
   ["websearch", "websearch"],
+  ["ask_user", "ask"],
 ]);
 
 /** The two tenses a group's label is written in: `present` ("Reading files") while any call of the
@@ -114,7 +116,11 @@ type Tense = "present" | "past";
  * docs/design/webfetch.md §9.2 (2026-10-02, webfetch-plan.md Task 15). The `websearch` row
  * (`Searched the web` / `Ran web searches`, `Searching the web` / `Running web searches`) is
  * docs/design/websearch.md's own copy (2026-10-03), in the same two tenses and for the same reason;
- * it is deliberately not `Searched`, which is `grep`/`glob`'s phrase for the local tree. */
+ * it is deliberately not `Searched`, which is `grep`/`glob`'s phrase for the local tree. The `ask`
+ * row (`Asked you a question` / `Asked you questions`, `Asking you a question` / `Asking you
+ * questions`) is the ask_user spec's own copy (2026-10-06), in the same two tenses for the same
+ * reason: the call stays `running`, and the present participle with it, for as long as the person
+ * has not answered. */
 const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other">]: readonly [one: string, many: string] } } = {
   past: {
     read: ["Read a file", "Read files"],
@@ -126,6 +132,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     mcp: ["Used an MCP tool", "Used MCP tools"],
     web: ["Fetched a page", "Fetched pages"],
     websearch: ["Searched the web", "Ran web searches"],
+    ask: ["Asked you a question", "Asked you questions"],
   },
   present: {
     read: ["Reading a file", "Reading files"],
@@ -137,6 +144,7 @@ const PHRASES: { readonly [T in Tense]: { readonly [K in Exclude<Bucket, "other"
     mcp: ["Using an MCP tool", "Using MCP tools"],
     web: ["Fetching a page", "Fetching pages"],
     websearch: ["Searching the web", "Running web searches"],
+    ask: ["Asking you a question", "Asking you questions"],
   },
 };
 

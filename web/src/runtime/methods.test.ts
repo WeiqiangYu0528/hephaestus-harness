@@ -167,12 +167,19 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 19 + 3 + 3 = 25 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method, 18 + 3 + 4 = 25 -- which is what grew REQUEST_METHODS from 24 -- and the Settings sheet's MCP servers group RE-BUCKETS it to SLOT_BOUND in the same commit as its sender, the blob/put and websearch/key shape: REQUEST_METHODS does not grow again, one method moves from NEVER to SLOT_BOUND)", () => {
+  it("the arithmetic: 19 + 4 + 4 = 27 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task: 19 + 3 + 3 = 25 becomes 19 + 4 + 4 = 27)", () => {
     expect(SLOT_BOUND.length).toBe(19);
-    expect(CONTROL.length).toBe(3);
-    expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(25);
-    expect(REQUEST_METHODS.length).toBe(25);
+    expect(CONTROL.length).toBe(4);
+    expect(NEVER.length).toBe(4);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(27);
+    expect(REQUEST_METHODS.length).toBe(27);
+  });
+
+  it("CONTROL names question/respond, and SLOT_BOUND/NEVER do not -- the ask_user spec's decision: the turn is parked inside the ask_user call waiting for this very request, so one queued behind the turn/submit that holds the ordinary slot would never be sent (the approval/respond deadlock, restated)", () => {
+    expect(CONTROL).toContain("question/respond");
+    expect(CONTROL).toContain("approval/respond");
+    expect(SLOT_BOUND).not.toContain("question/respond");
+    expect(NEVER).not.toContain("question/respond");
   });
 
   it("REQUEST_METHODS itself has no duplicate entries (a prerequisite for the partition to mean anything)", () => {
@@ -242,13 +249,13 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).not.toContain("mcp/servers");
   });
 
-  it("NEVER is exactly the three log/* methods no client path reaches, nothing else", () => {
-    expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context"]);
+  it("NEVER is exactly the three log/* methods no client path reaches, plus approval/remembered, which is waiting for its own web task's sender", () => {
+    expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context", "approval/remembered"]);
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-two methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-three methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(22);
+    expect(wire.size).toBe(23);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }

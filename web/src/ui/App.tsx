@@ -25,6 +25,7 @@ import type { AppState, ChatItem, ParsedCommand, Store } from "../runtime/store"
 import {
   approvalsForActiveSession,
   attemptsOf,
+  awaitingHuman,
   BUILTIN_SLASH_VERBS,
   blobsServed,
   canStopButton,
@@ -34,6 +35,7 @@ import {
   isOrdinarySlotBusy,
   mcpServersBusy,
   noComposerNoticeFor,
+  questionsForActiveSession,
   resolveSlashLine,
   sessionStatus,
   sessionStatusFor,
@@ -60,6 +62,7 @@ import { headerCopyFor } from "./menuModel";
 import type { MenuPanel, TraceView } from "./menuModel";
 import { modelChipHandlers } from "./ModelChip";
 import type { ProjectMenuPoint } from "./ProjectButton";
+import { QuestionTakeover } from "./QuestionTakeover";
 import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
@@ -478,7 +481,13 @@ export function dataAttributesFor(state: AppState, view: TraceView = "transcript
     // at -- `web/tests/e2e/concurrent-turns.spec.ts`'s second flow is the proof. `"open"` once a
     // request for THIS session is queued (front or merely behind another), the honest `"none"`
     // otherwise.
-    [DATA_ATTRIBUTES.approval]: approvalsForActiveSession(state).length > 0 ? "open" : "none",
+    //
+    // A pending `ask_user` QUESTION raises it too (the ask_user spec, 2026-10-06): the Mac app's
+    // dock badge reads this attribute and nothing else (`electron/src/badge.js`), and a person
+    // being asked a question is as much "waiting on you" as one being asked for approval.
+    // `awaitingHuman` is the one test every such signal shares, so the badge, the header chip and
+    // the sidebar card can never disagree about whether the session needs the human.
+    [DATA_ATTRIBUTES.approval]: awaitingHuman(state) ? "open" : "none",
     [DATA_ATTRIBUTES.seqHigh]: String(state.seqHigh ?? 0),
   };
 }
@@ -595,6 +604,10 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // straight up, unanswered, exactly as it was.
   const activeApprovals = approvalsForActiveSession(state);
   const pending = activeApprovals[0];
+  // The same, for the model's `ask_user` questions: oldest first, for the session on screen only.
+  // An approval comes first (below), then the oldest question.
+  const activeQuestions = questionsForActiveSession(state);
+  const pendingQuestion = activeQuestions[0];
   const [activePanel, setActivePanel] = useState<Panel | null>(null);
   // observability.md §4.1, observability-plan.md Task 6: the middle column's own second view --
   // "a boolean in `ui/App.tsx` beside `activePanel`" is the spec's own words. Presentation state,
@@ -1139,6 +1152,17 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
                 // mount) -- without it the second approval would inherit the first one's clock and
                 // a keystroke typed as it appeared could answer it unseen.
                 <ApprovalTakeover key={pending.approval} pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} />
+              ) : pendingQuestion !== undefined ? (
+                // The model's question takes the same slot, behind any approval: one card at a
+                // time, the composer gone for as long as it is up. `key`: one mount PER QUESTION,
+                // so each starts with empty answers rather than inheriting the last one's.
+                <QuestionTakeover
+                  key={pendingQuestion.question}
+                  pending={pendingQuestion}
+                  queuedCount={activeQuestions.length - 1}
+                  onAnswer={(answers) => store.dispatch({ type: "question_answer", question: pendingQuestion.question, answers })}
+                  onDismiss={() => store.dispatch({ type: "question_dismiss", question: pendingQuestion.question })}
+                />
               ) : noComposerNotice !== null ? (
                 // Out of this ruling's scope (the maintainer's own fence): `TurnExecution`
                 // unserved still renders `EmptyState` INSTEAD of the composer, unchanged.

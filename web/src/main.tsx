@@ -156,6 +156,23 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
                 session: routed.value.params.session,
               });
               return;
+            // The ask_user spec (2026-10-06): the question card's two notifications, the
+            // approval pair's twins.
+            case "question/request":
+              store.dispatch({
+                type: "question_request",
+                question: routed.value.params.question,
+                session: routed.value.params.session,
+                questions: routed.value.params.questions,
+              });
+              return;
+            case "question/resolved":
+              store.dispatch({
+                type: "question_resolved_notification",
+                question: routed.value.params.question,
+                session: routed.value.params.session,
+              });
+              return;
             default:
               assertNever(routed.value);
           }
@@ -166,8 +183,9 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
           // is how a CONTROL reply is told apart from an ORDINARY one -- `Slot.route` (Global
           // Constraint 7) already matched the main slot or the control list before handing this
           // back, but it does not itself carry which list matched, only the method name that
-          // was in it. `isControlMethod` is `client.rs:1150-1152`'s own three-method set,
-          // already ported to `runtime/slot.ts` for `Slot` itself to use the same way.
+          // was in it. `isControlMethod` is `client.rs:1150-1152`'s own control-method set (plus
+          // `question/respond`), already ported to `runtime/slot.ts` for `Slot` itself to use
+          // the same way.
           if (isControlMethod(routed.pending.method)) {
             store.dispatch({ type: "control_reply", method: routed.pending.method, outcome: routed.outcome });
           } else {

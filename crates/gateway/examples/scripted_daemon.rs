@@ -1191,6 +1191,79 @@ mod tests {
         let turns = load_plan(&path).expect("trace-session.json should parse as a PlanFile");
         assert_eq!(turns.len(), 3);
     }
+
+    /// The T3b brief: `web/tests/plans/ask-user.json` -- the scenario
+    /// `web/tests/e2e/ask-user.spec.ts` drives -- is ONE turn whose first step calls `ask_user`
+    /// with one question and three options and whose second step ends the turn, and it is a plan
+    /// this daemon can actually serve. It needs no new flag or mode (the `todo` paragraph of this
+    /// file's header): the tool call is an ordinary scripted one, answered by the REAL tool over
+    /// the REAL catalog, so what must hold is that the catalog carries `ask_user` (or the call
+    /// would be refused as an unknown tool and the spec would wait for a card that never comes) and
+    /// that the arguments sit inside the limits `ask_user` enforces on a call (or it would refuse
+    /// them). The limits are restated, not imported: `hephaestus_tools::tools::ask_user`'s
+    /// `ASK_USER_*` consts are not re-exported through `core`, the only tools-side edge this
+    /// crate has.
+    #[test]
+    fn ask_user_plan_scripts_one_question_with_three_options() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/tests/plans/ask-user.json");
+        let turns = load_plan(&path).expect("ask-user.json should parse as a PlanFile");
+        assert_eq!(turns.len(), 1, "one turn: the spec submits once per daemon");
+        let steps = &turns[0].steps;
+        assert_eq!(steps.len(), 2, "one step asks, the next ends the turn");
+
+        let call = steps[0]
+            .iter()
+            .find_map(|event| match event {
+                Ok(ProviderEvent::ToolCallParsed { call, .. }) => Some(call),
+                _ => None,
+            })
+            .expect("the first step proposes a tool call");
+        assert_eq!(call.name, hephaestus_core::ASK_USER_TOOL_NAME);
+        assert!(
+            catalog()
+                .iter()
+                .any(|tool| tool.name() == hephaestus_core::ASK_USER_TOOL_NAME),
+            "the catalog this daemon serves every turn must carry ask_user"
+        );
+        assert!(
+            steps[1].iter().any(|event| matches!(
+                event,
+                Ok(ProviderEvent::Finished {
+                    stop_reason: StopReason::EndTurn,
+                    ..
+                })
+            )),
+            "the second step ends the turn once the answer is in"
+        );
+
+        let questions = call.args["questions"]
+            .as_array()
+            .expect("`questions` is an array");
+        assert_eq!(questions.len(), 1, "one question");
+        let options = questions[0]["options"]
+            .as_array()
+            .expect("`options` is an array");
+        assert_eq!(options.len(), 3, "three options");
+        let labels: Vec<&str> = options
+            .iter()
+            .map(|option| option["label"].as_str().expect("every option has a label"))
+            .collect();
+        let mut distinct = labels.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(
+            distinct.len(),
+            labels.len(),
+            "labels are unique: {labels:?}"
+        );
+        // `ASK_USER_MAX_HEADER_CHARS` (claude-code's `AskUserQuestion` schema: a header fits a
+        // 12-character chip).
+        let header = questions[0]["header"]
+            .as_str()
+            .expect("the question carries a header, so the spec can see the chip");
+        assert!(header.chars().count() <= 12, "header too long: {header:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------

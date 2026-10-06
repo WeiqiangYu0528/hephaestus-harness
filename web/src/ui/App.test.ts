@@ -70,6 +70,16 @@ function approvalOn(session: SessionId): AppState["approvals"][number] {
   };
 }
 
+function questionOn(session: SessionId): AppState["questions"][number] {
+  return {
+    question: 3 as never,
+    session,
+    questions: [{ question: "Which database?", header: null, options: [{ label: "SQLite", description: null }, { label: "Postgres", description: null }], multiple: false }],
+    sending: false,
+    error: null,
+  };
+}
+
 describe("dataAttributesFor", () => {
   it("reports the connection type and attempt count", () => {
     const attrs = dataAttributesFor(stateWith({ connection: { type: "reconnecting", attempt: 4, retryInSeconds: 2 } }));
@@ -163,6 +173,40 @@ describe("dataAttributesFor", () => {
       approvals: [approvalOn("s1" as SessionId)],
     });
     expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("none");
+  });
+
+  // The ask_user spec (2026-10-06): a pending question is a "needs you" fact like an approval, and
+  // the Mac app's dock badge reads `data-approval` and nothing else (`electron/src/badge.js`), so
+  // the question has to raise it -- for the session on screen only, exactly as an approval does --
+  // and the sidebar card and the header chip, which read `data-session-status`, say "approval".
+  it("reports data-approval as open, and the session status as approval, while a question is pending FOR THE SESSION ON SCREEN", () => {
+    const state = stateWith({ entry: readyOn("s1" as SessionId), questions: [questionOn("s1" as SessionId)] });
+    const attrs = dataAttributesFor(state);
+    expect(attrs[DATA_ATTRIBUTES.approval]).toBe("open");
+    expect(attrs[DATA_ATTRIBUTES.sessionStatus]).toBe("approval");
+  });
+
+  it("reports data-approval as none and an unchanged status when the only pending question belongs to ANOTHER session", () => {
+    const bare = dataAttributesFor(stateWith({ entry: readyOn("s2" as SessionId) }));
+    const attrs = dataAttributesFor(stateWith({ entry: readyOn("s2" as SessionId), questions: [questionOn("s1" as SessionId)] }));
+    expect(attrs[DATA_ATTRIBUTES.approval]).toBe("none");
+    expect(attrs[DATA_ATTRIBUTES.sessionStatus]).toBe(bare[DATA_ATTRIBUTES.sessionStatus]);
+    expect(attrs[DATA_ATTRIBUTES.sessionStatus]).not.toBe("approval");
+  });
+
+  it("a question with no session on screen at all raises nothing", () => {
+    const attrs = dataAttributesFor(stateWith({ questions: [questionOn("s1" as SessionId)] }));
+    expect(attrs[DATA_ATTRIBUTES.approval]).toBe("none");
+    expect(attrs[DATA_ATTRIBUTES.sessionStatus]).toBe("none");
+  });
+
+  it("an approval and a question together are still the one open signal", () => {
+    const state = stateWith({
+      entry: readyOn("s1" as SessionId),
+      approvals: [approvalOn("s1" as SessionId)],
+      questions: [questionOn("s1" as SessionId)],
+    });
+    expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("open");
   });
 });
 

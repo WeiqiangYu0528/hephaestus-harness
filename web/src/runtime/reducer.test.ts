@@ -15,6 +15,7 @@ import {
   MAX_BLOB_BYTES_CLIENT,
   MAX_PENDING_ATTACHMENTS,
   noComposerNoticeFor,
+  questionsForActiveSession,
   sessionStatus,
   sessionStatusFor,
   turnExecutionServed,
@@ -35,6 +36,9 @@ import type { ContentBlock } from "../wire/generated/ContentBlock";
 import type { Event } from "../wire/generated/Event";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
+import type { QuestionAnswer } from "../wire/generated/QuestionAnswer";
+import type { QuestionId } from "../wire/generated/QuestionId";
+import type { QuestionPrompt } from "../wire/generated/QuestionPrompt";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { ScannedRootView } from "../wire/generated/ScannedRootView";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -89,6 +93,20 @@ function approvalPrompt(overrides: Partial<ApprovalPrompt> = {}): ApprovalPrompt
     args: { command: "date" },
     summary: "command does not parse as bash: date",
     policy: "tool-policy",
+    ...overrides,
+  };
+}
+
+function questionPrompt(overrides: Partial<QuestionPrompt> = {}): QuestionPrompt {
+  return {
+    question: "Which database?",
+    header: "Database",
+    options: [
+      { label: "SQLite", description: "one file" },
+      { label: "Postgres", description: null },
+      { label: "DuckDB", description: null },
+    ],
+    multiple: false,
     ...overrides,
   };
 }
@@ -2363,8 +2381,20 @@ describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () =>
     return base;
   }
 
+  function withQuestion(session = "s1"): AppState {
+    return { ...base, questions: [{ question: 3 as QuestionId, session: sessionId(session), questions: [questionPrompt()], sending: false, error: null }] };
+  }
+
   const cases: readonly [string, AppState, SessionStatus][] = [
     ["approval alone", withApproval(), "approval"],
+    // The ask_user spec (2026-10-06): a pending question is the same "needs you" fact an approval
+    // is -- it takes the same slot in the order, so the card, the chip and `data-session-status`
+    // all read it the way they read an approval.
+    ["a pending question for the active session -> approval", withQuestion(), "approval"],
+    ["a question outranks working", { ...working(), questions: withQuestion().questions }, "approval"],
+    ["a question outranks failed", { ...failedTurn(), questions: withQuestion().questions }, "approval"],
+    ["a question outranks input", { ...withFailedEcho(), questions: withQuestion().questions }, "approval"],
+    ["a question for ANOTHER session does not touch this one", withQuestion("s2"), "ready"],
     ["approval outranks working", { ...working(), approvals: withApproval().approvals }, "approval"],
     ["approval outranks failed", { ...failedTurn(), approvals: withApproval().approvals }, "approval"],
     ["failed echo alone -> input", withFailedEcho(), "input"],
@@ -4291,5 +4321,183 @@ describe("export_session_log (observability.md §4.7, observability-plan.md Task
     expect(state.pendingIntent).toBeNull();
     expect(state.chat.items().some((i) => i.kind === "error")).toBe(true);
     expect(effects.some((e) => e.type === "download_text")).toBe(false);
+  });
+});
+
+// =========================================================================================
+// The ask_user spec (2026-10-06): the question card's runtime half. `question/request` queues a
+// question, `question/resolved` removes it, `question_answer`/`question_dismiss` send
+// `question/respond` on the CONTROL path, and a refusal keeps the card up with the server's words.
+// =========================================================================================
+
+describe("question_request / question_resolved_notification", () => {
+  const asked = { type: "question_request", question: 3 as QuestionId, session: sessionId("s1"), questions: [questionPrompt()] } as const;
+
+  it("queues the question under its id and session, not sending and with no refusal", () => {
+    const [state, effects] = update(readyState(), asked);
+    expect(effects).toEqual([]);
+    expect(state.questions).toEqual([{ question: 3, session: "s1", questions: [questionPrompt()], sending: false, error: null }]);
+  });
+
+  it("the same id twice leaves ONE entry: the server re-sends a pending request to a late subscriber", () => {
+    const [once] = update(readyState(), asked);
+    const [twice] = update(once, asked);
+    expect(twice.questions).toHaveLength(1);
+  });
+
+  it("a second question queues behind the first, oldest first", () => {
+    const [first] = update(readyState(), asked);
+    const [second] = update(first, { ...asked, question: 4 as QuestionId, questions: [questionPrompt({ question: "And the cache?" })] });
+    expect(second.questions.map((pending) => pending.question)).toEqual([3, 4]);
+    expect(questionsForActiveSession(second).map((pending) => pending.question)).toEqual([3, 4]);
+  });
+
+  it("only the session on screen's questions are its own: another session's stays queued but is not shown", () => {
+    const [other] = update(readyState(), { ...asked, session: sessionId("s2") });
+    expect(other.questions).toHaveLength(1);
+    expect(questionsForActiveSession(other)).toEqual([]);
+    expect(sessionStatus(other)).toBe("ready");
+  });
+
+  it("no session on screen yet means no question is shown, whatever is queued", () => {
+    const [queued] = update(initialState(), asked);
+    expect(queued.questions).toHaveLength(1);
+    expect(questionsForActiveSession(queued)).toEqual([]);
+  });
+
+  it("question/resolved removes exactly the matching id", () => {
+    const [first] = update(readyState(), asked);
+    const [both] = update(first, { ...asked, question: 4 as QuestionId });
+    const [after, effects] = update(both, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s1") });
+    expect(effects).toEqual([]);
+    expect(after.questions.map((pending) => pending.question)).toEqual([4]);
+  });
+
+  it("question/resolved for an id this client never held is a silent no-op", () => {
+    const [queued] = update(readyState(), asked);
+    const [after] = update(queued, { type: "question_resolved_notification", question: 99 as QuestionId, session: sessionId("s1") });
+    expect(after.questions).toEqual(queued.questions);
+    expect(after.chat.items().some((item) => item.kind === "notice")).toBe(false);
+  });
+
+  it("the card that was on screen going away under the person says so in the transcript", () => {
+    const [queued] = update(readyState(), asked);
+    const [after] = update(queued, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s1") });
+    expect(after.questions).toEqual([]);
+    const said = after.chat.items().map((item) => (item.kind === "notice" ? item.text : "")).join(" ");
+    expect(said).toContain("this question was closed");
+  });
+
+  it("a question that was NOT on screen going away says nothing: the person never saw it", () => {
+    const [queued] = update(readyState(), { ...asked, session: sessionId("s2") });
+    const [after] = update(queued, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s2") });
+    expect(after.questions).toEqual([]);
+    expect(after.chat.items().some((item) => item.kind === "notice")).toBe(false);
+  });
+
+  it("the question's own answer being recorded is not news: no notice when this client had already sent it", () => {
+    const [queued] = update(readyState(), asked);
+    const [sent] = update(queued, { type: "question_answer", question: 3 as QuestionId, answers: [{ selected: ["SQLite"], text: null }] });
+    const [after] = update(sent, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s1") });
+    expect(after.questions).toEqual([]);
+    expect(after.chat.items().some((item) => item.kind === "notice")).toBe(false);
+  });
+
+  it("an approval is shown first: a question behind it going away is not the card on screen", () => {
+    const withApproval: AppState = {
+      ...readyState(),
+      connected: connectedWithControls(),
+      approvals: [{ approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt() }],
+    };
+    const [queued] = update(withApproval, asked);
+    const [after] = update(queued, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s1") });
+    expect(after.chat.items().some((item) => item.kind === "notice")).toBe(false);
+  });
+});
+
+describe("question_answer / question_dismiss (the CONTROL path, off the slot)", () => {
+  const answers: QuestionAnswer[] = [{ selected: ["Postgres"], text: null }];
+
+  function asking(): AppState {
+    const [state] = update(readyState(), { type: "question_request", question: 3 as QuestionId, session: sessionId("s1"), questions: [questionPrompt()] });
+    return state;
+  }
+
+  it("an answer goes out as question/respond on send_control and marks the question sending, still queued", () => {
+    const [state, effects] = update({ ...asking(), turn: "running" }, { type: "question_answer", question: 3 as QuestionId, answers });
+    expect(effects).toEqual([{ type: "send_control", body: { method: "question/respond", params: { question: 3, answers } } }]);
+    expect(state.questions).toHaveLength(1);
+    expect(state.questions[0]).toMatchObject({ sending: true, error: null });
+    expect(state.turn).toBe("running"); // the ordinary slot is untouched: a control frame has none to be busy.
+  });
+
+  it("a dismissal is the same request with `answers: null`", () => {
+    const [state, effects] = update(asking(), { type: "question_dismiss", question: 3 as QuestionId });
+    expect(effects).toEqual([{ type: "send_control", body: { method: "question/respond", params: { question: 3, answers: null } } }]);
+    expect(state.questions[0]?.sending).toBe(true);
+  });
+
+  it("a second answer while the first is out sends nothing: one click, one answer", () => {
+    const [sending] = update(asking(), { type: "question_answer", question: 3 as QuestionId, answers });
+    const [, again] = update(sending, { type: "question_answer", question: 3 as QuestionId, answers });
+    expect(again).toEqual([]);
+    const [, dismissed] = update(sending, { type: "question_dismiss", question: 3 as QuestionId });
+    expect(dismissed).toEqual([]);
+  });
+
+  it("answering an id that is not queued sends nothing", () => {
+    const [, effects] = update(asking(), { type: "question_answer", question: 99 as QuestionId, answers });
+    expect(effects).toEqual([]);
+    const [, dismissEffects] = update(readyState(), { type: "question_dismiss", question: 3 as QuestionId });
+    expect(dismissEffects).toEqual([]);
+  });
+
+  it("the recorded reply changes nothing: the question leaves with question/resolved, not with the reply", () => {
+    const [sending] = update(asking(), { type: "question_answer", question: 3 as QuestionId, answers });
+    const [after] = update(sending, { type: "control_reply", method: "question/respond", outcome: { ok: true, value: { type: "question_recorded", question: 3 as QuestionId } } });
+    expect(after.questions).toEqual(sending.questions);
+    const [resolved] = update(after, { type: "question_resolved_notification", question: 3 as QuestionId, session: sessionId("s1") });
+    expect(resolved.questions).toEqual([]);
+  });
+
+  it("bad answers (-32602) keep the card, show the server's words on it, and take input again", () => {
+    const [sending] = update(asking(), { type: "question_answer", question: 3 as QuestionId, answers });
+    const error: RpcError = { code: -32602, message: "question/respond: answer 1 names no offered option \"Mongo\"", data: null };
+    const [after] = update(sending, { type: "control_reply", method: "question/respond", outcome: { ok: false, error } });
+    expect(after.questions).toHaveLength(1);
+    expect(after.questions[0]).toMatchObject({ question: 3, sending: false, error: error.message });
+    // ...and the person can answer again: the error clears as the retry goes out.
+    const [retried, effects] = update(after, { type: "question_answer", question: 3 as QuestionId, answers });
+    expect(effects).toHaveLength(1);
+    expect(retried.questions[0]).toMatchObject({ sending: true, error: null });
+  });
+
+  it("an id the server no longer knows (-32007) drops the card and says the answer was not used", () => {
+    const [sending] = update(asking(), { type: "question_answer", question: 3 as QuestionId, answers });
+    const error: RpcError = { code: -32007, message: "unknown question 3", data: { kind: "question", question: 3 as QuestionId } };
+    const [after] = update(sending, { type: "control_reply", method: "question/respond", outcome: { ok: false, error } });
+    expect(after.questions).toEqual([]);
+    const said = after.chat.items().map((item) => (item.kind === "notice" ? item.text : "")).join(" ");
+    expect(said).toContain("was not used");
+  });
+
+  it("a refusal with nothing outstanding to attach it to changes nothing", () => {
+    const error: RpcError = { code: -32602, message: "question/respond: nope", data: null };
+    const [after] = update(asking(), { type: "control_reply", method: "question/respond", outcome: { ok: false, error } });
+    expect(after.questions[0]).toMatchObject({ sending: false, error: null });
+  });
+});
+
+describe("a dropped connection and the question queue", () => {
+  it("transport loss closes the queue, and the server's re-send on reattach brings the question back", () => {
+    const [queued] = update(readyState(), { type: "question_request", question: 3 as QuestionId, session: sessionId("s1"), questions: [questionPrompt()] });
+    const connectedState: AppState = { ...queued, connection: { type: "connected" } };
+    const [lost] = update(connectedState, { type: "connection_status", status: { type: "reconnecting", attempt: 1, retryInSeconds: 3 } });
+    expect(lost.questions).toEqual([]);
+    expect(questionsForActiveSession(lost)).toEqual([]);
+
+    const [back] = update(lost, { type: "question_request", question: 3 as QuestionId, session: sessionId("s1"), questions: [questionPrompt()] });
+    expect(back.questions).toHaveLength(1);
+    expect(back.questions[0]).toMatchObject({ question: 3, sending: false, error: null });
   });
 });

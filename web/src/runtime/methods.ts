@@ -145,15 +145,23 @@ export const SLOT_BOUND = [
   "mcp/servers",
 ] as const;
 
-/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the three
+/** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the
  * methods that ride `Effect.send_control` (`runtime/effects.ts`) rather than the ordinary slot
  * -- they never touch it, by construction (Global Constraint 7), and are proven end to end
  * against a controls-bearing server by `runtime/steering.test.ts` and `runtime/
  * approvals.test.ts` rather than by this module's own layer-1 walk (which only claims the
  * SLOT_BOUND eleven, minus `blob/get` by name -- see `SLOT_BOUND`'s own doc -- mirroring
  * `end_to_end.rs`'s own "amended twice" note: a control method is structurally excluded from the
- * slot-bound measurement by matching on the effect VARIANT, not the method string). */
-export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as const;
+ * slot-bound measurement by matching on the effect VARIANT, not the method string).
+ *
+ * `question/respond` (the ask_user spec, 2026-10-06; `Request::QuestionResponse`, PROTOCOL_VERSION
+ * 25 -> 26) is the fourth, and it is here for the reason `approval/respond` is: the turn is parked
+ * inside the `ask_user` tool call waiting for this very request, so one queued behind the
+ * `turn/submit` that occupies the ordinary slot would never be sent and the question would wait
+ * out its timeout. The server treats it as a control method too -- it names no session and is
+ * answered while a turn runs. `runtime/slot.ts`'s `isControlMethod` is the second list this
+ * addition touches: it is what routes the reply back as a `control_reply`. */
+export const CONTROL = ["approval/respond", "question/respond", "turn/steer", "turn/interrupt"] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): every
  * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from
@@ -205,8 +213,15 @@ export const CONTROL = ["approval/respond", "turn/steer", "turn/interrupt"] as c
  * clause that used to end this paragraph ("until then no client can reach it, and the secret values
  * it carries have no client-side home at all") is deleted with it: the values have still no
  * client-side home, by design -- `runtime/mcpServers.ts` explains why -- but the method now has a
- * client path. What is left here is the three `log/*` methods no client path reaches. */
-export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
+ * client path. What is left here is the three `log/*` methods no client path reaches.
+ *
+ * `approval/remembered` (the T2a brief, 2026-10-06; `Request::RememberedApprovals`,
+ * PROTOCOL_VERSION 26 -> 27) entered here as a brand-new method, pending its own web task: no
+ * client path sends it yet, and the Settings list of remembered approvals that will is that task's
+ * to build -- it moves out of this bucket in the same commit as its sender, the `blob/put`/
+ * `websearch/key`/`mcp/servers` shape. Listed after the three `log/*` methods, and apart from
+ * them, because its reason is not theirs: it is waiting for a caller, not declined. */
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "approval/remembered"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */
