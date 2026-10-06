@@ -1214,6 +1214,108 @@ fn every_connection_that_was_told_is_told_it_is_over_and_a_late_subscriber_is_to
     let _ = std::fs::remove_file(&db_path);
 }
 
+/// FX-b item 4. `question/respond` names only a number and the numbers are sequential, so a client
+/// that was never shown the question — attached, initialised, but not subscribed to the session —
+/// could answer or dismiss it, and its text then entered that session's model context. Only a
+/// connection the question was SENT to is heard: anyone else gets exactly the error an unknown id
+/// gets (so the id space leaks nothing), and the question stays pending. A connection that
+/// subscribes afterwards is re-sent the question, joins the ones it was shown to, and can then
+/// answer it.
+#[test]
+fn a_connection_that_was_never_shown_the_question_can_neither_answer_nor_dismiss_it() {
+    let (db_path, session) = run(
+        Ingredients::new(vec![ask_turn()]),
+        Some(SAFETY_TIMEOUT),
+        |rig, mut first| {
+            let session = first.handshake();
+            // The outsider: attached and initialised, NOT subscribed to `session`.
+            let mut outsider = rig.connect(ConnectionId(ConnectionId::FIRST_REMOTE.0 + 1));
+            let mut outsider_seen = Vec::new();
+            outsider.send(
+                1,
+                Request::Initialize {
+                    protocol_version: PROTOCOL_VERSION,
+                    client: "ask-user-e2e/outsider".to_string(),
+                },
+            );
+            assert!(outsider.read_outcome(&mut outsider_seen, 1).is_ok());
+
+            first.submit(4, &session, "pick a database");
+            let mut first_seen = Vec::new();
+            first.read_until(&mut first_seen, |m| question_request(m).is_some());
+            let (question, _, _) = first_seen.iter().find_map(question_request).unwrap();
+
+            // It was never sent the question: an answer and a dismissal are each refused as an
+            // unknown id is (`-32007`, `ErrorData::Question` naming the id it was given)...
+            let wrong = Some(vec![QuestionAnswer {
+                selected: vec!["SQLite".to_string()],
+                text: None,
+            }]);
+            for (id, answers) in [(10, wrong.clone()), (11, None)] {
+                outsider.respond(id, question, answers);
+                let mut window = Vec::new();
+                let error = outsider
+                    .read_outcome(&mut window, id)
+                    .expect_err("a connection that was never shown the question is refused");
+                assert_eq!(error.code, -32007);
+                assert_eq!(error.data, Some(ErrorData::Question { question }));
+            }
+            // ...which is the very error a guessed id that names nothing gets from it.
+            let guess = QuestionId(question.0 + 1000);
+            outsider.respond(12, guess, None);
+            let mut window = Vec::new();
+            let error = outsider
+                .read_outcome(&mut window, 12)
+                .expect_err("nothing is pending under that id");
+            assert_eq!(error.code, -32007);
+            assert_eq!(error.data, Some(ErrorData::Question { question: guess }));
+
+            // The question is still pending: the outsider subscribes, is re-sent the SAME
+            // question, and its answer is the one the model gets.
+            outsider.send(
+                20,
+                Request::Subscribe {
+                    session: session.clone(),
+                    from_seq: Seq(0),
+                },
+            );
+            assert!(outsider.read_outcome(&mut outsider_seen, 20).is_ok());
+            outsider.read_until(&mut outsider_seen, |m| question_request(m).is_some());
+            let (replayed, replayed_session, _) =
+                outsider_seen.iter().find_map(question_request).unwrap();
+            assert_eq!((replayed, &replayed_session), (question, &session));
+            outsider.respond(
+                21,
+                question,
+                Some(vec![QuestionAnswer {
+                    selected: vec!["Postgres".to_string()],
+                    text: None,
+                }]),
+            );
+            let mut answered = Vec::new();
+            assert!(matches!(
+                outsider.read_outcome(&mut answered, 21),
+                Ok(Response::QuestionRecorded { question: recorded }) if recorded == question
+            ));
+
+            let mut done = Vec::new();
+            first.read_until(&mut done, is_turn_ended);
+            assert!(
+                done.iter().any(|m| question_resolved(m) == Some(question)),
+                "the first client, which was shown the question, is told it is over"
+            );
+            assert_eq!(
+                streamed_tool_result(&done).as_deref(),
+                Some("Q1: Which database?\nA1: Postgres"),
+                "the refused answer never reached the model: the one that did is the later, valid one"
+            );
+            session
+        },
+    );
+    let _ = durable_outcome(&db_path, &session);
+    let _ = std::fs::remove_file(&db_path);
+}
+
 // ==========================================================================================
 // 8. A child session
 // ==========================================================================================

@@ -3661,14 +3661,30 @@ impl Server {
     /// the entry, answers the turn thread (`Answered` or `Declined`), sends `question/resolved` to
     /// every connection that was shown the question — the answering one included — and answers
     /// the request. The first valid answer wins; a second names an id that no longer exists.
+    ///
+    /// **Only a connection the question was sent to is heard (FX-b item 4).** The request names
+    /// nothing but a number, and the numbers are sequential, so before this a client that was
+    /// never shown the question — attached but not subscribed to the session — could answer or
+    /// dismiss it, and its text then entered that session's model context. `from` must be in the
+    /// entry's `told` list: the connections `handle_ask` reached, plus every late subscriber
+    /// `replay_pending_questions` re-sent it to. Anyone else gets the very error an id that names
+    /// nothing gets, answered before the answers are looked at, so the id space leaks nothing
+    /// (that a number is a live question) and the question stays pending for the ones who can
+    /// answer it. The in-process local connection is not special: a question sent to it is in
+    /// `told` like any other.
     fn dispatch_question_response(
         &mut self,
+        from: ConnectionId,
         id: RequestId,
         question: QuestionId,
         answers: Option<Vec<QuestionAnswer>>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
-        let Some(pending) = self.questions.get(question) else {
+        let Some(pending) = self
+            .questions
+            .get(question)
+            .filter(|pending| pending.told.contains(&from))
+        else {
             return emit(error_data(Some(id), ErrorData::Question { question }));
         };
         let outcome = match answers {
@@ -4575,7 +4591,7 @@ impl Server {
             // reaches here whether or not a turn is live, so there is nothing to intercept).
             // Gated by the same `Capability::Approvals` arm in `handle_emit`.
             Request::QuestionResponse { question, answers } => {
-                self.dispatch_question_response(id, question, answers, emit)
+                self.dispatch_question_response(from, id, question, answers, emit)
             }
 
             Request::Compact {
