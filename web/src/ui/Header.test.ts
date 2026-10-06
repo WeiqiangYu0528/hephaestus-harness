@@ -123,6 +123,26 @@ describe("Header -- the status chip: body ink on the tint, the role colour in a 
     }
   });
 
+  // The T2b brief's second leftover from the question card. `data-session-status` is the raw state
+  // and the Mac app's badge and the e2e suite read it: it stays `approval` for a question, and only
+  // the chip's words change.
+  it("a pending question: the chip reads 'Needs your answer' in the same look, while data-session-status still reads approval", () => {
+    const markup = renderHeader({ status: "approval", awaitingQuestion: true });
+    expect(liveRegionTag(markup)).toContain('data-session-status="approval"');
+    expect(chipClasses(markup)).toEqual(expect.arrayContaining(["bg-tint-accent", "text-body"]));
+    expect(chipInner(markup)).toMatch(/^<span aria-hidden="true" class="[^"]*\bbg-accent\b[^"]*"><\/span>Needs your answer$/);
+    expect(markup).not.toContain("Needs approval");
+  });
+
+  it("without the flag an approval still reads 'Needs approval', and the flag changes no other status", () => {
+    expect(chipInner(renderHeader({ status: "approval" }))).toContain("Needs approval");
+    expect(chipInner(renderHeader({ status: "approval", awaitingQuestion: false }))).toContain("Needs approval");
+    for (const status of ["input", "working", "failed", "monitoring", "ready"] as const) {
+      expect(renderHeader({ status, awaitingQuestion: true }), status).toBe(renderHeader({ status }));
+    }
+    expect(renderHeader({ status: null, awaitingQuestion: true })).toBe(renderHeader({ status: null }));
+  });
+
   it("failed: `bg-tint-bad text-body`, a `bg-danger` dot", () => {
     const markup = renderHeader({ status: "failed" });
     expect(chipClasses(markup)).toEqual(expect.arrayContaining(["bg-tint-bad", "text-body"]));

@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { DATA_ATTRIBUTES } from "../constants";
-import { initialState } from "../runtime/store";
+import { awaitingQuestion, initialState } from "../runtime/store";
 import type { AppState, ChatItem } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -207,6 +207,49 @@ describe("dataAttributesFor", () => {
       questions: [questionOn("s1" as SessionId)],
     });
     expect(dataAttributesFor(state)[DATA_ATTRIBUTES.approval]).toBe("open");
+  });
+});
+
+// The T2b brief's second leftover from the question card: a pending question is the `approval`
+// STATUS (the describe block above pins that, attribute for attribute), but it is not an approval, so
+// the header chip and the sidebar card say "Needs your answer" instead of "Needs approval". The
+// words come from `awaitingQuestion`; the attributes -- which the Mac app's dock badge and the e2e
+// suite read -- must not move at all.
+describe("awaitingQuestion -- the words for the `approval` status, never its attributes", () => {
+  it("is true while a question is pending FOR THE SESSION ON SCREEN and no approval is", () => {
+    expect(awaitingQuestion(stateWith({ entry: readyOn("s1" as SessionId), questions: [questionOn("s1" as SessionId)] }))).toBe(true);
+  });
+
+  it("is false for an approval alone, and for both together: the approval's card is the one in front", () => {
+    expect(awaitingQuestion(stateWith({ entry: readyOn("s1" as SessionId), approvals: [approvalOn("s1" as SessionId)] }))).toBe(false);
+    expect(
+      awaitingQuestion(
+        stateWith({ entry: readyOn("s1" as SessionId), approvals: [approvalOn("s1" as SessionId)], questions: [questionOn("s1" as SessionId)] }),
+      ),
+    ).toBe(false);
+  });
+
+  it("is false for another session's question, for a question with no session on screen, and for nothing pending", () => {
+    expect(awaitingQuestion(stateWith({ entry: readyOn("s2" as SessionId), questions: [questionOn("s1" as SessionId)] }))).toBe(false);
+    expect(awaitingQuestion(stateWith({ questions: [questionOn("s1" as SessionId)] }))).toBe(false);
+    expect(awaitingQuestion(stateWith({ entry: readyOn("s1" as SessionId) }))).toBe(false);
+  });
+
+  it("an approval waiting for ANOTHER session does not hide this session's question", () => {
+    const state = stateWith({
+      entry: readyOn("s1" as SessionId),
+      approvals: [approvalOn("s2" as SessionId)],
+      questions: [questionOn("s1" as SessionId)],
+    });
+    expect(awaitingQuestion(state)).toBe(true);
+  });
+
+  it("changes no data-* attribute: a question raises exactly the attributes an approval does", () => {
+    const asking = dataAttributesFor(stateWith({ entry: readyOn("s1" as SessionId), questions: [questionOn("s1" as SessionId)] }));
+    const approving = dataAttributesFor(stateWith({ entry: readyOn("s1" as SessionId), approvals: [approvalOn("s1" as SessionId)] }));
+    expect(asking).toEqual(approving);
+    expect(asking[DATA_ATTRIBUTES.approval]).toBe("open");
+    expect(asking[DATA_ATTRIBUTES.sessionStatus]).toBe("approval");
   });
 });
 

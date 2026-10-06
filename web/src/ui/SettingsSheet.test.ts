@@ -2,9 +2,11 @@
 // renderer that needs no DOM (Global Constraint 13 bans jsdom; `ui/Composer.test.ts` and
 // `ui/App.test.ts` already use this pattern) -- and `createElement`, never JSX (this file is
 // `.ts`). The sheet's own markup holds no hooks; its "Web search" row owns one piece of state (the
-// typed key, `ui/WebSearchKey.tsx`) and its "MCP servers" group another (the form's draft,
-// `ui/McpServers.tsx`), which a static render shows at their initial, empty values -- each one's
-// own behaviour is pinned in `ui/WebSearchKey.test.ts` and `ui/McpServers.test.ts`.
+// typed key, `ui/WebSearchKey.tsx`), its "MCP servers" group another (the form's draft,
+// `ui/McpServers.tsx`) and its "Remembered approvals" group a third (the armed Remove,
+// `ui/RememberedApprovals.tsx`), which a static render shows at their initial, empty values -- each
+// one's own behaviour is pinned in `ui/WebSearchKey.test.ts`, `ui/McpServers.test.ts` and
+// `ui/RememberedApprovals.test.ts`.
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -14,6 +16,7 @@ import type { SettingsSheetProps } from "./SettingsSheet";
 import { applyTheme, datasetThemeFor, loadTheme, parseStoredTheme, saveTheme, THEME_CHOICES } from "./theme";
 import type { ThemeChoice, ThemeStorage, ThemeTarget } from "./theme";
 import type { McpServerView } from "../wire/generated/McpServerView";
+import type { RememberedApproval } from "../wire/generated/RememberedApproval";
 
 describe("THEME_CHOICES (the closed set)", () => {
   it("names exactly system/dark/light, no dup", () => {
@@ -72,6 +75,7 @@ function renderSheet(
   theme: ThemeChoice = "system",
   webSearch: Partial<SettingsSheetProps["webSearch"]> = {},
   mcpServers: Partial<SettingsSheetProps["mcpServers"]> = {},
+  rememberedApprovals: Partial<SettingsSheetProps["rememberedApprovals"]> = {},
 ): string {
   return renderToStaticMarkup(
     createElement(SettingsSheet, {
@@ -79,9 +83,15 @@ function renderSheet(
       onThemeChange: () => undefined,
       webSearch: { status: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...webSearch },
       mcpServers: { servers: null, path: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...mcpServers },
+      rememberedApprovals: { status: "idle", items: [], path: "", error: null, busy: false, onRemove: () => undefined, ...rememberedApprovals },
       onClose: () => undefined,
     }),
   );
+}
+
+/** One remembered approval as the daemon reports it. */
+function remembered(overrides: Partial<RememberedApproval> = {}): RememberedApproval {
+  return { id: "bash:opaque-1", kind: "bash", label: "git push", project: "/repo", pinned_at: 0, ...overrides };
 }
 
 /** A user-scope server as the daemon reports it. */
@@ -182,9 +192,9 @@ describe("SettingsSheet markup -- the Web search group, a second group below The
   it("is a second section, titled 'Web search', after the Theme section and before the MCP servers section", () => {
     const markup = renderSheet();
     const sections = [...markup.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
-    expect(sections).toEqual(["theme settings", "web search settings", "mcp servers settings"]);
+    expect(sections).toEqual(["theme settings", "web search settings", "mcp servers settings", "remembered approvals settings"]);
     const titles = [...markup.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map((m) => m[1]);
-    expect(titles).toEqual(["Theme", "Web search", "MCP servers"]);
+    expect(titles).toEqual(["Theme", "Web search", "MCP servers", "Remembered approvals"]);
   });
 
   it("keeps the Theme group exactly as it was: the radiogroup is still inside the first section", () => {
@@ -225,15 +235,17 @@ describe("SettingsSheet markup -- the Web search group, a second group below The
 });
 
 describe("SettingsSheet markup -- the MCP servers group, a third group below Web search (the MCP-in-Settings spec)", () => {
-  /** The MCP servers section, from its opening tag to the end of the sheet (it is the last one). */
+  /** The MCP servers section, from its opening tag to the next section's (Remembered approvals, the
+   * last one, follows it). */
   function mcpGroup(markup: string): string {
-    return markup.slice(markup.indexOf('aria-label="mcp servers settings"'));
+    return markup.slice(markup.indexOf('aria-label="mcp servers settings"'), markup.indexOf('aria-label="remembered approvals settings"'));
   }
 
-  it("is the third and last section, titled 'MCP servers', after Web search", () => {
+  it("is the third section, titled 'MCP servers', after Web search and before Remembered approvals", () => {
     const markup = renderSheet();
     expect(markup.indexOf('aria-label="mcp servers settings"')).toBeGreaterThan(markup.indexOf('aria-label="web search settings"'));
     expect(markup.indexOf('aria-label="web search settings"')).toBeGreaterThan(markup.indexOf('aria-label="theme settings"'));
+    expect(markup.indexOf('aria-label="remembered approvals settings"')).toBeGreaterThan(markup.indexOf('aria-label="mcp servers settings"'));
     expect(markup).toContain(">MCP servers</h3>");
     expect(mcpGroup(markup)).toContain('data-testid="mcp-servers"');
   });
@@ -255,10 +267,11 @@ describe("SettingsSheet markup -- the MCP servers group, a third group below Web
     expect(group).toContain("Saved in /Users/me/.hephaestus/mcp.json. New sessions pick up changes.");
   });
 
-  it("shows the daemon's failure sentence in the group, and not in the other two", () => {
+  it("shows the daemon's failure sentence in the group, and not in the others", () => {
     const markup = renderSheet("system", {}, { notice: "Another request is still in flight. Try again in a moment." });
     expect(mcpGroup(markup)).toContain("Another request is still in flight. Try again in a moment.");
     expect(markup.slice(0, markup.indexOf('aria-label="mcp servers settings"'))).not.toContain("Another request is still in flight");
+    expect(markup.slice(markup.indexOf('aria-label="remembered approvals settings"'))).not.toContain("Another request is still in flight");
   });
 
   it("leaves the other groups alone: still three theme radios, one checked, and the key row's own Save", () => {
@@ -283,6 +296,59 @@ describe("SettingsSheet markup -- the MCP servers group, a third group below Web
     expect(shell).toContain("w-80");
     expect(shell).toContain("max-w-[calc(100vw-2rem)]");
     expect(shell).toContain("overflow-y-auto");
+  });
+});
+
+describe("SettingsSheet markup -- the Remembered approvals group, a fourth group below MCP servers (the T2b brief)", () => {
+  /** The Remembered approvals section, from its opening tag to the end of the sheet (it is the last one). */
+  function rememberedGroup(markup: string): string {
+    return markup.slice(markup.indexOf('aria-label="remembered approvals settings"'));
+  }
+
+  it("is the fourth and last section, directly below MCP servers, with its one line under the title", () => {
+    const markup = renderSheet();
+    const sections = [...markup.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
+    expect(sections.at(-1)).toBe("remembered approvals settings");
+    expect(sections.at(-2)).toBe("mcp servers settings");
+    const group = rememberedGroup(markup);
+    expect(group).toContain(">Remembered approvals</h3>");
+    expect(group).toContain('data-testid="remembered-approvals"');
+    expect(group).toContain("What you approved with Allow always. Remove an entry to be asked again.");
+  });
+
+  it("starts with no list and no empty text: nothing is invented before the daemon answers", () => {
+    const group = rememberedGroup(renderSheet());
+    expect(group).not.toContain("Nothing is remembered yet");
+    expect(group).not.toContain('data-testid="remembered-row"');
+    expect(group).not.toContain('data-testid="remembered-path"');
+  });
+
+  it("lists what the daemon reported, under its headings, with the path under the list", () => {
+    const group = rememberedGroup(
+      renderSheet("system", {}, {}, {
+        status: "loaded",
+        path: "/Users/me/.hephaestus/mcp/mcp-approvals.json",
+        items: [remembered(), remembered({ id: "web:1", kind: "webfetch", label: "example.com", project: null })],
+      }),
+    );
+    expect([...group.matchAll(/data-remembered-kind="(\w+)"[^>]*>(?:Commands|Websites)</g)].map((m) => m[1])).toEqual(["bash", "webfetch"]);
+    expect([...group.matchAll(/data-testid="remembered-row" data-remembered-kind="(\w+)"/g)].map((m) => m[1])).toEqual(["bash", "webfetch"]);
+    expect(group).toContain("Stored in /Users/me/.hephaestus/mcp/mcp-approvals.json.");
+  });
+
+  it("shows the failure sentence in the group, and not in the others", () => {
+    const markup = renderSheet("system", {}, {}, { error: "nothing is remembered under that id" });
+    expect(rememberedGroup(markup)).toContain("nothing is remembered under that id");
+    expect(markup.slice(0, markup.indexOf('aria-label="remembered approvals settings"'))).not.toContain("nothing is remembered under that id");
+  });
+
+  it("leaves the other groups alone: still three theme radios, one checked, the key row's own Save, and the MCP group's Add server", () => {
+    const markup = renderSheet("light", { status: { configured: true, source: "file" } }, { servers: [mcpServer()], path: "/p" }, { status: "loaded", items: [remembered()], path: "/q" });
+    const radios = buttonTags(markup).filter((tag) => tag.includes('role="radio"'));
+    expect(radios).toHaveLength(3);
+    expect(radios.filter((tag) => tag.includes('aria-checked="true"'))).toHaveLength(1);
+    expect(markup).toMatch(/<button[^>]*data-testid="web-search-save"[^>]*>Save<\/button>/);
+    expect(markup).toMatch(/<button[^>]*data-testid="mcp-add"[^>]*>/);
   });
 });
 

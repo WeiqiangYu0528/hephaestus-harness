@@ -255,6 +255,12 @@
 //! (real approval/pin behaviour is wired centrally, not duplicated here), the identical shape
 //! `crates/server/tests/mcp.rs`'s own `McpFixtureIngredients` relies on.
 //!
+//! `QueueIngredients::pins` answers that same bundle's `PinStore` (the T2b brief): the store also
+//! holds the bash prefixes and web hosts an "Allow always" remembers, and `approval/remembered` reads
+//! `AgentIngredients::pins()` alone, so `--mcp` is also what gives a scripted daemon something for
+//! Settings to list (`web/tests/e2e/remembered-approvals.spec.ts`). Without `--mcp` there is no store
+//! and that method answers an empty list.
+//!
 //! ## `--hooks` (hooks-plan.md Task 13), and why this file needed no `hephaestus-hooks` edge
 //!
 //! A bare, `--plan`-only flag (an error alongside `--echo`, the pattern `--mcp` uses). When
@@ -1264,6 +1270,37 @@ mod tests {
             .expect("the question carries a header, so the spec can see the chip");
         assert!(header.chars().count() <= 12, "header too long: {header:?}");
     }
+
+    /// The T2b brief: `approval/remembered` answers from `AgentIngredients::pins()`, and
+    /// `Server::dispatch_remembered_approvals` — unlike `turn_seam_inputs` — does not fall back to
+    /// `mcp()`'s store, so a `--mcp` daemon whose ingredients override `mcp()` alone would list
+    /// nothing and refuse every `remove`, and `web/tests/e2e/remembered-approvals.spec.ts` could never
+    /// see the command it just approved. `pins()` must answer the SAME `Arc` the bundle holds (never a
+    /// second store over the file — webfetch-plan.md Global Constraint 18), and nothing without
+    /// `--mcp`, the trait's own default.
+    #[test]
+    fn pins_answers_the_mcp_bundles_own_store_and_nothing_without_one() {
+        let without = QueueIngredients::new(Vec::new(), None, false, None);
+        assert!(without.pins().is_none(), "no --mcp, no store");
+
+        // A directory that does not exist yet: `PinStore::open` creates it at mode 0700, which is
+        // the one mode it accepts (this file's own `setup_mcp` comment has the finding).
+        let dir = std::env::temp_dir().join(format!("scripted-daemon-pins-{}", std::process::id()));
+        let store = Arc::new(
+            PinStore::open_without_mcp(dir.join("mcp-approvals.json"))
+                .expect("a fresh directory opens a pin store"),
+        );
+        let ops: Arc<dyn hephaestus_core::McpOperations> = Arc::new(hephaestus_core::NoMcpServers);
+        let with = QueueIngredients::new(Vec::new(), None, false, Some((ops, Arc::clone(&store))));
+        let pins = with
+            .pins()
+            .expect("--mcp opened a store, so pins() answers it");
+        assert!(
+            Arc::ptr_eq(&pins, &store),
+            "the SAME store the bundle holds, not a second one over the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1715,6 +1752,18 @@ impl AgentIngredients for QueueIngredients {
         self.mcp_bundle
             .as_ref()
             .map(|(ops, pins)| (Arc::clone(ops), Arc::clone(pins)))
+    }
+
+    /// The T2b brief: the pin store `--mcp` opened, so `approval/remembered` can list what an "Allow
+    /// always" remembered and forget it. `Server::dispatch_remembered_approvals` reads this and
+    /// nothing else — unlike `turn_seam_inputs`, it does not fall back to [`mcp`](Self::mcp)'s
+    /// store — so without this override a `--mcp` daemon answers an empty list and refuses every
+    /// `remove`, and `web/tests/e2e/remembered-approvals.spec.ts` could never see the command it
+    /// approved. The SAME `Arc` as `mcp()`'s store, never a second one over the file
+    /// (webfetch-plan.md Global Constraint 18); `None` without `--mcp`, the trait's own default,
+    /// which is that spec's no-store flow.
+    fn pins(&self) -> Option<Arc<PinStore>> {
+        self.mcp_bundle.as_ref().map(|(_, pins)| Arc::clone(pins))
     }
 
     /// ctx-window-plan.md Task 2 forced this override: the trait's default `context_window`

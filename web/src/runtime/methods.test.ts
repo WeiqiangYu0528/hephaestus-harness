@@ -18,6 +18,7 @@ import type { ConnectionCallbacks, Socket } from "./connection";
 import { CONTROL, NEVER, SLOT_BOUND, checkPartition, partitionInvariants, reachableOnTheWire } from "./methods";
 import type { AppEvent, AppState, Effect } from "./reducer";
 import { initialState, update } from "./reducer";
+import { isControlMethod } from "./slot";
 import { REQUEST_METHODS } from "../wire/generated/kinds";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
@@ -167,10 +168,10 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 19 + 4 + 4 = 27 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task: 19 + 3 + 3 = 25 becomes 19 + 4 + 4 = 27)", () => {
-    expect(SLOT_BOUND.length).toBe(19);
+  it("the arithmetic: 20 + 4 + 3 = 27 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task, and the T2b brief's Remembered approvals section RE-BUCKETED it to SLOT_BOUND in the same commit as its sender: 19 + 4 + 4 = 27 becomes 20 + 4 + 3 = 27)", () => {
+    expect(SLOT_BOUND.length).toBe(20);
     expect(CONTROL.length).toBe(4);
-    expect(NEVER.length).toBe(4);
+    expect(NEVER.length).toBe(3);
     expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(27);
     expect(REQUEST_METHODS.length).toBe(27);
   });
@@ -249,13 +250,22 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(NEVER).not.toContain("mcp/servers");
   });
 
-  it("NEVER is exactly the three log/* methods no client path reaches, plus approval/remembered, which is waiting for its own web task's sender", () => {
-    expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context", "approval/remembered"]);
+  it("SLOT_BOUND names approval/remembered, and CONTROL/NEVER do not -- the T2b brief's re-bucketing, in the same commit as its sender, the Settings sheet's Remembered approvals section (an ordinary request: the daemon answers list/remove synchronously from its pin store, nothing on the server blocks waiting for a client, and it is not approval/respond -- no turn is parked on it -- so CONTROL is the wrong bucket), recorded here rather than a default", () => {
+    expect(SLOT_BOUND).toContain("approval/remembered");
+    expect(CONTROL).not.toContain("approval/remembered");
+    expect(NEVER).not.toContain("approval/remembered");
+    // The `approval/` prefix is a name, not a bucket: only `approval/respond` is a control method.
+    expect(isControlMethod("approval/remembered")).toBe(false);
+    expect(isControlMethod("approval/respond")).toBe(true);
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-three methods, disjoint from NEVER", () => {
+  it("NEVER is exactly the three log/* methods no client path reaches", () => {
+    expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context"]);
+  });
+
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-four methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(23);
+    expect(wire.size).toBe(24);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -447,6 +457,18 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     expect(state.pendingIntent).toBeNull();
     expect(state.mcpServers).toEqual({ path: "/state/mcp.json", servers: [], notice: null });
 
+    // The Settings sheet's Remembered approvals section (the T2b brief): `approval/remembered` on
+    // the ordinary slot, asked for its list when the sheet opens. Driven directly too -- the
+    // `remembered_approvals` event is its one real caller.
+    state = step(state, { type: "remembered_approvals", action: { action: "list" } });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_remembered_approvals" });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "remembered_approvals", path: "/state/mcp/mcp-approvals.json", items: [] } },
+    });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.rememberedApprovals).toEqual({ status: "loaded", items: [], path: "/state/mcp/mcp-approvals.json", error: null });
+
     const reached = new Set(sentRequestMethods);
     // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code
     // path THIS walk -- or any other -- ever drives: `runtime/blobs.ts`'s `GET /blob/{hash}`
@@ -463,12 +485,13 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     // dispatches `export_session_log` -- that is the trace pane's own `Session log ⤓` button
     // intent, exercised by `reducer.test.ts`'s own export describe block instead. All FIVE
     // carved out BY NAME, deliberately, rather than silently loosening the assertion.
-    // `session/delete`, `session/setMode`, `websearch/key` and `mcp/servers` are NOT carved out: the
-    // delete/toggle/key-status/server-list steps above are exactly what drive them
-    // (permission-modes-plan.md Task 9 removes the SIXTH carve-out this comment used to name, now
-    // that `set_mode` gives `session/setMode` a real caller; docs/design/websearch.md's
-    // `websearch_key` event does the same for `websearch/key`, and the MCP-in-Settings spec's
-    // `mcp_servers` event for `mcp/servers`).
+    // `session/delete`, `session/setMode`, `websearch/key`, `mcp/servers` and `approval/remembered`
+    // are NOT carved out: the delete/toggle/key-status/server-list/remembered-list steps above are
+    // exactly what drive them (permission-modes-plan.md Task 9 removes the SIXTH carve-out this
+    // comment used to name, now that `set_mode` gives `session/setMode` a real caller;
+    // docs/design/websearch.md's `websearch_key` event does the same for `websearch/key`, the
+    // MCP-in-Settings spec's `mcp_servers` event for `mcp/servers`, and the T2b brief's
+    // `remembered_approvals` event for `approval/remembered`).
     const expectedReached = new Set(SLOT_BOUND);
     expectedReached.delete("blob/get");
     expectedReached.delete("turn/diff");

@@ -10,7 +10,7 @@
 // keyboard model for every item in it.
 import type { ConnectionStatus, SessionStatus } from "../runtime/store";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
-import { sanitizedTitle } from "./sessionCard";
+import { NEEDS_ANSWER_LABEL, sanitizedTitle } from "./sessionCard";
 
 /** PROVENANCE: NONE -- a closed vocabulary (observability.md §4.1's own two-item table, moved
  * here unchanged from the retired `ui/StatusBar.tsx`), not a measured value; there is nothing to
@@ -195,13 +195,21 @@ const STATUS_CHIP_TONE: { readonly [K in SessionStatus]: StatusChipTone | null }
 };
 
 /** The header's status chip, or `null` when there is nothing to say -- no session (`status` is
- * `null` before the entry sequence reaches `ready`) or an idle one. */
-export function statusChipFor(status: SessionStatus | null): StatusChip | null {
+ * `null` before the entry sequence reaches `ready`) or an idle one. `awaitingQuestion` is whether the
+ * session's `approval` status is, in fact, an `ask_user` question (`runtime/reducer.ts`'s
+ * `awaitingQuestion`): the chip then reads "Needs your answer" (the sidebar card's own words,
+ * `sessionCard.ts`'s `NEEDS_ANSWER_LABEL`) in the same `accent` register. It changes the words and
+ * nothing else, and only for `approval` -- the status the header's `data-session-status` still
+ * carries is `approval`. */
+export function statusChipFor(status: SessionStatus | null, awaitingQuestion = false): StatusChip | null {
   if (status === null) {
     return null;
   }
   const tone = STATUS_CHIP_TONE[status];
-  return tone === null ? null : { label: SESSION_STATUS_LABEL[status], tone };
+  if (tone === null) {
+    return null;
+  }
+  return { label: status === "approval" && awaitingQuestion ? NEEDS_ANSWER_LABEL : SESSION_STATUS_LABEL[status], tone };
 }
 
 /** The last path segment of `cwd`, ignoring trailing slashes (`/Users/max/code/` -> `code`); the

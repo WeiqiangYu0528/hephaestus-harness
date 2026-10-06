@@ -71,6 +71,23 @@ describe("statusChipFor -- the header chip: only for a status worth saying, in t
     expect(statusChipFor("input")).toEqual({ label: "Needs input", tone: "accent" });
   });
 
+  // The T2b brief's second leftover from the question card: a pending `ask_user` question is the
+  // `approval` STATUS (`data-session-status` and the dock badge's `data-approval` still read it), but
+  // it is not an approval, so the chip's words say what it is -- in the same register.
+  it("a pending QUESTION reads 'Needs your answer', in the same accent register, and the sidebar card says the same words", () => {
+    expect(statusChipFor("approval", true)).toEqual({ label: "Needs your answer", tone: "accent" });
+    expect(statusChipFor("approval", true)?.label).toBe(cardStatusFor("approval", 0, null, 0, true).label);
+    expect(statusChipFor("approval", false)).toEqual({ label: "Needs approval", tone: "accent" });
+    expect(statusChipFor("approval")).toEqual({ label: "Needs approval", tone: "accent" });
+  });
+
+  it("the question wording is for `approval` alone: every other status, and no status, reads exactly as it does without it", () => {
+    const statuses: (SessionStatus | null)[] = [null, "input", "working", "failed", "monitoring", "ready"];
+    for (const status of statuses) {
+      expect(statusChipFor(status, true), String(status)).toEqual(statusChipFor(status, false));
+    }
+  });
+
   it("failed is the `bad` register", () => {
     expect(statusChipFor("failed")).toEqual({ label: "Failed", tone: "bad" });
   });

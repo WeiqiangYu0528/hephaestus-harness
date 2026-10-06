@@ -4,13 +4,15 @@
 // (`ui/Menu.tsx`'s "Settings" row) and wired through `ui/App.tsx` exactly like the status/help
 // panels (one panel open at a time, Escape closes).
 //
-// Three groups today -- "Theme", then "Web search" (docs/design/websearch.md, 2026-10-03: the search
+// Four groups today -- "Theme", then "Web search" (docs/design/websearch.md, 2026-10-03: the search
 // provider's API key, typed here and never shown again, `ui/WebSearchKey.tsx`), then "MCP servers"
 // (the MCP-in-Settings spec, 2026-10-05: the configured servers, and the form that adds, edits and
-// removes the ones in `~/.hephaestus/mcp.json`, `ui/McpServers.tsx`) -- structured as a list of
-// GROUPS rather than hand-built sections, so each further settings row is a new entry in a
-// `SettingsGroup`-shaped list, not a rework of this file's layout (the Web search and MCP servers
-// groups are that claim paid out: one entry each, no layout change).
+// removes the ones in `~/.hephaestus/mcp.json`, `ui/McpServers.tsx`), then "Remembered approvals"
+// (the T2b brief, 2026-10-06: what "Allow always" made the daemon remember, with a Remove for each,
+// `ui/RememberedApprovals.tsx`) -- structured as a list of GROUPS rather than hand-built sections,
+// so each further settings row is a new entry in a `SettingsGroup`-shaped list, not a rework of
+// this file's layout (the Web search, MCP servers and Remembered approvals groups are that claim
+// paid out: one entry each, no layout change).
 //
 // Look (docs/plans/ui-mac-native-plan.md, T7): the popover family -- `bg-surface-page`, a `--rule`
 // border, a 12px radius, the soft popover shadow, a 13px semibold title and a 24px round close
@@ -22,6 +24,8 @@ import type { ReactElement } from "react";
 import { ICON_STROKE, IconClose } from "./icons";
 import { McpServers } from "./McpServers";
 import type { McpServersProps } from "./McpServers";
+import { RememberedApprovals } from "./RememberedApprovals";
+import type { RememberedApprovalsProps } from "./RememberedApprovals";
 import type { ThemeChoice } from "./theme";
 import { WebSearchKey } from "./WebSearchKey";
 import type { WebSearchKeyProps } from "./WebSearchKey";
@@ -70,6 +74,10 @@ export interface SettingsSheetProps {
    * the sheet's failure notice, whether a request can be sent, and the two actions. `ui/App.tsx`
    * builds it from the store, exactly as it does `webSearch`. */
   readonly mcpServers: McpServersProps;
+  /** The "Remembered approvals" group's own props -- the daemon's last answer about what "Allow
+   * always" made it remember, the sheet's failure notice, whether a request can be sent, and the
+   * one action (Remove). `ui/App.tsx` builds it from the store, exactly as it does `mcpServers`. */
+  readonly rememberedApprovals: RememberedApprovalsProps;
   readonly onClose: () => void;
 }
 
@@ -96,7 +104,7 @@ function ThemeSegment({ choice, selected, onSelect }: { readonly choice: ThemeCh
   );
 }
 
-/** One named group of settings -- "Theme", "Web search" and "MCP servers" today, and the shape a further group
+/** One named group of settings -- "Theme", "Web search", "MCP servers" and "Remembered approvals" today, and the shape a further group
  * (e.g. a future notification or accessibility group) slots into without touching
  * `SettingsSheet`'s own layout: a small muted sentence-case heading over a `content` block. */
 interface SettingsGroup {
@@ -133,8 +141,20 @@ function mcpServersGroup(props: McpServersProps): SettingsGroup {
   return { title: "MCP servers", content: <McpServers {...props} /> };
 }
 
-export function SettingsSheet({ theme, onThemeChange, webSearch, mcpServers, onClose }: SettingsSheetProps): ReactElement {
-  const groups: readonly SettingsGroup[] = [themeGroup(theme, onThemeChange), webSearchGroup(webSearch), mcpServersGroup(mcpServers)];
+/** The "Remembered approvals" group: what "Allow always" made the daemon remember, and a Remove for
+ * each entry. A component of its own (it owns the armed Remove), so this is just its entry in the
+ * list. */
+function rememberedApprovalsGroup(props: RememberedApprovalsProps): SettingsGroup {
+  return { title: "Remembered approvals", content: <RememberedApprovals {...props} /> };
+}
+
+export function SettingsSheet({ theme, onThemeChange, webSearch, mcpServers, rememberedApprovals, onClose }: SettingsSheetProps): ReactElement {
+  const groups: readonly SettingsGroup[] = [
+    themeGroup(theme, onThemeChange),
+    webSearchGroup(webSearch),
+    mcpServersGroup(mcpServers),
+    rememberedApprovalsGroup(rememberedApprovals),
+  ];
   return (
     <div
       role="dialog"
@@ -146,7 +166,7 @@ export function SettingsSheet({ theme, onThemeChange, webSearch, mcpServers, onC
       // under the 44px header at the same corner the other two use (they are mutually exclusive,
       // so the position is never contested). Auto height: a few settings do not earn a full-height
       // sheet, and `max-h` plus the scroll keeps a longer list -- the MCP servers group, with its
-      // form open, is the long one -- inside the window. `max-w` keeps the 320px sheet inside a
+      // form open, is the long one, and the remembered approvals grow with use -- inside the window. `max-w` keeps the 320px sheet inside a
       // phone narrower than 352px, where `right-4` and a fixed width would push its left edge off
       // the screen.
       className="slim-scroll fixed top-14 right-4 z-20 max-h-[calc(100vh-4.5rem)] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-[12px] border border-rule bg-surface-page p-4 shadow-popover"

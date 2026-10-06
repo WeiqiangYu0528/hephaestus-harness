@@ -48,6 +48,13 @@ import {
 import type { WebSearchKeyState } from "./webSearchKey";
 import { INITIAL_MCP_SERVERS, MCP_SERVERS_BUSY, MCP_SERVERS_NOT_CONNECTED, mcpServersAfterReply } from "./mcpServers";
 import type { McpServersState } from "./mcpServers";
+import {
+  INITIAL_REMEMBERED_APPROVALS,
+  REMEMBERED_APPROVALS_BUSY,
+  REMEMBERED_APPROVALS_NOT_CONNECTED,
+  rememberedApprovalsAfterReply,
+} from "./rememberedApprovals";
+import type { RememberedApprovalsState } from "./rememberedApprovals";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
@@ -64,6 +71,7 @@ import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { QuestionAnswer } from "../wire/generated/QuestionAnswer";
 import type { QuestionId } from "../wire/generated/QuestionId";
 import type { QuestionPrompt } from "../wire/generated/QuestionPrompt";
+import type { RememberedApprovalsAction } from "../wire/generated/RememberedApprovalsAction";
 import type { RpcError } from "../wire/generated/RpcError";
 import type { Seq } from "../wire/generated/Seq";
 import type { ScannedRootView } from "../wire/generated/ScannedRootView";
@@ -260,6 +268,14 @@ export type PendingIntent =
    * roster again and names everything this reducer needs, and a `save`'s env and header values live
    * in the request alone -- see `runtime/mcpServers.ts`'s own header. */
   | { readonly kind: "awaiting_mcp_servers" }
+  /** The Settings sheet's "Remembered approvals" section's own in-flight step (the T2b brief,
+   * 2026-10-06): an `approval/remembered` sent from the `remembered_approvals` case occupies the SAME
+   * ordinary slot every other `PendingIntent` does -- no new bypass (Global Constraint 7:
+   * `runtime/methods.ts` buckets `approval/remembered` `SLOT_BOUND`, not `CONTROL`, since the daemon
+   * answers `list`/`remove` synchronously and nothing on the server blocks waiting for a client). No
+   * fields: the reply (`Response::RememberedApprovals`) is the whole list again and names everything
+   * this reducer needs, and a `remove`'s opaque `id` lives in the request alone. */
+  | { readonly kind: "awaiting_remembered_approvals" }
   /** The `Session log ⤓` export loop's own in-flight step (observability.md §4.7,
    * observability-plan.md Task 5): a `log/events` sent from the `export_session_log` case, or
    * from this SAME case advancing itself one page at a time, occupies the SAME ordinary slot
@@ -646,6 +662,19 @@ export interface AppState {
    * data, and in particular nothing a person typed -- a `save` or `remove` is never deferred, only
    * this one parameterless read. Cleared by transport loss ({@link applyTransportLoss}). */
   readonly queuedMcpList: boolean;
+  /** The Settings sheet's "Remembered approvals" section (the T2b brief, 2026-10-06): the list the
+   * daemon last reported -- what "Allow always" made it remember -- and the sentence for a request it
+   * could not answer; see {@link RememberedApprovalsState}. Daemon-level, not session-scoped (the
+   * store belongs to the daemon's state directory), so nothing about a session switch resets it. The
+   * entries' `id`s are opaque and are only ever sent back in a `remove`. */
+  readonly rememberedApprovals: RememberedApprovalsState;
+  /** A `list` asked for while another of the Settings sheet's own two requests (the key row's, or
+   * the MCP list) held the ordinary slot, waiting for that reply -- {@link AppState.queuedMcpList}'s
+   * sibling, for the same reason: the sheet asks all three questions the moment it opens and the
+   * slot takes one at a time (Global Constraint 7), so the third would otherwise be refused on every
+   * open. `true` only between those replies; carries no data. A `remove` is never deferred. Cleared
+   * by transport loss ({@link applyTransportLoss}). */
+  readonly queuedRememberedList: boolean;
 }
 
 /** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
@@ -945,7 +974,17 @@ export type AppEvent =
    * not `pendingIntent`, not the chat, not a retry slot (a refused `save` is dropped, and the
    * person types it again). The test that pins this walks every string reachable from the state
    * (`runtime/mcpServers.test.ts`'s `reaches`). */
-  | { readonly type: "mcp_servers"; readonly action: McpServersAction };
+  | { readonly type: "mcp_servers"; readonly action: McpServersAction }
+  /** One request about what "Allow always" made the daemon remember (the T2b brief, 2026-10-06): the
+   * Settings sheet dispatches `{ action: "list" }` when it opens and `{ action: "remove", id }` from
+   * a row's confirmed Remove -- the wire's own `RememberedApprovalsAction`, passed through as the
+   * request's `params` so the event cannot name a verb the protocol does not have. Issued on the
+   * ordinary slot and REFUSED, never queued, when it is busy or there is no connection (the refusal
+   * is the sheet's own notice, not a transcript row -- see {@link rememberedApprovalsRefusal}); the
+   * one exception is a `list` asked for while one of the sheet's other two requests is in flight,
+   * which waits for it (see {@link sendRememberedApprovals}). The `id` of a `remove` is the opaque
+   * string a previous reply listed, sent back exactly as it was received. */
+  | { readonly type: "remembered_approvals"; readonly action: RememberedApprovalsAction };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -1184,6 +1223,8 @@ export function initialState(): AppState {
     webSearchKey: INITIAL_WEB_SEARCH_KEY,
     mcpServers: INITIAL_MCP_SERVERS,
     queuedMcpList: false,
+    rememberedApprovals: INITIAL_REMEMBERED_APPROVALS,
+    queuedRememberedList: false,
   };
 }
 
@@ -1568,6 +1609,95 @@ function releaseQueuedMcpList(state: AppState): [AppState, Effect[]] {
   return sendMcpServers({ ...state, queuedMcpList: false }, { action: "list" });
 }
 
+/** Why an `approval/remembered` request cannot be sent right now, as the sentence the Settings sheet
+ * shows -- or `null` when it can. The same two reasons, in the same order, as
+ * {@link mcpServersRefusal} (the sections of one sheet share one slot): no connection to send it on,
+ * or the ordinary slot is held ({@link isOrdinarySlotBusy}). NOT `entry.kind === "ready"` either:
+ * what is remembered belongs to the daemon's pin store, not to a session, so the section works
+ * before a session exists and with no model provider configured. */
+function rememberedApprovalsRefusal(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): string | null {
+  if (state.connection.type !== "connected") {
+    return REMEMBERED_APPROVALS_NOT_CONNECTED;
+  }
+  if (isOrdinarySlotBusy(state)) {
+    return REMEMBERED_APPROVALS_BUSY;
+  }
+  return null;
+}
+
+/** Whether an `approval/remembered` request would be refused right now -- the Settings sheet disables
+ * its Remove and Confirm buttons on exactly this, so a person is never offered a button the reducer
+ * will decline. The same function the `remembered_approvals` case decides with, so the two cannot
+ * drift. */
+export function rememberedApprovalsBusy(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): boolean {
+  return rememberedApprovalsRefusal(state) !== null;
+}
+
+/** The wire half of the `remembered_approvals` event: the one `approval/remembered` request, `action`
+ * as its params, or the refusal as the sheet's notice and nothing sent. `applied` is the caller's own
+ * already-`appliedCount`-bumped state. Sending clears the previous notice at once, so a stale
+ * failure is never shown beside a request that is already answering it. The `id` of a `remove` is
+ * read from `action` into the effect and from nowhere else into anything.
+ *
+ * Two cases of `list` are not refusals, for the reason {@link sendMcpServers} gives: the Settings
+ * sheet asks for one the instant it opens, right behind the key row's `websearch/key` `status` and
+ * the MCP `list`, and one slot takes one request at a time (Global Constraint 7) -- refusing it would
+ * show "another request is still in flight" on every open and leave the section empty:
+ *   - while the key row's request or the MCP list is in flight, the `list` WAITS for it
+ *     (`queuedRememberedList`) and goes out when the sheet's own earlier requests have all been
+ *     answered ({@link releaseQueuedLists}, {@link releaseQueuedRememberedList});
+ *   - while an `approval/remembered` request is in flight, it is DROPPED: that reply is the whole
+ *     list again (`Response::RememberedApprovals`), so a second `list` could only repeat it.
+ * A `remove` is never deferred or dropped: it is refused like any other request, and the sheet greys
+ * its buttons on the same predicate ({@link rememberedApprovalsBusy}). */
+function sendRememberedApprovals(applied: AppState, action: RememberedApprovalsAction): [AppState, Effect[]] {
+  if (action.action === "list") {
+    const holding = applied.pendingIntent?.kind;
+    if (holding === "awaiting_remembered_approvals") {
+      return [applied, []];
+    }
+    if (applied.connection.type === "connected" && (holding === "awaiting_websearch_key" || holding === "awaiting_mcp_servers")) {
+      return [{ ...applied, queuedRememberedList: true, rememberedApprovals: { ...applied.rememberedApprovals, error: null } }, []];
+    }
+  }
+  const refusal = rememberedApprovalsRefusal(applied);
+  if (refusal !== null) {
+    return [{ ...applied, rememberedApprovals: { ...applied.rememberedApprovals, error: refusal } }, []];
+  }
+  return [
+    {
+      ...applied,
+      pendingIntent: { kind: "awaiting_remembered_approvals" },
+      rememberedApprovals: { ...applied.rememberedApprovals, error: null },
+    },
+    requestEffects([{ method: "approval/remembered", params: action }]),
+  ];
+}
+
+/** Sends the `list` that {@link sendRememberedApprovals} deferred, if there is one, now that the
+ * sheet's earlier requests have freed the slot. A no-op otherwise, which is every reply but the last
+ * of the three the sheet asks for when it opens. */
+function releaseQueuedRememberedList(state: AppState): [AppState, Effect[]] {
+  if (!state.queuedRememberedList) {
+    return [state, []];
+  }
+  return sendRememberedApprovals({ ...state, queuedRememberedList: false }, { action: "list" });
+}
+
+/** What the key row's reply frees, in the order the sheet asked: the MCP `list` first, and -- only
+ * if that did not take the slot (there was none waiting, or it was refused) -- the remembered
+ * approvals' `list`. When the MCP list does go out, the remembered one stays queued and is released
+ * by that reply ({@link advanceIntent}'s `awaiting_mcp_servers` arm), so each reply sends at most the
+ * one request the slot has room for. */
+function releaseQueuedLists(state: AppState): [AppState, Effect[]] {
+  const [afterMcp, mcpEffects] = releaseQueuedMcpList(state);
+  if (afterMcp.pendingIntent !== null) {
+    return [afterMcp, mcpEffects];
+  }
+  const [afterRemembered, rememberedEffects] = releaseQueuedRememberedList(afterMcp);
+  return [afterRemembered, [...mcpEffects, ...rememberedEffects]];
+}
+
 /** The mode chip's fixed cycle (auto-mode-plan.md Task 9): `ask -> auto -> plan -> ask`, ratified
  * as this exact order, not "the only possible total mapping" the way a two-arm toggle's own
  * opposite-of-the-current-value was -- a three-arm cycle has other total mappings, and this one
@@ -1783,9 +1913,10 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   // alone -- a failed `set` must not leave a row in the chat history of whatever session is on
   // screen, which is also where a key a daemon had echoed would otherwise persist.
   if (intent.kind === "awaiting_websearch_key") {
-    // The reply frees the slot for the `list` the Settings sheet asked for right behind this
-    // request, if it did ({@link sendMcpServers}).
-    return releaseQueuedMcpList({
+    // The reply frees the slot for the `list`s the Settings sheet asked for right behind this
+    // request, if it did ({@link sendMcpServers}, {@link sendRememberedApprovals}): the MCP one
+    // goes out now, and the remembered approvals' waits for that one's reply.
+    return releaseQueuedLists({
       ...state,
       pendingIntent: null,
       webSearchKey: webSearchKeyAfterReply(state.webSearchKey, outcome),
@@ -1794,9 +1925,23 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
   // `awaiting_mcp_servers` is pulled out for the identical reason: the "MCP servers" group's own
   // failure is its notice, not a transcript row, and a refused `save` must leave nothing in the chat
   // history of whatever session is on screen -- the daemon's text may name the server definition
-  // the person was typing.
+  // the person was typing. Its reply frees the slot for the remembered approvals' `list`, if the
+  // sheet asked for one behind it.
   if (intent.kind === "awaiting_mcp_servers") {
-    return [{ ...state, pendingIntent: null, mcpServers: mcpServersAfterReply(state.mcpServers, outcome) }, []];
+    return releaseQueuedRememberedList({
+      ...state,
+      pendingIntent: null,
+      mcpServers: mcpServersAfterReply(state.mcpServers, outcome),
+    });
+  }
+  // `awaiting_remembered_approvals`, the same again: the section's failure -- a `remove` of an id
+  // the store does not have is the one a person will meet -- is its notice, shown in the sheet the
+  // person is looking at, never a row in the transcript of whatever session is on screen.
+  if (intent.kind === "awaiting_remembered_approvals") {
+    return [
+      { ...state, pendingIntent: null, rememberedApprovals: rememberedApprovalsAfterReply(state.rememberedApprovals, outcome) },
+      [],
+    ];
   }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
@@ -2263,6 +2408,18 @@ export function awaitingHuman(state: Pick<AppState, "approvals" | "questions" | 
   return approvalsForActiveSession(state).length > 0 || questionsForActiveSession(state).length > 0;
 }
 
+/** Whether what the session on screen is waiting on is a QUESTION: one is pending and no approval
+ * is. An approval wins when both are -- its card is drawn first (`ui/App.tsx`) and the question
+ * waits behind it -- so "Needs approval" stays true for as long as an approval is the card in front.
+ * It changes WORDS ONLY: the header chip and the sidebar card say "Needs your answer" instead of
+ * "Needs approval" while this holds, and every `data-*` attribute still reads exactly what
+ * {@link awaitingHuman} and {@link sessionStatus} say (`data-approval="open"`,
+ * `data-session-status="approval"`), because the Mac app's dock badge and the e2e suite read those
+ * and a question raises the same signals an approval does. */
+export function awaitingQuestion(state: Pick<AppState, "approvals" | "questions" | "entry">): boolean {
+  return approvalsForActiveSession(state).length === 0 && questionsForActiveSession(state).length > 0;
+}
+
 export function sessionStatus(
   state: Pick<AppState, "approvals" | "questions" | "turn" | "turnBySession" | "entry" | "connected" | "chat" | "lastTurnEndReason" | "lastRequestFailed" | "awaitingTurnStart">,
 ): SessionStatus {
@@ -2413,8 +2570,9 @@ function applyTransportLoss(state: AppState): AppState {
     // The `list` the Settings sheet deferred behind the key row's request ({@link
     // AppState.queuedMcpList}) waited for a reply that can no longer come. Nothing to tell the
     // person about it: the sheet shows the connection banner above it, and reopening the sheet asks
-    // again.
+    // again. The remembered approvals' `list` waited behind the same requests, for the same reason.
     queuedMcpList: false,
+    queuedRememberedList: false,
     diffs,
   };
 }
@@ -3815,6 +3973,18 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     case "mcp_servers": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       return sendMcpServers(applied, event.action);
+    }
+
+    // The Settings sheet's "Remembered approvals" section (the T2b brief, 2026-10-06):
+    // `approval/remembered` on the ordinary slot -- `list` when the sheet opens, `remove` from a
+    // row's confirmed Remove -- refused (never queued) when the slot is busy or the connection is
+    // down, the same stance `mcp_servers` just above takes, since `approval/remembered` is bucketed
+    // `SLOT_BOUND` too (`runtime/methods.ts`). Like it, it needs no session and says nothing in the
+    // transcript: its refusal and its failure are the section's own notice. The one deferral is a
+    // `list` behind the sheet's own earlier requests ({@link sendRememberedApprovals}).
+    case "remembered_approvals": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return sendRememberedApprovals(applied, event.action);
     }
 
     default:

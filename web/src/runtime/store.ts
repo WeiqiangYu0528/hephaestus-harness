@@ -23,6 +23,7 @@ export {
   approvalsForActiveSession,
   attemptsOf,
   awaitingHuman,
+  awaitingQuestion,
   bannerFor,
   blobsServed,
   canStopButton,
@@ -32,6 +33,7 @@ export {
   mcpServersBusy,
   noComposerNoticeFor,
   questionsForActiveSession,
+  rememberedApprovalsBusy,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
@@ -93,6 +95,11 @@ export type { WebSearchKeyState, WebSearchKeyStatus } from "./webSearchKey";
 // secret value) and `ui/App.tsx` hands it the reducer's own "would a request be refused right now"
 // predicate (`mcpServersBusy`, re-exported above).
 export type { McpServersState } from "./mcpServers";
+// The T2b brief's Settings section, the same shape a third time: `ui/RememberedApprovals.tsx` draws
+// the daemon's last answer about what "Allow always" made it remember (a TYPE -- the entries' ids
+// are opaque and only ever sent back) and `ui/App.tsx` hands it the reducer's own "would a request
+// be refused right now" predicate (`rememberedApprovalsBusy`, re-exported above).
+export type { RememberedApprovalsState } from "./rememberedApprovals";
 // todo-plan.md Task 7 (docs/design/todo.md §6.2): `ui/TodoPanel.tsx` needs the liveness
 // predicate (Global Constraint 19's TypeScript twin of `hephaestus_events::todo_list_is_live`)
 // and the progress counter as VALUES -- re-exported here for the same Constraint-14 reason as

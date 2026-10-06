@@ -445,6 +445,24 @@ describe("SidebarRow -- the session card (ui-mac-native-plan.md T4)", () => {
       expect(markup).not.toContain("animate-spin");
     });
 
+    // The T2b brief's second leftover from the question card: the card's status is still `approval`
+    // (`data-session-status`, the look, the sort rank), and only its words say it is a question.
+    it("a pending question reads 'Needs your answer' in exactly the same look, and data-session-status still reads approval", () => {
+      const markup = rowMarkup({ status: "approval", active: true, awaitsQuestion: true });
+      expect(markup).toMatch(/<span class="ml-auto flex shrink-0 items-center gap-1\.5 font-medium text-body[^"]*"><span aria-hidden="true" class="h-\[6px\] w-\[6px\] shrink-0 rounded-full bg-accent"><\/span>Needs your answer<\/span>/);
+      expect(markup).not.toContain("Needs approval");
+      expect(markup).toMatch(/<li[^>]*data-session-status="approval"/);
+      // the same markup as an approval's card, but for the words
+      expect(markup.replace("Needs your answer", "Needs approval")).toBe(rowMarkup({ status: "approval", active: true }));
+    });
+
+    it("an approval card still reads 'Needs approval' when the flag is false or absent, and the flag changes no other status", () => {
+      expect(rowMarkup({ status: "approval", awaitsQuestion: false })).toContain("Needs approval");
+      for (const status of ["working", "monitoring", "ready", "input", "failed", null] satisfies (SessionStatus | null)[]) {
+        expect(rowMarkup({ status, awaitsQuestion: true }), String(status)).toBe(rowMarkup({ status }));
+      }
+    });
+
     it("approval's label is NOT set in the accent: text on the selected fill is body ink, and the dot is the accent", () => {
       for (const active of [true, false]) {
         const markup = rowMarkup({ status: "approval", active });
@@ -685,6 +703,24 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
     // `rowStatusFor` is never asked about the active row (`SidebarProps.rowStatusFor`'s own doc).
     expect(asked).not.toContain("idle-a");
     expect(asked).toContain("live-a");
+  });
+
+  it("a pending question: the ACTIVE card reads 'Needs your answer', still live and still data-session-status approval", () => {
+    const markup = markupOf({
+      sessions: roster.slice(0, 4),
+      activeId: sid("idle-a"),
+      activeStatus: "approval",
+      activeAwaitsQuestion: true,
+      rowStatusFor: (id) => (id === "live-a" ? "working" : null),
+    });
+    const at = (id: string) => markup.indexOf(`data-session-row="${id}"`);
+    expect(at("idle-a")).toBeLessThan(at("live-a"));
+    expect(tagWith(markup, "li", 'data-session-row="idle-a"')).toContain('data-session-status="approval"');
+    expect(markup).toContain("Needs your answer");
+    expect(markup).not.toContain("Needs approval");
+    // the other rows are not touched by it
+    expect(tagWith(markup, "li", 'data-session-row="live-a"')).toContain('data-session-status="working"');
+    expect(count(markup, /Needs your answer/g)).toBe(1);
   });
 
   it("an inactive row without a live status carries no data-session-status; the active one carries 'ready'", () => {

@@ -34,6 +34,11 @@ export interface HeaderProps {
    * chip says (`statusChipFor`: nothing for idle, nothing for none). The chip's live region is
    * mounted whatever this is, so a change TO a status is announced. */
   readonly status: SessionStatus | null;
+  /** Whether the `approval` status is, in words, a QUESTION the model asked
+   * (`runtime/reducer.ts`'s `awaitingQuestion`): the chip then reads "Needs your answer" instead of
+   * "Needs approval". Words only -- `data-session-status` still carries `status`. Absent reads
+   * `false`. */
+  readonly awaitingQuestion?: boolean;
   /** Whether the sidebar is currently seated in the grid as a column. When it is NOT (hidden at
    * a wide width, or a sheet below the breakpoint) this strip grows the traffic-light spacer and
    * the "show sessions" toggle at its left end. */
@@ -77,6 +82,7 @@ export function Header({
   title,
   subtitle,
   status,
+  awaitingQuestion = false,
   sidebarIsColumn,
   onShowSidebar,
   benchOpen,
@@ -90,7 +96,7 @@ export function Header({
   // click-outside rule (see `MenuProps.anchorRef`).
   const anchorRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
-  const chip = statusChipFor(status);
+  const chip = statusChipFor(status, awaitingQuestion);
   // What the chip looks like and says, or `null` while there is nothing to say (no session, or an
   // idle one): the live region below is mounted either way.
   const look = chip === null ? null : { ...CHIP_TONE_LOOK[chip.tone], label: chip.label };

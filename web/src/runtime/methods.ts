@@ -122,7 +122,25 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * ordinary slot with `websearch/key` and the Settings sheet asks both questions when it opens, so
  * the reducer lets a `list` wait for the key row's reply instead of refusing it
  * (`runtime/reducer.ts`'s `sendMcpServers`). `methods.test.ts`'s layer-1 walk drives it directly,
- * the same way it drives `websearch/key`. */
+ * the same way it drives `websearch/key`.
+ *
+ * `approval/remembered` (the T2a brief, 2026-10-06, `Request::RememberedApprovals`,
+ * PROTOCOL_VERSION 26 -> 27; the T2b brief, same day): the tenth method to go through the
+ * re-bucketing shape, and the fourth to enter `NEVER` as a brand-new method and leave it in a later
+ * commit (`blob/put`/`blob/get`, `websearch/key` and `mcp/servers` are the first three). It entered
+ * `NEVER` because nothing sent it yet; the Settings sheet's "Remembered approvals" section is its
+ * sender (`runtime/reducer.ts`'s `remembered_approvals` case: `list` when the sheet opens, `remove`
+ * from a row's confirmed Remove), so it moves here in the same commit. Bucketed here rather than
+ * `CONTROL` for the identical reasoning `mcp/servers` states: the daemon answers both actions
+ * synchronously from its pin store and nothing on the server blocks waiting for a client's answer,
+ * so there is no deadlock for a bypass to solve (the name starts with `approval/`, but it is not
+ * `approval/respond`: no turn is parked on it, and it names no session). Its capability is
+ * `Capability::Approvals`, which the reducer does not gate on -- a daemon that does not serve it
+ * refuses the request, and the refusal is the section's own notice. It shares the ordinary slot
+ * with `websearch/key` and `mcp/servers`, and the Settings sheet asks all three questions when it
+ * opens, so the reducer lets its `list` wait behind the other two instead of refusing it
+ * (`runtime/reducer.ts`'s `sendRememberedApprovals`). `methods.test.ts`'s layer-1 walk drives it
+ * directly, the same way it drives `mcp/servers`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -143,6 +161,7 @@ export const SLOT_BOUND = [
   "log/events",
   "websearch/key",
   "mcp/servers",
+  "approval/remembered",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the
@@ -216,12 +235,13 @@ export const CONTROL = ["approval/respond", "question/respond", "turn/steer", "t
  * client path. What is left here is the three `log/*` methods no client path reaches.
  *
  * `approval/remembered` (the T2a brief, 2026-10-06; `Request::RememberedApprovals`,
- * PROTOCOL_VERSION 26 -> 27) entered here as a brand-new method, pending its own web task: no
- * client path sends it yet, and the Settings list of remembered approvals that will is that task's
- * to build -- it moves out of this bucket in the same commit as its sender, the `blob/put`/
- * `websearch/key`/`mcp/servers` shape. Listed after the three `log/*` methods, and apart from
- * them, because its reason is not theirs: it is waiting for a caller, not declined. */
-export const NEVER = ["log/append", "log/eventsBySeq", "log/context", "approval/remembered"] as const;
+ * PROTOCOL_VERSION 26 -> 27) entered here as a brand-new method, decided into `NEVER` only because
+ * no web-client code path sent it yet, and moved OUT of this bucket with its sender, the Settings
+ * sheet's "Remembered approvals" section (the T2b brief) -- see `SLOT_BOUND`'s own doc for where it
+ * landed and why, the fourth time this bucket has held a new method for exactly one task
+ * (`blob/put`/`blob/get`, `websearch/key`, `mcp/servers`). What is left here is the three `log/*`
+ * methods no client path reaches. */
+export const NEVER = ["log/append", "log/eventsBySeq", "log/context"] as const;
 
 /** The whole bucket set, keyed by name -- one place both `partitionInvariants()` and a test
  * fixture walk to check an arbitrary bucket assignment against an arbitrary universe. */

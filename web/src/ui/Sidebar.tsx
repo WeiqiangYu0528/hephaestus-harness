@@ -95,8 +95,10 @@ function getNowSnapshot(): number {
  * place to read a live external value DURING render (`react-hooks/purity`'s own escape hatch: this
  * is what the hook exists for) -- unlike calling `Date.now()` in the component body directly, or in
  * a bare `useEffect` (which the `react-hooks/set-state-in-effect` rule flags as a synchronous
- * cascading re-render for no external subscription to justify it). */
-function useNowMs(): number {
+ * cascading re-render for no external subscription to justify it). Exported for the Settings
+ * sheet's remembered approvals (`ui/RememberedApprovals.tsx`), whose rows say how long ago each was
+ * remembered in the same spelling as a card's tooltip -- the second reader of the same clock. */
+export function useNowMs(): number {
   return useSyncExternalStore(subscribeToNothing, getNowSnapshot, getNowSnapshot);
 }
 
@@ -114,6 +116,11 @@ export interface SidebarRowProps {
    * row gets). Rendered as `data-session-status` regardless of which row it is, and as the card's
    * right-hand label while it is `working`, `approval` or `monitoring`. */
   readonly status: SessionStatus | null;
+  /** Whether this row's `approval` status is, in words, a QUESTION the model asked
+   * (`runtime/reducer.ts`'s `awaitingQuestion`, true only for the active row): the label then reads
+   * "Needs your answer". Words only -- `data-session-status` still reads `status`. Absent reads
+   * `false`. */
+  readonly awaitsQuestion?: boolean;
   readonly nowMs: number;
   /** When this session's current turn started (epoch ms), or `null` -- the card's "Working Nm".
    * `null` renders a bare "Working": see `sessionCard.ts`'s `workingLabel` for why the roster's
@@ -218,6 +225,7 @@ export function SidebarRow({
   summary,
   active,
   status,
+  awaitsQuestion = false,
   nowMs,
   turnSince,
   childCount,
@@ -233,7 +241,7 @@ export function SidebarRow({
   const letter = monogram(dialect);
   // A closed session is settled whatever status this client last saw for it, so its label is its
   // age; `data-session-status` below still reports the status as given.
-  const card = cardStatusFor(fields.closed ? null : status, nowMs, turnSince, summary.updated_at);
+  const card = cardStatusFor(fields.closed ? null : status, nowMs, turnSince, summary.updated_at, awaitsQuestion);
   return (
     // THE CARD (D9). The `<li>` carries every `data-*` hook the e2e suite and Electron read
     // (`data-session-row`/`-active`/`-status`/`-parent`) and nothing visual; the `<div>` inside is
@@ -431,6 +439,10 @@ export interface SidebarProps {
    * row reads {@link rowStatusFor} instead (concurrent-turns-plan.md Task 11's roster, this
    * file's own header doc). */
   readonly activeStatus: SessionStatus | null;
+  /** Whether the active row's `approval` status is, in words, a question (`runtime/reducer.ts`'s
+   * `awaitingQuestion`, computed by `ui/App.tsx`): its card then reads "Needs your answer". Applies
+   * ONLY to `activeId`'s own row, like {@link activeStatus}; absent reads `false`. */
+  readonly activeAwaitsQuestion?: boolean;
   /** THE ROSTER's own per-row status (Task 11): `runtime/reducer.ts`'s `sessionStatusFor`,
    * closed over `state` by `ui/App.tsx` -- the REDUCED `"working" | "monitoring" | null` any
    * session this client has data for can honestly show. Never called for `activeId`'s own row
@@ -521,6 +533,7 @@ export function Sidebar({
   sessions,
   activeId,
   activeStatus,
+  activeAwaitsQuestion = false,
   rowStatusFor,
   onSwitch,
   onNew,
@@ -579,6 +592,7 @@ export function Sidebar({
         summary={summary}
         active={isActive}
         status={statusFor(summary.id)}
+        awaitsQuestion={isActive && activeAwaitsQuestion}
         nowMs={nowMs}
         turnSince={turnSinceFor?.(summary.id) ?? null}
         childCount={isActive ? activeChildCount(listCount, activeChildIds ?? []) : listCount}

@@ -8,6 +8,7 @@ import type { SessionStatus } from "../runtime/store";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import {
+  NEEDS_ANSWER_LABEL,
   NOW_BUCKET_MS,
   UNTITLED_SESSION_LABEL,
   activeChildCount,
@@ -549,6 +550,22 @@ describe("cardStatusFor (D9: the card's right-hand label)", () => {
 
   it("approval reads 'Needs approval'", () => {
     expect(cardStatusFor("approval", now, null, 0)).toEqual({ kind: "approval", label: "Needs approval" });
+  });
+
+  // The T2b brief's second leftover from the question card: a pending `ask_user` question is the
+  // `approval` STATUS (so every `data-*` attribute and the card's look stay), but it is not an
+  // approval, so the card's words say what it is.
+  it("approval reads 'Needs your answer' when what the session waits on is a question -- the same kind, so the same look", () => {
+    expect(NEEDS_ANSWER_LABEL).toBe("Needs your answer");
+    expect(cardStatusFor("approval", now, null, 0, true)).toEqual({ kind: "approval", label: "Needs your answer" });
+    expect(cardStatusFor("approval", now, null, 0, false)).toEqual({ kind: "approval", label: "Needs approval" });
+  });
+
+  it("the question wording is for `approval` alone: every other status reads exactly as it does without it", () => {
+    const states: (SessionStatus | null)[] = ["working", "monitoring", "input", "failed", "ready", null];
+    for (const state of states) {
+      expect(cardStatusFor(state, now, 5 * MINUTE, 4 * MINUTE, true), String(state)).toEqual(cardStatusFor(state, now, 5 * MINUTE, 4 * MINUTE, false));
+    }
   });
 
   it("monitoring reads 'Monitoring'", () => {

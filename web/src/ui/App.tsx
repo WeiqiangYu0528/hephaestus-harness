@@ -26,6 +26,7 @@ import {
   approvalsForActiveSession,
   attemptsOf,
   awaitingHuman,
+  awaitingQuestion,
   BUILTIN_SLASH_VERBS,
   blobsServed,
   canStopButton,
@@ -36,6 +37,7 @@ import {
   mcpServersBusy,
   noComposerNoticeFor,
   questionsForActiveSession,
+  rememberedApprovalsBusy,
   resolveSlashLine,
   sessionStatus,
   sessionStatusFor,
@@ -721,24 +723,31 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   }
 
   /** Opens one of the overlay panels. Opening Settings also asks the daemon about the web-search key
-   * (`websearch/key`, `status`) and for the configured MCP servers (`mcp/servers`, `list`), so the
-   * sheet shows the real state as soon as the replies land. Dispatched HERE, from the click, and not
-   * from an effect inside the sheet: a mount effect runs twice under React's StrictMode in
-   * development (`main.tsx` uses it), and the second request would be refused as one already in
-   * flight. Both requests are refused the same way when the ordinary slot is busy -- the sheet then
-   * shows the refusal rather than the state. The slot holds one request at a time, so the list is
-   * asked for right behind the status and the reducer sends it the moment the status is answered
-   * (`runtime/reducer.ts`'s `sendMcpServers`), rather than refusing it as one already in flight. */
+   * (`websearch/key`, `status`), for the configured MCP servers (`mcp/servers`, `list`) and for what
+   * "Allow always" made it remember (`approval/remembered`, `list`), so the sheet shows the real
+   * state as soon as the replies land. Dispatched HERE, from the click, and not from an effect inside
+   * the sheet: a mount effect runs twice under React's StrictMode in development (`main.tsx` uses
+   * it), and the second request would be refused as one already in flight. All three requests are
+   * refused the same way when the ordinary slot is busy -- the sheet then shows the refusal rather
+   * than the state. The slot holds one request at a time, so each list is asked for right behind
+   * the one before it and the reducer sends it the moment that one is answered
+   * (`runtime/reducer.ts`'s `sendMcpServers` and `sendRememberedApprovals`), rather than refusing
+   * it as one already in flight. */
   function openPanel(panel: Panel): void {
     setActivePanel(panel);
     if (panel === "settings") {
       store.dispatch({ type: "websearch_key", action: { action: "status" } });
       store.dispatch({ type: "mcp_servers", action: { action: "list" } });
+      store.dispatch({ type: "remembered_approvals", action: { action: "list" } });
     }
   }
 
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
   const activeStatus = sessionStatus(state);
+  // Whether the "approval" status above is, in words, a question (`awaitingQuestion`'s own doc): the
+  // header chip and the active sidebar card read "Needs your answer" instead of "Needs approval".
+  // Words only -- `activeStatus` itself, and so every `data-*` attribute, is untouched.
+  const asking = awaitingQuestion(state);
   // concurrent-turns-plan.md Task 11's roster: the reduced any-session status every OTHER
   // sidebar row can honestly show, closed over `state` here rather than passed as `state` itself
   // (`ui/Sidebar.tsx` never touches `AppState`, per Global Constraint 14's `ui/` row).
@@ -1023,6 +1032,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
       sessions={state.sessions}
       activeId={activeId}
       activeStatus={activeStatus}
+      activeAwaitsQuestion={asking}
       rowStatusFor={rowStatusFor}
       hiddenShown={state.sessionListFilter !== "exclude"}
       onToggleSidebar={toggleSidebar}
@@ -1067,6 +1077,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
             title={headerCopy.title}
             subtitle={headerCopy.subtitle}
             status={activeId !== null ? activeStatus : null}
+            awaitingQuestion={asking}
             sidebarIsColumn={sidebarIsColumn}
             onShowSidebar={toggleSidebar}
             benchOpen={benchOpen}
@@ -1105,6 +1116,17 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
                 busy: mcpServersBusy(state),
                 onSave: (name, server) => store.dispatch({ type: "mcp_servers", action: { action: "save", name, server } }),
                 onRemove: (name) => store.dispatch({ type: "mcp_servers", action: { action: "remove", name } }),
+              }}
+              // The "Remembered approvals" group, built the same way: the daemon's last answer, the
+              // sheet's own failure notice, the reducer's own busy predicate, and the one action. A
+              // removal's `id` is the opaque string a reply listed, handed back exactly as received.
+              rememberedApprovals={{
+                status: state.rememberedApprovals.status,
+                items: state.rememberedApprovals.items,
+                path: state.rememberedApprovals.path,
+                error: state.rememberedApprovals.error,
+                busy: rememberedApprovalsBusy(state),
+                onRemove: (id) => store.dispatch({ type: "remembered_approvals", action: { action: "remove", id } }),
               }}
               onClose={() => setActivePanel(null)}
             />

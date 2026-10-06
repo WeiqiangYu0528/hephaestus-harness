@@ -875,3 +875,77 @@ describe("ApprovalTakeover -- a webfetch card names the scope Allow always pins 
     }
   });
 });
+
+// The T2b brief, section 3 (2026-10-06). "Allow always" on a `bash` card now pins a command PREFIX for
+// this project (`git push`, `npm run dev`, `python3`), and the server's summary ends with one sentence
+// saying which -- or that this command cannot be remembered (`crates/core/src/policy.rs`'s
+// `allow_always_sentence`). A person can read what the button will remember in exactly one place: the
+// card's policy line. `ApprovalPanel` renders `summary` whole -- no clamp, no ellipsis, nothing
+// between the server's sentence and the screen but `sanitize` -- so the component did not change; this
+// pins that for the three forms of the sentence, because a later restyle that clamped the line to one
+// row would cut the sentence off and leave the button promising more than the card says. The
+// summaries are the daemon's own, character for character: the rejection reasons joined by "; ", then
+// the sentence, whose leading ". " is part of it.
+const BASH_REMEMBER_CASES = [
+  {
+    form: "one prefix",
+    command: "date",
+    summary: 'date: not on the v1 allowlist. "Allow always" approves every later `date` command in this project.',
+    sentenceTail: '"Allow always" approves every later `date` command in this project.',
+  },
+  {
+    form: "two prefixes",
+    command: "git push origin main && npm run dev",
+    summary:
+      'git: subcommand must be a bare one of [diff, log, status]; npm: not on the v1 allowlist. "Allow always" approves every later `git push` and `npm run dev` commands in this project.',
+    sentenceTail: '"Allow always" approves every later `git push` and `npm run dev` commands in this project.',
+  },
+  {
+    form: "nothing to remember",
+    command: "sudo rm -rf build",
+    summary: 'sudo: not on the v1 allowlist. "Allow always" cannot remember this command; it will ask again.',
+    sentenceTail: '"Allow always" cannot remember this command; it will ask again.',
+  },
+] as const;
+
+describe("ApprovalTakeover -- a bash card names what Allow always will remember (the T2b brief, section 3)", () => {
+  it("shows the whole command as its argument line and the server's summary whole, last sentence included -- for all three forms", () => {
+    const ordinaryButtons = decisionButtons(renderTakeover());
+    for (const { form, command, summary, sentenceTail } of BASH_REMEMBER_CASES) {
+      const markup = renderTakeover({ name: "bash", args: { command }, summary });
+
+      expect(markup, form).toMatch(/data-approval-role="tool-name"[^>]*>bash<\/p>/);
+      expect(roleMarkup(markup, "arguments"), form).toBe(escapedText(command));
+
+      // The sentence the person reads the Allow always button against: whole, with no ellipsis, no
+      // inline style and no clamp on the line that carries it. The class fragments below are
+      // deliberately incomplete (a regex, not class-name literals): Tailwind scans test files too,
+      // and a complete utility name here would emit a dead rule into the bundle.
+      const policyLine = roleMarkup(markup, "policy");
+      expect(policyLine, form).toContain(escapedText(summary));
+      expect(policyLine, form).toContain(escapedText(sentenceTail));
+      expect(policyLine, form).not.toContain("…");
+      const policyTag = markup.match(/<p[^>]*data-approval-role="policy"[^>]*>/)?.[0] ?? "";
+      expect(policyTag, form).not.toContain("style=");
+      expect(policyTag, form).not.toMatch(/trunc|clamp|ellipsis|nowrap|overflow-hid/);
+
+      // The button that sentence is read against is the very same Allow always button every other
+      // card carries -- the client adds no bash-specific button and parses no command.
+      const buttons = decisionButtons(markup);
+      expect(buttons, form).toEqual(ordinaryButtons);
+      expect(buttons[1] ?? "", form).toContain('data-approval-decision="allow_always"');
+
+      // Plain-ASCII text trips no honesty warning.
+      expect(markup, form).not.toContain("data-sanitize-flag");
+    }
+  });
+
+  it("a long summary is not cut either: a command that does not parse is quoted in it, and the sentence still ends the line", () => {
+    const command = `echo "${"x".repeat(600)}`;
+    const summary = `command does not parse as bash: ${command}. "Allow always" cannot remember this command; it will ask again.`;
+    const policyLine = roleMarkup(renderTakeover({ name: "bash", args: { command }, summary }), "policy");
+    expect(policyLine).toContain("x".repeat(600));
+    expect(policyLine).toContain(escapedText('"Allow always" cannot remember this command; it will ask again.'));
+    expect(policyLine).not.toContain("…");
+  });
+});

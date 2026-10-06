@@ -370,18 +370,36 @@ export interface CardStatus {
   readonly label: string;
 }
 
-/** The card's status column (D9): "Working 5m" with a spinner, "Needs approval", "Monitoring", or
- * -- for every other state, `input`, `failed`, `ready` and no status at all -- the compact age of
- * the session's last append. `status` is whatever the caller resolved for this row (the active
- * row's full vocabulary, another row's reduced `working | monitoring | null`); `turnSince` is when
- * its current turn started, `updatedAt` its roster `updated_at`. A total switch, so a seventh
- * `SessionStatus` is a compile error here rather than a card that silently shows an age. */
-export function cardStatusFor(status: SessionStatus | null, nowMs: number, turnSince: number | null, updatedAt: number): CardStatus {
+/** What the `approval` status reads when what the session is waiting on is an `ask_user` QUESTION
+ * rather than an approval: the card's label and the header chip's (`ui/menuModel.ts` imports it, so
+ * the two say the same words). The status itself, the card's look and every `data-*` attribute stay
+ * `approval` -- only the words change.
+ *
+ * PROVENANCE: NONE -- display copy, not a tuned value; the T2b brief's own wording ("Needs your
+ * answer"), in the sentence case the other status labels use. */
+export const NEEDS_ANSWER_LABEL = "Needs your answer";
+
+/** The card's status column (D9): "Working 5m" with a spinner, "Needs approval" (or "Needs your
+ * answer" when `awaitingQuestion` says the session is waiting on a question), "Monitoring", or --
+ * for every other state, `input`, `failed`, `ready` and no status at all -- the compact age of the
+ * session's last append. `status` is whatever the caller resolved for this row (the active row's
+ * full vocabulary, another row's reduced `working | monitoring | null`); `turnSince` is when its
+ * current turn started, `updatedAt` its roster `updated_at`. `awaitingQuestion` only ever matters for
+ * `approval`, which only the active row can have, and it changes the label and nothing else (the
+ * kind, so the look, stays `approval`). A total switch, so a seventh `SessionStatus` is a compile
+ * error here rather than a card that silently shows an age. */
+export function cardStatusFor(
+  status: SessionStatus | null,
+  nowMs: number,
+  turnSince: number | null,
+  updatedAt: number,
+  awaitingQuestion = false,
+): CardStatus {
   switch (status) {
     case "working":
       return { kind: "working", label: workingLabel(nowMs, turnSince) };
     case "approval":
-      return { kind: "approval", label: "Needs approval" };
+      return { kind: "approval", label: awaitingQuestion ? NEEDS_ANSWER_LABEL : "Needs approval" };
     case "monitoring":
       return { kind: "monitoring", label: "Monitoring" };
     case "input":

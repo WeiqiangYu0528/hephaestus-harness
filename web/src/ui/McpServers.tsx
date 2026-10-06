@@ -437,8 +437,14 @@ export function formKeyAction(key: string, text: string, multiline: boolean): Fo
  * tokens only. */
 const PILL = "shrink-0 rounded-full px-3 py-1 text-[12px] font-medium transition-colors duration-(--dur-fast) ease-(--ease)";
 
-/** A row's small buttons (Edit, Remove, Confirm, Cancel): the sidebar's confirm strip's own size. */
-const ROW_BUTTON =
+/** A row's small buttons (Edit, Remove, Confirm, Cancel): the sidebar's confirm strip's own size.
+ * Exported for the remembered approvals' rows (`ui/RememberedApprovals.tsx`), which carry the same
+ * two-step Remove and so the same buttons: one definition, so the two sections cannot drift.
+ *
+ * PROVENANCE: NONE -- a class string, not a tuned value; the 11px type, 7px radius and `px-2`
+ * padding are the sidebar's delete-confirm strip's own (`ui/Sidebar.tsx`), the 22px height a
+ * Settings row's. */
+export const ROW_BUTTON =
   "h-[22px] shrink-0 rounded-[7px] px-2 text-[11px] font-medium transition-colors duration-(--dur-fast) ease-(--ease)";
 
 /** The field shell: a `bg-surface-field` well with the sidebar search field's focus ring, which is
