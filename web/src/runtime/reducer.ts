@@ -40,6 +40,22 @@ import { resolveModel } from "./commands";
 import { diffKey, shouldIssueDiffFetch } from "./diffs";
 import type { DiffFetchState } from "./diffs";
 import {
+  FORK_BUSY,
+  FORK_NOT_CONNECTED,
+  UNEXPECTED_FORK_REPLY,
+  findRestore,
+  forkFailureText,
+  forksAfterFork,
+  forksAfterTransportLoss,
+  forksAfterUndoReply,
+  forksWithDialogError,
+  forksWithRestoreError,
+  forksWithoutRestore,
+  humanTextOfTurn,
+  initialForks,
+} from "./forks";
+import type { ForkState } from "./forks";
+import {
   INITIAL_WEB_SEARCH_KEY,
   WEB_SEARCH_KEY_BUSY,
   WEB_SEARCH_KEY_NOT_CONNECTED,
@@ -276,6 +292,26 @@ export type PendingIntent =
    * fields: the reply (`Response::RememberedApprovals`) is the whole list again and names everything
    * this reducer needs, and a `remove`'s opaque `id` lives in the request alone. */
   | { readonly kind: "awaiting_remembered_approvals" }
+  /** The fork and rewind's first step (the T1c brief, 2026-10-06): a `session/fork` sent from the
+   * `fork_session` case occupies the SAME ordinary slot every other `PendingIntent` does -- no new
+   * bypass (Global Constraint 7: `runtime/methods.ts` buckets `session/fork` `SLOT_BOUND`; the daemon
+   * answers it before it returns and nothing on the server waits on a client). `source` is the
+   * session forked and `restoring` whether the files were to be put back (a rewind) -- both read by
+   * the failure path, which says a different thing for each and puts it in the dialog for a rewind
+   * and in the transcript for a plain fork. `draft` is the text of the message the fork is cut before
+   * (`humanTextOfTurn`, read at request time because the new session's transcript will not hold it),
+   * or `null` for a whole-conversation fork. */
+  | { readonly kind: "awaiting_fork"; readonly source: SessionId; readonly restoring: boolean; readonly draft: string | null }
+  /** The fork's second step: the new session exists and is in the roster, and the one on screen is
+   * being unsubscribed so the fork can be installed and subscribed -- `awaiting_unsubscribe_for_create`'s
+   * own shape, with the summary the daemon answered carried here instead of a model name. The fork was
+   * made FIRST, while the source stayed subscribed: a fork the daemon refuses must not have cost the
+   * person their live transcript. */
+  | { readonly kind: "awaiting_unsubscribe_for_fork"; readonly summary: SessionSummary }
+  /** An Undo or Redo on a fork's restore banner: `workspace/undoRestore` on the ordinary slot, the
+   * same stance as every request above (`runtime/methods.ts`). `fork` names the banner the reply
+   * belongs to -- the reply names the restored files, not the session the person is looking at. */
+  | { readonly kind: "awaiting_undo_restore"; readonly fork: SessionId }
   /** The `Session log ⤓` export loop's own in-flight step (observability.md §4.7,
    * observability-plan.md Task 5): a `log/events` sent from the `export_session_log` case, or
    * from this SAME case advancing itself one page at a time, occupies the SAME ordinary slot
@@ -675,6 +711,12 @@ export interface AppState {
    * open. `true` only between those replies; carries no data. A `remove` is never deferred. Cleared
    * by transport loss ({@link applyTransportLoss}). */
   readonly queuedRememberedList: boolean;
+  /** Fork and rewind (the T1c brief, 2026-10-06; `runtime/forks.ts`): the rewind dialog while it is
+   * open, one restore banner per fork a rewind created, and the message text waiting to be put in a
+   * fork's composer. In this tab's memory only -- a reload forgets all of it, which is intended. The
+   * dialog is closed by every session switch ({@link installSessionForSwitch}): it asks about one
+   * message of one session and means nothing in another. */
+  readonly forks: ForkState;
 }
 
 /** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
@@ -984,7 +1026,30 @@ export type AppEvent =
    * one exception is a `list` asked for while one of the sheet's other two requests is in flight,
    * which waits for it (see {@link sendRememberedApprovals}). The `id` of a `remove` is the opaque
    * string a previous reply listed, sent back exactly as it was received. */
-  | { readonly type: "remembered_approvals"; readonly action: RememberedApprovalsAction };
+  | { readonly type: "remembered_approvals"; readonly action: RememberedApprovalsAction }
+  /** "Fork from here", the header's "Fork session" and the rewind dialog's Rewind (the T1c brief,
+   * 2026-10-06): `session/fork` on the ordinary slot -- the wire's own three members, all sent.
+   * `before_turn` is the turn the new session is cut BEFORE, `null` for the whole conversation;
+   * `restore_files: true` needs one and is the rewind, which the daemon does by putting the project's
+   * files back FIRST and only then forking. Refused, never queued, while the slot is busy or there is
+   * no connection (the refusal is the dialog's own notice for a rewind, a transcript warning for a
+   * plain fork). On `session_forked` the new session joins the roster and is switched to exactly as
+   * after `session/create`: the source is unsubscribed, the fork installed, then subscribed. */
+  | { readonly type: "fork_session"; readonly session: SessionId; readonly before_turn: TurnId | null; readonly restore_files: boolean }
+  /** An Undo or Redo on a restore banner: `workspace/undoRestore` with the `session` and `label` of
+   * the restore being reversed, exactly as a reply gave them. A pair that no banner holds is a silent
+   * no-op -- there is nothing on screen to update. */
+  | { readonly type: "undo_restore"; readonly session: SessionId; readonly label: string }
+  /** "Rewind to here…": opens the dialog for `turn` of the session on screen. Nothing is sent. */
+  | { readonly type: "open_rewind"; readonly turn: TurnId }
+  /** The dialog's Cancel (or Escape): closes it. Ignored while its request is in flight -- the
+   * request cannot be taken back, and the dialog has to be there to say how it ended. */
+  | { readonly type: "close_rewind" }
+  /** The restore banner's dismiss button: this tab stops showing it. Client-side only -- the restore
+   * is not undone and its safety snapshot stays in the repository. */
+  | { readonly type: "dismiss_restore"; readonly fork: SessionId }
+  /** `ui/App.tsx` has moved the fork's {@link DraftSeed} into the composer's draft: forget it. */
+  | { readonly type: "draft_seed_applied" };
 
 /** What `update` hands back as data, for `runtime/effects.ts`'s `performEffect` to carry out.
  * `send_control` is Task 13/14's own addition -- the CONTROL path's analogue of `send_request`,
@@ -1225,6 +1290,7 @@ export function initialState(): AppState {
     queuedMcpList: false,
     rememberedApprovals: INITIAL_REMEMBERED_APPROVALS,
     queuedRememberedList: false,
+    forks: initialForks(),
   };
 }
 
@@ -1454,6 +1520,10 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // appears in another.
     pendingAttachments: [],
     nextAttachmentLocalId: 0,
+    // The rewind dialog asks about one message of the session just left (T1c): in another session it
+    // would rewind a turn that is not on screen. The banners and the draft seed are NOT reset -- a
+    // banner belongs to its fork and waits there, and a seed is for the very session being installed.
+    forks: state.forks.dialog === null ? state.forks : { ...state.forks, dialog: null },
   };
 }
 
@@ -1490,6 +1560,49 @@ function entrySequenceInFlight(entry: EntryState): boolean {
  * that is not a submit. */
 export function isOrdinarySlotBusy(state: Pick<AppState, "turn" | "pendingIntent" | "entry">): boolean {
   return state.turn === "running" || state.pendingIntent !== null || entrySequenceInFlight(state.entry);
+}
+
+/** Whether a fork is being made: its `session/fork` is out, or it has answered and the new session
+ * is being switched to. The rewind dialog greys both buttons on exactly this, so a rewind that has
+ * left cannot be sent twice or cancelled out from under the reply that says how it ended. Derived
+ * from `pendingIntent` alone, so transport loss and every other place that clears it end it too. */
+export function forkRunning(state: Pick<AppState, "pendingIntent">): boolean {
+  const kind = state.pendingIntent?.kind;
+  return kind === "awaiting_fork" || kind === "awaiting_unsubscribe_for_fork";
+}
+
+/** Why a fork or restore request cannot be sent right now, as the sentence the dialog or banner shows
+ * -- or `null` when it can. The same two reasons, in the same order, as every Settings section's
+ * refusal: no connection to send it on, or the ordinary slot is held ({@link isOrdinarySlotBusy}). */
+function forkRefusal(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): string | null {
+  if (state.connection.type !== "connected") {
+    return FORK_NOT_CONNECTED;
+  }
+  if (isOrdinarySlotBusy(state)) {
+    return FORK_BUSY;
+  }
+  return null;
+}
+
+/** Whether an Undo or Redo would be refused right now -- the restore banner greys its button on exactly
+ * this, so a person is never offered a button the reducer will decline, and a click made in the instant
+ * after the switch to a fork (while its `stream/subscribe` still holds the slot) waits for the button
+ * instead of being turned away. The same function the `undo_restore` case decides with
+ * ({@link forkRefusal}), so the two cannot drift -- the Settings sections' own `*Busy` predicates. */
+export function restoreBusy(state: Pick<AppState, "connection" | "turn" | "pendingIntent" | "entry">): boolean {
+  return forkRefusal(state) !== null;
+}
+
+/** A fork that did not happen, said where the person is looking: in the rewind dialog when the
+ * request was a rewind and the dialog is open (a transcript row would be hidden behind it), in the
+ * transcript otherwise. `state` is the caller's own already-`appliedCount`-bumped state, with
+ * `pendingIntent` already cleared when the failure is an answer. */
+function failFork(state: AppState, restoring: boolean, text: string): [AppState, Effect[]] {
+  if (restoring && state.forks.dialog !== null) {
+    return [{ ...state, forks: forksWithDialogError(state.forks, text) }, []];
+  }
+  state.chat.push({ kind: "warning", text: `Could not fork this session. ${text}` });
+  return [state, []];
 }
 
 /** Why a `websearch/key` request cannot be sent right now, as the sentence the Settings sheet
@@ -1943,6 +2056,17 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       [],
     ];
   }
+  // `awaiting_fork` is pulled out for the reason `awaiting_turn_diff` is: a refused fork is the
+  // rewind dialog's notice, not a row in the transcript behind it ({@link advanceFork}).
+  if (intent.kind === "awaiting_fork") {
+    return advanceFork(state, intent, outcome);
+  }
+  // `awaiting_undo_restore`, the same again: an Undo or Redo the daemon refused is the banner's own
+  // sentence, in the place the person clicked, and a transcript row of the daemon's text would be
+  // the only record of it.
+  if (intent.kind === "awaiting_undo_restore") {
+    return [{ ...state, pendingIntent: null, forks: forksAfterUndoReply(state.forks, intent.fork, outcome) }, []];
+  }
   if (!outcome.ok) {
     state.chat.push({ kind: "error", error: outcome.error });
     return [{ ...state, pendingIntent: null }, []];
@@ -2001,6 +2125,26 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
           pendingIntent: { kind: "awaiting_subscribe", fromSeq: 0 as Seq },
           modelSwitch: null,
           sessions: sortedSessions(upsertSession(state.sessions, response.summary)),
+        },
+        effects,
+      ];
+    }
+    // The fork's second step, `awaiting_create`'s own shape: the source is unsubscribed, so the fork
+    // the daemon made (its summary rode in on the intent) is installed and subscribed from the start.
+    // Its copied events replay first, then the new session's own.
+    case "awaiting_unsubscribe_for_fork": {
+      if (response.type !== "unsubscribed") {
+        return [state, []];
+      }
+      const next = installSessionForSwitch(state, intent.summary, models);
+      const effects = requestEffects([
+        { method: "stream/subscribe", params: { session: intent.summary.id, from_seq: 0 as Seq } },
+      ]);
+      return [
+        {
+          ...next,
+          pendingIntent: { kind: "awaiting_subscribe", fromSeq: 0 as Seq },
+          sessions: sortedSessions(upsertSession(state.sessions, intent.summary)),
         },
         effects,
       ];
@@ -2261,6 +2405,44 @@ function advanceTurnDiff(
     },
   });
   return [{ ...state, pendingIntent: null, diffs }, []];
+}
+
+/** `session/fork`'s own reply (the T1c brief), pulled out of {@link advanceIntent}'s switch the way
+ * {@link advanceTurnDiff} is, because its failure path is not the generic "push an error row into the
+ * transcript and abandon": a refused REWIND is the dialog's notice (it stays open, so the person can
+ * read why and try again), and a plain fork's is a warning that says what was being done. The raw
+ * `RpcError` never reaches the transcript.
+ *
+ * On `session_forked` the new session joins the roster at once (the daemon's summary, so its card has
+ * a title, a model and `forked_from`), the dialog closes, the restore -- present exactly when files
+ * were put back -- becomes the new session's banner, and the message text becomes its composer seed.
+ * Then the switch, exactly as after `session/create`: unsubscribe from the session on screen
+ * (`awaiting_unsubscribe_for_fork`), and on that reply install the fork and subscribe to it from the
+ * start. The unsubscribe comes AFTER the fork, not before: a refused fork leaves the person on a live
+ * transcript, which `awaiting_create`'s order (unsubscribe first) would not. */
+function advanceFork(
+  state: AppState,
+  intent: Extract<PendingIntent, { kind: "awaiting_fork" }>,
+  outcome: Outcome,
+): [AppState, Effect[]] {
+  const cleared: AppState = { ...state, pendingIntent: null };
+  if (!outcome.ok) {
+    return failFork(cleared, intent.restoring, forkFailureText(outcome.error, { restoring: intent.restoring, source: intent.source }));
+  }
+  const response = outcome.value;
+  if (response.type !== "session_forked") {
+    return failFork(cleared, intent.restoring, UNEXPECTED_FORK_REPLY);
+  }
+  const { summary, restored } = response;
+  const sessions = sortedSessions(upsertSession(state.sessions, summary));
+  const forks = forksAfterFork(state.forks, summary.id, restored, intent.draft);
+  if (state.entry.kind !== "ready") {
+    // Unreachable: a fork is asked for from a session on screen. Kept honest rather than throwing --
+    // the new session is in the roster, and the person can open it from there.
+    return [{ ...cleared, sessions, forks }, []];
+  }
+  const effects = requestEffects([{ method: "stream/unsubscribe", params: { session: state.entry.summary.id } }]);
+  return [{ ...state, sessions, forks, pendingIntent: { kind: "awaiting_unsubscribe_for_fork", summary } }, effects];
 }
 
 /** `awaiting_blob_put`'s own reply arm, pulled out of `advanceIntent`'s switch the same way
@@ -2573,6 +2755,9 @@ function applyTransportLoss(state: AppState): AppState {
     // again. The remembered approvals' `list` waited behind the same requests, for the same reason.
     queuedMcpList: false,
     queuedRememberedList: false,
+    // A fork request in flight cannot answer now: the dialog says so (the transcript warning above is
+    // behind it), and the composer seed for a fork this client may never reach is dropped.
+    forks: forksAfterTransportLoss(state.forks, state.pendingIntent?.kind === "awaiting_fork"),
     diffs,
   };
 }
@@ -3985,6 +4170,93 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     case "remembered_approvals": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       return sendRememberedApprovals(applied, event.action);
+    }
+
+    // "Fork from here", "Fork session" and the rewind dialog's Rewind (the T1c brief, 2026-10-06):
+    // `session/fork` on the ordinary slot, refused (never queued) when it is busy or there is no
+    // connection, the same stance `compact`/`set_mode` take, since `session/fork` is bucketed
+    // `SLOT_BOUND` too (`runtime/methods.ts`). All three of the wire's members are sent, `before_turn`
+    // as `null` for a whole-conversation fork. The text of the message the fork is cut before is read
+    // NOW, off the transcript on screen, because the new session's transcript will not hold it -- the
+    // composer is seeded with it once the fork is on screen ({@link advanceFork}).
+    case "fork_session": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []]; // no session yet -- there is nothing to fork.
+      }
+      const refusal = forkRefusal(applied);
+      if (refusal !== null) {
+        return failFork(applied, event.restore_files, refusal);
+      }
+      const draft =
+        event.before_turn !== null && event.session === state.entry.summary.id ? humanTextOfTurn(state.chat.items(), event.before_turn) : null;
+      return [
+        {
+          ...applied,
+          pendingIntent: { kind: "awaiting_fork", source: event.session, restoring: event.restore_files, draft },
+          // The previous attempt's failure is cleared the instant the next is sent, so a stale one is
+          // never shown beside a request that is already answering it.
+          forks: forksWithDialogError(applied.forks, null),
+        },
+        requestEffects([
+          { method: "session/fork", params: { session: event.session, before_turn: event.before_turn, restore_files: event.restore_files } },
+        ]),
+      ];
+    }
+
+    // An Undo or Redo on a restore banner: `workspace/undoRestore` on the ordinary slot, with the pair
+    // the banner's own restore carries. A pair no banner holds is dropped -- there is nothing on screen
+    // to say the answer on. A refusal is the banner's sentence, not a transcript row.
+    case "undo_restore": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      const memory = findRestore(state.forks, event.session, event.label);
+      if (memory === undefined) {
+        return [applied, []];
+      }
+      const refusal = forkRefusal(applied);
+      if (refusal !== null) {
+        return [{ ...applied, forks: forksWithRestoreError(applied.forks, memory.fork, refusal) }, []];
+      }
+      return [
+        {
+          ...applied,
+          pendingIntent: { kind: "awaiting_undo_restore", fork: memory.fork },
+          forks: forksWithRestoreError(applied.forks, memory.fork, null),
+        },
+        requestEffects([{ method: "workspace/undoRestore", params: { session: event.session, label: event.label } }]),
+      ];
+    }
+
+    // "Rewind to here…": the dialog opens for one turn of the session on screen. Nothing is sent
+    // until its Rewind button is pressed.
+    case "open_rewind": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.entry.kind !== "ready") {
+        return [applied, []];
+      }
+      return [{ ...applied, forks: { ...applied.forks, dialog: { session: state.entry.summary.id, turn: event.turn, error: null } } }, []];
+    }
+
+    // The dialog's Cancel: closed, unless its request is out ({@link AppEvent}'s own doc).
+    case "close_rewind": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (forkRunning(applied) || applied.forks.dialog === null) {
+        return [applied, []];
+      }
+      return [{ ...applied, forks: { ...applied.forks, dialog: null } }, []];
+    }
+
+    case "dismiss_restore": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return [{ ...applied, forks: forksWithoutRestore(applied.forks, event.fork) }, []];
+    }
+
+    case "draft_seed_applied": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (applied.forks.draftSeed === null) {
+        return [applied, []];
+      }
+      return [{ ...applied, forks: { ...applied.forks, draftSeed: null } }, []];
     }
 
     default:

@@ -38,6 +38,7 @@ import {
   IconClose,
   IconCompose,
   IconFolder,
+  IconFork,
   IconHidden,
   IconSearch,
   IconSettings,
@@ -56,6 +57,7 @@ import {
   cardStatusFor,
   cardTooltip,
   childCountFor,
+  forkedFromLabel,
   groupSessions,
   monogram,
   quantizeNowMs,
@@ -132,6 +134,10 @@ export interface SidebarRowProps {
   /** The wire dialect of the roster profile this session's model names, or `null` when the roster
    * does not know it -- the card's neutral provider monogram, omitted for `null`. */
   readonly dialect: string | null;
+  /** "Forked from <source title, or its short id>" for a session that began as a fork
+   * (`sessionCard.ts`'s `forkedFromLabel`, the T1c brief), or `null`/absent for any other: the card
+   * then draws a small branch icon with this as its tooltip, and says it on the tooltip's fourth line. */
+  readonly forkedFrom?: string | null;
   readonly onSwitch: () => void;
   readonly onClose: () => void;
   /** gui.md §8 item 8's UI half (landed 2026-09-19): whether THIS row is mid the two-step
@@ -230,6 +236,7 @@ export function SidebarRow({
   turnSince,
   childCount,
   dialect,
+  forkedFrom = null,
   onSwitch,
   onClose,
   confirmingDelete,
@@ -288,7 +295,7 @@ export function SidebarRow({
           type="button"
           onClick={onSwitch}
           aria-current={active ? "true" : undefined}
-          title={cardTooltip(fields)}
+          title={cardTooltip(fields, forkedFrom)}
           className="block w-full min-w-0 rounded-card px-[12px] py-[8px] text-left"
         >
           {/* Row 1: the project -- a 14px accent square holding a folder, then the cwd's basename
@@ -342,6 +349,21 @@ export function SidebarRow({
                   <span data-session-agents={childCount} className="flex shrink-0 items-center gap-1">
                     <IconAgents size={12} strokeWidth={ICON_STROKE} aria-hidden="true" />
                     {agentsLabel(childCount)}
+                  </span>
+                ) : null}
+                {/* A fork's branch icon (the T1c brief): "Forked from <source title, or its short
+                    id>" on hover, `data-session-forked` naming the source session for a test. Decorative
+                    for assistive tech -- the same words are the card's tooltip, so they reach a screen
+                    reader as the button's description -- and out of the accessible NAME, so a source
+                    whose title happened to read "new session" could not make that lookup ambiguous. */}
+                {forkedFrom !== null && summary.forked_from !== null ? (
+                  <span
+                    aria-hidden="true"
+                    title={forkedFrom}
+                    data-session-forked={summary.forked_from.session}
+                    className="flex shrink-0 items-center"
+                  >
+                    <IconFork size={12} strokeWidth={ICON_STROKE} />
                   </span>
                 ) : null}
                 {/* A neutral letter, not a brand logo (D9); decorative, so out of the accessible
@@ -597,6 +619,7 @@ export function Sidebar({
         turnSince={turnSinceFor?.(summary.id) ?? null}
         childCount={isActive ? activeChildCount(listCount, activeChildIds ?? []) : listCount}
         dialect={dialectFor?.(summary.model) ?? null}
+        forkedFrom={forkedFromLabel(summary, sessions)}
         onSwitch={() => onSwitch(summary.id)}
         onClose={() => {
           // D9: closing from this sidebar opens the Settled group, so the card the human just

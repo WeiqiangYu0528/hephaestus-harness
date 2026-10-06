@@ -39,11 +39,20 @@ import type { VcsStatus } from "../wire/generated/VcsStatus";
  * `delete` on a fresh shallow copy, not a destructuring rest: `ChatItem` is a union, and the
  * copy is only ever handed to `toEqual`, so a `Record<string, unknown>` is the honest type for
  * it -- narrowing it back to a seq-less `ChatItem` variant would be a type-level claim this
- * helper does not need to make. */
+ * helper does not need to make.
+ *
+ * The same goes for a `user` row's `turn` (T1c: the turn that message opened): every `userMessage`
+ * fixture below sits at turn 0, none of these shape assertions is about it, and it is asserted on
+ * its own terms in "a human message knows the turn it opened" at the end of this file. */
 function bare(log: ChatLog): Record<string, unknown>[] {
   return log.items().map((item) => {
     const copy: Record<string, unknown> = { ...item };
     delete copy.seq;
+    if (copy.kind === "user") {
+      // Only a `user` row's `turn` is the stamp this helper is about: `turn_note` and
+      // `workspace_snapshotted` carry their own, as a real field their tests assert on.
+      delete copy.turn;
+    }
     return copy;
   });
 }
@@ -73,8 +82,8 @@ function preamble(toolCount: number, seqNum = 0): Event {
   );
 }
 
-function userMessage(origin: UserOrigin, text: string, seqNum = 0): Event {
-  return evt({ surface: { type: "user_message", step: step(0, 0), slot: 0, origin, content: [{ type: "text", text }] } }, seqNum);
+function userMessage(origin: UserOrigin, text: string, seqNum = 0, s: StepId = step(0, 0)): Event {
+  return evt({ surface: { type: "user_message", step: s, slot: 0, origin, content: [{ type: "text", text }] } }, seqNum);
 }
 
 function assistantMessage(
@@ -1627,5 +1636,74 @@ describe("the seq rail's coordinate (U3)", () => {
 
     expect(seqs(log)).toEqual(before);
     expect(seqs(log)).toEqual([3, 4]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// T1c (fork and rewind): a human message knows the turn it opened. "Fork from here" and "Rewind to
+// here" cut the conversation BEFORE a turn, so the transcript's `user` row has to say which one.
+// ---------------------------------------------------------------------------------------
+
+/** The `turn` of the `user` row at `index`, or the word saying why there is none to read. */
+function userTurn(log: ChatLog, index: number): number | undefined | "not a user row" {
+  const item = log.items()[index];
+  return item !== undefined && item.kind === "user" ? item.turn : "not a user row";
+}
+
+describe("a human message knows the turn it opened (T1c)", () => {
+  it("a confirmed human message carries its UserMessage's own turn, including turn 0", () => {
+    const log = new ChatLog();
+    log.pushEvent(userMessage("human", "first", 1, step(0, 0)));
+    log.pushEvent(userMessage("human", "second", 9, step(3, 0)));
+    expect([userTurn(log, 0), userTurn(log, 1)]).toEqual([0, 3]);
+  });
+
+  it("the turn lands on the row a pending echo became, not only on a row pushed fresh", () => {
+    const log = new ChatLog();
+    log.pushPendingEcho("typed here");
+    expect(userTurn(log, 0)).toBeUndefined();
+    log.pushEvent(userMessage("human", "typed here", 5, step(2, 0)));
+    expect(log.items()).toHaveLength(1);
+    expect(log.items()[0]).toMatchObject({ kind: "user", echo: "confirmed", turn: 2 });
+  });
+
+  it("a pending or failed echo has no turn at all -- never a guessed 0", () => {
+    const log = new ChatLog();
+    log.pushPendingEcho("pending one");
+    log.pushPendingEcho("failed one");
+    log.failPendingEchoMatching("failed one");
+    expect(log.items().map((item) => (item.kind === "user" ? item.echo : "not a user row"))).toEqual(["pending", "failed"]);
+    expect([userTurn(log, 0), userTurn(log, 1)]).toEqual([undefined, undefined]);
+  });
+
+  it("a mid-turn steer opens no turn: it is folded into the same row kind, with no turn", () => {
+    const log = new ChatLog();
+    log.pushEvent(userMessage("steer", "actually, stop", 4, step(1, 2)));
+    expect(log.items()[0]).toMatchObject({ kind: "user", echo: "confirmed" });
+    expect(userTurn(log, 0)).toBeUndefined();
+  });
+
+  it("a skill, a follow-up and a synthetic message are origin notes and carry no turn", () => {
+    const log = new ChatLog();
+    log.pushEvent(userMessage("skill", "body", 1, step(0, 0)));
+    log.pushEvent(userMessage("synthetic", "note", 2, step(0, 0)));
+    log.pushEvent(userMessage("follow_up", "later", 3, step(0, 0)));
+    expect(log.items().map((item) => item.kind)).toEqual(["origin_note", "origin_note", "origin_note"]);
+    for (const item of log.items()) {
+      expect("turn" in item).toBe(false);
+    }
+  });
+
+  it("replaying a log yields the same turns (the stamp is a function of the events alone)", () => {
+    const events = [userMessage("human", "a", 1, step(0, 0)), userMessage("human", "b", 2, step(1, 0))];
+    const once = new ChatLog();
+    const twice = new ChatLog();
+    for (const event of events) {
+      once.pushEvent(event);
+    }
+    for (const event of [...events, ...events]) {
+      twice.pushEvent(event);
+    }
+    expect(twice.items()).toEqual(once.items());
   });
 });

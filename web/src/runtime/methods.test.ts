@@ -168,12 +168,21 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 20 + 4 + 3 = 27 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task, and the T2b brief's Remembered approvals section RE-BUCKETED it to SLOT_BOUND in the same commit as its sender: 19 + 4 + 4 = 27 becomes 20 + 4 + 3 = 27)", () => {
-    expect(SLOT_BOUND.length).toBe(20);
+  it("the arithmetic: 22 + 4 + 3 = 29 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task, and the T2b brief's Remembered approvals section RE-BUCKETED it to SLOT_BOUND in the same commit as its sender: 19 + 4 + 4 = 27 becomes 20 + 4 + 3 = 27; the T1b brief's session/fork and workspace/undoRestore then arrived with their senders, the message actions and the restore banner, and went straight into SLOT_BOUND: 20 + 4 + 3 = 27 becomes 22 + 4 + 3 = 29)", () => {
+    expect(SLOT_BOUND.length).toBe(22);
     expect(CONTROL.length).toBe(4);
     expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(27);
-    expect(REQUEST_METHODS.length).toBe(27);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(29);
+    expect(REQUEST_METHODS.length).toBe(29);
+  });
+
+  it("SLOT_BOUND names session/fork and workspace/undoRestore, and CONTROL/NEVER do not -- the T1c brief's bucketing, in the same commit as their senders (ordinary requests: the daemon answers each before it returns, nothing on the server blocks waiting for a client, so CONTROL is the wrong bucket), recorded here rather than a default", () => {
+    for (const method of ["session/fork", "workspace/undoRestore"]) {
+      expect(SLOT_BOUND).toContain(method);
+      expect(CONTROL).not.toContain(method);
+      expect(NEVER).not.toContain(method);
+      expect(isControlMethod(method)).toBe(false);
+    }
   });
 
   it("CONTROL names question/respond, and SLOT_BOUND/NEVER do not -- the ask_user spec's decision: the turn is parked inside the ask_user call waiting for this very request, so one queued behind the turn/submit that holds the ordinary slot would never be sent (the approval/respond deadlock, restated)", () => {
@@ -263,9 +272,9 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context"]);
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-four methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-six methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(24);
+    expect(wire.size).toBe(26);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -468,6 +477,32 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
     });
     expect(state.pendingIntent).toBeNull();
     expect(state.rememberedApprovals).toEqual({ status: "loaded", items: [], path: "/state/mcp/mcp-approvals.json", error: null });
+
+    // The T1c brief's fork and rewind: `session/fork` on the ordinary slot -- a rewind, so the answer
+    // carries the restore -- then the switch to the new session (the source unsubscribed, the fork
+    // subscribed: both already-reached methods), then `workspace/undoRestore` from the banner's Undo.
+    // Both are driven directly, the same way `approval/remembered` is above: the `fork_session` and
+    // `undo_restore` events are their one real callers.
+    state = step(state, { type: "fork_session", session: sessionId("s3"), before_turn: 0 as never, restore_files: true });
+    expect(state.pendingIntent).toMatchObject({ kind: "awaiting_fork", source: "s3", restoring: true });
+    const restore = { session: sessionId("s3"), label: "restore-1", files: [], truncated: false, omitted_files: 0 };
+    const forked = summaryWithMode({ id: sessionId("s4"), forked_from: { session: sessionId("s3"), at: 4 as never } });
+    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "session_forked", summary: forked, restored: restore } } });
+    state = step(state, { type: "rpc_reply", outcome: { ok: true, value: { type: "unsubscribed", session: sessionId("s3") } } });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "subscribed", session: sessionId("s4"), from_seq: 0 as never } },
+    });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.entry.kind === "ready" && state.entry.summary.id).toBe("s4");
+    state = step(state, { type: "undo_restore", session: sessionId("s3"), label: "restore-1" });
+    expect(state.pendingIntent).toEqual({ kind: "awaiting_undo_restore", fork: "s4" });
+    state = step(state, {
+      type: "rpc_reply",
+      outcome: { ok: true, value: { type: "workspace_restored", restored: { ...restore, label: "restore-2" } } },
+    });
+    expect(state.pendingIntent).toBeNull();
+    expect(state.forks.restores.get(sessionId("s4"))).toMatchObject({ undone: true, restore: { label: "restore-2" } });
 
     const reached = new Set(sentRequestMethods);
     // `blob/get` is SLOT_BOUND (it rides the identical protocol shape) but has no client code

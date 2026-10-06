@@ -863,3 +863,73 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
     });
   });
 });
+
+// The T1c brief (2026-10-06): a card whose summary has `forked_from` carries a small branch icon with
+// the tooltip "Forked from <source title, or its short id>".
+describe("SidebarRow -- a fork's branch icon (the T1c brief)", () => {
+  const forkOf = (id: string): SessionSummary => summary({ forked_from: { session: sid(id), at: 7 as never } });
+
+  it("a fork draws the icon with the tooltip it was given, naming its source session for a test", () => {
+    const row = SidebarRow(rowProps({ summary: forkOf("srcsession1"), forkedFrom: "Forked from Fix the login bug" }));
+    const icon = findByAttr(row, "data-session-forked");
+    expect(icon?.["data-session-forked"]).toBe("srcsession1");
+    expect(icon?.title).toBe("Forked from Fix the login bug");
+  });
+
+  it("the icon is decorative for assistive tech: out of the card's accessible name, which the tooltip description carries instead", () => {
+    const row = SidebarRow(rowProps({ summary: forkOf("srcsession1"), forkedFrom: "Forked from Fix the login bug" }));
+    expect(findByAttr(row, "data-session-forked")?.["aria-hidden"]).toBe("true");
+    expect(accessibleText(row)).not.toContain("Forked from");
+    expect(propsOf(buttonsIn(row)[0]).title).toContain("Forked from Fix the login bug");
+  });
+
+  it("a session that is not a fork draws no icon, and its tooltip stays three lines", () => {
+    const row = SidebarRow(rowProps({ summary: summary() }));
+    expect(findByAttr(row, "data-session-forked")).toBeUndefined();
+    expect(String(propsOf(buttonsIn(row)[0]).title).split("\n")).toHaveLength(3);
+  });
+
+  it("an armed delete empties the row, icon included: the confirm pair sits over it", () => {
+    const row = SidebarRow(rowProps({ summary: forkOf("srcsession1"), forkedFrom: "Forked from x", confirmingDelete: true }));
+    expect(findByAttr(row, "data-session-forked")).toBeUndefined();
+  });
+
+  it("Sidebar names the source by its roster title, falling back to the short id, and a non-fork gets none", () => {
+    const source = summary({ id: sid("srcsession1"), title: "Fix the login bug" });
+    const fork = summary({ id: sid("forksession2"), forked_from: { session: sid("srcsession1"), at: 7 as never } });
+    const other = summary({ id: sid("othersession3") });
+    const markup = renderToStaticMarkup(
+      createElement(Sidebar, {
+        sessions: [source, fork, other],
+        activeId: null,
+        activeStatus: null,
+        rowStatusFor: () => null,
+        onSwitch: () => {},
+        onNew: () => {},
+        onClose: () => {},
+        onDelete: () => {},
+        hiddenShown: false,
+        onToggleHidden: () => {},
+        onRevealChildren: () => {},
+      }),
+    );
+    expect(markup.match(/data-session-forked="srcsession1"/g)).toHaveLength(1);
+    expect(markup).toContain('title="Forked from Fix the login bug"');
+    const orphan = renderToStaticMarkup(
+      createElement(Sidebar, {
+        sessions: [fork],
+        activeId: null,
+        activeStatus: null,
+        rowStatusFor: () => null,
+        onSwitch: () => {},
+        onNew: () => {},
+        onClose: () => {},
+        onDelete: () => {},
+        hiddenShown: false,
+        onToggleHidden: () => {},
+        onRevealChildren: () => {},
+      }),
+    );
+    expect(orphan).toContain('title="Forked from srcsessi"');
+  });
+});

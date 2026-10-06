@@ -33,12 +33,14 @@ import {
   diffKey,
   echoAttribute,
   entryNoticeFor,
+  forkRunning,
   isOrdinarySlotBusy,
   mcpServersBusy,
   noComposerNoticeFor,
   questionsForActiveSession,
   rememberedApprovalsBusy,
   resolveSlashLine,
+  restoreBusy,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
@@ -65,16 +67,20 @@ import type { MenuPanel, TraceView } from "./menuModel";
 import { modelChipHandlers } from "./ModelChip";
 import type { ProjectMenuPoint } from "./ProjectButton";
 import { QuestionTakeover } from "./QuestionTakeover";
+import { RestoreBanner } from "./RestoreBanner";
+import { capturedRoots, forkDividerText, forkSessionAction, rewindScopeLine } from "./rewindModel";
+import { RewindDialog } from "./RewindDialog";
 import { SettingsSheet } from "./SettingsSheet";
 import { ShortcutSheet } from "./ShortcutSheet";
 import { Sidebar, sidebarHandlers } from "./Sidebar";
+import { forkedFromName } from "./sessionCard";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
 import { TracePane } from "./TracePane";
 import type { SessionLogState } from "./TracePane";
 import { Transcript } from "./Transcript";
-import type { DiffRenderContext, ImageRenderContext } from "./Transcript";
+import type { DiffRenderContext, ForkMark, ImageRenderContext, MessageActionsContext } from "./Transcript";
 import { useStore } from "./useStore";
 
 /** The three overlay panels this shell can show, one at a time (mutually exclusive: opening any
@@ -743,6 +749,18 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   }
 
   const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
+  // A fork cut before a message seeds its composer with that message's text (the T1c brief), once the
+  // fork is the session on screen. The draft belongs to the page (`draftStore`), which the reducer
+  // cannot reach, so the reducer leaves the text in `AppState.forks.draftSeed` and this is the one place
+  // that moves it -- then tells the reducer it is done, so the seed is never applied twice. Replaces
+  // whatever was in the box: the person asked to edit and send THAT message again.
+  const draftSeed = state.forks.draftSeed;
+  useEffect(() => {
+    if (draftSeed !== null && draftSeed.session === activeId) {
+      draftStore.set(draftSeed.text);
+      store.dispatch({ type: "draft_seed_applied" });
+    }
+  }, [draftSeed, activeId, draftStore, store]);
   const activeStatus = sessionStatus(state);
   // Whether the "approval" status above is, in words, a question (`awaitingQuestion`'s own doc): the
   // header chip and the active sidebar card read "Needs your answer" instead of "Needs approval".
@@ -757,7 +775,8 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // word alone before the entry sequence reaches `ready`. Presentation-only text -- no
   // application-state meaning. The session is its roster row (T1b keeps `title` filled there),
   // or the entry's own summary until the roster catches up (`activeSummaryOf`).
-  const headerCopy = headerCopyFor(activeSummaryOf(state), state.connection);
+  const activeSummary = activeSummaryOf(state);
+  const headerCopy = headerCopyFor(activeSummary, state.connection);
   // Per-session lookups the later restyle tasks' components read, closed over `state` here for
   // the same reason `rowStatusFor` is above: `ui/Sidebar.tsx`/`ui/Transcript.tsx` never touch
   // `AppState` (Constraint 14), so the one place that holds it answers their questions. All are
@@ -814,6 +833,36 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // new `PendingIntent` for this, and `ui/Transcript.tsx` needs no change at all to render
   // whatever session ends up active.
   const onWatchChild = (session: SessionId) => store.dispatch({ type: "switch_session", target: session });
+
+  // FORK AND REWIND (the T1c brief, 2026-10-06). Everything below is decided HERE because this is the
+  // one component that holds `AppState` (Constraint 14); `ui/rewindModel.ts` decides what each means.
+  //   - `messageActions`: what a human message's ⋯ control does -- "Fork from here" sends the fork for
+  //     that turn, "Rewind to here…" opens the dialog. Absent with no session on screen.
+  //   - `forkAction`: the header ⋯ menu's "Fork session" row -- the whole conversation, disabled while
+  //     a turn runs. `null` with no session on screen, which draws no row.
+  //   - `forkMark`: a fork's divider -- the last `Seq` copied from its source, and the source's title
+  //     (or its short id) in words. `null` for every session that is not a fork.
+  //   - `restoreMemory`: the restore banner for the session on screen, if a rewind made it.
+  const turnRunning = turnIsRunning(state);
+  const messageActions: MessageActionsContext | undefined =
+    activeId === null
+      ? undefined
+      : {
+          onFork: (turn) => store.dispatch({ type: "fork_session", session: activeId, before_turn: turn, restore_files: false }),
+          onRewind: (turn) => store.dispatch({ type: "open_rewind", turn }),
+        };
+  const forkAction = activeId === null ? null : forkSessionAction(turnRunning);
+  const onForkSession = () => {
+    if (activeId !== null) {
+      store.dispatch({ type: "fork_session", session: activeId, before_turn: null, restore_files: false });
+    }
+  };
+  const sourceName = activeSummary === null ? null : forkedFromName(activeSummary, state.sessions);
+  const forkMark: ForkMark | null =
+    activeSummary !== null && activeSummary.forked_from !== null && sourceName !== null
+      ? { at: activeSummary.forked_from.at, label: forkDividerText(sourceName) }
+      : null;
+  const restoreMemory = activeId === null ? undefined : state.forks.restores.get(activeId);
 
   function decide(decision: ApprovalDecision): void {
     store.dispatch({ type: "approval_decide", decision });
@@ -961,9 +1010,11 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
         imageContext={imageContext}
         diffContext={diffContext}
         onWatch={onWatchChild}
-        running={turnIsRunning(state)}
+        running={turnRunning}
         titleFor={titleFor}
         hidden={view !== "transcript"}
+        messageActions={messageActions}
+        forkMark={forkMark}
       />
       <TracePane
         key={middleKeys.trace}
@@ -1085,6 +1136,8 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
             view={view}
             onSelectView={setView}
             onOpenPanel={openPanel}
+            fork={forkAction}
+            onForkSession={onForkSession}
           />
           <ConnectionBanner status={state.connection} onRetry={() => store.dispatch({ type: "retry_now" })} />
           <BuildStampBanner stale={state.buildStampStale} />
@@ -1165,6 +1218,18 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
           ) : (
             <>
               {middleBody}
+              {/* The restore banner (the T1c brief): above whatever holds the composer's slot -- the
+                  composer itself, or a takeover or notice in its place -- and only in a fork a rewind
+                  made. One mount per fork, so each starts with its file list closed. */}
+              {restoreMemory === undefined ? null : (
+                <RestoreBanner
+                  key={restoreMemory.fork}
+                  memory={restoreMemory}
+                  busy={restoreBusy(state)}
+                  onAction={(session, label) => store.dispatch({ type: "undo_restore", session, label })}
+                  onDismiss={() => store.dispatch({ type: "dismiss_restore", fork: restoreMemory.fork })}
+                />
+              )}
               {pending !== undefined ? (
                 // Task 13's ruling: the composer is not disabled beside a takeover, it is GONE --
                 // this branch is the whole enforcement of that; `Composer` is never mounted
@@ -1215,6 +1280,24 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
           {bench_}
         </ShellSheet>
       ) : null}
+      {/* The rewind confirmation (the T1c brief), above everything -- the sheets are `z-40`, this is
+          `z-50`. Open while `AppState.forks.dialog` is set (`open_rewind`), closed by the reducer when
+          the request succeeds or the session changes. Its extra line names the repository when the
+          turn's snapshot covers more than the session's folder. */}
+      {state.forks.dialog === null ? null : (
+        <RewindDialog
+          scopeLine={rewindScopeLine(capturedRoots(chatItems).get(state.forks.dialog.turn) ?? null, activeSummary?.cwd ?? "")}
+          error={state.forks.dialog.error}
+          running={forkRunning(state)}
+          onRewind={() => {
+            const dialog = state.forks.dialog;
+            if (dialog !== null) {
+              store.dispatch({ type: "fork_session", session: dialog.session, before_turn: dialog.turn, restore_files: true });
+            }
+          }}
+          onCancel={() => store.dispatch({ type: "close_rewind" })}
+        />
+      )}
     </div>
   );
 }

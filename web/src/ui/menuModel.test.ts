@@ -445,3 +445,85 @@ describe("Menu -- the popover's markup", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------------------
+// The T1c brief (2026-10-06): the ⋯ menu gets "Fork session" -- the whole conversation, in a new
+// session -- disabled while a turn runs.
+// ---------------------------------------------------------------------------------------
+
+describe("menuItemsFor with a session on screen -- the `Fork session` row", () => {
+  const enabled = { enabled: true, tooltip: null };
+  const waiting = { enabled: false, tooltip: "Wait for the turn to finish" };
+
+  it("sits between the View group and the three panel openers", () => {
+    expect(menuItemsFor("transcript", enabled).map((item) => item.label)).toEqual([
+      "Transcript",
+      "Trace",
+      "Fork session",
+      "Status",
+      "Keyboard shortcuts",
+      "Settings",
+    ]);
+    expect(menuItemsFor("transcript", enabled).map((item) => item.section)).toEqual(["view", "view", "session", "panels", "panels", "panels"]);
+  });
+
+  it("is a plain menuitem with its own stable id and an action that forks", () => {
+    const row = menuItemsFor("transcript", enabled).find((item) => item.id === "fork");
+    expect(row).toMatchObject({ id: "fork", role: "menuitem", checked: null, action: { kind: "fork" }, disabled: false, tooltip: null });
+  });
+
+  it("while a turn runs it is disabled and carries the tooltip -- every other row is untouched", () => {
+    const items = menuItemsFor("transcript", waiting);
+    expect(items.find((item) => item.id === "fork")).toMatchObject({ disabled: true, tooltip: "Wait for the turn to finish" });
+    expect(items.filter((item) => item.id !== "fork").every((item) => !item.disabled && item.tooltip === null)).toBe(true);
+  });
+
+  it("with no session on screen (null, the default) there is no such row at all -- nothing to fork", () => {
+    expect(menuItemsFor("transcript", null).some((item) => item.id === "fork")).toBe(false);
+    expect(menuItemsFor("transcript").some((item) => item.id === "fork")).toBe(false);
+  });
+
+  it("the ids stay unique with the new row (the `data-menu-item` hook)", () => {
+    const ids = menuItemsFor("transcript", enabled).map((item) => item.id);
+    expect(ids).toEqual(["view-transcript", "view-trace", "fork", "status", "shortcuts", "settings"]);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("Menu -- the `Fork session` row's markup", () => {
+  it("draws the row between two separators, with the View group above and the panel openers below", () => {
+    const markup = renderMenu({ fork: { enabled: true, tooltip: null } });
+    const fork = markup.indexOf('data-menu-item="fork"');
+    const separators = [...markup.matchAll(/role="separator"/g)].map((match) => match.index ?? -1);
+    expect(separators).toHaveLength(2);
+    expect(fork).toBeGreaterThan(separators[0] ?? Infinity);
+    expect(fork).toBeLessThan(separators[1] ?? -Infinity);
+    expect(markup.indexOf('data-menu-item="view-trace"')).toBeLessThan(separators[0] ?? -Infinity);
+    expect(markup.indexOf('data-menu-item="status"')).toBeGreaterThan(separators[1] ?? Infinity);
+  });
+
+  it("with no session there is no row and still exactly one separator, as before", () => {
+    const markup = renderMenu();
+    expect(markup).not.toContain('data-menu-item="fork"');
+    expect(markup.match(/role="separator"/g)).toHaveLength(1);
+  });
+
+  it("an enabled row is an ordinary menuitem: no aria-disabled, no tooltip, body ink", () => {
+    const tag = rowTag(renderMenu({ fork: { enabled: true, tooltip: null } }), "fork");
+    expect(tag).toContain('role="menuitem"');
+    expect(tag).not.toContain("aria-disabled");
+    expect(tag).not.toContain("title=");
+    expect(tag).toContain("text-body");
+    expect(tag).toContain("hover:bg-surface-selected");
+  });
+
+  it("a disabled row says so to assistive tech (aria-disabled, not the disabled attribute) and says why on hover", () => {
+    const tag = rowTag(renderMenu({ fork: { enabled: false, tooltip: "Wait for the turn to finish" } }), "fork");
+    expect(tag).toContain('aria-disabled="true"');
+    expect(tag).toContain('title="Wait for the turn to finish"');
+    expect(tag).not.toMatch(/\sdisabled(=|\s|>)/);
+    expect(tag).toContain("text-faint");
+    expect(tag).not.toContain("hover:bg-surface-selected");
+    expect(tag).toContain('tabindex="-1"');
+  });
+});

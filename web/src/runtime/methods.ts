@@ -140,7 +140,23 @@ import { REQUEST_METHODS } from "../wire/generated/kinds";
  * with `websearch/key` and `mcp/servers`, and the Settings sheet asks all three questions when it
  * opens, so the reducer lets its `list` wait behind the other two instead of refusing it
  * (`runtime/reducer.ts`'s `sendRememberedApprovals`). `methods.test.ts`'s layer-1 walk drives it
- * directly, the same way it drives `mcp/servers`. */
+ * directly, the same way it drives `mcp/servers`.
+ *
+ * `session/fork` and `workspace/undoRestore` (the T1b brief, 2026-10-06; `Request::ForkSession` and
+ * `Request::UndoRestore`, PROTOCOL_VERSION 27 -> 28; the T1c brief, same day): the eleventh and
+ * twelfth methods to be bucketed, and the first two to be bucketed WITH their senders in the commit
+ * that brought them to the web client -- no stop in `NEVER` (the generated `kinds.ts` named them
+ * before this client could send either). The senders are `runtime/reducer.ts`'s `fork_session` case
+ * (the message actions' "Fork from here", the header's "Fork session" and the rewind dialog's Rewind)
+ * and its `undo_restore` case (the restore banner's Undo and Redo). Both are bucketed here rather than
+ * `CONTROL` for the identical reasoning `mcp/servers` states: the daemon answers each synchronously
+ * (a rewind runs `git` on its dispatch thread and then answers, as the per-turn snapshot does) and
+ * nothing on the server blocks waiting for a client's answer, so there is no deadlock for a bypass to
+ * solve. Their capabilities are `Capability::Sessions` and `Capability::Diffs`, both already served
+ * and already required by `session/setMode` and `turn/diff`, so no capability changes and none is
+ * added. They share the ordinary slot with every request above and are refused, never queued, when
+ * it is busy (`runtime/reducer.ts`'s `forkRefusal`). `methods.test.ts`'s layer-1 walk drives both
+ * directly, the same way it drives `approval/remembered`. */
 export const SLOT_BOUND = [
   "initialize",
   "models/list",
@@ -162,6 +178,8 @@ export const SLOT_BOUND = [
   "websearch/key",
   "mcp/servers",
   "approval/remembered",
+  "session/fork",
+  "workspace/undoRestore",
 ] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): the

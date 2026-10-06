@@ -30,6 +30,11 @@
 //     the column.
 // Every row keeps `data-seq` (its journal coordinate) and `data-live` (the one in-flight row).
 // Semantic utilities only -- no raw hex (`web/src/ui/README.md`).
+//
+// FORK AND REWIND (the T1c brief, 2026-10-06): a human message that opened a turn carries a small ⋯
+// control beside its pill (`ui/MessageActions.tsx`) with "Fork from here" and "Rewind to here…", and a
+// fork's transcript carries one thin muted divider after the last event copied from its source. What
+// is enabled and when is `ui/rewindModel.ts`'s; this file only draws what it decides.
 import type { ReactElement, ReactNode, Ref } from "react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
@@ -48,6 +53,9 @@ import { agentMessageLabel, knownChildIdsOf, outcomeSuffix, parseChildResults } 
 import { DiffPanel } from "./DiffPanel";
 import { ICON_SIZE, ICON_STROKE, IconAgents, IconChevronDown, IconChevronRight, IconClose, IconSpinner, IconWarning, IconWork } from "./icons";
 import { Markdown } from "./Markdown";
+import { MessageActions } from "./MessageActions";
+import { capturedRoots, forkDividerIndex, messageActionsFor } from "./rewindModel";
+import type { MessageActionStates } from "./rewindModel";
 import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
 import { ToolCard } from "./ToolCard";
 import { failedSuffix, groupWork, resolveOpen, showThinkingIndicator, workLabel, workState } from "./workGroups";
@@ -116,9 +124,12 @@ const PROSE = "text-[13px] leading-[18px] text-body [text-align:var(--prose-alig
  * `index.css` defines for exactly this) so counts read as figures. */
 const NOTE = "text-[12px] leading-[18px] text-muted tnum";
 
-/** The user's own message: a blue pill, right-aligned, white text (`--on-accent`). The text is
- * what was typed, so it wraps exactly as typed. */
-const USER_BUBBLE = "ml-auto max-w-[75%] rounded-bubble bg-accent px-[14px] py-[5px] text-on-accent whitespace-pre-wrap";
+/** The user's own message minus its alignment: a blue pill with white text (`--on-accent`). The text
+ * is what was typed, so it wraps exactly as typed. */
+const USER_BUBBLE_SHAPE = "max-w-[75%] rounded-bubble bg-accent px-[14px] py-[5px] text-on-accent whitespace-pre-wrap";
+
+/** The user's own message: {@link USER_BUBBLE_SHAPE}, right-aligned by an auto left margin. */
+const USER_BUBBLE = `ml-auto ${USER_BUBBLE_SHAPE}`;
 
 /** Icon sizes beside the transcript's text. PROVENANCE: chosen at the macOS-native restyle's T5,
  * not measured -- 12 beside a 12px note, 13 beside the 11px agent-message label, 14 for the work
@@ -233,6 +244,32 @@ export function AnsiText({ text }: { readonly text: string }): ReactElement {
 export interface DiffRenderContext {
   readonly diffFor: (turn: TurnId) => DiffFetchState | undefined;
   readonly onFetchDiff: (turn: TurnId) => void;
+}
+
+/** What a human message's action control does (the T1c brief): `ui/App.tsx` supplies both, as the
+ * dispatches they are -- the fork sends `session/fork` for the turn, the rewind opens the dialog.
+ * Whether either may be chosen right now is not decided here: `ui/rewindModel.ts`'s table is, from the
+ * `running` prop and the snapshots this transcript already holds. */
+export interface MessageActionsContext {
+  readonly onFork: (turn: TurnId) => void;
+  readonly onRewind: (turn: TurnId) => void;
+}
+
+/** The divider a fork's transcript carries: `at` is the last `Seq` copied from the source
+ * (`SessionSummary.forked_from.at`) and `label` its words, already built by `ui/App.tsx` from the
+ * source's title. */
+export interface ForkMark {
+  readonly at: number;
+  readonly label: string;
+}
+
+/** What `buildRenderers` needs per human message: the two items' states for a turn, and the two
+ * calls. Built once per render by {@link TranscriptList} from the props above and the transcript's own
+ * rows (`capturedRoots`), so the user renderer never scans the list itself. */
+interface MessageActionsRender {
+  readonly statesFor: (turn: TurnId) => MessageActionStates;
+  readonly onFork: (turn: TurnId) => void;
+  readonly onRewind: (turn: TurnId) => void;
 }
 
 /** Exported (compaction-plan.md Task 12) for the same reason `DiffPanel.tsx`'s own pure text
@@ -766,26 +803,47 @@ function buildRenderers(
   diffContext: DiffRenderContext,
   onWatch: (session: SessionId) => void,
   agent: AgentLabelContext,
+  messages: MessageActionsRender | undefined,
 ): Renderers {
   return {
-    user: (item) => (
-      <div role="listitem" data-chat-kind="user" data-echo={item.echo} className="flex flex-col items-end gap-1.5">
-        <ChatImages images={item.images} context={context} className="justify-end" />
-        {/* A pending echo trails an ellipsis at the pill's bottom edge: `ProseText` draws block
-            lines, so a bare span after them would sit alone on a line of its own. */}
-        <div className={item.echo === "pending" ? `${USER_BUBBLE} flex items-end gap-1` : USER_BUBBLE}>
+    user: (item) => {
+      // FORK AND REWIND (the T1c brief): only a message that opened a turn carries `turn` -- a
+      // pending or failed echo and a steer do not -- so only those get the control, and a row without
+      // one is drawn exactly as it always was.
+      const turn = item.turn;
+      const actions =
+        messages !== undefined && turn !== undefined ? (
+          <MessageActions states={messages.statesFor(turn)} onFork={() => messages.onFork(turn)} onRewind={() => messages.onRewind(turn)} />
+        ) : null;
+      // Beside the control the row is a `justify-end` flex line, which already right-aligns the pill:
+      // the pill's own auto left margin would instead swallow the free space and strand the control at
+      // the far left of the column, away from the message it acts on. The wrapper is `w-full`, not
+      // shrink-to-fit, for the other reason: the pill's `max-w-[75%]` is a share of ITS container, and
+      // in an auto-width wrapper that share would be taken of the pill's own width and wrap every
+      // message.
+      const pill = actions === null ? USER_BUBBLE : USER_BUBBLE_SHAPE;
+      const bubble = (
+        // A pending echo trails an ellipsis at the pill's bottom edge: `ProseText` draws block
+        // lines, so a bare span after them would sit alone on a line of its own.
+        <div className={item.echo === "pending" ? `${pill} flex items-end gap-1` : pill}>
           <div className="min-w-0">
             <ProseText text={item.text} />
           </div>
           {item.echo === "pending" ? <span aria-hidden="true">…</span> : null}
         </div>
-        {item.echo === "failed" ? (
-          <span role="alert" className="text-[11px] text-danger">
-            (not delivered)
-          </span>
-        ) : null}
-      </div>
-    ),
+      );
+      return (
+        <div role="listitem" data-chat-kind="user" data-echo={item.echo} data-message-turn={turn} className="flex flex-col items-end gap-1.5">
+          <ChatImages images={item.images} context={context} className="justify-end" />
+          {actions === null ? bubble : <div className="group flex w-full items-center justify-end gap-1.5">{actions}{bubble}</div>}
+          {item.echo === "failed" ? (
+            <span role="alert" className="text-[11px] text-danger">
+              (not delivered)
+            </span>
+          ) : null}
+        </div>
+      );
+    },
     origin_note: (item) => {
       // skills.md §10.1/§10.2 (skills-plan.md Task 16): `UserOrigin::Skill` renders collapsed,
       // through its own component.
@@ -1058,6 +1116,14 @@ export interface TranscriptProps {
    * across a switch, not merely hiding markup). Defaults to `false` so every pre-existing
    * caller (this file's own tests, `TranscriptList`'s direct calls) renders exactly as before. */
   readonly hidden?: boolean;
+  /** The fork and rewind actions on a human message (the T1c brief). Absent: no message carries a
+   * control, which is how every pre-existing caller (this file's own tests, `TranscriptList`'s direct
+   * calls) renders exactly as before. Which items may be chosen is `ui/rewindModel.ts`'s table, fed by
+   * {@link running} and the snapshots in {@link items}. */
+  readonly messageActions?: MessageActionsContext | undefined;
+  /** This session's fork divider, when it began as a fork (`SessionSummary.forked_from`); absent or
+   * `null` for every other session. */
+  readonly forkMark?: ForkMark | null | undefined;
 }
 
 /** WHICH ROW IS LIVE: the row carrying `data-live="true"`. Derived from the item ALONE -- no turn
@@ -1131,8 +1197,21 @@ export function TranscriptList({
   onScroll,
   jumpToLatest,
   hidden,
+  messageActions,
+  forkMark,
 }: TranscriptListProps): ReactElement {
-  const renderTable = buildRenderers(imageContext, diffContext, onWatch, { items, titleFor });
+  // One pass over the rows for every captured snapshot (`capturedRoots`), so a render that asks about
+  // every human message scans once rather than once per message. Skipped entirely with no actions.
+  const roots = messageActions === undefined ? null : capturedRoots(items);
+  const messages: MessageActionsRender | undefined =
+    messageActions === undefined || roots === null
+      ? undefined
+      : {
+          statesFor: (turn) => messageActionsFor({ turnRunning: running, snapshotCaptured: roots.has(turn) }),
+          onFork: messageActions.onFork,
+          onRewind: messageActions.onRewind,
+        };
+  const renderTable = buildRenderers(imageContext, diffContext, onWatch, { items, titleFor }, messages);
 
   /** One row: a wrapper carrying the coordinate attributes, around the item's own markup. The
    * cast narrows `renderTable`'s per-key handler back to the general shape TypeScript can call
@@ -1158,10 +1237,35 @@ export function TranscriptList({
   // first call's id, which does not move while the group grows at its tail.
   const rows: ReactElement[] = [];
   let position = 0;
+  // THE FORK DIVIDER (the T1c brief): one thin muted line after the last row copied from the source
+  // session, drawn once the first unit that reaches it has been pushed -- after a whole work group
+  // rather than inside one, which a cut at a turn boundary never asks for anyway. A `role="listitem"`
+  // inside the same presentation wrapper every row has, so the list's ownership stays intact; it has
+  // no `data-seq` and no `data-chat-kind` (it is not a `ChatItem`), `data-fork-divider` is its hook.
+  const dividerAt = forkMark === undefined || forkMark === null ? null : forkDividerIndex(items, forkMark.at);
+  let dividerDrawn = false;
+  const pushDividerIfReached = (): void => {
+    if (dividerDrawn || dividerAt === null || forkMark === undefined || forkMark === null || position < dividerAt) {
+      return;
+    }
+    dividerDrawn = true;
+    rows.push(
+      <div key="fork-divider" role="presentation">
+        <div role="listitem" data-fork-divider={forkMark.at} className="flex items-center gap-3 text-[11px] leading-[14px] text-faint">
+          <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-rule" />
+          {/* The label wraps rather than truncates: "everything above was copied" is the half that says what
+              the line is for, and a narrow window would otherwise cut exactly that. */}
+          <span className="min-w-0 text-center [overflow-wrap:anywhere]">{forkMark.label}</span>
+          <span aria-hidden="true" className="h-px min-w-4 flex-1 bg-rule" />
+        </div>
+      </div>,
+    );
+  };
   for (const unit of groupWork(items)) {
     if (unit.kind === "item") {
       rows.push(renderRow(unit.item, `item-${position}`));
       position += 1;
+      pushDividerIfReached();
       continue;
     }
     // The label's tense follows the group: present participle while any call runs, past once none
@@ -1178,6 +1282,7 @@ export function TranscriptList({
       </WorkGroup>,
     );
     position += unit.items.length;
+    pushDividerIfReached();
   }
 
   return (

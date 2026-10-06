@@ -1,9 +1,10 @@
 // The header's ⋯ popover (docs/plans/ui-mac-native-plan.md, T3): a small accessible menu anchored
 // under the ⋯ button, right-aligned -- a `View` radio group (Transcript / Trace), a separator,
-// then Status, Keyboard shortcuts and Settings. WAI-ARIA APG's menu-button pattern: focus moves
-// onto the first row when it opens; ArrowUp/ArrowDown wrap and Home/End jump (`menuModel.ts`'s
-// `nextMenuIndex`, the model); Enter/Space activate through each row's own native `<button>`
-// click; Escape, Tab, a pick, and a click outside all close it.
+// then (with a session on screen) "Fork session", then Status, Keyboard shortcuts and Settings.
+// WAI-ARIA APG's menu-button pattern: focus moves onto the first row when it opens;
+// ArrowUp/ArrowDown wrap and Home/End jump (`menuModel.ts`'s `nextMenuIndex`, the model);
+// Enter/Space activate through each row's own native `<button>` click; Escape, Tab, a pick, and a
+// click outside all close it.
 //
 // Props in, callbacks out, like every other component in `ui/`: `ui/Header.tsx` owns the ⋯
 // button and whether this is mounted at all, `ui/App.tsx` owns the view and the panels this
@@ -15,6 +16,7 @@ import { useEffect, useId, useRef } from "react";
 import { ICON_SIZE, ICON_STROKE, IconCheck } from "./icons";
 import type { MenuItem, MenuPanel, TraceView } from "./menuModel";
 import { MENU_KEYDOWN_LISTENER_OPTIONS, menuItemsFor, nextMenuIndex } from "./menuModel";
+import type { ActionState } from "./rewindModel";
 
 export interface MenuProps {
   /** The view on screen -- which of the two radio rows is checked. */
@@ -26,6 +28,12 @@ export interface MenuProps {
   readonly anchorRef: RefObject<HTMLElement | null>;
   readonly onSelectView: (view: TraceView) => void;
   readonly onOpenPanel: (panel: MenuPanel) => void;
+  /** The "Fork session" row (the T1c brief): whether it can be chosen and, when it cannot, its
+   * tooltip -- `ui/rewindModel.ts`'s `forkSessionAction`. Absent or `null`: no session on screen, so
+   * no such row is drawn. */
+  readonly fork?: ActionState | null | undefined;
+  /** Forks the session on screen. Called only for an enabled row. */
+  readonly onForkSession?: (() => void) | undefined;
   /** Every way out calls this exactly once. `restoreFocus` says whether the host should put focus
    * back on ⋯: true for Escape, Tab and a pick (the keyboard user must land somewhere sensible),
    * false for a click outside, where focus has already gone to whatever the pointer chose. Must
@@ -33,8 +41,8 @@ export interface MenuProps {
   readonly onClose: (restoreFocus: boolean) => void;
 }
 
-export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: MenuProps): ReactElement {
-  const items = menuItemsFor(view);
+export function Menu({ view, anchorRef, onSelectView, onOpenPanel, fork = null, onForkSession, onClose }: MenuProps): ReactElement {
+  const items = menuItemsFor(view, fork);
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const groupLabelId = useId();
 
@@ -99,8 +107,14 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
   }
 
   function activate(item: MenuItem): void {
+    if (item.disabled) {
+      // A disabled row stays in the menu and does nothing: its tooltip says why.
+      return;
+    }
     if (item.action.kind === "view") {
       onSelectView(item.action.view);
+    } else if (item.action.kind === "fork") {
+      onForkSession?.();
     } else {
       onOpenPanel(item.action.panel);
     }
@@ -117,6 +131,8 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
         type="button"
         role={item.role}
         aria-checked={item.checked ?? undefined}
+        aria-disabled={item.disabled ? true : undefined}
+        title={item.tooltip ?? undefined}
         data-menu-item={item.id}
         // Focus is moved programmatically (the open effect, `handleMenuKeyDown`), never by Tab --
         // Tab closes the menu -- so every row is out of the tab order.
@@ -129,7 +145,10 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
         // on ⋯ (which moves focus onto the first row for the keyboard's sake) does not paint that
         // row as if it had been chosen. `outline-none`: the fill IS the focus indicator here, the
         // way a native menu's highlight is.
-        className="flex h-8 w-full items-center gap-2 rounded-[6px] px-2.5 text-left text-[13px] text-body outline-none transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-selected focus-visible:bg-surface-selected"
+        className={
+          "flex h-8 w-full items-center gap-2 rounded-[6px] px-2.5 text-left text-[13px] outline-none transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] focus-visible:bg-surface-selected " +
+          (item.disabled ? "cursor-default text-faint" : "text-body hover:bg-surface-selected")
+        }
       >
         <span className="min-w-0 flex-1 truncate">{item.label}</span>
         {item.checked === true ? <IconCheck size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-strong" /> : null}
@@ -140,9 +159,11 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
   // The model's rows are one flat list in keyboard order; the two blocks are drawn from it by
   // `section`, each row keeping its index in that list (`rowRefs`' slot, `nextMenuIndex`'s unit).
   const viewRows: ReactElement[] = [];
+  const sessionRows: ReactElement[] = [];
   const panelRows: ReactElement[] = [];
   items.forEach((item, index) => {
-    (item.section === "view" ? viewRows : panelRows).push(renderRow(item, index));
+    const rows = item.section === "view" ? viewRows : item.section === "session" ? sessionRows : panelRows;
+    rows.push(renderRow(item, index));
   });
 
   return (
@@ -164,6 +185,14 @@ export function Menu({ view, anchorRef, onSelectView, onOpenPanel, onClose }: Me
         </div>
         {viewRows}
       </div>
+      {/* The session's own row sits between the two blocks, with a separator of its own -- drawn
+          only when there is one, so a menu with no session on screen is the one it always was. */}
+      {sessionRows.length === 0 ? null : (
+        <>
+          <div role="separator" className="mx-1.5 my-1 h-px bg-rule" />
+          {sessionRows}
+        </>
+      )}
       <div role="separator" className="mx-1.5 my-1 h-px bg-rule" />
       {panelRows}
     </div>

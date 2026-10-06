@@ -18,6 +18,8 @@ import {
   childCountFor,
   compactAge,
   cwdBasename,
+  forkedFromLabel,
+  forkedFromName,
   groupSessions,
   isChildSession,
   isLiveStatus,
@@ -668,5 +670,57 @@ describe("cardTooltip (the old ledger line's facts, then the model and the full 
   it("a session with no turn at all reads '0 turns'", () => {
     const fields = sidebarRowFields(summary({ last_turn: null }), 0);
     expect(cardTooltip(fields)).toContain("0 turns");
+  });
+});
+
+// The T1c brief (2026-10-06): a card whose summary has `forked_from` gets a small branch icon with the
+// tooltip "Forked from <source title, or its short id>".
+describe("forkedFromName / forkedFromLabel -- what a fork calls the session it was cut from", () => {
+  const source = summary({ id: sid("src-session-1"), title: "Fix the login bug" });
+  const fork = summary({ id: sid("fork-session-2"), forked_from: { session: sid("src-session-1"), at: 7 as never } });
+
+  it("is null for a session that is not a fork", () => {
+    expect(forkedFromName(source, [source, fork])).toBeNull();
+    expect(forkedFromLabel(source, [source, fork])).toBeNull();
+  });
+
+  it("names the source by its title", () => {
+    expect(forkedFromName(fork, [source, fork])).toBe("Fix the login bug");
+    expect(forkedFromLabel(fork, [source, fork])).toBe("Forked from Fix the login bug");
+  });
+
+  it("falls back to the source's short id (eight characters) when it has no title", () => {
+    const untitled = summary({ id: sid("src-session-1"), title: null });
+    expect(forkedFromName(fork, [untitled, fork])).toBe("src-sess");
+    expect(forkedFromLabel(fork, [untitled, fork])).toBe("Forked from src-sess");
+  });
+
+  it("falls back to the short id when the roster does not list the source at all (hidden, or not loaded)", () => {
+    expect(forkedFromLabel(fork, [fork])).toBe("Forked from src-sess");
+    expect(forkedFromLabel(fork, [])).toBe("Forked from src-sess");
+  });
+
+  it("a title that is blank once sanitized is no title, exactly as the card reads", () => {
+    const blank = summary({ id: sid("src-session-1"), title: "   \t " });
+    expect(forkedFromName(fork, [blank, fork])).toBe("src-sess");
+  });
+
+  it("the source's title is sanitized: a bidi override becomes a visible marker", () => {
+    const evil = summary({ id: sid("src-session-1"), title: "fix ‮gnp.exe" });
+    expect(forkedFromName(fork, [evil, fork])).toBe("fix ⟨U+202E⟩gnp.exe");
+  });
+
+  it("finds the source among rows the sidebar would filter out: a closed one, a child, a hidden one", () => {
+    const closedChild = summary({ id: sid("src-session-1"), title: "Old work", closed: true, hidden: true, parent: { session: sid("p"), at: 1 as never } });
+    expect(forkedFromName(fork, [closedChild, fork])).toBe("Old work");
+  });
+});
+
+describe("cardTooltip with a fork -- the branch icon's words, said again where a screen reader finds a card's description", () => {
+  it("adds `Forked from ...` as a fourth line, and nothing for a session that is not a fork", () => {
+    const fields = sidebarRowFields(summary(), 0);
+    expect(cardTooltip(fields).split("\n")).toHaveLength(3);
+    expect(cardTooltip(fields, null).split("\n")).toHaveLength(3);
+    expect(cardTooltip(fields, "Forked from Fix the login bug").split("\n")[3]).toBe("Forked from Fix the login bug");
   });
 });

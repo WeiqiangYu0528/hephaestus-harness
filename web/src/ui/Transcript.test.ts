@@ -33,6 +33,7 @@ import {
   skillNoteLabel,
 } from "./Transcript";
 import { DiffPanel } from "./DiffPanel";
+import { MessageActions } from "./MessageActions";
 import { IconAgents, IconChevronDown, IconChevronRight, IconSpinner, IconWarning, IconWork } from "./icons";
 import { ToolCard } from "./ToolCard";
 import type { ChatItem } from "../runtime/store";
@@ -1461,5 +1462,203 @@ describe("AnsiText -- text as lines", () => {
   it("a line of spaces is text, not a blank line: its indentation survives", () => {
     const lines = linesOf("a\n    indented\nb");
     expect(textOf(lines[1])).toBe("    indented");
+  });
+});
+
+// ---------------------------------------------------------------------------------------
+// The T1c brief (2026-10-06): a human message that opened a turn carries a small action control
+// ("Fork from here", "Rewind to here…"), and a fork's transcript carries one divider after the last
+// event copied from its source. `TranscriptList` is hook-free, so `MessageActions` is a nested
+// component element this walk reads the props of; what each item DOES when chosen is
+// `MessageActions.test.ts`'s and Playwright's.
+// ---------------------------------------------------------------------------------------
+
+describe("the fork and rewind actions on a human message (T1c)", () => {
+  const humanAt = (turn: number, text = "go", seq = 1): ChatItem => ({
+    kind: "user",
+    text,
+    echo: "confirmed",
+    images: [],
+    turn: turn as TurnId,
+    seq: seq as Seq,
+  });
+  const snapshot = (turn: number, status: Extract<ChatItem, { kind: "workspace_snapshotted" }>["status"], seq = 5): ChatItem => ({
+    kind: "workspace_snapshotted",
+    turn: turn as TurnId,
+    status,
+    files: [],
+    truncated: false,
+    omitted_files: 0,
+    added: 0,
+    removed: 0,
+    seq: seq as Seq,
+  });
+  const captured = { status: "captured", root: "/repo", base: "b" as never, head: "h" as never } as const;
+  const actions = (calls: unknown[] = []) => ({
+    onFork: (turn: TurnId) => calls.push(["fork", turn]),
+    onRewind: (turn: TurnId) => calls.push(["rewind", turn]),
+  });
+  const controls = (tree: ReactNode): ReactElement<Record<string, unknown>>[] => collectElements(tree, (element) => element.type === MessageActions);
+  const statesOf = (element: ReactElement<Record<string, unknown>> | undefined) =>
+    element?.props.states as { fork: { enabled: boolean; tooltip: string | null }; rewind: { enabled: boolean; tooltip: string | null } };
+
+  it("with no `messageActions` no row carries a control: every pre-existing caller renders as before", () => {
+    expect(controls(listTree([humanAt(0)]))).toHaveLength(0);
+  });
+
+  it("a confirmed human message gets the control, inside the row, beside the pill -- and the row keeps its hooks", () => {
+    const row = rowOf(listTree([humanAt(3, "hello")], { messageActions: actions() }), "user");
+    expect(row.props["data-echo"]).toBe("confirmed");
+    expect(row.props["data-message-turn"]).toBe(3);
+    expect(controls(row)).toHaveLength(1);
+    const [wrapper] = collectElements(row, (element) => classesOf(element).includes("group"));
+    expect(wrapper).toBeDefined();
+    expect(classesOf(wrapper as ReactElement<Record<string, unknown>>)).toEqual(expect.arrayContaining(["flex", "w-full", "justify-end"]));
+    // the pill is still there, with its text, in the same wrapper
+    const [bubble] = collectElements(wrapper, (element) => classesOf(element).includes("bg-accent"));
+    expect(bubble).toBeDefined();
+    const [prose] = collectElements(bubble, named("ProseText"));
+    expect(prose?.props.text).toBe("hello");
+  });
+
+  it("the pill keeps its `max-w-[75%]` of the FULL column: the wrapper is full width, not shrink-to-fit", () => {
+    const [wrapper] = collectElements(listTree([humanAt(0)], { messageActions: actions() }), (element) => classesOf(element).includes("group"));
+    expect(classesOf(wrapper as ReactElement<Record<string, unknown>>)).toContain("w-full");
+  });
+
+  it("a pending echo, a failed one and a steer carry no turn, so no control: only a message that opened a turn is a place to cut", () => {
+    const pending: ChatItem = { kind: "user", text: "typed", echo: "pending", images: [] };
+    const failed: ChatItem = { kind: "user", text: "typed", echo: "failed", images: [] };
+    const steer: ChatItem = { kind: "user", text: "stop", echo: "confirmed", images: [], seq: 2 as Seq };
+    const tree = listTree([pending, failed, steer], { messageActions: actions() });
+    expect(controls(tree)).toHaveLength(0);
+    expect(collectElements(tree, (element) => classesOf(element).includes("group"))).toHaveLength(0);
+  });
+
+  it("a skill, a follow-up and a synthetic message are origin notes, not human messages: no control", () => {
+    const note = (origin: "skill" | "follow_up" | "synthetic"): ChatItem => ({ kind: "origin_note", origin, text: "x", images: [] });
+    expect(controls(listTree([note("skill"), note("follow_up"), note("synthetic")], { messageActions: actions() }))).toHaveLength(0);
+  });
+
+  it("every human message gets its own control, in order, each for its own turn", () => {
+    const tree = listTree([humanAt(0, "one", 1), assistantItem("a", 2), humanAt(1, "two", 6)], { messageActions: actions() });
+    expect(collectByAttr(tree, "data-message-turn").map((row) => row["data-message-turn"])).toEqual([0, 1]);
+    expect(controls(tree)).toHaveLength(2);
+  });
+
+  it("idle with a captured snapshot for that turn: both items are enabled", () => {
+    const tree = listTree([humanAt(0), snapshot(0, captured)], { messageActions: actions(), running: false });
+    expect(statesOf(controls(tree)[0])).toEqual({ fork: { enabled: true, tooltip: null }, rewind: { enabled: true, tooltip: null } });
+  });
+
+  it("the snapshot has to be THIS message's turn: another turn's captured snapshot does not enable rewind", () => {
+    const tree = listTree([humanAt(0, "one", 1), snapshot(0, captured, 2), humanAt(1, "two", 3)], { messageActions: actions() });
+    const [first, second] = controls(tree);
+    expect(statesOf(first).rewind.enabled).toBe(true);
+    expect(statesOf(second).rewind.enabled).toBe(false);
+    expect(statesOf(second).fork.enabled).toBe(true);
+  });
+
+  it("a snapshot that was not captured disables rewind alone, with the no-snapshot tooltip", () => {
+    for (const status of [{ status: "no_repository" }, { status: "git_unavailable", detail: "x" }] as const) {
+      const states = statesOf(controls(listTree([humanAt(0), snapshot(0, status)], { messageActions: actions() }))[0]);
+      expect(states.fork.enabled).toBe(true);
+      expect(states.rewind).toEqual({
+        enabled: false,
+        tooltip: "No snapshot for this turn. The project is not a git repository, or the turn did not finish.",
+      });
+    }
+  });
+
+  it("a turn with no snapshot row yet (it is still running, or ended without one) disables rewind", () => {
+    expect(statesOf(controls(listTree([humanAt(0)], { messageActions: actions() }))[0]).rewind.enabled).toBe(false);
+  });
+
+  it("a running turn disables BOTH on every message, with `Wait for the turn to finish`", () => {
+    const tree = listTree([humanAt(0, "one", 1), snapshot(0, captured, 2), humanAt(1, "two", 3)], { messageActions: actions(), running: true });
+    for (const control of controls(tree)) {
+      expect(statesOf(control)).toEqual({
+        fork: { enabled: false, tooltip: "Wait for the turn to finish" },
+        rewind: { enabled: false, tooltip: "Wait for the turn to finish" },
+      });
+    }
+  });
+
+  it("each control's calls carry its own message's turn", () => {
+    const calls: unknown[] = [];
+    const tree = listTree([humanAt(2, "two", 1), humanAt(7, "seven", 6)], { messageActions: actions(calls) });
+    const [first, second] = controls(tree);
+    (first?.props.onFork as () => void)();
+    (second?.props.onRewind as () => void)();
+    (second?.props.onFork as () => void)();
+    expect(calls).toEqual([
+      ["fork", 2],
+      ["rewind", 7],
+      ["fork", 7],
+    ]);
+  });
+});
+
+describe("a fork's divider (T1c)", () => {
+  const copied = (text: string, seq: number): ChatItem => ({ kind: "user", text, echo: "confirmed", images: [], seq: seq as Seq });
+  const dividers = (tree: ReactNode) => collectByAttr(tree, "data-fork-divider");
+  /** The data-seq / divider sequence of the list's rows, in order. */
+  const sequence = (tree: ReactNode): (number | undefined | "divider")[] =>
+    collectElements(tree, (element) => "data-seq" in element.props || "data-fork-divider" in element.props).map((element) =>
+      "data-fork-divider" in element.props ? "divider" : (element.props["data-seq"] as number | undefined),
+    );
+  const mark = { at: 3, label: "Forked from Fix the login bug · everything above was copied" };
+
+  it("a session that is not a fork draws none", () => {
+    expect(dividers(listTree([copied("a", 0), copied("b", 1)]))).toHaveLength(0);
+    expect(dividers(listTree([copied("a", 0)], { forkMark: null }))).toHaveLength(0);
+  });
+
+  it("goes after the last copied row and before the fork's own", () => {
+    const tree = listTree([copied("a", 0), copied("b", 1), copied("c", 3), copied("own", 9)], { forkMark: mark });
+    expect(sequence(tree)).toEqual([0, 1, 3, "divider", 9]);
+  });
+
+  it("rides the tail when every row so far is copied (the replay is still arriving, or nothing new has happened)", () => {
+    expect(sequence(listTree([copied("a", 0), copied("b", 3)], { forkMark: mark }))).toEqual([0, 3, "divider"]);
+  });
+
+  it("a row the client authored (no seq) is not copied and never moves the divider", () => {
+    const local: ChatItem = { kind: "notice", text: "n" };
+    // the local row has no `data-seq` value (`undefined`) and sits AFTER the divider
+    expect(sequence(listTree([copied("a", 0), copied("b", 3), local], { forkMark: mark }))).toEqual([0, 3, "divider", undefined]);
+  });
+
+  it("is drawn once, with the words it was given", () => {
+    const tree = listTree([copied("a", 0), copied("b", 3)], { forkMark: mark });
+    expect(dividers(tree)).toHaveLength(1);
+    const [divider] = collectElements(tree, (element) => "data-fork-divider" in element.props);
+    expect(textOf(divider)).toBe("Forked from Fix the login bug · everything above was copied");
+    expect(divider?.props["data-fork-divider"]).toBe(3);
+  });
+
+  it("is a muted, thin line: a hairline either side of 11px faint text, a list item inside the rows' own presentation wrapper", () => {
+    const tree = listTree([copied("a", 0)], { forkMark: { at: 0, label: "x" } });
+    const [divider] = collectElements(tree, (element) => "data-fork-divider" in element.props);
+    expect(divider?.props.role).toBe("listitem");
+    expect(classesOf(divider as ReactElement<Record<string, unknown>>)).toEqual(expect.arrayContaining(["text-[11px]", "text-faint"]));
+    expect(collectElements(divider, (element) => classesOf(element).includes("bg-rule"))).toHaveLength(2);
+    // not a ChatItem: it has no data-chat-kind and no data-seq of its own
+    expect(divider?.props["data-chat-kind"]).toBeUndefined();
+    expect(divider?.props["data-seq"]).toBeUndefined();
+  });
+
+  it("with no copied row on screen yet there is nothing above to talk about: no divider", () => {
+    expect(dividers(listTree([copied("own", 9)], { forkMark: mark }))).toHaveLength(0);
+    expect(dividers(listTree([], { forkMark: mark }))).toHaveLength(0);
+  });
+
+  it("falls AFTER a work group when the last copied row is inside or at the end of one, never splitting it", () => {
+    const tree = listTree([copied("a", 0), toolRow("c-a", "read", ok, 1), toolRow("c-b", "read", ok, 2), assistantItem("done", 3), copied("own", 9)], {
+      forkMark: mark,
+    });
+    expect(sequence(tree)).toEqual([0, 1, 2, 3, "divider", 9]);
+    const grouped = listTree([copied("a", 0), toolRow("c-a", "read", ok, 1), toolRow("c-b", "read", ok, 2), copied("own", 9)], { forkMark: { at: 1, label: "x" } });
+    expect(sequence(grouped)).toEqual([0, 1, 2, "divider", 9]);
   });
 });

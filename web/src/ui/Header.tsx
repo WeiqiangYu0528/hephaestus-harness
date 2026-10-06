@@ -23,6 +23,7 @@ import { ICON_SIZE, ICON_STROKE, IconBench, IconMore, IconSidebar } from "./icon
 import { Menu } from "./Menu";
 import type { MenuPanel, StatusChipTone, TraceView } from "./menuModel";
 import { statusChipFor } from "./menuModel";
+import type { ActionState } from "./rewindModel";
 
 export interface HeaderProps {
   /** `menuModel.ts`'s `headerCopyFor`, already decided by `ui/App.tsx` -- the active session's
@@ -49,6 +50,10 @@ export interface HeaderProps {
   readonly view: TraceView;
   readonly onSelectView: (view: TraceView) => void;
   readonly onOpenPanel: (panel: MenuPanel) => void;
+  /** The ⋯ menu's "Fork session" row (the T1c brief): `ui/rewindModel.ts`'s `forkSessionAction` for the
+   * session on screen, or absent/`null` with none -- no such row is drawn. */
+  readonly fork?: ActionState | null | undefined;
+  readonly onForkSession?: (() => void) | undefined;
 }
 
 /** What the chip looks like per tone -- presentation, kept beside the markup it styles;
@@ -90,6 +95,8 @@ export function Header({
   view,
   onSelectView,
   onOpenPanel,
+  fork,
+  onForkSession,
 }: HeaderProps): ReactElement {
   const [menuOpen, setMenuOpen] = useState(false);
   // The wrapper around ⋯ AND its popover: what `ui/Menu.tsx` treats as "inside" for its
@@ -191,7 +198,15 @@ export function Header({
             <IconMore size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
           {menuOpen ? (
-            <Menu view={view} anchorRef={anchorRef} onSelectView={onSelectView} onOpenPanel={onOpenPanel} onClose={closeMenu} />
+            <Menu
+              view={view}
+              anchorRef={anchorRef}
+              onSelectView={onSelectView}
+              onOpenPanel={onOpenPanel}
+              fork={fork}
+              onForkSession={onForkSession}
+              onClose={closeMenu}
+            />
           ) : null}
         </div>
       </div>

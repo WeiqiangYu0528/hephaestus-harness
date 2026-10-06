@@ -28,12 +28,14 @@ export {
   blobsServed,
   canStopButton,
   echoAttribute,
+  forkRunning,
   initialState,
   isOrdinarySlotBusy,
   mcpServersBusy,
   noComposerNoticeFor,
   questionsForActiveSession,
   rememberedApprovalsBusy,
+  restoreBusy,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
@@ -100,6 +102,14 @@ export type { McpServersState } from "./mcpServers";
 // are opaque and only ever sent back) and `ui/App.tsx` hands it the reducer's own "would a request
 // be refused right now" predicate (`rememberedApprovalsBusy`, re-exported above).
 export type { RememberedApprovalsState } from "./rememberedApprovals";
+// The T1c brief's fork and rewind, the same shape a fourth time: `ui/RewindDialog.tsx` and
+// `ui/RestoreBanner.tsx` draw the dialog and the restore the daemon reported (TYPES -- the restore's
+// `session` and `label` are opaque and only ever sent back), `ui/rewindModel.ts` reuses the one
+// sentence the daemon's `no_snapshot` and the disabled "Rewind to here…" item both say, and
+// `ui/App.tsx` hands them the reducer's own "is a request out" predicates (`forkRunning` and
+// `restoreBusy`, re-exported above).
+export type { DraftSeed, ForkState, RestoreMemory, RewindDialog } from "./forks";
+export { NO_SNAPSHOT_SENTENCE } from "./forks";
 // todo-plan.md Task 7 (docs/design/todo.md §6.2): `ui/TodoPanel.tsx` needs the liveness
 // predicate (Global Constraint 19's TypeScript twin of `hephaestus_events::todo_list_is_live`)
 // and the progress counter as VALUES -- re-exported here for the same Constraint-14 reason as

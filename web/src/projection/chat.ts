@@ -219,7 +219,18 @@ type Stamped<T> = T extends unknown ? T & { readonly seq?: Seq | undefined } : n
 export type UnstampedChatItem = ChatItem extends infer T ? (T extends ChatItem ? Omit<T, "seq"> : never) : never;
 
 export type ChatItem = Stamped<
-  | { readonly kind: "user"; readonly text: string; readonly echo: EchoState; readonly images: readonly ChatImage[] }
+  /** A message the person typed. `turn` is the turn that message OPENED -- the `step.turn` of the
+   * confirming `UserMessage` with `origin: "human"` -- and is how a row knows which turn "Fork from
+   * here" and "Rewind to here" mean (`ui/rewindModel.ts`). ABSENT (never a guessed `0`) for every
+   * row that opens no turn: a local echo not yet confirmed, a failed one, and a mid-turn steer,
+   * which belongs to the turn already running and is not a place the conversation can be cut. */
+  | {
+      readonly kind: "user";
+      readonly text: string;
+      readonly echo: EchoState;
+      readonly images: readonly ChatImage[];
+      readonly turn?: TurnId | undefined;
+    }
   | {
       readonly kind: "origin_note";
       readonly origin: UserOrigin;
@@ -871,13 +882,13 @@ export class ChatLog {
    * consume the OLDEST pending echo whose text matches -- replaced in place -- instead of
    * pushing a duplicate. No match (a resume replay, another client's message) appends normally
    * (chat.rs's `confirm_or_push_user`). */
-  private confirmOrPushUser(text: string, images: readonly ChatImage[]): void {
+  private confirmOrPushUser(text: string, images: readonly ChatImage[], turn: TurnId | undefined): void {
     const position = this.pendingEchoes.findIndex((index) => {
       const item = this.itemsArr[index];
       return item !== undefined && isUser(item) && item.echo === "pending" && item.text === text;
     });
     if (position === -1) {
-      this.push({ kind: "user", text, echo: "confirmed", images });
+      this.push({ kind: "user", text, echo: "confirmed", images, turn });
       return;
     }
     const [index] = this.pendingEchoes.splice(position, 1);
@@ -885,8 +896,8 @@ export class ChatLog {
       // THE ONE RESTAMP (`ChatItem`'s own `seq` doc): every other in-place update keeps the
       // coordinate the row already had, but this row stops being client-authored at this exact
       // moment -- it becomes the `UserMessage` now confirming it -- so it takes that event's
-      // seq rather than staying blank on the rail.
-      this.itemsArr[index] = { kind: "user", text, echo: "confirmed", images, seq: this.currentSeq };
+      // seq rather than staying blank on the rail, and the turn that message opened.
+      this.itemsArr[index] = { kind: "user", text, echo: "confirmed", images, turn, seq: this.currentSeq };
     }
   }
 
@@ -1104,9 +1115,11 @@ export class ChatLog {
         const text = textOf(surface.content);
         const images = imagesOf(surface.content);
         // `Steer` joins `Human` (server-crate.md §6.4.5b): a mid-turn steer is the human's own
-        // typed line, so it reconciles against the echo the composer already put on screen.
+        // typed line, so it reconciles against the echo the composer already put on screen. Only
+        // a `Human` message OPENS a turn (`crates/core/src/turn.rs`'s `origin_for_trigger` stamps
+        // it at the turn's step 0), so only it carries the turn; a steer is inside one.
         if (surface.origin === "human" || surface.origin === "steer") {
-          this.confirmOrPushUser(text, images);
+          this.confirmOrPushUser(text, images, surface.origin === "human" ? surface.step.turn : undefined);
         } else {
           this.push({ kind: "origin_note", origin: surface.origin, text, images });
         }

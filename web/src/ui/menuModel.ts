@@ -10,6 +10,7 @@
 // keyboard model for every item in it.
 import type { ConnectionStatus, SessionStatus } from "../runtime/store";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import type { ActionState } from "./rewindModel";
 import { NEEDS_ANSWER_LABEL, sanitizedTitle } from "./sessionCard";
 
 /** PROVENANCE: NONE -- a closed vocabulary (observability.md §4.1's own two-item table, moved
@@ -31,20 +32,23 @@ const VIEW_LABEL: { readonly [K in TraceView]: string } = {
   trace: "Trace",
 };
 
-/** What one menu row does when chosen: switch the middle column's view, or open one of the
- * shell's overlay panels. Data, not a callback, so a test can assert the mapping without a
- * renderer -- `ui/Menu.tsx` is the one place that turns it into a call. */
+/** What one menu row does when chosen: switch the middle column's view, open one of the
+ * shell's overlay panels, or fork the session on screen (the T1c brief). Data, not a callback, so a
+ * test can assert the mapping without a renderer -- `ui/Menu.tsx` is the one place that turns it into
+ * a call. */
 export type MenuAction =
   | { readonly kind: "view"; readonly view: TraceView }
-  | { readonly kind: "panel"; readonly panel: MenuPanel };
+  | { readonly kind: "panel"; readonly panel: MenuPanel }
+  | { readonly kind: "fork" };
 
-/** The menu's two blocks, in render order: the labelled `View` radio group, then (below a
- * separator) the three plain items that open panels. */
-export type MenuSection = "view" | "panels";
+/** The menu's blocks, in render order: the labelled `View` radio group, then (below a separator) the
+ * session's own row -- "Fork session", present only when a session is on screen -- then (below
+ * another) the three plain items that open panels. */
+export type MenuSection = "view" | "session" | "panels";
 
 /** `data-menu-item`'s value: a stable hook for e2e helpers (`web/tests/e2e/helpers.ts`), so a
  * spec never has to scrape the visible copy. */
-export type MenuItemId = `view-${TraceView}` | "status" | "shortcuts" | "settings";
+export type MenuItemId = `view-${TraceView}` | "fork" | "status" | "shortcuts" | "settings";
 
 export interface MenuItem {
   readonly id: MenuItemId;
@@ -57,13 +61,23 @@ export interface MenuItem {
   readonly checked: boolean | null;
   readonly section: MenuSection;
   readonly action: MenuAction;
+  /** Whether the row is drawn but cannot be chosen (`aria-disabled`, not `disabled`: it stays in the
+   * keyboard walk and keeps its tooltip). Only "Fork session" is ever disabled, while a turn runs. */
+  readonly disabled: boolean;
+  /** The row's tooltip -- why it is disabled -- or `null` when it has nothing to say. */
+  readonly tooltip: string | null;
 }
 
 /** The ⋯ menu's rows in on-screen order (this order IS the keyboard order -- {@link
- * nextMenuIndex} walks it): the `View` radio group naming `view` as selected, then Status,
- * Keyboard shortcuts and Settings. "Keyboard shortcuts" opens the existing help panel, so its
- * action names `help`, not a fourth panel. */
-export function menuItemsFor(view: TraceView): readonly MenuItem[] {
+ * nextMenuIndex} walks it): the `View` radio group naming `view` as selected, then "Fork session"
+ * (the T1c brief: the whole conversation, in a new session) when `fork` says there is a session to
+ * fork, then Status, Keyboard shortcuts and Settings. "Keyboard shortcuts" opens the existing help
+ * panel, so its action names `help`, not a fourth panel.
+ *
+ * `fork` is `ui/rewindModel.ts`'s `forkSessionAction` -- whether the row can be chosen and, when it
+ * cannot, its tooltip -- or `null` (the default) for no session on screen, which draws no such row at
+ * all: there is nothing to fork. */
+export function menuItemsFor(view: TraceView, fork: ActionState | null = null): readonly MenuItem[] {
   const viewItems = TRACE_VIEWS.map(
     (candidate): MenuItem => ({
       id: `view-${candidate}`,
@@ -72,20 +86,41 @@ export function menuItemsFor(view: TraceView): readonly MenuItem[] {
       checked: candidate === view,
       section: "view",
       action: { kind: "view", view: candidate },
+      disabled: false,
+      tooltip: null,
     }),
   );
+  const forkItems: MenuItem[] =
+    fork === null
+      ? []
+      : [
+          {
+            id: "fork",
+            label: "Fork session",
+            role: "menuitem",
+            checked: null,
+            section: "session",
+            action: { kind: "fork" },
+            disabled: !fork.enabled,
+            tooltip: fork.tooltip,
+          },
+        ];
+  const panelItem = (id: "status" | "shortcuts" | "settings", label: string, panel: MenuPanel): MenuItem => ({
+    id,
+    label,
+    role: "menuitem",
+    checked: null,
+    section: "panels",
+    action: { kind: "panel", panel },
+    disabled: false,
+    tooltip: null,
+  });
   return [
     ...viewItems,
-    { id: "status", label: "Status", role: "menuitem", checked: null, section: "panels", action: { kind: "panel", panel: "status" } },
-    {
-      id: "shortcuts",
-      label: "Keyboard shortcuts",
-      role: "menuitem",
-      checked: null,
-      section: "panels",
-      action: { kind: "panel", panel: "help" },
-    },
-    { id: "settings", label: "Settings", role: "menuitem", checked: null, section: "panels", action: { kind: "panel", panel: "settings" } },
+    ...forkItems,
+    panelItem("status", "Status", "status"),
+    panelItem("shortcuts", "Keyboard shortcuts", "help"),
+    panelItem("settings", "Settings", "settings"),
   ];
 }
 

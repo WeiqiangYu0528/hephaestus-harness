@@ -475,12 +475,39 @@ export function sidebarRowFields(summary: SessionSummary, nowMs: number): Sideba
 /** The card's hover tooltip (the `title` attribute of its switch button): the facts the old
  * ledger row printed, in the old row's own strings -- `seq a–b` or "no events yet", the turn
  * count, the humane age -- and then the model and the FULL cwd, which the card no longer has room
- * for. Three lines; a `title` attribute renders a newline as a line break. */
-export function cardTooltip(fields: SidebarRowFields): string {
+ * for. Three lines; a `title` attribute renders a newline as a line break. A fork (the T1c brief) says
+ * where it came from on a fourth, `forkedFrom` being {@link forkedFromLabel}'s answer for the row: the
+ * branch icon's own tooltip, said again where a screen reader finds a card's description. */
+export function cardTooltip(fields: SidebarRowFields, forkedFrom: string | null = null): string {
   const ledger = [
     fields.seqSpan !== null ? `seq ${fields.seqSpan}` : "no events yet",
     `${fields.turns} ${fields.turns === 1 ? "turn" : "turns"}`,
     fields.relativeTime,
   ].join(" · ");
-  return [ledger, fields.model, fields.fullCwd].join("\n");
+  const lines = [ledger, fields.model, fields.fullCwd];
+  if (forkedFrom !== null) {
+    lines.push(forkedFrom);
+  }
+  return lines.join("\n");
+}
+
+/** What a fork calls the session it was cut from: that session's title (sanitized, like every card
+ * title), or its short id while the roster has no title for it -- not loaded, untitled, or not listed at
+ * all (it is hidden, or the roster has not caught up). `null` for a session that is not a fork
+ * (`SessionSummary.forked_from` is how the daemon says so). `roster` is the whole roster, not the
+ * visible rows: a source that is closed, a child or filtered out of the sidebar still has a name. */
+export function forkedFromName(summary: SessionSummary, roster: readonly SessionSummary[]): string | null {
+  const link = summary.forked_from;
+  if (link === null) {
+    return null;
+  }
+  const source = roster.find((row) => row.id === link.session);
+  return (source === undefined ? null : sanitizedTitle(source.title)) ?? link.session.slice(0, SHORT_ID_CHARS);
+}
+
+/** The branch icon's tooltip on a fork's card (the T1c brief): "Forked from <source title, or its short
+ * id>", or `null` for a session that is not a fork. */
+export function forkedFromLabel(summary: SessionSummary, roster: readonly SessionSummary[]): string | null {
+  const name = forkedFromName(summary, roster);
+  return name === null ? null : `Forked from ${name}`;
 }
