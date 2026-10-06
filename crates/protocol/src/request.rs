@@ -17,7 +17,7 @@ use hephaestus_events::{
     TurnId,
 };
 
-use crate::rpc::{ApprovalId, Capability};
+use crate::rpc::{ApprovalId, Capability, QuestionAnswer, QuestionId};
 
 /// Client → server request payload, flattened into `ClientMessage`.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -298,6 +298,31 @@ pub enum Request {
     /// `{"action":"remove","name":"…"}`.
     #[serde(rename = "mcp/servers")]
     McpServers(McpServersAction),
+
+    /// Answers, or dismisses, a pending `question/request` — the human's side of the model's
+    /// `ask_user` tool call, whose turn is blocked until one of the two arrives (or the wait
+    /// runs out, or the turn is interrupted). Answers `Response::QuestionRecorded`.
+    ///
+    /// **A control method, exactly like `approval/respond`:** it names no session (the
+    /// `QuestionId` is how the server finds the turn), it is gated by the existing
+    /// `Capability::Approvals` rather than a new arm, and it is accepted while a turn runs — the
+    /// turn being parked on this very answer is the whole point. The first valid answer wins;
+    /// the question is then over for every connection (`question/resolved`).
+    ///
+    /// The server checks `answers` against the questions it asked: one answer per question, each
+    /// with at least one selected label or a non-empty text, every label one the question
+    /// offered, and more than one label only for a question whose `multiple` is true. A set that
+    /// fails is refused `-32602` and the question **stays pending**, so a client can correct and
+    /// resend. An unknown or already-resolved `question` is `ErrorData::Question`.
+    #[serde(rename = "question/respond")]
+    QuestionResponse {
+        /// The question set being answered.
+        question: QuestionId,
+        /// One answer per question, in the order the `question/request` listed them. `None` —
+        /// `null` on the wire — means the human dismissed the question set without answering,
+        /// which the model is told in so many words.
+        answers: Option<Vec<QuestionAnswer>>,
+    },
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -506,7 +531,11 @@ impl Request {
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             Request::TurnDiff { .. } => Some(Capability::Diffs),
             Request::Compact { .. } => Some(Capability::Compaction),
-            Request::ApprovalResponse { .. } => Some(Capability::Approvals),
+            // `question/respond` is `approval/respond`'s sibling — the human answering something
+            // a blocked turn asked — and joins its arm: no capability the spec does not name.
+            Request::ApprovalResponse { .. } | Request::QuestionResponse { .. } => {
+                Some(Capability::Approvals)
+            }
             Request::PutBlob { .. } | Request::GetBlob { .. } => Some(Capability::Blobs),
             Request::ListSkills { .. } => Some(Capability::Skills),
         }
@@ -515,10 +544,10 @@ impl Request {
     /// The session this request is scoped to, when it names one.
     ///
     /// `None` for `initialize` and `session/list`, which are session-agnostic — AND for
-    /// `session/create` and `approval/respond`, which structurally carry no `SessionId`:
-    /// `session/create` mints a brand-new session (the id first exists in the response,
-    /// `Response::SessionCreated`), and `approval/respond` is keyed by `ApprovalId`, whose
-    /// session-scoping the server resolves server-side. `models/list` is likewise session-
+    /// `session/create`, `approval/respond` and `question/respond`, which structurally carry no
+    /// `SessionId`: `session/create` mints a brand-new session (the id first exists in the
+    /// response, `Response::SessionCreated`), and `approval/respond` and `question/respond` are
+    /// keyed by `ApprovalId`/`QuestionId`, whose session-scoping the server resolves server-side. `models/list` is likewise session-
     /// agnostic: it is asked *before* any session exists (spec §4.1). `blob/put`/`blob/get`
     /// (Task 15) are session-agnostic too: a blob is content-addressed, not scoped to any one
     /// session (spec §2.4). So is `websearch/key`: a provider key belongs to the daemon's
@@ -557,6 +586,9 @@ impl Request {
             // Daemon-level: the user-scope server file belongs to the daemon's state
             // directory, never to a session, for the same reason.
             Request::McpServers(_) => None,
+            // Keyed by `QuestionId`, like `approval/respond` by `ApprovalId`: the server finds
+            // the session.
+            Request::QuestionResponse { .. } => None,
         }
     }
 
@@ -588,6 +620,7 @@ impl Request {
             Request::SetMode { .. } => "session/setMode",
             Request::WebsearchKey(_) => "websearch/key",
             Request::McpServers(_) => "mcp/servers",
+            Request::QuestionResponse { .. } => "question/respond",
         }
     }
 
@@ -621,6 +654,7 @@ impl Request {
         "session/setMode",
         "websearch/key",
         "mcp/servers",
+        "question/respond",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -838,13 +872,23 @@ mod tests {
                 }),
                 "mcp/servers",
             ),
+            (
+                Request::QuestionResponse {
+                    question: QuestionId(1),
+                    answers: Some(vec![QuestionAnswer {
+                        selected: vec!["SQLite".to_string()],
+                        text: None,
+                    }]),
+                },
+                "question/respond",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 25, "Request has 25 variants");
+        assert_eq!(variants.len(), 26, "Request has 26 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -931,6 +975,25 @@ mod tests {
             .capability(),
             Some(Capability::Approvals)
         );
+        // `question/respond` is gated by the SAME arm, never a new one: the human answering
+        // something a blocked turn asked, exactly as `approval/respond` is. A dismissal (`None`)
+        // and an answer take the same gate.
+        for answers in [
+            None,
+            Some(vec![QuestionAnswer {
+                selected: vec![],
+                text: Some("t".to_string()),
+            }]),
+        ] {
+            assert_eq!(
+                Request::QuestionResponse {
+                    question: QuestionId(1),
+                    answers,
+                }
+                .capability(),
+                Some(Capability::Approvals)
+            );
+        }
         assert_eq!(
             Request::ListModels {}.capability(),
             Some(Capability::Models)
@@ -1018,6 +1081,7 @@ mod tests {
                     | "turn/interrupt"
                     | "turn/compact"
                     | "approval/respond"
+                    | "question/respond"
             );
             if method == "initialize" {
                 assert_eq!(request.capability(), None);
@@ -1028,6 +1092,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// PINNED WIRE SHAPE for `question/respond` (the ask_user spec, 2026-10-06): `{question,
+    /// answers}`, where `answers` is a list of `{selected, text}` — or `null`, which means the
+    /// human dismissed the question set. The two are different messages on the wire, and the
+    /// difference is the whole point of the `Option`.
+    #[test]
+    fn question_respond_serde_shape() {
+        let answered = Request::QuestionResponse {
+            question: QuestionId(7),
+            answers: Some(vec![
+                QuestionAnswer {
+                    selected: vec!["SQLite".to_string(), "Postgres".to_string()],
+                    text: None,
+                },
+                QuestionAnswer {
+                    selected: vec![],
+                    text: Some("neither".to_string()),
+                },
+            ]),
+        };
+        let json = serde_json::to_string(&answered).unwrap();
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"method":"question/respond","params":{"question":7,"answers":["#,
+                r#"{"selected":["SQLite","Postgres"],"text":null},"#,
+                r#"{"selected":[],"text":"neither"}]}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), answered);
+
+        let dismissed = Request::QuestionResponse {
+            question: QuestionId(7),
+            answers: None,
+        };
+        let json = serde_json::to_string(&dismissed).unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"question/respond","params":{"question":7,"answers":null}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), dismissed);
+        assert_ne!(answered, dismissed);
     }
 
     #[test]
@@ -1609,8 +1716,9 @@ mod tests {
         );
     }
 
-    /// `None` for `initialize`, `session/list`, `session/create`, and `approval/respond` —
-    /// these structurally carry no `SessionId` (see the doc comment on `Request::session`).
+    /// `None` for `initialize`, `session/list`, `session/create`, `approval/respond` and
+    /// `question/respond` — these structurally carry no `SessionId` (see the doc comment on
+    /// `Request::session`).
     /// `Some` for every other variant. This is exhaustive over `all_variants()` deliberately:
     /// dispatch must not assume every request is session-bearing, and a partial spot-check
     /// here would not catch a future variant landing with the wrong shape.
@@ -1621,6 +1729,8 @@ mod tests {
             "session/list",
             "session/create",
             "approval/respond",
+            // Keyed by `QuestionId`, like `approval/respond` by `ApprovalId`.
+            "question/respond",
             "models/list",
             "blob/put",
             "blob/get",

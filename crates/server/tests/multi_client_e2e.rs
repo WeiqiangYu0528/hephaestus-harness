@@ -433,6 +433,12 @@ fn label(m: &ServerMessage) -> String {
             Notification::ApprovalResolved { approval, .. } => {
                 format!("notif:approval_resolved:{}", approval.0)
             }
+            Notification::QuestionRequest { question, .. } => {
+                format!("notif:question_request:{}", question.0)
+            }
+            Notification::QuestionResolved { question, .. } => {
+                format!("notif:question_resolved:{}", question.0)
+            }
         },
     }
 }
@@ -944,10 +950,13 @@ fn a_connection_subscribing_mid_turn_sees_the_turn_so_far_then_the_rest_live() {
 // ---------------------------------------------------------------------------------------
 
 /// A census, not a scenario: the only server-pushed state that is NOT itself derived from an
-/// appended event (i.e. not a `stream/event`) is `approval/request` — and `approval/resolved`
-/// is a dismissal of that SAME one piece of state, never a second one. If a later change adds
-/// a third kind of push, this test fails structurally (the match below stops compiling) AND
-/// at the wire-method level (the `METHODS` cross-check) — that is the point.
+/// appended event (i.e. not a `stream/event`) is `approval/request` and, since the ask_user spec
+/// (2026-10-06), `question/request` — each with its `*/resolved` dismissal of that SAME one piece
+/// of state, never a second one. Both prompts are replayed to a connection that subscribes while
+/// they are pending (Ruling A6; `question/request`'s own replay is pinned by
+/// `ask_user_e2e.rs`), so neither is reachable only through a future event. If a later change
+/// adds a further kind of push, this test fails structurally (the match below stops compiling)
+/// AND at the wire-method level (the `METHODS` cross-check) — that is the point.
 #[test]
 fn nothing_a_client_renders_is_reachable_only_through_a_future_event() {
     fn classify(method: &'static str) -> &'static str {
@@ -958,6 +967,10 @@ fn nothing_a_client_renders_is_reachable_only_through_a_future_event() {
             "stream/event" => "derived-from-an-appended-event",
             "approval/request" => "NOT derived from an appended event (a live prompt)",
             "approval/resolved" => {
+                "NOT derived from an appended event (a dismissal of the SAME prompt)"
+            }
+            "question/request" => "NOT derived from an appended event (a live prompt)",
+            "question/resolved" => {
                 "NOT derived from an appended event (a dismissal of the SAME prompt)"
             }
             other => panic!(
@@ -976,8 +989,14 @@ fn nothing_a_client_renders_is_reachable_only_through_a_future_event() {
 
     assert_eq!(
         not_event_derived,
-        vec!["approval/request", "approval/resolved"],
-        "the set of server-pushed, non-event-derived state must be exactly these two"
+        vec![
+            "approval/request",
+            "approval/resolved",
+            "question/request",
+            "question/resolved"
+        ],
+        "the set of server-pushed, non-event-derived state must be exactly these four: two \
+         prompts and the two dismissals of them"
     );
 }
 

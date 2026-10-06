@@ -11,6 +11,7 @@ use hephaestus_events::{
 use crate::mcp::McpOperations;
 use crate::ops::{ExecOperations, FsOperations};
 use crate::preview::{Eviction, PreviewBudget};
+use crate::user::UserOperations;
 use crate::web::WebOperations;
 
 /// A tool the model can call. Stateless: `execute` is a function of its arguments, the
@@ -125,6 +126,10 @@ pub struct ToolContext<'a> {
     /// wired a live fetcher via `Agent::set_web` (webfetch-plan.md Task 8) — the same
     /// shipped-default-until-wired shape as `mcp` above it. Only `webfetch` reads it.
     pub web: &'a dyn WebOperations,
+    /// The user seam: how a tool puts a question to the human. `&NoUser` for every session that
+    /// has not wired a live one via `Agent::set_user` — the same shipped-default-until-wired shape
+    /// as `web` above it, and a child session never does. Only `ask_user` reads it.
+    pub user: &'a dyn UserOperations,
 }
 
 /// A tool that ran and could not do the job. Maps 1:1 onto `ToolOutcome::Failed`.

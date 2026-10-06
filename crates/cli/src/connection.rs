@@ -620,6 +620,9 @@ mod tests {
                 Notification::ApprovalResolved { .. } => {
                     panic!("unexpected resolved notification")
                 }
+                Notification::QuestionRequest { .. } | Notification::QuestionResolved { .. } => {
+                    panic!("unexpected question notification")
+                }
             })
             .unwrap();
 
@@ -852,6 +855,10 @@ mod tests {
                     Notification::Event { .. } => panic!("unexpected event notification"),
                     Notification::ApprovalResolved { .. } => {
                         panic!("unexpected resolved notification")
+                    }
+                    Notification::QuestionRequest { .. }
+                    | Notification::QuestionResolved { .. } => {
+                        panic!("unexpected question notification")
                     }
                 },
             )

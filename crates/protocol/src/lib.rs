@@ -269,7 +269,24 @@ pub use view::*;
 /// `ErrorData::VARIANTS` +0. `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both
 /// unchanged: a server definition is a line in a file, never an event and never in the
 /// database.
-pub const PROTOCOL_VERSION: u32 = 25;
+///
+/// 25 -> 26 (the ask_user spec, 2026-10-06): one bump covering one protocol change — the model's
+/// `ask_user` tool puts one to four multiple-choice questions to the human mid-turn, and the wire
+/// carries it: `Notification::QuestionRequest` (`question/request`) and
+/// `Notification::QuestionResolved` (`question/resolved`), `Request::QuestionResponse`
+/// (`question/respond`, whose `answers: null` means the human dismissed the question set),
+/// `Response::QuestionRecorded`, `ErrorData::Question`, and the four wire types they need,
+/// `QuestionId`, `QuestionPrompt`, `QuestionOption` and `QuestionAnswer`. `question/respond` is a
+/// control method like `approval/respond`: it names no session, it is gated by the EXISTING
+/// `Capability::Approvals`, and the server accepts it while a turn runs. A client built before
+/// this change has no arm for either notification and cannot answer, so a question would park the
+/// model's turn until its wait ran out with nobody shown it. This spec's delta to the protocol
+/// census: `Request::METHODS` +1, `Notification::METHODS` +2, `Response::VARIANTS` +1,
+/// `ErrorData::VARIANTS` +1, `Capability`'s arm count +0. `events::SCHEMA_VERSION` and
+/// `server::DB_SCHEMA_VERSION` are both unchanged: a question is never an event of its own (the
+/// call and its answer are the existing `ToolCallDispatched` and `ToolResult`) and is never in
+/// the database.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 #[cfg(test)]
 mod tests {
@@ -421,6 +438,10 @@ mod tests {
     /// (`mcp/servers`) has since moved the live count again, so `baseline_request_methods` now
     /// carries `+ 3`: one for each LATER method, `session/setMode`, `websearch/key` and
     /// `mcp/servers`.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2 and `ErrorData::VARIANTS` +1 (`Question`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` carries `+ 4`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` (the earlier `TurnInFlight` and this spec's `Question`) now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_unchanged_by_mcp_server_observed() {
         let baseline_request_methods = 22;
@@ -430,16 +451,18 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2); the \
              +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
-             mcp/servers addition, not this task's own delta"
+             mcp/servers addition and the ask_user spec's LATER question/respond addition, not this \
+             task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
-            "mcp-plan.md Task 13's delta to Notification::METHODS must be zero (mcp.md §8.2)"
+            baseline_notification_methods + 2,
+            "mcp-plan.md Task 13's delta to Notification::METHODS must be zero (mcp.md §8.2); \
+             the +2 are the ask_user spec's LATER question/request and question/resolved"
         );
         assert_eq!(
             crate::Capabilities::v1_with_controls().served.len(),
@@ -448,10 +471,10 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants + 1,
+            baseline_error_data_variants + 2,
             "mcp-plan.md Task 13's delta to ErrorData::VARIANTS must be zero (mcp.md §8.2); \
-             the +1 is concurrent-turns-plan.md Task 6's LATER TurnInFlight addition, not this \
-             task's own delta"
+             the +2 are concurrent-turns-plan.md Task 6's LATER TurnInFlight addition and the \
+             ask_user spec's LATER Question addition, not this task's own delta"
         );
     }
 
@@ -487,6 +510,10 @@ mod tests {
     /// counts again, so `baseline_request_methods` and `baseline_response_variants` each now
     /// carry `+ 3`: one for each LATER addition, `session/setMode`/`ModeSet`,
     /// `websearch/key`/`WebsearchKey` and `mcp/servers`/`McpServers`.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` and `baseline_response_variants` each carry one more `+ 1`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_unchanged_by_hook_events() {
         let baseline_request_methods = 22;
@@ -497,16 +524,18 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2); \
              the +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
-             mcp/servers addition, not this task's own delta"
+             mcp/servers addition and the ask_user spec's LATER question/respond addition, not this \
+             task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
-            "hooks-plan.md Task 7's delta to Notification::METHODS must be zero (hooks.md §8)"
+            baseline_notification_methods + 2,
+            "hooks-plan.md Task 7's delta to Notification::METHODS must be zero (hooks.md §8); \
+             the +2 are the ask_user spec's LATER question/request and question/resolved"
         );
         assert_eq!(
             crate::Capabilities::v1_with_controls().served.len(),
@@ -515,18 +544,19 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants + 1,
+            baseline_error_data_variants + 2,
             "hooks-plan.md Task 7's delta to ErrorData::VARIANTS must be zero (hooks.md §8); \
-             the +1 is concurrent-turns-plan.md Task 6's LATER TurnInFlight addition, not this \
-             task's own delta"
+             the +2 are concurrent-turns-plan.md Task 6's LATER TurnInFlight addition and the \
+             ask_user spec's LATER Question addition, not this task's own delta"
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 4,
             "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8); \
              the +3 is permission-modes-plan.md Task 4's LATER ModeSet addition, the websearch \
-             spec's LATER WebsearchKey addition and the MCP-in-Settings spec's LATER McpServers \
-             addition, not this task's own delta"
+             spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers \
+             addition and the ask_user spec's LATER QuestionRecorded addition, not this task's \
+             own delta"
         );
     }
 
@@ -577,6 +607,10 @@ mod tests {
     /// (`mcp/servers`) and `Response::VARIANTS` +1 (`McpServers`) have since moved the live
     /// counts again, so `baseline_request_methods` and `baseline_response_variants` each now
     /// carry `+ 3`: this task's own `+ 1` plus two LATER tasks' `+ 1` each.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` carries `+ 4`, `baseline_response_variants` carries `+ 4`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_permission_modes() {
         let baseline_request_methods = 22;
@@ -587,15 +621,15 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 4,
             "permission-modes-plan.md Task 4 adds exactly one method, session/setMode \
-             (permission-modes.md §6.1); the other +2 are the websearch spec's LATER \
-             websearch/key addition and the MCP-in-Settings spec's LATER mcp/servers addition, \
-             not this task's own delta"
+             (permission-modes.md §6.1); the other +3 are the websearch spec's LATER \
+             websearch/key addition, the MCP-in-Settings spec's LATER mcp/servers addition and \
+             the ask_user spec's LATER question/respond addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 2,
             "permission-modes-plan.md Task 4's delta to Notification::METHODS must be zero \
              (permission-modes.md §6.4 -- the event reaches clients as stream/event and \
              rehydrates through log/events for free)"
@@ -608,19 +642,20 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants + 1,
+            baseline_error_data_variants + 2,
             "permission-modes-plan.md Task 4's delta to ErrorData::VARIANTS must be zero \
              (permission-modes.md §6.2 -- every failure reuses the existing \
-             ErrorData::Session reason set); the +1 is concurrent-turns-plan.md Task 6's LATER \
-             TurnInFlight addition, not this task's own delta"
+             ErrorData::Session reason set); the +2 are concurrent-turns-plan.md Task 6's LATER \
+             TurnInFlight addition and the ask_user spec's LATER Question addition, not this \
+             task's own delta"
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 4,
             "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
-             (permission-modes.md §6.2); the other +2 are the websearch spec's LATER \
-             WebsearchKey addition and the MCP-in-Settings spec's LATER McpServers addition, \
-             not this task's own delta"
+             (permission-modes.md §6.2); the other +3 are the websearch spec's LATER \
+             WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers addition and \
+             the ask_user spec's LATER QuestionRecorded addition, not this task's own delta"
         );
     }
 
@@ -714,6 +749,10 @@ mod tests {
     /// (`mcp/servers`) and `Response::VARIANTS` +1 (`McpServers`) have since moved the live
     /// counts again, so `baseline_request_methods` and `baseline_response_variants` each now
     /// carry an explicit `+ 2`: one for each LATER task's own delta.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_auto_mode() {
         let baseline_request_methods = 23;
@@ -724,15 +763,16 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 2,
+            baseline_request_methods + 3,
             "auto-mode-plan.md Task 4's delta to Request::METHODS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode); \
-             the +2 are the websearch spec's LATER websearch/key addition and the \
-             MCP-in-Settings spec's LATER mcp/servers addition, not this task's own delta"
+             the +3 are the websearch spec's LATER websearch/key addition, the \
+             MCP-in-Settings spec's LATER mcp/servers addition and the ask_user spec's LATER \
+             question/respond addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 2,
             "auto-mode-plan.md Task 4's delta to Notification::METHODS must be zero \
              (auto-mode.md §9)"
         );
@@ -744,17 +784,18 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
+            baseline_error_data_variants + 1,
             "auto-mode-plan.md Task 4's delta to ErrorData::VARIANTS must be zero \
-             (auto-mode.md §9)"
+             (auto-mode.md §9); the +1 is the ask_user spec's LATER Question addition"
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 2,
+            baseline_response_variants + 3,
             "auto-mode-plan.md Task 4's delta to Response::VARIANTS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet); \
-             the +2 are the websearch spec's LATER WebsearchKey addition and the \
-             MCP-in-Settings spec's LATER McpServers addition, not this task's own delta"
+             the +3 are the websearch spec's LATER WebsearchKey addition, the \
+             MCP-in-Settings spec's LATER McpServers addition and the ask_user spec's LATER \
+             QuestionRecorded addition, not this task's own delta"
         );
     }
 
@@ -776,6 +817,10 @@ mod tests {
     /// (`mcp/servers`) and `Response::VARIANTS` +1 (`McpServers`) have since moved the live
     /// counts again, so `baseline_request_methods` and `baseline_response_variants` each now
     /// carry an explicit `+ 2`: one for each LATER task's own delta.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 2` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_concurrent_turns() {
         let baseline_request_methods = 23;
@@ -786,15 +831,16 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 2,
+            baseline_request_methods + 3,
             "concurrent-turns-plan.md Task 6's delta to Request::METHODS must be zero \
-             (concurrent-turns.md §8.3 -- no new protocol method); the +2 are the websearch \
-             spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
-             mcp/servers addition, not this task's own delta"
+             (concurrent-turns.md §8.3 -- no new protocol method); the +3 are the websearch \
+             spec's LATER websearch/key addition, the MCP-in-Settings spec's LATER \
+             mcp/servers addition and the ask_user spec's LATER question/respond addition, not \
+             this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 2,
             "concurrent-turns-plan.md Task 6's delta to Notification::METHODS must be zero \
              (concurrent-turns.md §8.3 -- the wire was multi-turn-ready before the server was)"
         );
@@ -806,17 +852,19 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants + 1,
+            baseline_error_data_variants + 2,
             "concurrent-turns-plan.md Task 6 adds exactly one ErrorData variant, TurnInFlight \
-             (concurrent-turns.md §4.3)"
+             (concurrent-turns.md §4.3); the other +1 is the ask_user spec's LATER Question \
+             addition"
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 2,
+            baseline_response_variants + 3,
             "concurrent-turns-plan.md Task 6's delta to Response::VARIANTS must be zero -- \
-             TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1); the +2 are the \
-             websearch spec's LATER WebsearchKey addition and the MCP-in-Settings spec's LATER \
-             McpServers addition, not this task's own delta"
+             TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1); the +3 are the \
+             websearch spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER \
+             McpServers addition and the ask_user spec's LATER QuestionRecorded addition, not \
+             this task's own delta"
         );
     }
 
@@ -860,6 +908,10 @@ mod tests {
     /// counts this task's own claim compares against, so `baseline_request_methods` and
     /// `baseline_response_variants` each now carry `+ 2`: this task's own `+ 1` plus that LATER
     /// task's `+ 1`.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` carries `+ 3`, `baseline_response_variants` carries `+ 3`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_websearch_key() {
         let baseline_request_methods = 23;
@@ -870,13 +922,14 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 2,
-            "the websearch spec adds exactly one method, websearch/key; the second +1 is the \
-             MCP-in-Settings spec's LATER mcp/servers addition, not this task's own delta"
+            baseline_request_methods + 3,
+            "the websearch spec adds exactly one method, websearch/key; the other +2 are the \
+             MCP-in-Settings spec's LATER mcp/servers addition and the ask_user spec's LATER \
+             question/respond addition, not this task's own delta"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 2,
             "the websearch spec's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -887,14 +940,16 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
-            "the websearch spec's delta to ErrorData::VARIANTS must be zero"
+            baseline_error_data_variants + 1,
+            "the websearch spec's delta to ErrorData::VARIANTS must be zero; the +1 is the \
+             ask_user spec's LATER Question addition"
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 2,
-            "the websearch spec adds exactly one Response variant, WebsearchKey; the second +1 \
-             is the MCP-in-Settings spec's LATER McpServers addition, not this task's own delta"
+            baseline_response_variants + 3,
+            "the websearch spec adds exactly one Response variant, WebsearchKey; the other +2 \
+             are the MCP-in-Settings spec's LATER McpServers addition and the ask_user spec's \
+             LATER QuestionRecorded addition, not this task's own delta"
         );
     }
 
@@ -906,13 +961,21 @@ mod tests {
     /// websearch spec's own result), so this asserts the DELTA, not an absolute post-bump
     /// number — the same discipline as every test above. The next bump turns this into a static
     /// historical record, exactly as it did for the test before it.
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* PROTOCOL_VERSION +1 (25 -> 26) for
+    /// `question/request`, `question/resolved` and `question/respond`, so this can no longer
+    /// assert against the LIVE `crate::PROTOCOL_VERSION` — the same fate the tests above recorded
+    /// for themselves one bump earlier. Kept as a static historical record of the MCP-in-Settings
+    /// spec's own bump, exactly as that test's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_mcp_servers() {
         let before = 24;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "the MCP-in-Settings spec bumps PROTOCOL_VERSION by exactly one for mcp/servers"
+            25,
+            "historical record of the MCP-in-Settings spec's own bump, kept as a delta rather \
+             than rewritten now that the ask_user spec's question/* methods have moved the \
+             constant again"
         );
     }
 
@@ -924,6 +987,10 @@ mod tests {
     /// no `Capability` arm (the method joins `Models`, as `websearch/key` did: daemon-level,
     /// session-less, served in both splits) and no `ErrorData` variant (every failure rides the
     /// existing envelope errors).
+    ///
+    /// *Amended by the ask_user spec (2026-10-06):* `Request::METHODS` +1 (`question/respond`), `Notification::METHODS` +2, `ErrorData::VARIANTS` +1 (`Question`) and `Response::VARIANTS` +1 (`QuestionRecorded`) have since moved the live counts this
+    /// task's claim compares against, so `baseline_request_methods` and `baseline_response_variants` each carry `+ 2`, `baseline_notification_methods` carries `+ 2` and `baseline_error_data_variants` carries `+ 1` now carry the LATER spec's delta on top of the
+    /// ones above, the same discipline as every amendment before it.
     #[test]
     fn protocol_census_deltas_for_mcp_servers() {
         let baseline_request_methods = 24;
@@ -934,12 +1001,13 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 1,
-            "the MCP-in-Settings spec adds exactly one method, mcp/servers"
+            baseline_request_methods + 2,
+            "the MCP-in-Settings spec adds exactly one method, mcp/servers; the other +1 is the \
+             ask_user spec's LATER question/respond addition"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 2,
             "the MCP-in-Settings spec's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -950,13 +1018,76 @@ mod tests {
         );
         assert_eq!(
             crate::ErrorData::VARIANTS,
-            baseline_error_data_variants,
-            "the MCP-in-Settings spec's delta to ErrorData::VARIANTS must be zero"
+            baseline_error_data_variants + 1,
+            "the MCP-in-Settings spec's delta to ErrorData::VARIANTS must be zero; the +1 is the \
+             ask_user spec's LATER Question addition"
+        );
+        assert_eq!(
+            crate::Response::VARIANTS,
+            baseline_response_variants + 2,
+            "the MCP-in-Settings spec adds exactly one Response variant, McpServers; the other \
+             +1 is the ask_user spec's LATER QuestionRecorded addition"
+        );
+    }
+
+    /// The ask_user spec (2026-10-06): `PROTOCOL_VERSION` moves by exactly one, once, for the
+    /// `question/*` family — the two notifications, the method, its answer and its error are one
+    /// protocol change, not five. A client built before this change cannot show a question or
+    /// answer one. `before` is the value this constant carried immediately before this change
+    /// landed (the MCP-in-Settings spec's own result), so this asserts the DELTA, not an absolute
+    /// post-bump number — the same discipline as every test above. The next bump turns this into
+    /// a static historical record, exactly as it did for the test before it.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_ask_user() {
+        let before = 25;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "the ask_user spec bumps PROTOCOL_VERSION by exactly one for question/*"
+        );
+    }
+
+    /// The ask_user spec's own claim, as a test: `Request::METHODS` +1 (`question/respond`),
+    /// `Notification::METHODS` +2 (`question/request`, `question/resolved`), `Response::VARIANTS`
+    /// +1 (`QuestionRecorded`) and `ErrorData::VARIANTS` +1 (`Question`), each asserted as a
+    /// delta over the values this change's own investigation found on HEAD before landing (the
+    /// MCP-in-Settings tree: 25 methods, 3 notifications, 24 responses, 18 errors) — never as
+    /// fresh absolutes. `Capability`'s arm count is unchanged: `question/respond` joins
+    /// `Approvals`, the arm `approval/respond` already holds.
+    #[test]
+    fn protocol_census_deltas_for_ask_user() {
+        let baseline_request_methods = 25;
+        let baseline_notification_methods = 3;
+        let baseline_capability_arms = 12;
+        let baseline_error_data_variants = 18;
+        let baseline_response_variants = 24;
+
+        assert_eq!(
+            crate::Request::METHODS.len(),
+            baseline_request_methods + 1,
+            "the ask_user spec adds exactly one method, question/respond"
+        );
+        assert_eq!(
+            crate::Notification::METHODS.len(),
+            baseline_notification_methods + 2,
+            "the ask_user spec adds exactly two notifications, question/request and \
+             question/resolved"
+        );
+        assert_eq!(
+            crate::Capabilities::v1_with_controls().served.len(),
+            baseline_capability_arms,
+            "the ask_user spec's delta to Capability's arm count must be zero -- \
+             question/respond joins the existing Approvals arm"
+        );
+        assert_eq!(
+            crate::ErrorData::VARIANTS,
+            baseline_error_data_variants + 1,
+            "the ask_user spec adds exactly one ErrorData variant, Question"
         );
         assert_eq!(
             crate::Response::VARIANTS,
             baseline_response_variants + 1,
-            "the MCP-in-Settings spec adds exactly one Response variant, McpServers"
+            "the ask_user spec adds exactly one Response variant, QuestionRecorded"
         );
     }
 }

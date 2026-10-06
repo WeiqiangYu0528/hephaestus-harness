@@ -163,6 +163,33 @@ pub enum Notification {
         /// The session it belonged to.
         session: SessionId,
     },
+    /// The model is asking the human one to four multiple-choice questions through the
+    /// `ask_user` tool, and its turn is blocked until they answer. Sent to every connection
+    /// subscribed to `session` — the same set an `approval/request` for it would reach — and
+    /// re-sent to a connection that subscribes while the question is still open. Answered with
+    /// `question/respond`, whose `answers` hold one entry per question, in this order.
+    #[serde(rename = "question/request")]
+    QuestionRequest {
+        /// The question set being asked. What `question/respond` and `question/resolved` both
+        /// quote.
+        question: QuestionId,
+        /// The session whose turn is waiting.
+        session: SessionId,
+        /// The questions, 1 to 4, in the order the answers must come back in.
+        questions: Vec<QuestionPrompt>,
+    },
+    /// A pending question set is over — answered, dismissed, timed out, cancelled by an
+    /// interrupt, or dropped because nobody is left to hear it. Sent to every connection that was
+    /// sent the `question/request`, including whichever one answered it. Thin on purpose, like
+    /// `approval/resolved`: what the human said is the tool's result in the session's log, not
+    /// something to carry twice.
+    #[serde(rename = "question/resolved")]
+    QuestionResolved {
+        /// The question set that is no longer pending.
+        question: QuestionId,
+        /// The session it belonged to.
+        session: SessionId,
+    },
 }
 
 impl Notification {
@@ -178,6 +205,8 @@ impl Notification {
             Notification::Event { .. } => "stream/event",
             Notification::ApprovalRequest { .. } => "approval/request",
             Notification::ApprovalResolved { .. } => "approval/resolved",
+            Notification::QuestionRequest { .. } => "question/request",
+            Notification::QuestionResolved { .. } => "question/resolved",
         }
     }
 
@@ -186,8 +215,13 @@ impl Notification {
     /// `Request::METHODS` and `SurfaceEvent::NAMES`. It exists now because notifications are
     /// about to be decoded by a second client in a second language (gui.md §4.2's `ts-rs`
     /// drift test), and a list nothing checks is a list that drifts.
-    pub const METHODS: &'static [&'static str] =
-        &["stream/event", "approval/request", "approval/resolved"];
+    pub const METHODS: &'static [&'static str] = &[
+        "stream/event",
+        "approval/request",
+        "approval/resolved",
+        "question/request",
+        "question/resolved",
+    ];
 }
 
 /// What is being asked, and why.
@@ -233,6 +267,58 @@ pub struct ApprovalPrompt {
 #[serde(transparent)]
 #[ts(type = "number & { readonly __brand: \"ApprovalId\" }")]
 pub struct ApprovalId(pub u64);
+
+/// Identifies one `ask_user` question set, correlating a `question/request` with its eventual
+/// `question/respond` and `question/resolved`. Minted by the server, strictly increasing for the
+/// process's lifetime and never reused — the `ApprovalId` rule, for the same reason: under
+/// multi-client attach the same id is quoted to every subscribed connection and any of them may
+/// answer it.
+///
+/// Branded `number`, not `string` — `ApprovalId`'s own divergence (`#[serde(transparent)]` over a
+/// `u64`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, TS)]
+#[serde(transparent)]
+#[ts(type = "number & { readonly __brand: \"QuestionId\" }")]
+pub struct QuestionId(pub u64);
+
+/// One question of a `question/request`: what the model asked and the choices it offered. The
+/// WIRE copy of `hephaestus_tools::Question` — a deliberate second declaration, since `protocol`
+/// depends only on `events`; `server` maps between the two. The human may always answer in free
+/// text instead of picking an option, so a client offers a text box whatever `options` holds.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct QuestionPrompt {
+    /// The question itself. Never empty.
+    pub question: String,
+    /// A short label for the question (at most 12 characters), when the model gave one.
+    pub header: Option<String>,
+    /// The choices, 2 to 4, each `label` unique within the question. The first is the one the
+    /// model recommends.
+    pub options: Vec<QuestionOption>,
+    /// Whether the human may pick more than one option.
+    pub multiple: bool,
+}
+
+/// One choice of a [`QuestionPrompt`].
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct QuestionOption {
+    /// What the choice is called. An answer's `selected` names it exactly.
+    pub label: String,
+    /// What picking it means, when the model said.
+    pub description: Option<String>,
+}
+
+/// The human's answer to one [`QuestionPrompt`], as `question/respond` carries it: the options
+/// they picked, text they typed, or both. The server refuses an answer with neither (a label or a
+/// non-empty text is required), a label the question does not offer, and more than one label for a
+/// question whose `multiple` is false.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct QuestionAnswer {
+    /// The labels of the options picked, exactly as the prompt spelled them. Empty when the human
+    /// typed an answer instead.
+    pub selected: Vec<String>,
+    /// What the human typed, when they typed anything.
+    pub text: Option<String>,
+}
 
 /// What this build serves, advertised at `initialize` (docs/design/server-crate.md §5.2).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -583,6 +669,15 @@ mod tests {
                 approval: ApprovalId(0),
                 session: SessionId::new("s1"),
             },
+            Notification::QuestionRequest {
+                question: QuestionId(0),
+                session: SessionId::new("s1"),
+                questions: vec![sample_question_prompt()],
+            },
+            Notification::QuestionResolved {
+                question: QuestionId(0),
+                session: SessionId::new("s1"),
+            },
         ];
 
         // The serialized TRUTH, per sample. Without this loop the two assertions below would
@@ -619,6 +714,110 @@ mod tests {
             samples.len(),
             Notification::METHODS.len(),
             "one sample per declared method, no more, no fewer"
+        );
+    }
+
+    /// The one prompt every question test below builds from: two options, a header, one
+    /// described and one bare, so every optional member is exercised in both states.
+    fn sample_question_prompt() -> QuestionPrompt {
+        QuestionPrompt {
+            question: "Which database?".to_string(),
+            header: Some("Database".to_string()),
+            options: vec![
+                QuestionOption {
+                    label: "SQLite".to_string(),
+                    description: Some("one file".to_string()),
+                },
+                QuestionOption {
+                    label: "Postgres".to_string(),
+                    description: None,
+                },
+            ],
+            multiple: false,
+        }
+    }
+
+    /// PINNED WIRE SHAPE for `question/request` (the ask_user spec, 2026-10-06): `{question,
+    /// session, questions}` and nothing else, every optional member present as `null` rather than
+    /// absent, in both directions. The web and TUI clients are written against exactly this text.
+    #[test]
+    fn question_request_serde_shape() {
+        let note = Notification::QuestionRequest {
+            question: QuestionId(4),
+            session: SessionId::new("s1"),
+            questions: vec![
+                sample_question_prompt(),
+                QuestionPrompt {
+                    question: "Keep the old table?".to_string(),
+                    header: None,
+                    options: vec![
+                        QuestionOption {
+                            label: "Yes".to_string(),
+                            description: None,
+                        },
+                        QuestionOption {
+                            label: "No".to_string(),
+                            description: None,
+                        },
+                    ],
+                    multiple: true,
+                },
+            ],
+        };
+
+        let json = serde_json::to_string(&note).unwrap();
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"method":"question/request","params":{"question":4,"session":"s1","questions":["#,
+                r#"{"question":"Which database?","header":"Database","options":["#,
+                r#"{"label":"SQLite","description":"one file"},"#,
+                r#"{"label":"Postgres","description":null}],"multiple":false},"#,
+                r#"{"question":"Keep the old table?","header":null,"options":["#,
+                r#"{"label":"Yes","description":null},"#,
+                r#"{"label":"No","description":null}],"multiple":true}]}}"#
+            )
+        );
+        let decoded: Notification = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, note);
+    }
+
+    /// PINNED WIRE SHAPE for `question/resolved`: `{question, session}` and nothing else — thin
+    /// like `approval/resolved`, with no `outcome` (what the human said is the tool result in the
+    /// log, and two sources for one fact is how they come to disagree).
+    #[test]
+    fn question_resolved_serde_shape() {
+        let note = Notification::QuestionResolved {
+            question: QuestionId(3),
+            session: SessionId::new("s1"),
+        };
+        let json = serde_json::to_string(&note).unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"question/resolved","params":{"question":3,"session":"s1"}}"#
+        );
+        let decoded: Notification = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, note);
+    }
+
+    /// An answer is `{selected, text}`: both required keys of the TypeScript type, `text` a
+    /// `null` when nothing was typed — and a client that omits `text` still decodes (serde's
+    /// `Option` default), as the REPL conformance tool will.
+    #[test]
+    fn question_answer_serde_shape() {
+        let answer = QuestionAnswer {
+            selected: vec!["SQLite".to_string()],
+            text: None,
+        };
+        let json = serde_json::to_string(&answer).unwrap();
+        assert_eq!(json, r#"{"selected":["SQLite"],"text":null}"#);
+        assert_eq!(
+            serde_json::from_str::<QuestionAnswer>(r#"{"selected":["SQLite"]}"#).unwrap(),
+            answer
+        );
+        assert!(
+            serde_json::from_str::<QuestionAnswer>(r#"{"text":"anything"}"#).is_err(),
+            "`selected` is required: an answer is always a (possibly empty) list of labels"
         );
     }
 
@@ -1008,5 +1207,15 @@ mod tests {
         let decl = ApprovalId::decl(&ts_rs::Config::default());
         assert!(decl.contains("__brand"), "got: {decl}");
         assert!(decl.contains("number"), "got: {decl}");
+    }
+
+    /// `QuestionId` is `ApprovalId`'s twin: a `u64` on the wire, branded `number & {__brand}`.
+    #[test]
+    fn question_id_is_branded_number_not_string() {
+        let decl = QuestionId::decl(&ts_rs::Config::default());
+        assert!(decl.contains("__brand"), "got: {decl}");
+        assert!(decl.contains("QuestionId"), "got: {decl}");
+        assert!(decl.contains("number"), "got: {decl}");
+        assert_eq!(serde_json::to_string(&QuestionId(9)).unwrap(), "9");
     }
 }

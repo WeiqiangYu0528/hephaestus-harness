@@ -1327,6 +1327,12 @@ impl<W: Write> App<W> {
                 // rejected-alternative 3), so an unmatched id is not an error condition.
                 self.ui.approvals.retain(|p| p.approval != approval);
             }
+            // The ask_user spec (2026-10-06): a compile-forced arm, deliberately a no-op for
+            // now — the question modal is a later task's, and until it lands a `question/request`
+            // is not shown. NOT auto-dismissed either: the server holds the question until a
+            // `question/respond`, an interrupt or its timeout settles it, and a second attached
+            // client (the web client, say) may be the one answering.
+            Notification::QuestionRequest { .. } | Notification::QuestionResolved { .. } => {}
         }
     }
 
@@ -1846,6 +1852,9 @@ impl<W: Write> App<W> {
                      (a running tool finishes first; server-crate.md §6.4.5c)",
                 );
             }
+            // The ask_user spec (2026-10-06): compile-forced, and unreachable until the question
+            // modal exists — nothing in this client sends `question/respond` yet.
+            Response::QuestionRecorded { .. } => {}
             Response::ApprovalRecorded { approval } => {
                 // Name the decision we sent (the reply carries only the id). Closing here
                 // is defensive — the modal already closed when the key was pressed — and

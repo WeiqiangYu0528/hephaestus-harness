@@ -12,6 +12,8 @@ import type { JsonRpcVersion } from "./JsonRpcVersion";
 import type { McpServersAction } from "./McpServersAction";
 import type { ParentLink } from "./ParentLink";
 import type { PermissionMode } from "./PermissionMode";
+import type { QuestionAnswer } from "./QuestionAnswer";
+import type { QuestionId } from "./QuestionId";
 import type { RequestId } from "./RequestId";
 import type { Seq } from "./Seq";
 import type { SessionEndReason } from "./SessionEndReason";
@@ -236,4 +238,14 @@ session: SessionId,
 /**
  * The mode requested.
  */
-mode: PermissionMode, } } | { "method": "websearch/key", "params": WebsearchKeyAction } | { "method": "mcp/servers", "params": McpServersAction });
+mode: PermissionMode, } } | { "method": "websearch/key", "params": WebsearchKeyAction } | { "method": "mcp/servers", "params": McpServersAction } | { "method": "question/respond", "params": { 
+/**
+ * The question set being answered.
+ */
+question: QuestionId, 
+/**
+ * One answer per question, in the order the `question/request` listed them. `None` —
+ * `null` on the wire — means the human dismissed the question set without answering,
+ * which the model is told in so many words.
+ */
+answers: Array<QuestionAnswer> | null, } });

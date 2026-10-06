@@ -604,6 +604,9 @@ mod tests {
                 Inbound::TurnFinished { .. } => {
                     panic!("expected Inbound::Store — the only thing this sink ever sends")
                 }
+                Inbound::Ask { .. } | Inbound::AskTimedOut { .. } => {
+                    panic!("expected Inbound::Store — the only thing this sink ever sends")
+                }
             }
         });
 

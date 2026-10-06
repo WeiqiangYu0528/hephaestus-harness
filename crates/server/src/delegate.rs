@@ -92,6 +92,28 @@ pub(crate) fn wrap_child_mode_policy(
     Box::new(hephaestus_core::policy::NoAsk::new(mode_wrapped))
 }
 
+/// What is left out of a CHILD session's tool list — the one function every place a child's tools
+/// are cut calls, so the `Preamble` a child is authored with and the tools its `Agent` can run
+/// cannot disagree (subagents.md §6.1's removal by absence: a tool the child was never advertised
+/// is not a tool it can call, so no second runtime check exists for it to trip).
+///
+/// **`ask_user` is always removed (the T3a brief).** A child cannot reach a human (subagents.md
+/// §5.3: its policy is `NoAsk`, its approver `DenyingApprover`), and a question is a prompt like
+/// an approval — offering the tool would invite the model to ask something nobody can answer. The
+/// parent, which can, is the one that asks. **`task` is removed when `strip_task` is set** — the
+/// child would itself sit at `max_depth` (subagents.md §6.1).
+///
+/// Called by [`TurnDelegate::begin`]'s `Preamble` and [`TurnDelegate::run`]'s `Agent` tools,
+/// [`ChannelTurnDelegate::run`]'s, `Server::handle_begin_child`'s `Preamble` (the threaded
+/// parent's blocking child and every detached child) and the detached child's own first turn
+/// (`Server::spawn_turn_thread`, `dispatch_submit_turn_inline`).
+pub(crate) fn child_tools(tools: &mut Vec<Box<dyn hephaestus_core::Tool>>, strip_task: bool) {
+    tools.retain(|tool| {
+        tool.name() != hephaestus_core::ASK_USER_TOOL_NAME
+            && !(strip_task && tool.name() == hephaestus_core::config::TASK_TOOL_NAME)
+    });
+}
+
 /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.2, Global Constraint 16): both
 /// [`TurnDelegate::detach`] and [`ChannelTurnDelegate::detach`] call this one function rather
 /// than each sending `StoreOp::StartChildTurn` independently, for the same reason
@@ -373,9 +395,7 @@ impl Delegate for TurnDelegate<'_, '_> {
         // absence (subagents.md §6.1), not a second runtime check this child could trip if it
         // somehow still tried to call a tool it was never advertised.
         let mut tools = self.ingredients.catalog();
-        if child_depth >= self.cfg.max_depth {
-            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
-        }
+        child_tools(&mut tools, child_depth >= self.cfg.max_depth);
         let prompt = crate::dispatch::build_system_prompt(&cwd, self.home_dir.as_deref(), &tools);
         let preamble_result = {
             let mut sink = StoreSink::new(
@@ -459,9 +479,7 @@ impl Delegate for TurnDelegate<'_, '_> {
             .find(|(id, _)| id == child)
             .map(|(_, depth)| *depth)
             .unwrap_or(0);
-        if child_depth >= self.cfg.max_depth {
-            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
-        }
+        child_tools(&mut tools, child_depth >= self.cfg.max_depth);
 
         // subagents.md §5.2/§12.1: every call the child's policy would have asked an operator
         // about collapses to a `Deny` carrying the summary — nobody can be asked on behalf of a
@@ -562,6 +580,12 @@ impl Delegate for TurnDelegate<'_, '_> {
             };
         }
         agent.set_controls(&mut *controls);
+        // The T3a brief (`ask_user`): a child cannot reach a human (subagents.md §5.3), so its
+        // user seam is `NoUser` — wired explicitly, as `Agent`'s own default is, so the rule is
+        // written where the child is built and survives a change of that default. The tool is
+        // also absent from the child's tool list (`child_tools`), so this answers only a call the
+        // model was never offered.
+        agent.set_user(&hephaestus_core::NoUser);
         if let Some((ops, _)) = &mcp_handle {
             agent.set_mcp(&**ops);
         }
@@ -997,9 +1021,7 @@ impl Delegate for ChannelTurnDelegate {
             .find(|(id, _)| id == child)
             .map(|(_, depth)| *depth)
             .unwrap_or(0);
-        if child_depth >= self.cfg.max_depth {
-            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
-        }
+        child_tools(&mut tools, child_depth >= self.cfg.max_depth);
 
         // subagents.md §5.2/§12.1: unchanged from `TurnDelegate::run` — a child can never ask a
         // human, threaded or not. permission-modes-plan.md Task 7: the SAME shared
@@ -1054,6 +1076,9 @@ impl Delegate for ChannelTurnDelegate {
             };
         }
         agent.set_controls(&mut controls);
+        // The T3a brief (`ask_user`): `TurnDelegate::run`'s identical `NoUser`, for the same
+        // reason — a child cannot reach a human (subagents.md §5.3).
+        agent.set_user(&hephaestus_core::NoUser);
         // The web seam is wired (webfetch-plan.md Task 11): the child reaches the network
         // through the daemon's one adapter, exactly as `TurnDelegate::run`'s child does.
         if let Some(web) = &web_handle {
@@ -1500,6 +1525,191 @@ mod tests {
             names.contains(&"task"),
             "child is below max_depth: {names:?}"
         );
+    }
+
+    // ---- ask_user is never offered to a child (the T3a brief, subagents.md §5.3) ----
+
+    /// A child cannot reach a human, so its `Preamble` never offers `ask_user` — at any depth,
+    /// including one below `max_depth` where it DOES still get `task`. The rest of the catalog is
+    /// untouched, and the prompt carries no `ask_user` snippet either.
+    #[test]
+    fn a_childs_preamble_never_offers_ask_user_at_any_depth() {
+        for max_depth in [1, 2] {
+            let (store, ingredients, clock, parent) = rig(SubagentConfig {
+                enabled: true,
+                max_depth,
+                max_children_per_turn: 5,
+                max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
+            });
+            assert!(
+                ingredients
+                    .catalog()
+                    .iter()
+                    .any(|t| t.name() == hephaestus_core::ASK_USER_TOOL_NAME),
+                "the fixture's catalog offers ask_user, so its absence below is the strip's doing"
+            );
+            let mut noop = |_msg: ServerMessage| {};
+            let mut delegate = delegate_for(&store, &ingredients, &clock, &mut noop, parent);
+
+            let child = delegate.begin(&request(None)).expect("begin succeeds");
+            let context = store.borrow().context(&child).unwrap();
+            let names: Vec<&str> = context.tools().iter().map(|t| t.name.as_str()).collect();
+            assert!(
+                !names.contains(&"ask_user"),
+                "max_depth {max_depth}: a child must not be advertised ask_user: {names:?}"
+            );
+            for kept in ["read", "write", "bash", "todo", "webfetch"] {
+                assert!(
+                    names.contains(&kept),
+                    "max_depth {max_depth}: the strip removes nothing but ask_user (and task at \
+                     max depth): {kept} missing from {names:?}"
+                );
+            }
+            let prompt = context
+                .system_prompt()
+                .expect("Preamble was authored")
+                .0
+                .clone();
+            assert!(
+                !prompt.contains("ask_user:"),
+                "with no ask_user tool, the prompt must carry no ask_user snippet either"
+            );
+        }
+    }
+
+    /// The same session-level question from the other side: a TOP-LEVEL session created through
+    /// `session/create` is advertised `ask_user` — the strip is the child path's alone.
+    #[test]
+    fn a_top_level_sessions_preamble_offers_ask_user() {
+        let (_store, ingredients, _clock, _parent) = rig(SubagentConfig {
+            enabled: true,
+            max_depth: 2,
+            max_children_per_turn: 5,
+            max_concurrent_children: hephaestus_core::config::SUBAGENT_MAX_CONCURRENT_CHILDREN,
+        });
+        let mut server = crate::dispatch::Server::with_ingredients(
+            SessionStore::open(
+                std::path::Path::new(":memory:"),
+                Box::new(FixedClock::new(1_000)),
+            )
+            .unwrap(),
+            Box::new(ingredients),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        let msg =
+            |id: u64, request: hephaestus_protocol::Request| hephaestus_protocol::ClientMessage {
+                jsonrpc: hephaestus_protocol::JsonRpcVersion,
+                id: Some(hephaestus_protocol::RequestId::Number(id)),
+                request,
+            };
+        server.handle(msg(
+            1,
+            hephaestus_protocol::Request::Initialize {
+                protocol_version: hephaestus_protocol::PROTOCOL_VERSION,
+                client: "delegate-tests/0".to_string(),
+            },
+        ));
+        let out = server.handle(msg(
+            2,
+            hephaestus_protocol::Request::CreateSession {
+                cwd: "/repo".to_string(),
+                model: "known".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        ));
+        let session = match out.last() {
+            Some(ServerMessage::Response(r)) => match &r.outcome {
+                hephaestus_protocol::Outcome::Result(
+                    hephaestus_protocol::Response::SessionCreated { summary },
+                ) => summary.id.clone(),
+                other => panic!("expected SessionCreated, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        };
+        let out = server.handle(msg(
+            3,
+            hephaestus_protocol::Request::GetContext {
+                session: session.clone(),
+            },
+        ));
+        let names: Vec<String> = match out.last() {
+            Some(ServerMessage::Response(r)) => match &r.outcome {
+                hephaestus_protocol::Outcome::Result(hephaestus_protocol::Response::Context {
+                    context,
+                }) => context.tools.iter().map(|t| t.name.clone()).collect(),
+                other => panic!("expected Context, got {other:?}"),
+            },
+            other => panic!("expected a response, got {other:?}"),
+        };
+        assert!(
+            names.iter().any(|name| name == "ask_user"),
+            "a top-level session is offered ask_user: {names:?}"
+        );
+        assert!(names.iter().any(|name| name == "task"));
+    }
+
+    /// `child_tools` itself, over the real catalog plus `task`: `ask_user` always goes, `task`
+    /// goes only on request, and everything else keeps its place.
+    #[test]
+    fn child_tools_removes_ask_user_always_and_task_only_on_request() {
+        let full = || {
+            let mut tools = hephaestus_core::catalog();
+            tools.push(Box::new(hephaestus_core::TaskTool) as Box<dyn Tool>);
+            tools
+        };
+        let names = |tools: &[Box<dyn Tool>]| -> Vec<&'static str> {
+            tools.iter().map(|t| t.name()).collect()
+        };
+        let all = names(&full());
+
+        let mut kept_task = full();
+        child_tools(&mut kept_task, false);
+        let expected: Vec<&str> = all.iter().copied().filter(|n| *n != "ask_user").collect();
+        assert_eq!(names(&kept_task), expected);
+
+        let mut stripped = full();
+        child_tools(&mut stripped, true);
+        let expected: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|n| *n != "ask_user" && *n != "task")
+            .collect();
+        assert_eq!(names(&stripped), expected);
+    }
+
+    /// Both child `run`s wire `NoUser` explicitly (the child's own `Agent` would default to it,
+    /// but the rule is written where the child is built) and neither wires a live seam. A
+    /// grep-shaped pin, in this module's own idiom.
+    #[test]
+    fn both_child_runs_wire_no_user_and_strip_the_tool() {
+        let src = include_str!("delegate.rs");
+        let production = src.split("\nmod tests").next().unwrap_or(src);
+        for (name, marker) in [
+            ("TurnDelegate", "impl Delegate for TurnDelegate"),
+            (
+                "ChannelTurnDelegate",
+                "impl Delegate for ChannelTurnDelegate",
+            ),
+        ] {
+            let impl_body = production
+                .split(marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{name}'s Delegate impl must exist"));
+            let impl_body = impl_body.split("\nimpl ").next().unwrap_or(impl_body);
+            let run_body = impl_body
+                .split("fn run(")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{name}::run must exist"));
+            assert!(
+                run_body.contains("agent.set_user(&hephaestus_core::NoUser);"),
+                "{name}::run must wire NoUser on the child's Agent (subagents.md §5.3)"
+            );
+            assert!(
+                run_body.contains("child_tools(&mut tools,"),
+                "{name}::run must cut the child's tool list through `child_tools`"
+            );
+        }
     }
 
     // ---- run(): the total contract, and the outcome mapping ----

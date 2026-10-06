@@ -28,7 +28,13 @@
 //! at all. It reaches a `Preamble` only through [`crate::catalog::catalog_with`], which appends it
 //! right after the last built-in, ahead of the MCP pair, when `CatalogFeatures.websearch` is set
 //! — that is, when a search key is configured. With no key the model is never offered the tool.
+//!
+//! `ask_user` (the T3a brief, 2026-10-06) is appended to [`crate::catalog::catalog`] last,
+//! unconditionally, the way `webfetch` was: asking the human is not config-gated, and a session
+//! with nobody attached still advertises it (the seam answers `NobodyToAsk`). A child session is
+//! the one place it is left out, by `server`, at the child's own tool list.
 
+pub mod ask_user;
 pub mod bash;
 pub mod edit;
 pub mod glob;
@@ -42,6 +48,7 @@ pub mod webfetch;
 pub mod websearch;
 pub mod write;
 
+pub use ask_user::AskUser;
 pub use bash::Bash;
 pub use edit::Edit;
 pub use glob::Glob;

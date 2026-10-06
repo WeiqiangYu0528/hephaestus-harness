@@ -96,9 +96,10 @@ use hephaestus_events::HookOutcome;
 use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, McpServersAction, ModelProfileView,
-    NoSnapshotReason, Notification, Outcome, PROTOCOL_VERSION, RepairAction, Request, RequestId,
-    Response, RpcError, ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation,
-    SkillSkippedView, SkillView, VersionKind, WebsearchKeyAction, WebsearchKeySource,
+    NoSnapshotReason, Notification, Outcome, PROTOCOL_VERSION, QuestionAnswer, QuestionId,
+    RepairAction, Request, RequestId, Response, RpcError, ScannedRootView, ServerMessage,
+    SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView, VersionKind,
+    WebsearchKeyAction, WebsearchKeySource,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -136,6 +137,9 @@ use crate::controls::{
 };
 use crate::credentials::{CredentialError, CredentialStore, KeySource};
 use crate::mcp_live::{McpBundle, McpLive, McpSource, McpView};
+use crate::questions::{
+    AskReply, PendingQuestion, Questions, ThreadedUser, prompts_of, validate_answers,
+};
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
 // concurrent-turns-plan.md Task 2: the append-server vocabulary — `Server::handle_store_op`
@@ -2534,6 +2538,15 @@ pub struct Server {
     /// matching `StoreOp::ResolveApproval` (or a routed decision, first-answer-wins) consumes
     /// it. Empty unless `turn_threads` is `true`, mirroring `turns` itself.
     turn_approvals: std::collections::BTreeMap<ApprovalId, SessionId>,
+    /// The questions threaded turns have put to the human through `ask_user` and that no one has
+    /// answered yet (the T3a brief): the id counter, the test seam's wait, and one
+    /// [`PendingQuestion`] per question set — its session, the questions, the turn thread's
+    /// reply channel and the connections that were shown it. Owned by this thread and never
+    /// blocked on: dispatch records a question, returns, and settles it later from whichever
+    /// frame resolves it (`question/respond`, `turn/interrupt`, a disconnect, the turn ending, the
+    /// turn thread's own timeout report). Empty unless `turn_threads` is `true` — only a
+    /// `ThreadedUser` ever asks, and the inline path is wired `NoUser`.
+    questions: Questions,
     /// concurrent-turns-plan.md Task 8 (concurrent-turns.md §6.3, **bug fix — the settlement
     /// that never reached its parent**): the settlement follow-up bodies
     /// [`Server::settle_detached_child`] has handed to a LIVE parent turn (§6.3 path (a),
@@ -2659,6 +2672,7 @@ impl Server {
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
+            questions: Questions::new(),
             pending_child_follow_ups: std::collections::BTreeMap::new(),
             detached_children: std::collections::BTreeSet::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
@@ -2726,6 +2740,7 @@ impl Server {
             turn_threads: false,
             turns: std::collections::BTreeMap::new(),
             turn_approvals: std::collections::BTreeMap::new(),
+            questions: Questions::new(),
             pending_child_follow_ups: std::collections::BTreeMap::new(),
             detached_children: std::collections::BTreeSet::new(),
             // PROVENANCE: see the field's own doc — concurrent-turns.md §4.3's worked example,
@@ -3166,11 +3181,21 @@ impl Server {
                 // eviction (and, for `LOCAL`, the `detach_control_writer` call just above) may
                 // have made it newly true, and fail every live turn's pending approval closed
                 // rather than waiting for its `Ask` to time out.
-                if self.local_writer.is_none() && self.connections().is_idle() {
+                if self.nobody_can_hear() {
                     self.fail_pending_approvals_no_listener();
+                    // The T3a brief: a question is a prompt like an approval, and when the last
+                    // listener goes away the turn parked on it must not wait out the timeout
+                    // either — it is told that nobody is left to ask.
+                    self.fail_pending_questions_no_listener();
                 }
             }
             Inbound::Store(op, reply) => self.handle_store_op(op, reply),
+            Inbound::Ask {
+                session,
+                questions,
+                reply,
+            } => self.handle_ask(session, questions, reply),
+            Inbound::AskTimedOut { question } => self.handle_ask_timed_out(question),
             Inbound::TurnFinished {
                 session,
                 turn,
@@ -3397,7 +3422,7 @@ impl Server {
     ) -> ApprovalReply {
         // The identical fallback guard `ControlInbox::request_approval` runs (its own doc has
         // the argument): nobody could possibly hear the broadcast, so mint nothing.
-        if self.local_writer.is_none() && self.connections().is_idle() {
+        if self.nobody_can_hear() {
             return ApprovalReply::NoListener;
         }
         let approval = self.controls.mint_approval();
@@ -3498,6 +3523,218 @@ impl Server {
         }
     }
 
+    /// Whether no connection is left that could hear a prompt: no `LOCAL` writer attached AND an
+    /// idle `Connections`. This is the guard `ControlInbox::request_approval` runs before it
+    /// falls back instead of waiting (its own doc has the argument: with no listener and no way
+    /// for one to arrive, waiting out a timeout for an answer nobody heard is fail-stuck, not
+    /// fail-safe), spelled over this thread's own fields — and the ONE definition of it on the
+    /// dispatch side: [`Server::handle_mint_approval`] asks it at mint time, [`Server::handle_ask`]
+    /// at ask time, and `Inbound::Disconnected` asks it again when the last listener leaves
+    /// mid-wait.
+    fn nobody_can_hear(&self) -> bool {
+        self.local_writer.is_none() && self.connections().is_idle()
+    }
+
+    /// [`Inbound::Ask`]'s handler: a threaded turn's `ask_user` call (the T3a brief). **Never
+    /// blocks** — it records the question and returns; the turn thread that asked is the one
+    /// waiting, and a later frame settles the question ([`Server::dispatch_question_response`],
+    /// `turn/interrupt`, a disconnect, the turn ending, [`Server::handle_ask_timed_out`]).
+    ///
+    /// If nothing could hear it — [`Server::nobody_can_hear`], the same test
+    /// `ControlInbox::request_approval` falls back on — the turn thread is told `NobodyToAsk` at
+    /// once, no id is minted and nothing is sent. Otherwise: mint the next id, tell the turn
+    /// thread what it is (it names it if its wait runs out), send `question/request` to every
+    /// connection subscribed to `session` (the set `handle_mint_approval` sends an
+    /// `approval/request` to) and record which of them it reached. A connection attached but not
+    /// subscribed hears nothing now and is sent the question when it subscribes
+    /// ([`Server::replay_pending_questions`]).
+    fn handle_ask(
+        &mut self,
+        session: SessionId,
+        questions: Vec<hephaestus_core::Question>,
+        reply: std::sync::mpsc::Sender<AskReply>,
+    ) {
+        if self.nobody_can_hear() {
+            let _ = reply.send(AskReply::Outcome(hephaestus_core::AskOutcome::NobodyToAsk));
+            return;
+        }
+        let question = self.questions.mint();
+        // A reply that cannot be delivered means the turn thread is already gone: there is
+        // nobody to ask for, and nothing has been sent to any client yet.
+        if reply.send(AskReply::Asked(question)).is_err() {
+            return;
+        }
+        let prompts = prompts_of(&questions);
+        let listeners: Vec<ConnectionId> = self.subs_mut().subscribers(&session).collect();
+        let mut told = Vec::new();
+        for connection in listeners {
+            let frame = notification(Notification::QuestionRequest {
+                question,
+                session: session.clone(),
+                questions: prompts.clone(),
+            });
+            if self
+                .writer_for(connection)
+                .is_some_and(|writer| writer.send(frame).is_ok())
+            {
+                told.push(connection);
+            }
+        }
+        self.questions.insert(
+            question,
+            PendingQuestion {
+                session,
+                questions,
+                prompts,
+                reply,
+                told,
+            },
+        );
+    }
+
+    /// [`Inbound::AskTimedOut`]'s handler: the turn thread's wait ran out and it is already
+    /// returning `TimedOut`, so there is no one left to reply to — drop the entry and tell every
+    /// connection that was shown the question it is over. A question already settled (the answer
+    /// won the race) is simply absent, and this does nothing.
+    fn handle_ask_timed_out(&mut self, question: QuestionId) {
+        if let Some(pending) = self.questions.take(question) {
+            self.dismiss_question(question, &pending);
+        }
+    }
+
+    /// Sends `question/resolved` to every connection `pending` was shown to, in the order they
+    /// were told, and nothing else: it does not touch the registry and does not answer the turn
+    /// thread. Best-effort per recipient, like every other `*/resolved` send in this file.
+    fn dismiss_question(&self, question: QuestionId, pending: &PendingQuestion) {
+        for connection in &pending.told {
+            let frame = notification(Notification::QuestionResolved {
+                question,
+                session: pending.session.clone(),
+            });
+            if let Some(writer) = self.writer_for(*connection) {
+                let _ = writer.send(frame);
+            }
+        }
+    }
+
+    /// Settles a question that has already been removed from the registry: delivers `outcome` to
+    /// the turn thread, THEN sends `question/resolved` to everyone who was shown it. Returns
+    /// whether the turn thread was still there to receive it — `false` means its wait ended an
+    /// instant earlier (it is returning `TimedOut` and its `Inbound::AskTimedOut` is queued
+    /// behind this frame), which [`Server::dispatch_question_response`] reports to the human as
+    /// a question that no longer exists rather than as an answer that was heard.
+    fn finish_question(
+        &self,
+        question: QuestionId,
+        pending: PendingQuestion,
+        outcome: hephaestus_core::AskOutcome,
+    ) -> bool {
+        let delivered = pending.reply.send(AskReply::Outcome(outcome)).is_ok();
+        self.dismiss_question(question, &pending);
+        delivered
+    }
+
+    /// `question/respond`'s handler (the T3a brief). An unknown or already-resolved id is
+    /// `ErrorData::Question`. A known one is checked against the questions it asked
+    /// ([`validate_answers`]): a set that fails is `-32602` and **the question stays pending**, so
+    /// the client can correct and resend. A valid set (or a dismissal, `answers: None`) removes
+    /// the entry, answers the turn thread (`Answered` or `Declined`), sends `question/resolved` to
+    /// every connection that was shown the question — the answering one included — and answers
+    /// the request. The first valid answer wins; a second names an id that no longer exists.
+    fn dispatch_question_response(
+        &mut self,
+        id: RequestId,
+        question: QuestionId,
+        answers: Option<Vec<QuestionAnswer>>,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let Some(pending) = self.questions.get(question) else {
+            return emit(error_data(Some(id), ErrorData::Question { question }));
+        };
+        let outcome = match answers {
+            None => hephaestus_core::AskOutcome::Declined,
+            Some(answers) => match validate_answers(&pending.questions, &answers) {
+                Ok(valid) => hephaestus_core::AskOutcome::Answered(valid),
+                Err(detail) => {
+                    return emit(error_frame(Some(id), RpcError::invalid_params(detail)));
+                }
+            },
+        };
+        let pending = self
+            .questions
+            .take(question)
+            .expect("looked up a moment ago, on the one thread that owns the registry");
+        if self.finish_question(question, pending, outcome) {
+            emit(ok(Some(id), Response::QuestionRecorded { question }));
+        } else {
+            emit(error_data(Some(id), ErrorData::Question { question }));
+        }
+    }
+
+    /// `turn/interrupt`'s half of the questions (the T3a brief): every question `session`'s turn
+    /// is parked on is settled `Cancelled` and dismissed. `core` polls for an interrupt only at
+    /// the step boundary, so without this a turn blocked in `ask_user` could not end before the
+    /// question's own timeout. Called AFTER the `RoutedControl::Interrupt` was sent to the turn,
+    /// never before: the reply wakes the turn thread, and the interrupt must already be waiting
+    /// for the boundary poll it reaches next, or the turn would take one more step.
+    fn cancel_pending_questions(&mut self, session: &SessionId) {
+        for (question, pending) in self
+            .questions
+            .take_where(|pending| &pending.session == session)
+        {
+            self.finish_question(question, pending, hephaestus_core::AskOutcome::Cancelled);
+        }
+    }
+
+    /// A turn that ends with a question still pending for its session (it should not happen: the
+    /// turn thread is the only thing that waits on one, and it leaves only by an outcome or a
+    /// timeout report) drops the entry and tells everyone who was shown it that it is over. There
+    /// is no turn thread left to answer, so nothing is replied.
+    fn drop_questions_of(&mut self, session: &SessionId) {
+        for (question, pending) in self
+            .questions
+            .take_where(|pending| &pending.session == session)
+        {
+            self.dismiss_question(question, &pending);
+        }
+    }
+
+    /// The questions' half of "the last listener went away" (`Inbound::Disconnected`, beside
+    /// [`Server::fail_pending_approvals_no_listener`]): every pending question is settled
+    /// `NobodyToAsk` — the same outcome a question asked with nobody attached gets — rather than
+    /// left to wait out the timeout for an answer nobody can give.
+    fn fail_pending_questions_no_listener(&mut self) {
+        for (question, pending) in self.questions.take_where(|_| true) {
+            self.finish_question(question, pending, hephaestus_core::AskOutcome::NobodyToAsk);
+        }
+    }
+
+    /// Ruling A6 for questions (the T3a brief): a connection that subscribes while `session`'s
+    /// turn is parked on a question — a reconnect, a roster switch onto a working session — is
+    /// sent the SAME `QuestionId` and the SAME prompts every earlier recipient got, and joins
+    /// `told`, the one set `question/resolved` drains. Ordered after the `Subscribed` response
+    /// and the historical range, like [`Server::replay_threaded_pending_approval`]; silent for a
+    /// connection that was already shown the question (a client that subscribes twice is not
+    /// owed two copies).
+    fn replay_pending_questions(
+        &mut self,
+        from: ConnectionId,
+        session: &SessionId,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        for (question, pending) in self.questions.of_session_mut(session) {
+            if pending.told.contains(&from) {
+                continue;
+            }
+            emit(notification(Notification::QuestionRequest {
+                question,
+                session: session.clone(),
+                questions: pending.prompts.clone(),
+            }));
+            pending.told.push(from);
+        }
+    }
+
     /// `TurnDelegate::begin`'s steps 4-5 (subagents.md §8.4(c)) — `create_session` +
     /// `author_preamble` — for [`StoreOp::BeginChild`], factored out of
     /// [`Server::handle_store_op`] so its own `?`-heavy body doesn't have to share a `match`
@@ -3526,9 +3763,10 @@ impl Server {
         // `ParentLink` for a plain lineage session without ever calling this function.
         self.detached_children.insert(child.clone());
         let mut tools = self.ingredients.catalog();
-        if req.strip_task_tool {
-            tools.retain(|t| t.name() != hephaestus_core::config::TASK_TOOL_NAME);
-        }
+        // The one place a child's `Preamble` tool list is cut (`crate::delegate::child_tools`'s
+        // own doc): `task` at `max_depth`, and `ask_user` always — this arm serves a threaded
+        // parent's blocking child and every detached child alike.
+        crate::delegate::child_tools(&mut tools, req.strip_task_tool);
         let prompt = build_system_prompt(Path::new(&req.cwd), self.home_dir.as_deref(), &tools);
         let store = self
             .store
@@ -3578,6 +3816,15 @@ impl Server {
     /// `bool` return every caller discarded is gone too. No production path calls this.
     pub fn set_approval_timeout(&mut self, timeout: std::time::Duration) {
         self.controls.set_approval_timeout(timeout);
+    }
+
+    /// Overrides the question wait's [`crate::questions::QUESTION_TIMEOUT`] (30 min, the same
+    /// number as `APPROVAL_TIMEOUT`) — a TEST seam only, the shape [`Server::set_approval_timeout`]
+    /// has: the timeout test must not sleep 30 minutes. Read once per `turn/submit`, on dispatch
+    /// (`Server::turn_seam_inputs`), and handed to the turn thread's `ThreadedUser`. No
+    /// production path calls this.
+    pub fn set_question_timeout(&mut self, timeout: std::time::Duration) {
+        self.questions.set_timeout(timeout);
     }
 
     /// Handles exactly one message on `ConnectionId::LOCAL`, returning everything to send: the
@@ -4238,12 +4485,23 @@ impl Server {
                     // tool, which is the only shape a live descendant can take before Task 8's
                     // background detach lands (this function's own doc on
                     // `live_descendants_innermost_first`).
-                    for descendant in self.live_descendants_innermost_first(&session) {
-                        if let Some(child_live) = self.turns.get(&descendant) {
+                    let descendants = self.live_descendants_innermost_first(&session);
+                    for descendant in &descendants {
+                        if let Some(child_live) = self.turns.get(descendant) {
                             let _ = child_live.controls.send(RoutedControl::Interrupt);
                         }
                     }
                     let _ = live.controls.send(RoutedControl::Interrupt);
+                    // The T3a brief: a turn parked on an `ask_user` question cannot reach the
+                    // boundary poll that would end it (`core` polls for an interrupt only at the
+                    // step boundary), so without this it could not end before the question's own
+                    // timeout. Every interrupt above is already waiting in its turn's inbox, which
+                    // is the order `cancel_pending_questions`' own doc requires; the same
+                    // innermost-first order the interrupts went out in.
+                    for descendant in &descendants {
+                        self.cancel_pending_questions(descendant);
+                    }
+                    self.cancel_pending_questions(&session);
                     return emit(ok(Some(id), Response::Interrupted { session }));
                 }
                 // Idle interrupt: `-32008`, deliberately NOT idempotent success (spec
@@ -4290,6 +4548,14 @@ impl Server {
                 // either way `-32007` (spec §6.4.4), and the real pending request, if any, is
                 // untouched.
                 emit(error_data(Some(id), ErrorData::Approval { approval }));
+            }
+
+            // The T3a brief: `approval/respond`'s sibling — a control method that names no
+            // session and is accepted while a turn runs (on a threaded server every request
+            // reaches here whether or not a turn is live, so there is nothing to intercept).
+            // Gated by the same `Capability::Approvals` arm in `handle_emit`.
+            Request::QuestionResponse { question, answers } => {
+                self.dispatch_question_response(id, question, answers, emit)
             }
 
             Request::Compact {
@@ -5485,7 +5751,7 @@ impl Server {
         // own field doc, `delegate.rs`). Handed to `TurnDelegate::new` below so `TurnDelegate::
         // detach` can reach dispatch the same way `ChannelTurnDelegate` already does.
         let ops = self.inbound_sender();
-        let (providers, tools, policy, approver, cfg) = match self
+        let (providers, mut tools, policy, approver, cfg) = match self
             .ingredients
             .build(Path::new(&summary.cwd), &summary.model)
         {
@@ -5500,6 +5766,11 @@ impl Server {
                 ));
             }
         };
+        // The T3a brief: a detached child's own tool list leaves `ask_user` out here too — the
+        // same strip `spawn_turn_thread` makes for the same child on the threaded path.
+        if self.detached_children.contains(&session) {
+            crate::delegate::child_tools(&mut tools, false);
+        }
 
         // concurrent-turns-plan.md Task 4c (2026-09-21): `self.ingredients.mcp()`, `self.hooks`
         // and `self.hook_reaper` are read ONCE, right here, through the single seam-input
@@ -5771,10 +6042,19 @@ impl Server {
                     // turn's `Agent` gets cannot differ between the two paths (which is exactly
                     // what it silently did between Task 3c's selector flip and this task). The
                     // web adapter goes in through it too (webfetch-plan.md Task 11).
+                    // The T3a brief (`ask_user`): `NoUser` on THIS path, and only because of
+                    // what this path is. It is test-only (every real daemon threads its turns), and
+                    // the dispatch thread runs the turn itself, so a `ThreadedUser` here would send
+                    // an `Inbound::Ask` and then block waiting for dispatch to answer it — dispatch
+                    // being the very thread that is blocked. `ask_user` therefore answers
+                    // `NobodyToAsk` at once on a bare `Server`, which is also the honest answer: a
+                    // bare `Server` driven through `handle` has no way to put a question to anyone
+                    // while the turn runs.
                     install_turn_seams(
                         &mut agent,
                         observing_mcp.as_ref(),
                         seams.web.as_deref(),
+                        &hephaestus_core::NoUser,
                         &mut compaction_hooks,
                         &mut tool_hooks,
                     );
@@ -5986,6 +6266,7 @@ impl Server {
             mcp,
             web: self.ingredients.web(),
             pins,
+            question_timeout: self.questions.timeout(),
             catalog,
             cwd,
             at,
@@ -6303,11 +6584,18 @@ impl Server {
                     // `turn/submit` makes (`dispatch_submit_turn`'s own doc on the branch point
                     // explains why calling it a second time, on dispatch, would be a defect for
                     // any `AgentIngredients` whose `build()` has a side effect).
-                    let (providers, tools, policy, approver, cfg) =
+                    let (providers, mut tools, policy, approver, cfg) =
                         match ingredients.build(&cwd, &model) {
                             Ok(parts) => parts,
                             Err(detail) => return TurnOutcome::ConstructFailed(detail),
                         };
+                    // The T3a brief: a DETACHED child's own tool list leaves `ask_user` out, as
+                    // its `Preamble` already did (`handle_begin_child`) — a child cannot reach a
+                    // human (subagents.md §5.3). `task` is left as `build()` answered: whether a
+                    // detached child at `max_depth` keeps it is not this task's to change.
+                    if is_child {
+                        crate::delegate::child_tools(&mut tools, false);
+                    }
                     // permission-modes-plan.md Task 6 item 4: the SAME `wrap_session_policy`
                     // call `dispatch_submit_turn_inline` makes after its own mcp-pin match —
                     // and since concurrent-turns-plan.md Task 4c there IS such a match here
@@ -6360,6 +6648,18 @@ impl Server {
                     let mut compaction_hooks = seams
                         .compaction_hooks(&session, CompactionLogReader::Routed(ops.clone()));
                     let mut tool_hooks = seams.tool_hooks(&session);
+                    // The T3a brief (`ask_user`): the turn's user seam, built here beside the
+                    // other seams because the `Agent` borrows it for the whole turn. A
+                    // DETACHED child cannot reach a human (subagents.md §5.3: its policy is
+                    // wrapped in `NoAsk` for the same reason), so it gets `NoUser`, and its tool
+                    // list above has no `ask_user` to call.
+                    let threaded_user =
+                        ThreadedUser::new(ops.clone(), session.clone(), seams.question_timeout);
+                    let user: &dyn hephaestus_core::UserOperations = if is_child {
+                        &hephaestus_core::NoUser
+                    } else {
+                        &threaded_user
+                    };
                     match Agent::new(
                         &mut sink,
                         clock_ref,
@@ -6401,6 +6701,7 @@ impl Server {
                                 &mut agent,
                                 observing_mcp.as_ref(),
                                 seams.web.as_deref(),
+                                user,
                                 &mut compaction_hooks,
                                 &mut tool_hooks,
                             );
@@ -6532,6 +6833,9 @@ impl Server {
             );
             return;
         };
+        // The T3a brief: a turn that ends with a question still pending for its session (it should
+        // not happen) drops the entry and dismisses every dialog showing it.
+        self.drop_questions_of(&session);
         // concurrent-turns-plan.md Task 4: best-effort cleanup for a turn that ends while an
         // approval was still pending (a `SinkFailed`/`Panicked` turn that never reached its own
         // `ThreadedApprover::request` wait's exit — the ordinary case always sends `StoreOp::
@@ -7641,6 +7945,8 @@ impl Server {
             .expect("subs is Some whenever no turn is in progress (plan Task 5)");
         subscribe_at_seam(store, subs, from, id, session.clone(), from_seq, None, emit);
         self.replay_threaded_pending_approval(from, &session, emit);
+        // The T3a brief: a question the turn is parked on is replayed the same way.
+        self.replay_pending_questions(from, &session, emit);
     }
 
     /// Ruling A6 (spec §1.6) for a THREADED turn (concurrent-turns-plan.md Task 4c, 2026-09-21):
@@ -8394,6 +8700,11 @@ pub(crate) struct TurnSeamInputs {
     /// argument). `None` when no store is open, and then the policy is left exactly as
     /// `AgentIngredients::build` returned it.
     pins: Option<Arc<crate::mcp_pins::PinStore>>,
+    /// How long a threaded turn's `ask_user` call waits for a human: `Server::questions`' wait
+    /// ([`crate::questions::QUESTION_TIMEOUT`] unless the test seam shrank it), read ONCE here
+    /// and moved into the turn thread with the rest, where it goes to the `ThreadedUser`. The
+    /// inline path, which is wired `NoUser`, ignores it.
+    question_timeout: std::time::Duration,
     /// The session's FROZEN skills catalog (skills-plan.md Task 10, Ruling S9), read before the
     /// turn ran — never re-rendered later.
     catalog: Option<String>,
@@ -8513,10 +8824,17 @@ fn wrap_pin_policy(
 /// keeps `AgentIngredients::web`'s default, which then leaves the `Agent` on `NoWeb`. A child
 /// does not come through here: both delegates (`delegate.rs`) read `AgentIngredients::web()`
 /// themselves and call `set_web` on the child's own `Agent`.
+///
+/// **`user` is the fifth seam (the T3a brief, `ask_user`), and the one that differs by path.** A
+/// threaded turn passes a `ThreadedUser` over the turn's own inbound sender; the inline path
+/// passes `NoUser`, with the reason written at its call site. A BLOCKING child does not come
+/// through here either: both delegates (`delegate.rs`) wire `NoUser` on the child's own `Agent`,
+/// because a child cannot reach a human (subagents.md §5.3).
 fn install_turn_seams<'a>(
     agent: &mut Agent<'a>,
     mcp: Option<&'a crate::mcp_ops::ObservingMcp<'a>>,
     web: Option<&'a dyn hephaestus_core::WebOperations>,
+    user: &'a dyn hephaestus_core::UserOperations,
     compaction_hooks: &'a mut ServerCompactionHooks,
     tool_hooks: &'a mut crate::hooks::ServerToolHooks,
 ) {
@@ -8532,6 +8850,10 @@ fn install_turn_seams<'a>(
     if let Some(web) = web {
         agent.set_web(web);
     }
+    // The T3a brief (`ask_user`): beside `set_web`, the identical shape, except that the seam is
+    // always present — `user` is `ThreadedUser` on a threaded turn and `NoUser` where nothing can
+    // be asked (the inline path, a detached child), never an `Option`.
+    agent.set_user(user);
     agent.set_compaction_hooks(compaction_hooks);
     // hooks-plan.md Task 10 (hooks.md §4.2): beside `set_compaction_hooks`, the identical shape.
     agent.set_tool_hooks(tool_hooks);
@@ -9310,7 +9632,10 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::WebsearchKey(_)
         // `McpServers` carries only an action tag and, for `save`, a name and a server
         // definition of strings — no `ContentBlock` anywhere in its shape either.
-        | Request::McpServers(_) => false,
+        | Request::McpServers(_)
+        // `QuestionResponse` carries a `QuestionId` and, for an answer, labels and text as
+        // `String`s — no `ContentBlock` anywhere in its shape either (the T3a brief).
+        | Request::QuestionResponse { .. } => false,
     }
 }
 
@@ -9400,6 +9725,8 @@ fn describe(data: &ErrorData) -> String {
         ErrorData::SkillUnreadable { name, reason } => {
             format!("skill {name:?} unreadable: {reason}")
         }
+        // The T3a brief: a `question/respond` for an id that is not pending.
+        ErrorData::Question { question } => format!("unknown question {question:?}"),
     }
 }
 
@@ -11504,7 +11831,11 @@ mod tests {
             Inbound::TurnFinished { .. } => {
                 panic!("the turn finished before sending any StoreOp — nothing to drop here")
             }
-            Inbound::Connected { .. } | Inbound::Frame { .. } | Inbound::Malformed { .. } => {
+            Inbound::Connected { .. }
+            | Inbound::Frame { .. }
+            | Inbound::Malformed { .. }
+            | Inbound::Ask { .. }
+            | Inbound::AskTimedOut { .. } => {
                 panic!("expected Inbound::Store — the only thing a turn thread ever sends first")
             }
             Inbound::Disconnected { .. } => {
@@ -11536,6 +11867,8 @@ mod tests {
             | Inbound::Connected { .. }
             | Inbound::Frame { .. }
             | Inbound::Malformed { .. }
+            | Inbound::Ask { .. }
+            | Inbound::AskTimedOut { .. }
             | Inbound::Disconnected { .. } => {
                 panic!("expected Inbound::TurnFinished")
             }
@@ -18998,6 +19331,12 @@ mod tests {
                     Notification::ApprovalResolved { approval, .. } => {
                         format!("notif:approval_resolved:{}", approval.0)
                     }
+                    Notification::QuestionRequest { question, .. } => {
+                        format!("notif:question_request:{}", question.0)
+                    }
+                    Notification::QuestionResolved { question, .. } => {
+                        format!("notif:question_resolved:{}", question.0)
+                    }
                 },
             })
             .collect()
@@ -19094,6 +19433,8 @@ mod tests {
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
+                    Inbound::Ask { .. } => "ask".to_string(),
+                    Inbound::AskTimedOut { .. } => "ask_timed_out".to_string(),
                 })
             ),
         }
@@ -20581,6 +20922,8 @@ mod tests {
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
+                    Inbound::Ask { .. } => "ask".to_string(),
+                    Inbound::AskTimedOut { .. } => "ask_timed_out".to_string(),
                 })
             ),
         }
@@ -21838,6 +22181,8 @@ mod tests {
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
+                    Inbound::Ask { .. } => "ask".to_string(),
+                    Inbound::AskTimedOut { .. } => "ask_timed_out".to_string(),
                 })
             ),
         }
@@ -21892,6 +22237,12 @@ mod tests {
                     }
                     Notification::ApprovalResolved { approval, .. } => {
                         format!("notif:approval_resolved:{}", approval.0)
+                    }
+                    Notification::QuestionRequest { question, .. } => {
+                        format!("notif:question_request:{}", question.0)
+                    }
+                    Notification::QuestionResolved { question, .. } => {
+                        format!("notif:question_resolved:{}", question.0)
                     }
                 },
             })
@@ -24940,7 +25291,8 @@ mod tests {
     /// already uses: scans the PRODUCTION half of this file (everything before `mod tests`, so
     /// this test's own string literals can never self-match) for each function's body and
     /// asserts (a) both call [`install_turn_seams`], and (b) NEITHER calls `agent.set_mcp(`,
-    /// `agent.set_web(`, `agent.set_compaction_hooks(` or `agent.set_tool_hooks(` directly —
+    /// `agent.set_web(`, `agent.set_user(`, `agent.set_compaction_hooks(` or
+    /// `agent.set_tool_hooks(` directly —
     /// because a direct call added to one path and not the other is exactly the drift that
     /// produced this task: the threaded path ran with none of the three from Task 3c's selector
     /// flip (which made it the only path a real daemon takes) until 2026-09-21, and
@@ -24979,6 +25331,7 @@ mod tests {
             for direct in [
                 "agent.set_mcp(",
                 "agent.set_web(",
+                "agent.set_user(",
                 "agent.set_compaction_hooks(",
                 "agent.set_tool_hooks(",
             ] {
@@ -26356,5 +26709,860 @@ mod tests {
             },
         );
         assert_eq!(server.ingredients.mcp_catalog(), None);
+    }
+}
+
+/// The `ask_user` handlers (the T3a brief), driven by hand: every test builds a bare `Server`,
+/// feeds it the very `Inbound` values a turn thread and a connection would send, and reads the
+/// reply channel and the connections' writers — no turn thread, no pipe, no clock. The same
+/// handlers run end to end over a real threaded turn in `crates/server/tests/ask_user_e2e.rs`;
+/// what this module adds is every branch that file cannot reach without a race (a late
+/// subscriber, an answer that arrives after the turn gave up, the last listener leaving).
+#[cfg(test)]
+mod ask_user_tests {
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    use hephaestus_core::{Answer, AskOutcome, Question, QuestionOption as CoreOption};
+    use hephaestus_events::SessionId;
+    use hephaestus_protocol::{QuestionPrompt, SessionSummary};
+
+    use super::*;
+    use crate::store::FixedClock;
+
+    fn server() -> Server {
+        Server::new(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+        )
+    }
+
+    fn msg(id: u64, request: Request) -> ClientMessage {
+        ClientMessage {
+            jsonrpc: JsonRpcVersion,
+            id: Some(RequestId::Number(id)),
+            request,
+        }
+    }
+
+    /// Everything one request answered with, in the order it was emitted.
+    fn handle(
+        server: &mut Server,
+        from: ConnectionId,
+        id: u64,
+        request: Request,
+    ) -> Vec<ServerMessage> {
+        let mut out = Vec::new();
+        server.handle_emit(from, msg(id, request), &mut |frame| out.push(frame));
+        out
+    }
+
+    /// The single response a request produced, as `Ok` or `Err(RpcError)`.
+    fn outcome(frames: &[ServerMessage]) -> Result<Response, hephaestus_protocol::RpcError> {
+        match frames.last().expect("a request always answers") {
+            ServerMessage::Response(r) => match &r.outcome {
+                Outcome::Result(response) => Ok(response.clone()),
+                Outcome::Error(error) => Err(error.clone()),
+            },
+            other => panic!("expected the response last, got {other:?}"),
+        }
+    }
+
+    /// Connects and handshakes `connection`, returning the receiving end of its writer — where
+    /// every PUSH (`question/request`, `question/resolved`) arrives; a request's own answer goes
+    /// to `handle`'s collector instead.
+    fn attach(server: &mut Server, connection: ConnectionId) -> Receiver<ServerMessage> {
+        let (tx, rx) = mpsc::channel();
+        server.handle_inbound(Inbound::Connected {
+            connection,
+            writer: tx,
+        });
+        let init = handle(
+            server,
+            connection,
+            1,
+            Request::Initialize {
+                protocol_version: PROTOCOL_VERSION,
+                client: "ask-user-tests/0".to_string(),
+            },
+        );
+        assert!(matches!(outcome(&init), Ok(Response::Initialized { .. })));
+        rx
+    }
+
+    fn create_session(server: &mut Server, connection: ConnectionId) -> SessionId {
+        let frames = handle(
+            server,
+            connection,
+            2,
+            Request::CreateSession {
+                cwd: "/repo".to_string(),
+                model: "claude".to_string(),
+                parent: None,
+                forked_from: None,
+            },
+        );
+        match outcome(&frames) {
+            Ok(Response::SessionCreated {
+                summary: SessionSummary { id, .. },
+            }) => id,
+            other => panic!("expected SessionCreated, got {other:?}"),
+        }
+    }
+
+    fn subscribe(
+        server: &mut Server,
+        connection: ConnectionId,
+        session: &SessionId,
+    ) -> Vec<ServerMessage> {
+        let frames = handle(
+            server,
+            connection,
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: hephaestus_events::Seq(0),
+            },
+        );
+        assert!(
+            frames.iter().any(|f| matches!(
+                f,
+                ServerMessage::Response(r) if matches!(&r.outcome, Outcome::Result(Response::Subscribed { .. }))
+            )),
+            "subscribed: {frames:?}"
+        );
+        frames
+    }
+
+    /// One daemon with a session and one subscribed connection — the shape nearly every test
+    /// below starts from.
+    fn rig() -> (Server, SessionId, ConnectionId, Receiver<ServerMessage>) {
+        let mut server = server();
+        let connection = ConnectionId::FIRST_REMOTE;
+        let rx = attach(&mut server, connection);
+        let session = create_session(&mut server, connection);
+        subscribe(&mut server, connection, &session);
+        (server, session, connection, rx)
+    }
+
+    fn question() -> Question {
+        Question {
+            question: "Which database?".to_string(),
+            header: Some("Database".to_string()),
+            options: vec![
+                CoreOption {
+                    label: "SQLite".to_string(),
+                    description: Some("one file".to_string()),
+                },
+                CoreOption {
+                    label: "Postgres".to_string(),
+                    description: None,
+                },
+            ],
+            multiple: false,
+        }
+    }
+
+    /// A turn thread asking `question()`: returns the reply channel the turn thread would block on.
+    fn ask(server: &mut Server, session: &SessionId) -> Receiver<AskReply> {
+        let (reply, replies) = mpsc::channel();
+        server.handle_inbound(Inbound::Ask {
+            session: session.clone(),
+            questions: vec![question()],
+            reply,
+        });
+        replies
+    }
+
+    /// The pushes waiting on a connection's writer, as `(method, question id)` pairs.
+    fn pushes(rx: &Receiver<ServerMessage>) -> Vec<(&'static str, u64)> {
+        rx.try_iter()
+            .filter_map(|frame| match frame {
+                ServerMessage::Notification(n) => match n.notification {
+                    Notification::QuestionRequest { question, .. } => {
+                        Some(("question/request", question.0))
+                    }
+                    Notification::QuestionResolved { question, .. } => {
+                        Some(("question/resolved", question.0))
+                    }
+                    _ => None,
+                },
+                ServerMessage::Response(_) => None,
+            })
+            .collect()
+    }
+
+    fn answer_request(question: u64, answers: Option<Vec<QuestionAnswer>>) -> Request {
+        Request::QuestionResponse {
+            question: QuestionId(question),
+            answers,
+        }
+    }
+
+    fn pick(label: &str) -> QuestionAnswer {
+        QuestionAnswer {
+            selected: vec![label.to_string()],
+            text: None,
+        }
+    }
+
+    // ---- asking ----
+
+    /// With nobody attached the turn thread is told so at once, by the same test
+    /// `ControlInbox::request_approval` falls back on: no id is minted (the next question that
+    /// is asked gets the first), nothing is registered, and no frame is sent anywhere.
+    #[test]
+    fn ask_with_nobody_attached_is_answered_at_once_and_mints_nothing() {
+        let mut server = server();
+        let session = SessionId::new("s1");
+        let replies = ask(&mut server, &session);
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Outcome(AskOutcome::NobodyToAsk))
+        ));
+        assert!(
+            replies.try_recv().is_err(),
+            "exactly one word, and it is the outcome"
+        );
+        assert_eq!(server.questions.len(), 0);
+
+        // A connection arrives; the next question is the FIRST id: nothing was burned.
+        let connection = ConnectionId::FIRST_REMOTE;
+        let rx = attach(&mut server, connection);
+        let session = create_session(&mut server, connection);
+        subscribe(&mut server, connection, &session);
+        let replies = ask(&mut server, &session);
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Asked(QuestionId(0)))
+        ));
+        assert_eq!(pushes(&rx), vec![("question/request", 0)]);
+    }
+
+    #[test]
+    fn nobody_can_hear_is_the_one_predicate_every_dispatch_prompt_uses() {
+        let src = include_str!("dispatch.rs");
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        // Code only: a comment may quote the predicate in prose.
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let predicate = "self.local_writer.is_none() && self.connections().is_idle()";
+        assert_eq!(
+            code.matches(predicate).count(),
+            1,
+            "the test `ControlInbox::request_approval` falls back on has ONE spelling on the \
+             dispatch side: `nobody_can_hear`"
+        );
+        assert_eq!(
+            code.matches("self.nobody_can_hear()").count(),
+            3,
+            "its three callers: the approval mint, the question ask, and the disconnect that \
+             re-asks it when the last listener leaves"
+        );
+    }
+
+    /// The turn thread's first word is the id, and the question goes to the session's
+    /// subscribers — not to a connection that is attached but watching nothing.
+    #[test]
+    fn ask_tells_the_turn_its_id_then_sends_the_request_to_the_sessions_subscribers_only() {
+        let (mut server, session, c1, rx1) = rig();
+        let c2 = ConnectionId(c1.0 + 1);
+        let rx2 = attach(&mut server, c2);
+
+        let replies = ask(&mut server, &session);
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Asked(QuestionId(0)))
+        ));
+        assert!(
+            replies.try_recv().is_err(),
+            "no outcome until somebody settles it"
+        );
+
+        assert_eq!(pushes(&rx1), vec![("question/request", 0)]);
+        assert_eq!(
+            pushes(&rx2),
+            vec![],
+            "attached but not subscribed: not told"
+        );
+        let pending = server.questions.get(QuestionId(0)).expect("recorded");
+        assert_eq!(pending.session, session);
+        assert_eq!(pending.told, vec![c1]);
+        assert_eq!(pending.questions, vec![question()]);
+    }
+
+    /// The `question/request` itself: the id, the session, and every field of every question.
+    #[test]
+    fn the_request_carries_the_id_the_session_and_the_prompts() {
+        let (mut server, session, _c1, rx1) = rig();
+        let _replies = ask(&mut server, &session);
+        let frame = rx1
+            .try_iter()
+            .find(|f| {
+                matches!(f, ServerMessage::Notification(n) if matches!(n.notification, Notification::QuestionRequest { .. }))
+            })
+            .expect("question/request");
+        let ServerMessage::Notification(n) = frame else {
+            unreachable!()
+        };
+        assert_eq!(
+            n.notification,
+            Notification::QuestionRequest {
+                question: QuestionId(0),
+                session,
+                questions: vec![QuestionPrompt {
+                    question: "Which database?".to_string(),
+                    header: Some("Database".to_string()),
+                    options: vec![
+                        hephaestus_protocol::QuestionOption {
+                            label: "SQLite".to_string(),
+                            description: Some("one file".to_string()),
+                        },
+                        hephaestus_protocol::QuestionOption {
+                            label: "Postgres".to_string(),
+                            description: None,
+                        },
+                    ],
+                    multiple: false,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn ids_are_strictly_increasing_across_questions() {
+        let (mut server, session, _c1, _rx1) = rig();
+        let first = ask(&mut server, &session);
+        let second = ask(&mut server, &session);
+        assert!(matches!(
+            first.try_recv(),
+            Ok(AskReply::Asked(QuestionId(0)))
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Ok(AskReply::Asked(QuestionId(1)))
+        ));
+        assert_eq!(server.questions.len(), 2);
+    }
+
+    // ---- answering ----
+
+    /// A valid answer: the turn thread gets `Answered`, the entry is gone, everyone told gets
+    /// `question/resolved`, and the answering request is acknowledged `QuestionRecorded` — in that
+    /// order. A second answer to the same id finds nothing.
+    #[test]
+    fn a_valid_answer_replies_answered_resolves_everyone_told_and_is_recorded() {
+        let (mut server, session, c1, rx1) = rig();
+        let c2 = ConnectionId(c1.0 + 1);
+        let rx2 = attach(&mut server, c2);
+        subscribe(&mut server, c2, &session);
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        assert_eq!(pushes(&rx1), vec![("question/request", 0)]);
+        assert_eq!(pushes(&rx2), vec![("question/request", 0)]);
+
+        // The second connection answers.
+        let frames = handle(
+            &mut server,
+            c2,
+            10,
+            answer_request(0, Some(vec![pick("Postgres")])),
+        );
+        assert_eq!(
+            outcome(&frames),
+            Ok(Response::QuestionRecorded {
+                question: QuestionId(0)
+            })
+        );
+        match replies.try_recv() {
+            Ok(AskReply::Outcome(AskOutcome::Answered(answers))) => assert_eq!(
+                answers,
+                vec![Answer {
+                    selected: vec!["Postgres".to_string()],
+                    text: None
+                }]
+            ),
+            other => panic!("expected Answered, got {other:?}"),
+        }
+        assert_eq!(
+            pushes(&rx1),
+            vec![("question/resolved", 0)],
+            "the other client is told"
+        );
+        assert_eq!(
+            pushes(&rx2),
+            vec![("question/resolved", 0)],
+            "so is the one that answered"
+        );
+        assert_eq!(server.questions.len(), 0);
+
+        let again = handle(
+            &mut server,
+            c1,
+            11,
+            answer_request(0, Some(vec![pick("SQLite")])),
+        );
+        assert_eq!(
+            outcome(&again).unwrap_err().data,
+            Some(ErrorData::Question {
+                question: QuestionId(0)
+            }),
+            "the first valid answer won; the question no longer exists"
+        );
+    }
+
+    #[test]
+    fn free_text_and_labels_together_reach_the_turn_unchanged() {
+        let (mut server, session, c1, _rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let frames = handle(
+            &mut server,
+            c1,
+            10,
+            answer_request(
+                0,
+                Some(vec![QuestionAnswer {
+                    selected: vec!["SQLite".to_string()],
+                    text: Some("but keep it out of the repo".to_string()),
+                }]),
+            ),
+        );
+        assert!(outcome(&frames).is_ok());
+        match replies.try_recv() {
+            Ok(AskReply::Outcome(AskOutcome::Answered(answers))) => assert_eq!(
+                answers,
+                vec![Answer {
+                    selected: vec!["SQLite".to_string()],
+                    text: Some("but keep it out of the repo".to_string()),
+                }]
+            ),
+            other => panic!("expected Answered, got {other:?}"),
+        }
+    }
+
+    /// `answers: null` is a dismissal: the turn is told `Declined`, and the request is recorded.
+    #[test]
+    fn a_dismissal_replies_declined() {
+        let (mut server, session, c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        let frames = handle(&mut server, c1, 10, answer_request(0, None));
+        assert_eq!(
+            outcome(&frames),
+            Ok(Response::QuestionRecorded {
+                question: QuestionId(0)
+            })
+        );
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Outcome(AskOutcome::Declined))
+        ));
+        assert_eq!(pushes(&rx1), vec![("question/resolved", 0)]);
+        assert_eq!(server.questions.len(), 0);
+    }
+
+    /// Invalid answers are `-32602` and the question STAYS pending: nothing was replied, nothing
+    /// resolved, and a valid answer then works.
+    #[test]
+    fn invalid_answers_are_refused_with_invalid_params_and_the_question_stays_pending() {
+        let (mut server, session, c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        let invalid = [
+            Some(vec![]),
+            Some(vec![pick("SQLite"), pick("Postgres")]),
+            Some(vec![QuestionAnswer {
+                selected: vec![],
+                text: None,
+            }]),
+            Some(vec![QuestionAnswer {
+                selected: vec![],
+                text: Some("   ".to_string()),
+            }]),
+            Some(vec![pick("MySQL")]),
+            Some(vec![QuestionAnswer {
+                selected: vec!["SQLite".to_string(), "Postgres".to_string()],
+                text: None,
+            }]),
+        ];
+        for (n, answers) in invalid.into_iter().enumerate() {
+            let frames = handle(
+                &mut server,
+                c1,
+                20 + n as u64,
+                answer_request(0, answers.clone()),
+            );
+            let error = outcome(&frames).expect_err("refused");
+            assert_eq!(error.code, -32602, "{answers:?}: {error:?}");
+            assert!(
+                error.message.starts_with("question/respond: "),
+                "{}",
+                error.message
+            );
+            assert!(
+                replies.try_recv().is_err(),
+                "nothing replied for {answers:?}"
+            );
+            assert_eq!(server.questions.len(), 1, "still pending after {answers:?}");
+        }
+        assert_eq!(pushes(&rx1), vec![], "nothing resolved");
+
+        let frames = handle(
+            &mut server,
+            c1,
+            30,
+            answer_request(0, Some(vec![pick("SQLite")])),
+        );
+        assert!(outcome(&frames).is_ok(), "a valid answer then works");
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Outcome(AskOutcome::Answered(_)))
+        ));
+    }
+
+    #[test]
+    fn an_unknown_question_id_is_refused_and_touches_nothing() {
+        let (mut server, session, c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        let frames = handle(
+            &mut server,
+            c1,
+            10,
+            answer_request(99, Some(vec![pick("SQLite")])),
+        );
+        let error = outcome(&frames).unwrap_err();
+        assert_eq!(error.code, -32007);
+        assert_eq!(
+            error.data,
+            Some(ErrorData::Question {
+                question: QuestionId(99)
+            })
+        );
+        let frames = handle(&mut server, c1, 11, answer_request(99, None));
+        assert!(
+            outcome(&frames).is_err(),
+            "a dismissal of an unknown id is refused too"
+        );
+        assert!(replies.try_recv().is_err());
+        assert_eq!(server.questions.len(), 1, "the real question is untouched");
+        assert_eq!(pushes(&rx1), vec![]);
+    }
+
+    /// `question/respond` rides the existing `Approvals` capability: a build that does not serve
+    /// it refuses the method `NotYetServed { Approvals }`, never `-32601`, and there is no new
+    /// capability for it to name.
+    #[test]
+    fn question_respond_is_gated_by_the_approvals_capability() {
+        let mut server = server();
+        server.set_capabilities(Capabilities::v1_without_loop());
+        let connection = ConnectionId::FIRST_REMOTE;
+        let _rx = attach(&mut server, connection);
+        let frames = handle(&mut server, connection, 5, answer_request(0, None));
+        assert_eq!(
+            outcome(&frames).unwrap_err().data,
+            Some(ErrorData::NotYetServed {
+                capability: Capability::Approvals
+            })
+        );
+        assert_eq!(
+            Request::QuestionResponse {
+                question: QuestionId(0),
+                answers: None
+            }
+            .capability(),
+            Some(Capability::Approvals)
+        );
+    }
+
+    /// The turn gave up (its wait ran out) an instant before this answer arrived: the reply
+    /// channel is closed, so the answer was not heard — the human is told the question no longer
+    /// exists instead of that it was recorded, and the dialogs are still dismissed.
+    #[test]
+    fn an_answer_that_arrives_after_the_turn_gave_up_is_refused_as_an_unknown_question() {
+        let (mut server, session, c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _ = pushes(&rx1);
+        drop(replies);
+
+        let frames = handle(
+            &mut server,
+            c1,
+            10,
+            answer_request(0, Some(vec![pick("SQLite")])),
+        );
+        assert_eq!(
+            outcome(&frames).unwrap_err().data,
+            Some(ErrorData::Question {
+                question: QuestionId(0)
+            })
+        );
+        assert_eq!(pushes(&rx1), vec![("question/resolved", 0)]);
+        assert_eq!(server.questions.len(), 0);
+    }
+
+    // ---- everything else that settles a question ----
+
+    /// `turn/interrupt`'s half: only the interrupted session's questions are cancelled.
+    #[test]
+    fn cancelling_a_session_replies_cancelled_and_resolves_only_that_sessions_questions() {
+        let (mut server, session, c1, rx1) = rig();
+        let other = {
+            let frames = handle(
+                &mut server,
+                c1,
+                40,
+                Request::CreateSession {
+                    cwd: "/repo".to_string(),
+                    model: "claude".to_string(),
+                    parent: None,
+                    forked_from: None,
+                },
+            );
+            match outcome(&frames) {
+                Ok(Response::SessionCreated { summary }) => summary.id,
+                other => panic!("{other:?}"),
+            }
+        };
+        handle(
+            &mut server,
+            c1,
+            41,
+            Request::Subscribe {
+                session: other.clone(),
+                from_seq: hephaestus_events::Seq(0),
+            },
+        );
+        let mine = ask(&mut server, &session);
+        let mine_second = ask(&mut server, &session);
+        let theirs = ask(&mut server, &other);
+        let _ = (mine.try_recv(), mine_second.try_recv(), theirs.try_recv());
+        let _ = pushes(&rx1);
+
+        server.cancel_pending_questions(&session);
+
+        for replies in [&mine, &mine_second] {
+            assert!(matches!(
+                replies.try_recv(),
+                Ok(AskReply::Outcome(AskOutcome::Cancelled))
+            ));
+        }
+        assert!(
+            theirs.try_recv().is_err(),
+            "the other session's question is untouched"
+        );
+        assert_eq!(
+            pushes(&rx1),
+            vec![("question/resolved", 0), ("question/resolved", 1)]
+        );
+        assert_eq!(server.questions.len(), 1);
+    }
+
+    /// `turn/interrupt` really does call it, after the interrupt is sent to the turn: asserted
+    /// against the source, in the idiom `inline_and_threaded_turns_install_the_same_seams` uses.
+    #[test]
+    fn the_interrupt_arm_cancels_the_questions_after_it_has_signalled_the_turn() {
+        let src = include_str!("dispatch.rs");
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let arm = production
+            .split("Request::Interrupt { session } => {")
+            .nth(1)
+            .expect("the Interrupt arm exists")
+            .split("Request::TurnDiff {")
+            .next()
+            .unwrap();
+        let signalled = arm
+            .find("live.controls.send(RoutedControl::Interrupt)")
+            .expect("the turn is signalled");
+        let cancelled = arm
+            .find("self.cancel_pending_questions(&session)")
+            .expect("the arm cancels the session's questions");
+        assert!(
+            signalled < cancelled,
+            "the turn must already hold its interrupt when the cancelled reply wakes it, or it \
+             takes one more step"
+        );
+        assert!(
+            arm.contains("self.cancel_pending_questions(descendant)"),
+            "a cascaded descendant's questions are cancelled too"
+        );
+    }
+
+    #[test]
+    fn a_timeout_report_drops_the_entry_and_resolves_everyone_told() {
+        let (mut server, session, _c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        server.handle_inbound(Inbound::AskTimedOut {
+            question: QuestionId(0),
+        });
+        assert_eq!(pushes(&rx1), vec![("question/resolved", 0)]);
+        assert_eq!(server.questions.len(), 0);
+        assert!(
+            replies.try_recv().is_err(),
+            "the turn already returned TimedOut itself"
+        );
+
+        // A stale report (the answer won the race) is a no-op.
+        server.handle_inbound(Inbound::AskTimedOut {
+            question: QuestionId(0),
+        });
+        assert_eq!(pushes(&rx1), vec![]);
+    }
+
+    /// When the last listener leaves, the turn parked on a question is told nobody is left to
+    /// ask — the questions' half of what `Inbound::Disconnected` does for approvals. While any
+    /// connection remains, the question stays open.
+    #[test]
+    fn the_last_listener_leaving_settles_pending_questions_nobody_to_ask() {
+        let (mut server, session, c1, _rx1) = rig();
+        let c2 = ConnectionId(c1.0 + 1);
+        let _rx2 = attach(&mut server, c2);
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+
+        server.handle_inbound(Inbound::Disconnected { connection: c1 });
+        assert!(
+            replies.try_recv().is_err(),
+            "another connection is still attached: the question stays open"
+        );
+        assert_eq!(server.questions.len(), 1);
+
+        server.handle_inbound(Inbound::Disconnected { connection: c2 });
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AskReply::Outcome(AskOutcome::NobodyToAsk))
+        ));
+        assert_eq!(server.questions.len(), 0);
+    }
+
+    /// A connection that subscribes while the question is open is sent the SAME id and prompts,
+    /// once, and from then on is among those `question/resolved` reaches.
+    #[test]
+    fn a_late_subscriber_is_sent_the_pending_question_once_and_is_resolved_with_the_rest() {
+        let (mut server, session, c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        let c2 = ConnectionId(c1.0 + 1);
+        let rx2 = attach(&mut server, c2);
+        let frames = subscribe(&mut server, c2, &session);
+        // The re-send is part of the subscribe answer, after the response: one request, id 0.
+        let resent: Vec<&Notification> = frames
+            .iter()
+            .filter_map(|f| match f {
+                ServerMessage::Notification(n) => Some(&n.notification),
+                _ => None,
+            })
+            .filter(|n| matches!(n, Notification::QuestionRequest { .. }))
+            .collect();
+        assert_eq!(resent.len(), 1, "{frames:?}");
+        match resent[0] {
+            Notification::QuestionRequest {
+                question: id,
+                session: s,
+                questions,
+            } => {
+                assert_eq!(*id, QuestionId(0));
+                assert_eq!(s, &session);
+                assert_eq!(questions, &crate::questions::prompts_of(&[question()]));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            server.questions.get(QuestionId(0)).unwrap().told,
+            vec![c1, c2]
+        );
+
+        // Subscribing again is not owed a second copy.
+        let again = subscribe(&mut server, c2, &session);
+        assert!(
+            !again.iter().any(|f| matches!(
+                f,
+                ServerMessage::Notification(n) if matches!(n.notification, Notification::QuestionRequest { .. })
+            )),
+            "{again:?}"
+        );
+
+        handle(
+            &mut server,
+            c1,
+            50,
+            answer_request(0, Some(vec![pick("SQLite")])),
+        );
+        assert_eq!(pushes(&rx1), vec![("question/resolved", 0)]);
+        assert_eq!(pushes(&rx2), vec![("question/resolved", 0)]);
+    }
+
+    /// A turn that ends with a question still pending for its session (it should not happen)
+    /// drops the entry and resolves it. There is no turn thread left to reply to.
+    #[test]
+    fn a_turn_that_ends_with_a_question_pending_drops_it_and_resolves_it() {
+        let (mut server, session, _c1, rx1) = rig();
+        let replies = ask(&mut server, &session);
+        let _asked = replies.try_recv();
+        let _ = pushes(&rx1);
+
+        server.drop_questions_of(&session);
+        assert_eq!(pushes(&rx1), vec![("question/resolved", 0)]);
+        assert_eq!(server.questions.len(), 0);
+        assert!(replies.try_recv().is_err());
+    }
+
+    /// `handle_turn_finished` really does call it: asserted against the source.
+    #[test]
+    fn the_turn_finished_handler_drops_the_sessions_pending_questions() {
+        let src = include_str!("dispatch.rs");
+        let production = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let body = production
+            .split("fn handle_turn_finished(")
+            .nth(1)
+            .expect("handle_turn_finished exists")
+            .split("\n    fn ")
+            .next()
+            .unwrap();
+        assert!(
+            body.contains("self.drop_questions_of(&session);"),
+            "a finished turn's pending questions must be dropped and resolved"
+        );
+    }
+
+    // ---- the test seam ----
+
+    #[test]
+    fn the_question_timeout_seam_reaches_the_seam_inputs_a_turn_thread_is_built_from() {
+        let mut server = server();
+        assert_eq!(
+            server
+                .turn_seam_inputs("/repo".to_string(), None, hephaestus_events::Timestamp(0))
+                .question_timeout,
+            crate::questions::QUESTION_TIMEOUT
+        );
+        server.set_question_timeout(std::time::Duration::from_millis(7));
+        assert_eq!(
+            server
+                .turn_seam_inputs("/repo".to_string(), None, hephaestus_events::Timestamp(0))
+                .question_timeout,
+            std::time::Duration::from_millis(7)
+        );
+    }
+
+    #[test]
+    fn a_reply_sender_is_all_a_pending_question_needs_to_outlive_the_ask_call() {
+        // Compile-time: the registry's reply type is the one the `Inbound` variant carries.
+        fn assert_same(_: &Sender<AskReply>) {}
+        let (tx, _rx) = mpsc::channel::<AskReply>();
+        assert_same(&tx);
     }
 }

@@ -129,6 +129,28 @@ pub enum Inbound {
         /// How it ended — see `crate::dispatch::TurnOutcome`'s own doc for each variant.
         outcome: crate::dispatch::TurnOutcome,
     },
+    /// A threaded turn's `ask_user` call (the T3a brief; `crate::questions::ThreadedUser::ask`):
+    /// put `questions` to the session's subscribers and answer on `reply`. Rides the SAME channel
+    /// as `Store`, for the identical `std::sync::mpsc`-has-no-`select` reason, with the same
+    /// per-call reply channel `StoreOp` carries. Dispatch records the question and returns — it
+    /// never waits for the human; the turn thread that sent this does.
+    Ask {
+        /// The session whose turn is asking: its subscribers are who hear the question.
+        session: SessionId,
+        /// What is asked. Already validated by the `ask_user` tool, so dispatch may rely on it.
+        questions: Vec<hephaestus_core::Question>,
+        /// The turn thread's single-purpose reply channel: dispatch's first word is
+        /// `AskReply::Asked(id)` (or, when nobody could hear the question, the outcome at once),
+        /// its last is `AskReply::Outcome(..)`.
+        reply: Sender<crate::questions::AskReply>,
+    },
+    /// A turn thread's wait for a human ran out (`crate::questions::ThreadedUser::ask`): drop
+    /// the entry and tell every connection that was shown the question it is over.
+    /// Fire-and-forget — the turn thread is already returning `TimedOut`.
+    AskTimedOut {
+        /// The question whose wait ran out, as dispatch named it in `AskReply::Asked`.
+        question: hephaestus_protocol::QuestionId,
+    },
 }
 
 /// A persistent `mpsc::channel::<Inbound>()`, plus the one `Sender` clone its owner retains so
@@ -732,6 +754,16 @@ impl ControlInbox {
                 self.deferred.push_back(finished);
                 return;
             }
+            // The T3a brief: unreachable in practice for the reason `TurnFinished` just above is
+            // — only a `ThreadedUser`, built on a turn THREAD, sends these, and an inline turn's
+            // mid-turn poll never coexists with one (`Server::turn_threads` is process-wide).
+            // Deferred anyway, like `Store`, so a future split that lets the two coexist inherits
+            // a queue that answers honestly. The inline path's own seam is `NoUser`
+            // (`install_turn_seams`' caller), which never sends either.
+            asked @ (Inbound::Ask { .. } | Inbound::AskTimedOut { .. }) => {
+                self.deferred.push_back(asked);
+                return;
+            }
         };
         // v1 defines no client notifications: an id-less frame is refused uniformly by
         // `handle_emit`, so it defers like any non-control frame rather than being half-acted
@@ -838,6 +870,18 @@ impl ControlInbox {
                 self.send_to(
                     connection,
                     error_data(Some(id), ErrorData::Approval { approval }),
+                    shares,
+                );
+            }
+            // The T3a brief: `question/respond` is a control method exactly like
+            // `approval/respond` — it names no session and must be answered while a turn runs,
+            // not deferred behind it. On THIS (inline) path no question can ever be pending
+            // (`NoUser`), so a respond reaching this arm names an unknown id: `ErrorData::Question`,
+            // the `-32007` row, answered at once.
+            Request::QuestionResponse { question, .. } => {
+                self.send_to(
+                    connection,
+                    error_data(Some(id), ErrorData::Question { question }),
                     shares,
                 );
             }

@@ -769,6 +769,13 @@ pub fn render_error(error: &RpcError, current_session: Option<&str>) -> Vec<Line
                 detail(error.message.clone()),
             ]
         }
+        // The ask_user spec (2026-10-06): a compile-forced arm; the code is `approval`'s.
+        ErrorData::Question { .. } => {
+            vec![
+                header(error.code, "question"),
+                detail(error.message.clone()),
+            ]
+        }
         ErrorData::NotYetServed { capability } => vec![
             header(error.code, "not_yet_served"),
             detail(format!("capability: {}", capability_tag(*capability))),

@@ -382,6 +382,12 @@ fn label(m: &ServerMessage) -> String {
             Notification::ApprovalResolved { approval, .. } => {
                 format!("notif:approval_resolved:{}", approval.0)
             }
+            Notification::QuestionRequest { question, .. } => {
+                format!("notif:question_request:{}", question.0)
+            }
+            Notification::QuestionResolved { question, .. } => {
+                format!("notif:question_resolved:{}", question.0)
+            }
         },
     }
 }

@@ -83,6 +83,7 @@ export const REQUEST_METHODS = [
   "session/setMode",
   "websearch/key",
   "mcp/servers",
+  "question/respond",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
@@ -90,6 +91,8 @@ export const NOTIFICATION_METHODS = [
   "stream/event",
   "approval/request",
   "approval/resolved",
+  "question/request",
+  "question/resolved",
 ] as const;
 
 /** Mirrors `ContentBlock::NAMES` (`crates/events/src/content.rs`), declaration order. */
@@ -139,6 +142,7 @@ export const ERROR_DATA_KINDS = [
   "no_snapshot",
   "unknown_skill",
   "skill_unreadable",
+  "question",
 ] as const;
 
 /** Mirrors `Response::NAMES` (`crates/protocol/src/response.rs`), declaration order. */
@@ -167,9 +171,10 @@ export const RESPONSE_KINDS = [
   "mode_set",
   "websearch_key",
   "mcp_servers",
+  "question_recorded",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 25;
+export const PROTOCOL_VERSION = 26;

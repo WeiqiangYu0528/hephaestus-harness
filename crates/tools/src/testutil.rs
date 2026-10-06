@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::mcp::{CallOutcome, McpOperations, NoMcpServers, Roster};
 use crate::ops::{DirEntry, ExecOperations, ExecOutcome, ExecRequest, FileMeta, FsOperations};
 use crate::tool::ToolContext;
+use crate::user::{AskOutcome, NoUser, Question, UserOperations};
 use crate::web::{NoWeb, SearchOutcome, WebOperations, WebOutcome};
 
 /// Temporary directory under `std::env::temp_dir()`, named from the pid and an atomic
@@ -170,9 +171,10 @@ impl ExecOperations for NoExec {
 static NO_EXEC: NoExec = NoExec;
 static NO_MCP: NoMcpServers = NoMcpServers;
 static NO_WEB: NoWeb = NoWeb;
+static NO_USER: NoUser = NoUser;
 
 /// `ToolContext` over a `TempDir` with `LocalFsOperations`, `NoExec`, `NoMcpServers`, `NoWeb`,
-/// and a 1 s timeout.
+/// `NoUser` and a 1 s timeout.
 pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a> {
     ToolContext {
         cwd,
@@ -181,6 +183,7 @@ pub(crate) fn ctx<'a>(cwd: &'a Path, fs: &'a dyn FsOperations) -> ToolContext<'a
         exec_timeout: Duration::from_secs(1),
         mcp: &NO_MCP,
         web: &NO_WEB,
+        user: &NO_USER,
     }
 }
 
@@ -202,6 +205,7 @@ pub(crate) fn ctx_with_mcp<'a>(
         exec_timeout: Duration::from_secs(1),
         mcp,
         web: &NO_WEB,
+        user: &NO_USER,
     }
 }
 
@@ -223,6 +227,28 @@ pub(crate) fn ctx_with_web<'a>(
         exec_timeout: Duration::from_secs(1),
         mcp: &NO_MCP,
         web,
+        user: &NO_USER,
+    }
+}
+
+/// `ToolContext` over the given `fs`/`user` seams, `NoExec`, `NoMcpServers`, `NoWeb`, and a 1 s
+/// timeout — for the `ask_user` tool, whose test suite drives `UserOperations` directly instead of
+/// through the shipped `NoUser` default. `cwd` is `std::env::temp_dir()` for `ctx_with_mcp`'s
+/// reason: `ask_user` never reads it (its one seam is `ctx.user`).
+pub(crate) fn ctx_with_user<'a>(
+    fs: &'a dyn FsOperations,
+    user: &'a dyn UserOperations,
+) -> ToolContext<'a> {
+    static CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let cwd = CWD.get_or_init(std::env::temp_dir);
+    ToolContext {
+        cwd,
+        fs,
+        exec: &NO_EXEC,
+        exec_timeout: Duration::from_secs(1),
+        mcp: &NO_MCP,
+        web: &NO_WEB,
+        user,
     }
 }
 
@@ -413,6 +439,43 @@ impl WebOperations for RecordingWeb {
             .expect("RecordingWeb mutex poisoned")
             .push((query.to_string(), max_results));
         self.search_outcome.clone()
+    }
+}
+
+/// `UserOperations` that records every `ask` invocation's questions, in call order, and answers
+/// each with a caller-configured outcome — beside `RecordingWeb`. Lets an `ask_user` test assert
+/// exactly what the tool put to the seam, and drive every outcome the tool must word, without a
+/// human.
+pub(crate) struct RecordingUser {
+    outcome: AskOutcome,
+    calls: std::sync::Mutex<Vec<Vec<Question>>>,
+}
+
+impl RecordingUser {
+    /// A fake that answers every `ask` with `outcome`.
+    pub(crate) fn new(outcome: AskOutcome) -> Self {
+        RecordingUser {
+            outcome,
+            calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every question list `ask` was invoked with, in call order.
+    pub(crate) fn calls(&self) -> Vec<Vec<Question>> {
+        self.calls
+            .lock()
+            .expect("RecordingUser mutex poisoned")
+            .clone()
+    }
+}
+
+impl UserOperations for RecordingUser {
+    fn ask(&self, questions: &[Question]) -> AskOutcome {
+        self.calls
+            .lock()
+            .expect("RecordingUser mutex poisoned")
+            .push(questions.to_vec());
+        self.outcome.clone()
     }
 }
 

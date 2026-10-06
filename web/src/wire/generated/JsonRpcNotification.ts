@@ -4,6 +4,8 @@ import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalPrompt } from "./ApprovalPrompt";
 import type { Event } from "./Event";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
+import type { QuestionId } from "./QuestionId";
+import type { QuestionPrompt } from "./QuestionPrompt";
 import type { SessionId } from "./SessionId";
 
 /**
@@ -38,6 +40,27 @@ request: ApprovalPrompt, } } | { "method": "approval/resolved", "params": {
  * The approval that is no longer pending.
  */
 approval: ApprovalId, 
+/**
+ * The session it belonged to.
+ */
+session: SessionId, } } | { "method": "question/request", "params": { 
+/**
+ * The question set being asked. What `question/respond` and `question/resolved` both
+ * quote.
+ */
+question: QuestionId, 
+/**
+ * The session whose turn is waiting.
+ */
+session: SessionId, 
+/**
+ * The questions, 1 to 4, in the order the answers must come back in.
+ */
+questions: Array<QuestionPrompt>, } } | { "method": "question/resolved", "params": { 
+/**
+ * The question set that is no longer pending.
+ */
+question: QuestionId, 
 /**
  * The session it belonged to.
  */

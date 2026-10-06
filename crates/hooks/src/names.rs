@@ -18,7 +18,7 @@
 //!
 //! No non-deterministic hash-keyed map (CLAUDE.md, Determinism; hooks-plan.md Global
 //! Constraint 2): both lists are
-//! `&'static [...]` slices, walked linearly. Eight and five entries respectively — a linear scan
+//! `&'static [...]` slices, walked linearly. Eight and six entries respectively — a linear scan
 //! over either is not a hot path worth a map for.
 
 /// Hephaestus's own tool name, and the claude-code spelling it wears on the wire, for every
@@ -52,11 +52,20 @@ pub const MAPPED: &[(&str, &str)] = &[
 
 /// Every tool with **no** claude-code counterpart — passed through under its own name, verbatim,
 /// because inventing a claude-code-shaped name for a tool claude-code does not have would be a
-/// lie about compatibility (hooks.md §5.4). `crates/server`'s partition test (Task 10) is what
-/// proves this list plus [`MAPPED`] covers every tool the real catalog can advertise, including
-/// `task` (`core`-owned, never in `crates/tools::catalog()` — mcp.md/subagents.md's own
-/// accounting).
-pub const PASS_THROUGH: &[&str] = &["todo", "memory", "task", "mcp_search", "mcp_call"];
+/// lie about compatibility (hooks.md §5.4). `ask_user` is here too: claude-code's
+/// `AskUserQuestion` is a namesake, not a counterpart — its arguments differ (ours has
+/// `multiple`, theirs `multiSelect`), so a hook written for that tool must not match it by name.
+/// `crates/server`'s partition test (Task 10) is what proves this list plus [`MAPPED`] covers
+/// every tool the real catalog can advertise, including `task` (`core`-owned, never in
+/// `crates/tools::catalog()` — mcp.md/subagents.md's own accounting).
+pub const PASS_THROUGH: &[&str] = &[
+    "todo",
+    "memory",
+    "ask_user",
+    "task",
+    "mcp_search",
+    "mcp_call",
+];
 
 /// Translates `hephaestus_tool_name` to its wire spelling: the matching [`MAPPED`] entry's
 /// right-hand side, or `hephaestus_tool_name` itself unchanged when no entry matches — which is

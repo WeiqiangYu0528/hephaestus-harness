@@ -10,6 +10,7 @@ import type { McpServerView } from "./McpServerView";
 import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
 import type { PermissionMode } from "./PermissionMode";
+import type { QuestionId } from "./QuestionId";
 import type { RepairAction } from "./RepairAction";
 import type { ScannedRootView } from "./ScannedRootView";
 import type { Seq } from "./Seq";
@@ -335,4 +336,8 @@ path: string,
 /**
  * Every configured server, sorted by name then scope (user, project, flag).
  */
-servers: Array<McpServerView>, };
+servers: Array<McpServerView>, } | { "type": "question_recorded", 
+/**
+ * The question set that was answered or dismissed.
+ */
+question: QuestionId, };

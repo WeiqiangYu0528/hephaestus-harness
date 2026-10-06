@@ -8,7 +8,7 @@ use hephaestus_events::{
     SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnId,
 };
 
-use crate::rpc::{ApprovalId, Capabilities};
+use crate::rpc::{ApprovalId, Capabilities, QuestionId};
 use crate::view::ContextView;
 
 /// Server → client success payload, nested under `Outcome::Result`.
@@ -316,6 +316,15 @@ pub enum Response {
         /// Every configured server, sorted by name then scope (user, project, flag).
         servers: Vec<McpServerView>,
     },
+    /// Answers `question/respond` — for an answer and for a dismissal alike. Thin, like
+    /// [`Response::ApprovalRecorded`]: what the human said lands durably as the `ask_user` tool's
+    /// result on the stream; this only acknowledges that the response was matched to a pending
+    /// question and accepted. A response the server refuses (a malformed answer, an unknown or
+    /// already-resolved id) is an error instead, never this.
+    QuestionRecorded {
+        /// The question set that was answered or dismissed.
+        question: QuestionId,
+    },
 }
 
 /// Where the web-search key the daemon would use comes from (docs/design/websearch.md), carried by
@@ -470,7 +479,11 @@ impl Response {
     ///
     /// 23 -> 24 (the MCP-in-Settings spec, 2026-10-05 — a delta, never a literal): `McpServers`
     /// is the only addition, answering `mcp/servers`.
-    pub const VARIANTS: usize = 24;
+    ///
+    /// 24 -> 25 (the ask_user spec, 2026-10-06 — a delta, never a literal): `QuestionRecorded` is
+    /// the only addition, answering `question/respond`. `ApprovalRecorded` could not be reused:
+    /// it carries an `ApprovalId`, and a question has its own id space.
+    pub const VARIANTS: usize = 25;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -500,6 +513,7 @@ impl Response {
         "mode_set",
         "websearch_key",
         "mcp_servers",
+        "question_recorded",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -529,6 +543,7 @@ impl Response {
             Response::ModeSet { .. } => "mode_set",
             Response::WebsearchKey { .. } => "websearch_key",
             Response::McpServers { .. } => "mcp_servers",
+            Response::QuestionRecorded { .. } => "question_recorded",
         }
     }
 }
@@ -930,6 +945,9 @@ mod tests {
                     },
                 ],
             },
+            Response::QuestionRecorded {
+                question: QuestionId(5),
+            },
         ]
     }
 
@@ -981,8 +999,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            23,
-            "Response has 23 variants (Models is exercised separately)"
+            24,
+            "Response has 24 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -1049,6 +1067,7 @@ mod tests {
             "mode_set",
             "websearch_key",
             "mcp_servers",
+            "question_recorded",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -1100,6 +1119,17 @@ mod tests {
         assert_eq!(
             recorded,
             serde_json::json!({ "type": "approval_recorded", "approval": 3 })
+        );
+
+        // The ask_user spec's answer to `question/respond`: `{type, question}` and nothing else,
+        // for an answer and a dismissal alike.
+        let question_recorded = serde_json::to_value(Response::QuestionRecorded {
+            question: QuestionId(5),
+        })
+        .unwrap();
+        assert_eq!(
+            question_recorded,
+            serde_json::json!({ "type": "question_recorded", "question": 5 })
         );
     }
 

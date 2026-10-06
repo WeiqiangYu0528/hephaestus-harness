@@ -8,7 +8,7 @@ use hephaestus_events::{
     AppendError, BlobHash, DrainMode, LogViolation, Seq, SessionId, TurnId, VcsStatus,
 };
 
-use crate::rpc::{ApprovalId, Capability};
+use crate::rpc::{ApprovalId, Capability, QuestionId};
 
 /// One JSON-RPC error response payload.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
@@ -49,7 +49,7 @@ pub mod codes {
     pub const STORAGE: i32 = -32005;
     /// Not subscribed.
     pub const SUBSCRIPTION: i32 = -32006;
-    /// Unknown approval id.
+    /// Unknown approval id, or (`ErrorData::Question`) unknown question id.
     pub const APPROVAL: i32 = -32007;
     /// The session exists; the thing asked for inside it does not.
     pub const NOT_FOUND: i32 = -32008;
@@ -227,6 +227,15 @@ pub enum ErrorData {
         /// Why, human-readable (the same convention `Storage::detail` already uses).
         reason: String,
     },
+    /// A `question/respond` naming an unknown or already-resolved question id — the
+    /// `ErrorData::Approval` shape for the `ask_user` tool's questions. It is also what a second
+    /// answer to a question another connection already answered gets: the first valid answer won,
+    /// and the question no longer exists. A malformed answer to a question that is still pending
+    /// is NOT this: that is `-32602`, and the question stays open.
+    Question {
+        /// The unknown or already-resolved question id.
+        question: QuestionId,
+    },
 }
 
 /// Why `turn/diff` could not derive a diff for the named turn (docs/design/diffs.md §5.5).
@@ -258,7 +267,11 @@ impl ErrorData {
     /// 17 -> 18 (concurrent-turns-plan.md Task 6, docs/design/concurrent-turns.md §4.3, §8.1 —
     /// a delta, never a literal, per Global Constraint 14 of that plan): `TurnInFlight` is the
     /// one addition.
-    pub const VARIANTS: usize = 18;
+    ///
+    /// 18 -> 19 (the ask_user spec, 2026-10-06 — a delta, never a literal): `Question` is the one
+    /// addition, answering a `question/respond` for an id that is not pending. `Approval` could
+    /// not be reused: it carries an `ApprovalId`, and a question has its own id space.
+    pub const VARIANTS: usize = 19;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "kind")]` value each variant serializes as.
@@ -281,6 +294,7 @@ impl ErrorData {
         "no_snapshot",
         "unknown_skill",
         "skill_unreadable",
+        "question",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -304,6 +318,7 @@ impl ErrorData {
             ErrorData::NoSnapshot { .. } => "no_snapshot",
             ErrorData::UnknownSkill { .. } => "unknown_skill",
             ErrorData::SkillUnreadable { .. } => "skill_unreadable",
+            ErrorData::Question { .. } => "question",
         }
     }
 }
@@ -381,6 +396,9 @@ mod error_data_census_tests {
                 name: "code-review".to_string(),
                 reason: "NotFound".to_string(),
             },
+            ErrorData::Question {
+                question: QuestionId(0),
+            },
         ];
         let kinds: Vec<&'static str> = values.iter().map(ErrorData::kind).collect();
         assert_eq!(kinds, ErrorData::NAMES);
@@ -456,6 +474,10 @@ impl ErrorData {
             // read — an IO failure, not a lookup miss, so it reuses `STORAGE` rather than
             // `NOT_FOUND` (this variant's own doc comment has the full reasoning).
             ErrorData::SkillUnreadable { .. } => codes::STORAGE,
+            // The ask_user spec: `approval/respond`'s answer for an id that is not pending, for
+            // `question/respond` — the same `-32007` category, no new numeric code, so a client
+            // that routes on the code treats a stale answer to either kind of prompt alike.
+            ErrorData::Question { .. } => codes::APPROVAL,
         }
     }
 }
@@ -614,6 +636,9 @@ mod tests {
                 name: "code-review".to_string(),
                 reason: "PermissionDenied".to_string(),
             },
+            ErrorData::Question {
+                question: QuestionId(1),
+            },
         ]
     }
 
@@ -687,6 +712,14 @@ mod tests {
         assert_eq!(
             ErrorData::Approval {
                 approval: ApprovalId(1)
+            }
+            .code(),
+            -32007
+        );
+        // The ask_user spec: a stale `question/respond` shares `approval/respond`'s category.
+        assert_eq!(
+            ErrorData::Question {
+                question: QuestionId(1)
             }
             .code(),
             -32007
@@ -1059,6 +1092,12 @@ mod tests {
                 ErrorData::SkillUnreadable {
                     name: "code-review".to_string(),
                     reason: "PermissionDenied".to_string(),
+                },
+            ),
+            (
+                "question",
+                ErrorData::Question {
+                    question: QuestionId(1),
                 },
             ),
         ];

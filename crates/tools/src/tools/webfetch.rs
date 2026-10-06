@@ -2125,6 +2125,7 @@ mod tests {
                 exec_timeout: std::time::Duration::from_secs(1),
                 mcp: &crate::mcp::NoMcpServers,
                 web: &web,
+                user: &crate::user::NoUser,
             };
             let _ = Webfetch.execute(&context, json!({ "url": ASKED }));
             assert!(fs.recorded_calls().is_empty(), "{outcome:?}");

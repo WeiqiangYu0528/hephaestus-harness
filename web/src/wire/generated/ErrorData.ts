@@ -7,6 +7,7 @@ import type { Capability } from "./Capability";
 import type { DrainMode } from "./DrainMode";
 import type { LogViolation } from "./LogViolation";
 import type { NoSnapshotReason } from "./NoSnapshotReason";
+import type { QuestionId } from "./QuestionId";
 import type { Seq } from "./Seq";
 import type { SessionErrorKind } from "./SessionErrorKind";
 import type { SessionId } from "./SessionId";
@@ -148,4 +149,8 @@ name: string,
 /**
  * Why, human-readable (the same convention `Storage::detail` already uses).
  */
-reason: string, };
+reason: string, } | { "kind": "question", 
+/**
+ * The unknown or already-resolved question id.
+ */
+question: QuestionId, };

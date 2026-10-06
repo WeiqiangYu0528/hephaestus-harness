@@ -31,6 +31,12 @@ pub mod mcp_pins;
 // `McpLive` is its only caller.
 mod mcp_roster;
 mod mcp_settings;
+// The T3a brief (`ask_user`): the MODULE stays crate-private, the visibility `turnsink` above
+// has — `AskReply` is `pub` on the TYPE because `controls::Inbound` (`pub`, re-exported below)
+// carries it on its `Ask` variant, and a `pub` field may not name a less visible type; nothing
+// outside this crate can name `crate::questions::...` or construct one. What crosses the crate
+// boundary is the one constant, `QUESTION_TIMEOUT`, re-exported below beside `APPROVAL_TIMEOUT`.
+mod questions;
 pub mod recovery;
 pub mod schema;
 pub mod store;
@@ -96,6 +102,7 @@ pub use mcp_ops::McpAdapter;
 pub use mcp_pins::{
     DirectoryReason as McpPinDirectoryReason, PinRecord, PinStore, PinStoreError, PinningPolicy,
 };
+pub use questions::QUESTION_TIMEOUT;
 pub use recovery::*;
 pub use schema::*;
 pub use store::*;

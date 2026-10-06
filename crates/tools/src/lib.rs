@@ -55,6 +55,7 @@ mod schema;
 pub mod special_tokens;
 pub mod tool;
 mod tools;
+pub mod user;
 mod walk;
 pub mod web;
 
@@ -68,6 +69,11 @@ pub use ops::{ExecOperations, FsOperations};
 pub use path::{display_path, resolve};
 pub use preview::{Eviction, PreviewBudget};
 pub use tool::{ResultView, Tool, ToolContext, ToolFailure, ToolOutput, outcome, view};
+// The user seam (the T3a brief, 2026-10-06): the trait, its shipped default and the plain data
+// types `server`'s implementation answers with and the `ask_user` tool words. `core` re-exports all
+// of them, the `WebOperations` precedent, and the tool's name beside them.
+pub use tools::ask_user::ASK_USER_TOOL_NAME;
+pub use user::{Answer, AskOutcome, NoUser, Question, QuestionOption, UserOperations};
 // `mod tools;` above is private — these are the only two symbols from it reachable past this
 // crate's boundary. `core::config` pins its own duplicated copies of these against them
 // (memory-plan Task 3, memory.md §4.5; `core -> tools` is the one direction the crate-graph

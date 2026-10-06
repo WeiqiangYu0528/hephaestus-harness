@@ -13,16 +13,17 @@ use hephaestus_events::ToolSchemaSnapshot;
 
 use crate::tool::Tool;
 use crate::tools::{
-    Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Webfetch, Websearch, Write,
+    AskUser, Bash, Edit, Glob, Grep, McpCall, McpSearch, Memory, Read, Todo, Webfetch, Websearch,
+    Write,
 };
 
 /// The six built-ins, in design.md 3.3's order (read, write, edit, bash, grep, glob), with
 /// `todo` (docs/design/todo.md §1.4) appended after them as of todo-plan.md Task 3,
 /// `memory` (memory.md §4.1) appended after `todo` as of memory-plan.md Task 7, and `webfetch`
-/// (webfetch.md §3, §9.1) appended after `memory` as of webfetch-plan.md Task 13 — each
-/// appended **last** at its own landing, never inserted, because catalog order is part of the
-/// cache prefix (design.md 2.7) and appending is the only position that leaves every earlier
-/// entry's prefix contribution unchanged.
+/// (webfetch.md §3, §9.1) appended after `memory` as of webfetch-plan.md Task 13, and `ask_user`
+/// (the T3a brief, 2026-10-06) appended after `webfetch` — each appended **last** at its own
+/// landing, never inserted, because catalog order is part of the cache prefix (design.md 2.7) and
+/// appending is the only position that leaves every earlier entry's prefix contribution unchanged.
 ///
 /// **Position "last", stated as a position, never as an ordinal or a total** (Global Constraint
 /// 18, memory-plan.md): this comment names no count for the catalog as a whole — the census is
@@ -45,6 +46,7 @@ pub fn catalog() -> Vec<Box<dyn Tool>> {
         Box::new(Todo),
         Box::new(Memory),
         Box::new(Webfetch),
+        Box::new(AskUser),
     ]
 }
 
@@ -243,6 +245,7 @@ mod tests {
             exec_timeout: std::time::Duration::from_secs(5),
             mcp: &crate::mcp::NoMcpServers,
             web: &web,
+            user: &crate::user::NoUser,
         };
 
         let read = Read
@@ -304,6 +307,19 @@ mod tests {
             fetches[0].0, "https://example.com/",
             "the model's string crosses the web seam verbatim"
         );
+
+        // `ask_user` (the T3a brief): over the shipped `NoUser` default, so the call reaches only
+        // the user seam and answers that nobody is there.
+        let ask_user = AskUser
+            .execute(
+                &context,
+                serde_json::json!({ "questions": [{
+                    "question": "Which?",
+                    "options": [{ "label": "a" }, { "label": "b" }]
+                }] }),
+            )
+            .unwrap();
+        assert!(ask_user.body.starts_with("Nobody is available to answer"));
     }
 
     // ---- 2: schemas_are_stable ----
@@ -331,38 +347,59 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "tool names must be unique");
     }
 
-    // ---- catalog() appends webfetch last (webfetch-plan.md Task 13, webfetch.md §9.1) ----
+    // ---- catalog() appends ask_user last (the T3a brief, 2026-10-06) ----
     //
-    // Supersedes the earlier `catalog_appends_memory_last_with_the_existing_prefix_unchanged`
-    // (memory-plan.md Task 7), which had itself superseded
-    // `catalog_appends_todo_last_with_the_existing_prefix_unchanged` (todo-plan.md Task 3): the
-    // order change webfetch's landing makes is itself a cache-prefix change (design.md 2.7), so
-    // this test's expected list is updated deliberately in this same commit, per
-    // webfetch-plan.md Task 13.
+    // Supersedes the earlier `catalog_appends_webfetch_last_with_the_existing_prefix_unchanged`
+    // (webfetch-plan.md Task 13), which had itself superseded the `memory` and `todo` versions of
+    // this test: the order change `ask_user`'s landing makes is itself a cache-prefix change
+    // (design.md 2.7), so this test's expected list is updated deliberately in this same commit.
 
     #[test]
-    fn catalog_appends_webfetch_last_with_the_existing_prefix_unchanged() {
+    fn catalog_appends_ask_user_last_with_the_existing_prefix_unchanged() {
         let names: Vec<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             names.last(),
-            Some(&"webfetch"),
-            "webfetch must be catalog()'s last entry"
+            Some(&"ask_user"),
+            "ask_user must be catalog()'s last entry"
         );
 
         // A prefix assertion, not a length assertion (position, never an ordinal or a total —
-        // memory-plan.md Global Constraint 18, and webfetch-plan.md Global Constraint 11's
-        // "never a literal" applied to the census as well as to the version constants): the
-        // point is that every pre-existing tool — including `memory`, appended last before this
-        // task — keeps its exact order ahead of `webfetch`, not that the catalog's total length
-        // is any particular number.
+        // memory-plan.md Global Constraint 18): the point is that every pre-existing tool —
+        // including `webfetch`, appended last before this one — keeps its exact order ahead of
+        // `ask_user`, not that the catalog's total length is any particular number.
         let prefix = &names[..names.len() - 1];
         assert_eq!(
             prefix,
             [
-                "read", "write", "edit", "bash", "grep", "glob", "todo", "memory"
+                "read", "write", "edit", "bash", "grep", "glob", "todo", "memory", "webfetch"
             ],
-            "the eight pre-existing tools must remain in this exact order ahead of webfetch"
+            "the nine pre-existing tools must remain in this exact order ahead of ask_user"
         );
+    }
+
+    /// `ask_user` is unconditional: every feature combination carries it, at the same place in
+    /// the built-ins, ahead of the config-gated tools `catalog_with` appends after them.
+    #[test]
+    fn every_catalog_with_feature_set_still_offers_ask_user_right_after_the_built_ins() {
+        let built_ins = catalog().len();
+        for features in [
+            CatalogFeatures::default(),
+            CatalogFeatures {
+                mcp: true,
+                websearch: false,
+            },
+            CatalogFeatures {
+                mcp: false,
+                websearch: true,
+            },
+            CatalogFeatures {
+                mcp: true,
+                websearch: true,
+            },
+        ] {
+            let names = names_of(&catalog_with(features));
+            assert_eq!(names[built_ins - 1], "ask_user", "{features:?}");
+        }
     }
 
     // ---- 4: descriptions_name_their_defaults ----
@@ -787,11 +824,15 @@ mod tests {
         covered.insert("bash");
         covered.insert("todo");
         covered.insert("webfetch");
+        // `ask_user` (the T3a brief) is excluded for `webfetch`'s reason: it takes no path
+        // argument and never reads `ctx.fs` — its one seam is `ctx.user`. Proved, not assumed, by
+        // `ask_user_touches_neither_the_filesystem_nor_a_child_process` below.
+        covered.insert("ask_user");
         let all_names: BTreeSet<&str> = catalog().iter().map(|tool| tool.name()).collect();
         assert_eq!(
             covered, all_names,
-            "this test's cases plus the documented bash/todo/webfetch exclusions must cover \
-             every name in catalog() — a new tool must be added to one of the four"
+            "this test's cases plus the documented bash/todo/webfetch/ask_user exclusions must \
+             cover every name in catalog() — a new tool must be added to one of the five"
         );
 
         for (tool, args, path_arg) in cases {
@@ -1047,6 +1088,7 @@ mod tests {
                 exec_timeout: std::time::Duration::from_secs(1),
                 mcp: &crate::mcp::NoMcpServers,
                 web: &web,
+                user: &crate::user::NoUser,
             };
 
             let _ = webfetch.execute(
@@ -1063,6 +1105,65 @@ mod tests {
                 web.fetch_calls().len(),
                 1,
                 "exactly one fetch per call, and nothing else reached ({outcome:?})"
+            );
+        }
+    }
+
+    /// The `ask_user` analogue of `webfetch_touches_neither_the_filesystem_nor_a_child_process`,
+    /// and the proof behind `no_tool_touches_a_path_it_was_not_given`'s `ask_user` exclusion:
+    /// `ask_user` has no path argument, so that test has no case to build for it. The invariant
+    /// holds all the same: `RecordingFs` records nothing and `PanicExec` is never run, for every
+    /// outcome the user seam can answer with, the tool reached through the catalog's own entry —
+    /// and exactly one question list reaches the seam per call.
+    #[test]
+    fn ask_user_touches_neither_the_filesystem_nor_a_child_process() {
+        use crate::testutil::RecordingUser;
+        use crate::user::{Answer, AskOutcome};
+
+        let tools = catalog();
+        let ask_user = find(&tools, "ask_user").expect("ask_user must be in catalog()");
+
+        let outcomes = [
+            AskOutcome::Answered(vec![Answer {
+                selected: vec!["a".to_string()],
+                text: None,
+            }]),
+            AskOutcome::Declined,
+            AskOutcome::NobodyToAsk,
+            AskOutcome::TimedOut,
+            AskOutcome::Cancelled,
+        ];
+        for outcome in outcomes {
+            let fs = RecordingFs::new();
+            let user = RecordingUser::new(outcome.clone());
+            let context = ToolContext {
+                cwd: Path::new("/"),
+                fs: &fs,
+                exec: &PanicExec,
+                exec_timeout: std::time::Duration::from_secs(1),
+                mcp: &crate::mcp::NoMcpServers,
+                web: &crate::web::NoWeb,
+                user: &user,
+            };
+
+            let result = ask_user.execute(
+                &context,
+                serde_json::json!({ "questions": [{
+                    "question": "Which?",
+                    "options": [{ "label": "a" }, { "label": "b" }]
+                }] }),
+            );
+
+            assert!(result.is_ok(), "every outcome is Ok ({outcome:?})");
+            assert!(
+                fs.recorded_calls().is_empty(),
+                "ask_user must never reach FsOperations ({outcome:?}): {:?}",
+                fs.recorded_calls()
+            );
+            assert_eq!(
+                user.calls().len(),
+                1,
+                "exactly one ask per call ({outcome:?})"
             );
         }
     }
@@ -1279,6 +1380,7 @@ mod tests {
                 exec_timeout: std::time::Duration::from_secs(1),
                 mcp: &crate::mcp::NoMcpServers,
                 web: &web,
+                user: &crate::user::NoUser,
             };
 
             let _ = websearch.execute(&context, serde_json::json!({ "query": "rust" }));

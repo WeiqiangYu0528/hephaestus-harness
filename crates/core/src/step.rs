@@ -1033,6 +1033,7 @@ mod tests {
             exec_timeout: Duration::from_secs(5),
             mcp: &hephaestus_tools::NoMcpServers,
             web: &hephaestus_tools::NoWeb,
+            user: &hephaestus_tools::NoUser,
         }
     }
 
@@ -3504,6 +3505,26 @@ mod tests {
              §8.3) — speculation_safe is untouched by Task 4, and this pins that it already \
              excludes \"task\""
         );
+    }
+
+    // ---- speculation_safe("ask_user") is false ----
+
+    #[test]
+    fn speculation_safe_is_false_for_ask_user() {
+        assert!(
+            !speculation_safe(hephaestus_tools::ASK_USER_TOOL_NAME, &NoToolHooks),
+            "an `ask_user` call must never start before its AssistantMessage lands: it puts a \
+             question to the human and blocks on the answer, so a speculatively started call that \
+             a `ToolBatchInvalidated` later voided would already have asked a question nobody \
+             meant to ask — speculation_safe's closed list does not change, and this pins that it \
+             already excludes \"ask_user\""
+        );
+        for safe in ["read", "grep", "glob"] {
+            assert!(
+                speculation_safe(safe, &NoToolHooks),
+                "the closed list still holds {safe}"
+            );
+        }
     }
 
     // ---- speculation_safe("webfetch") is false ----

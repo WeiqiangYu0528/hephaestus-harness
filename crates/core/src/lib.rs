@@ -91,9 +91,16 @@ pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // `server`'s `WebOperations` impl (`crates/server/src/web_ops.rs`, Task 11) must construct and
 // return these exact types, and `server` may not depend on `tools` directly. `SearchOutcome` and
 // `SearchHit` (docs/design/websearch.md, user rulings 2026-10-03) are what its `search` returns.
+//
+// The T3a brief (2026-10-06): the user seam — `UserOperations`, `NoUser`, the `Question` and
+// `Answer` types and `AskOutcome` — joins the same line for the same reason: `server`'s
+// `ThreadedUser` must construct and return these exact types, and `server` may not depend on
+// `tools` directly. `ASK_USER_TOOL_NAME` rides with them so `server` leaves the tool out of a
+// child's tool list by the one constant, not a copy of the string.
 pub use hephaestus_tools::{
-    CallOutcome, CatalogFeatures, FsOperations, LocalFsOperations, McpOperations, NoMcpServers,
-    NoWeb, Roster, SearchHit, SearchOutcome, ServerEntry, Tool, ToolEntry, WebFailure,
+    ASK_USER_TOOL_NAME, Answer, AskOutcome, CallOutcome, CatalogFeatures, FsOperations,
+    LocalFsOperations, McpOperations, NoMcpServers, NoUser, NoWeb, Question, QuestionOption,
+    Roster, SearchHit, SearchOutcome, ServerEntry, Tool, ToolEntry, UserOperations, WebFailure,
     WebOperations, WebOutcome, WebPage, WebRefusal, WebStatus, catalog, catalog_with,
 };
 pub use ingredients::{

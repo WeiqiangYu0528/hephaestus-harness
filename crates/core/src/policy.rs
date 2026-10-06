@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use hephaestus_events::{PermissionMode, ToolCallRef};
 use hephaestus_sandbox::{Enforcement, Network, SandboxPolicy, confine, probe_backend};
+use hephaestus_tools::ASK_USER_TOOL_NAME;
 
 use crate::bash::{Command, commands_invoked};
 use crate::containment::{self, WriteTarget};
@@ -102,7 +103,9 @@ const WRITE_TOOL_NAME: &str = "write";
 const EDIT_TOOL_NAME: &str = "edit";
 
 /// The v1 allowlist policy: parses `bash` command lines against a small, structurally-checked
-/// allowlist; every other tool is allowed unconditionally — except `mcp_search`/`mcp_call`
+/// allowlist; every other tool is allowed unconditionally — `ask_user` among them, by an explicit
+/// arm rather than by inheritance (asking the human a question needs no approval from the human) —
+/// except `mcp_search`/`mcp_call`
 /// (mcp.md §6.2), which default to `Ask` exactly as `bash` does, via `mcp_approvals`, and
 /// `webfetch` (webfetch.md §6.2), which asks about every host the human has not approved with
 /// "Allow always", via `web_approvals`, and `websearch`, which asks until the human has approved
@@ -455,6 +458,17 @@ impl Policy for AllowlistPolicy {
             // the reason the `webfetch` arm above is: without it `websearch` would be `Allow`ed
             // and every query would leave the machine unasked.
             return self.decide_websearch();
+        }
+        if call.name == ASK_USER_TOOL_NAME {
+            // `Allow`, whatever the arguments: a question to the human is not something the
+            // human needs to approve first, and the arguments are the model's words to the human,
+            // not a language this policy parses (a malformed call is the tool's own
+            // `invalid_args`). Spelled out, ahead of the `call.name != BASH_TOOL_NAME → Allow`
+            // early return below, so that answer is written down and pinned by a test instead of
+            // inherited by a fall-through a later arm could change. Not a widening: `ModePolicy`
+            // still narrows it, and `Plan` leaves it alone because `ask_user` is not a
+            // `MUTATING_TOOLS` member.
+            return PolicyDecision::Allow;
         }
         if call.name == WRITE_TOOL_NAME || call.name == EDIT_TOOL_NAME {
             // Checked before the `call.name != BASH_TOOL_NAME → Allow` early return below
@@ -1656,7 +1670,7 @@ mod tests {
 
         // Deliberately maintained by hand, not derived: `todo`'s own row (§3.2) says it writes
         // only to the log, and `task`'s inherits the mode rather than being denied (§9).
-        // `webfetch` (webfetch-plan.md Task 13) is outside `MUTATING_TOOLS` on purpose
+        // `ask_user` is outside it for its own reason, in the set below. `webfetch` (webfetch-plan.md Task 13) is outside `MUTATING_TOOLS` on purpose
         // (webfetch.md §6.5: a pinned host is `Allow` in Plan, and the one cell Plan refuses — an
         // unpinned host's `Ask` — is `ModePolicy`'s own arm, not rule (a)). `websearch` is outside
         // it for the same reason: a pinned provider is `Allow` in Plan, and an unpinned one's
@@ -1670,6 +1684,9 @@ mod tests {
             TASK_TOOL_NAME,
             WEBFETCH_TOOL_NAME,
             WEBSEARCH_TOOL_NAME,
+            // `ask_user` (the T3a brief) changes nothing in the world: it puts a question to the
+            // human and reads an answer, and a plan-mode session is exactly where one is wanted.
+            ASK_USER_TOOL_NAME,
         ];
 
         let mut names: Vec<String> = catalog_with(CatalogFeatures {
@@ -3700,5 +3717,113 @@ mod tests {
                 reason: plan_search_denial(SEARCH_SUMMARY)
             }
         );
+    }
+    // ---- ask_user (the T3a brief, 2026-10-06): always allowed, allowed in Plan, never speculative ----
+
+    fn ask_user_call(args: serde_json::Value) -> ToolCallRef {
+        call(ASK_USER_TOOL_NAME, args)
+    }
+
+    /// `ASK_USER_TOOL_NAME` is the wire name the tool and `server`'s child-tool strip both key on;
+    /// a typo would silently turn `ask_user` into an unknown tool that `AllowlistPolicy` allows
+    /// anyway and that `MUTATING_TOOLS`' partition test could not see.
+    #[test]
+    fn ask_user_tool_name_constant_is_the_wire_name() {
+        assert_eq!(ASK_USER_TOOL_NAME, "ask_user");
+        assert_eq!(
+            hephaestus_tools::catalog().last().map(|tool| tool.name()),
+            Some(ASK_USER_TOOL_NAME),
+            "the tool the catalog appends last is the one the policy names"
+        );
+    }
+
+    /// `Allow` for `ask_user` whatever its arguments — well-formed, malformed, empty, huge, not an
+    /// object at all — and with every approval store wired or not: asking the human a question
+    /// needs no approval from the human, and nothing about the arguments is a language this
+    /// policy parses (a call the tool refuses is the tool's own `invalid_args`).
+    #[test]
+    fn ask_user_is_allowed_whatever_its_arguments() {
+        let huge = "x".repeat(1 << 16);
+        let arguments = [
+            serde_json::json!({ "questions": [{
+                "question": "Which database?",
+                "options": [{ "label": "SQLite" }, { "label": "Postgres" }]
+            }] }),
+            serde_json::json!({ "questions": [] }),
+            serde_json::json!({ "questions": "no" }),
+            serde_json::json!({}),
+            serde_json::json!({ "unknown": [1, 2, 3] }),
+            serde_json::json!({ "questions": [{ "question": huge }] }),
+            serde_json::json!(null),
+            serde_json::json!("rm -rf /"),
+            serde_json::json!([1, 2]),
+        ];
+        let unwired = AllowlistPolicy::v1();
+        let wired = AllowlistPolicy::v1()
+            .with_web_approvals(StubSearchApprovals::new(unpinned_search_answer()));
+        for args in arguments {
+            for (label, policy) in [("unwired", &unwired), ("wired", &wired)] {
+                assert_eq!(
+                    policy.decide(&ask_user_call(args.clone()), &cwd()),
+                    PolicyDecision::Allow,
+                    "{label}: {args}"
+                );
+            }
+        }
+    }
+
+    /// Plan column: `ask_user` stays allowed in Plan mode. It is not a `MUTATING_TOOLS` member
+    /// (rule a never fires for it) and it is not `bash` (rule c does not apply), so an inner
+    /// `Allow` stays `Allow` — over the real `AllowlistPolicy` and over a stub alike — and a
+    /// plan-mode session, the place a human most wants to be asked, can ask.
+    #[test]
+    fn ask_user_stays_allowed_in_plan_mode() {
+        assert!(
+            !MUTATING_TOOLS.contains(&ASK_USER_TOOL_NAME),
+            "ask_user changes nothing in the world, so it is not a MUTATING_TOOLS member"
+        );
+        let over_stub = ModePolicy::new(
+            PermissionMode::Plan,
+            Box::new(StubPolicy(PolicyDecision::Allow)),
+        );
+        let over_allowlist = ModePolicy::new(PermissionMode::Plan, Box::new(AllowlistPolicy::v1()));
+        for args in [
+            serde_json::json!({ "questions": [{
+                "question": "Which?",
+                "options": [{ "label": "a" }, { "label": "b" }]
+            }] }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                over_stub.decide(&ask_user_call(args.clone()), &cwd()),
+                PolicyDecision::Allow,
+                "{args}"
+            );
+            assert_eq!(
+                over_allowlist.decide(&ask_user_call(args.clone()), &cwd()),
+                PolicyDecision::Allow,
+                "{args}"
+            );
+        }
+    }
+
+    /// Every mode leaves `ask_user` allowed over the real `AllowlistPolicy`: `Ask` is the identity
+    /// function, `Plan` is shown above, and `Auto` widens only `bash`. This is the whole mode
+    /// column for the tool in one place, so a mode that starts treating it differently fails here
+    /// by name.
+    #[test]
+    fn ask_user_is_allowed_in_every_permission_mode() {
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Plan,
+            PermissionMode::Auto,
+        ] {
+            let policy = ModePolicy::new(mode, Box::new(AllowlistPolicy::v1()));
+            assert_eq!(
+                policy.decide(&ask_user_call(serde_json::json!({})), &cwd()),
+                PolicyDecision::Allow,
+                "{mode:?}"
+            );
+        }
     }
 }

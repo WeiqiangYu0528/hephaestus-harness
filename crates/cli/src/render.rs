@@ -584,6 +584,33 @@ pub fn render_notification(n: &Notification) -> String {
             // already rendered when `ApprovalDecided` streamed by.
             format!("{NOTE}approval {} resolved\n", approval.0)
         }
+        // The ask_user spec (2026-10-06): compile-forced arms. This REPL is the conformance tool,
+        // so each question is one line — its text and its option labels — enough for a human at a
+        // terminal to see what the model asked and to answer with a raw `question/respond`.
+        Notification::QuestionRequest {
+            question,
+            session: _,
+            questions,
+        } => {
+            let mut out = format!("{NOTE}question {}\n", question.0);
+            for asked in questions {
+                let labels: Vec<&str> = asked
+                    .options
+                    .iter()
+                    .map(|option| option.label.as_str())
+                    .collect();
+                out.push_str(&format!(
+                    "{NOTE}  {} [{}]\n",
+                    asked.question,
+                    labels.join(" | ")
+                ));
+            }
+            out
+        }
+        Notification::QuestionResolved {
+            question,
+            session: _,
+        } => format!("{NOTE}question {} resolved\n", question.0),
     }
 }
 
@@ -712,6 +739,10 @@ pub fn render_error(err: &RpcError, session: Option<&str>) -> String {
         }
         ErrorData::Approval { .. } => {
             format!("{ERR}{} approval\n   {}\n", err.code, err.message)
+        }
+        // The ask_user spec (2026-10-06): a compile-forced arm; the code is `approval`'s.
+        ErrorData::Question { .. } => {
+            format!("{ERR}{} question\n   {}\n", err.code, err.message)
         }
         ErrorData::NotYetServed { capability } => format!(
             "{ERR}{} not_yet_served\n   capability: {}\n   this build has no agent loop yet\n",

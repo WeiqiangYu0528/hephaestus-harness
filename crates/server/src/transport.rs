@@ -590,10 +590,15 @@ pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), S
             // reason `Frame`/`Malformed` are a no-op here. concurrent-turns-plan.md Task 3:
             // `TurnFinished` is the identical story one turn-runner-thread-lifecycle event
             // later — it names no connection at all.
+            //
+            // The T3a brief: `Ask`/`AskTimedOut` are a turn thread's question and its timeout
+            // report — the same story as `Store`, naming no connection at all.
             Inbound::Frame { .. }
             | Inbound::Malformed { .. }
             | Inbound::Store(..)
-            | Inbound::TurnFinished { .. } => {}
+            | Inbound::TurnFinished { .. }
+            | Inbound::Ask { .. }
+            | Inbound::AskTimedOut { .. } => {}
         }
         server.handle_inbound(inbound);
     }

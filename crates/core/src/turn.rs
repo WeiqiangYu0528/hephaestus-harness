@@ -64,7 +64,9 @@ use hephaestus_events::{
 use hephaestus_providers::PrefixWitness;
 use hephaestus_providers::Provider;
 use hephaestus_sandbox::PolicyError;
-use hephaestus_tools::{LocalFsOperations, McpOperations, Tool, ToolContext, WebOperations};
+use hephaestus_tools::{
+    LocalFsOperations, McpOperations, Tool, ToolContext, UserOperations, WebOperations,
+};
 
 use crate::approver::Approver;
 use crate::compaction::{
@@ -267,6 +269,12 @@ pub struct Agent<'a> {
     /// `set_web` behaves byte-identically to before this seam existed — the same shape as `mcp`
     /// above it.
     web: Option<&'a dyn WebOperations>,
+    /// The user seam (the T3a brief, 2026-10-06): `None` (the default) unless the caller wires one
+    /// via [`Agent::set_user`]. Every `ToolContext` this `Agent` builds passes
+    /// `user.unwrap_or(&hephaestus_tools::NoUser)`, so a session that never calls `set_user` —
+    /// a child session above all, which cannot reach a human (subagents.md §5.3) — answers every
+    /// question `NobodyToAsk`: the same shape as `web` above it.
+    user: Option<&'a dyn UserOperations>,
     /// The `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5): `None` (the default —
     /// equivalent to [`crate::hooks::NoToolHooks`]) unless the caller wires one via
     /// [`Agent::set_tool_hooks`]. Passed to [`crate::step::run_step`] once per step and to
@@ -315,6 +323,7 @@ impl<'a> Agent<'a> {
             delegate: None,
             mcp: None,
             web: None,
+            user: None,
             tool_hooks: None,
         })
     }
@@ -362,6 +371,15 @@ impl<'a> Agent<'a> {
     /// transport behaves byte-identically to before this seam existed."
     pub fn set_web(&mut self, web: &'a dyn WebOperations) {
         self.web = Some(web);
+    }
+
+    /// Wires the user seam (the T3a brief, 2026-10-06). A setter and not an `Agent::new`
+    /// parameter, for [`Agent::set_web`]'s recorded reason: every existing constructor call site
+    /// compiles unchanged and an `Agent` that never calls this behaves byte-identically to one
+    /// with [`hephaestus_tools::NoUser`] wired — an `ask_user` call answers that nobody is
+    /// available to answer.
+    pub fn set_user(&mut self, user: &'a dyn UserOperations) {
+        self.user = Some(user);
     }
 
     /// Wires the `ToolHooks` seam (hooks.md §4.2, hooks-plan.md Task 5). A separate setter —
@@ -771,6 +789,10 @@ impl<'a> Agent<'a> {
                 // above, so a session that never calls `set_web` is unchanged and `webfetch`
                 // answers `WebRefusal::NotConfigured`.
                 web: self.web.unwrap_or(&hephaestus_tools::NoWeb),
+                // The T3a brief: `self.user` is `None` until a caller wires a live seam via
+                // `Agent::set_user` — the same default-until-wired shape as `web` above, so a
+                // session that never calls `set_user` answers every `ask_user` call `NobodyToAsk`.
+                user: self.user.unwrap_or(&hephaestus_tools::NoUser),
             };
             let provider_index = self.provider_index;
             // hooks.md §4.2, hooks-plan.md Task 5: resolved to a concrete `&mut dyn ToolHooks`
@@ -932,8 +954,8 @@ mod tests {
         ShapedRequest, ShapingDiagnostics, Usage,
     };
     use hephaestus_tools::{
-        CallOutcome, ResultView, Roster, ServerEntry, ToolFailure, ToolOutput, WebOutcome,
-        WebRefusal,
+        Answer, AskOutcome, CallOutcome, Question, ResultView, Roster, ServerEntry, ToolFailure,
+        ToolOutput, WebOutcome, WebRefusal,
     };
 
     use crate::approver::RecordingApprover;
@@ -1213,6 +1235,87 @@ mod tests {
             _args: serde_json::Value,
         ) -> Result<ToolOutput, ToolFailure> {
             let outcome = ctx.web.fetch(WEB_PROBE_URL, WEB_PROBE_MAX_TEXT_BYTES);
+            Ok(ToolOutput::plain(format!("{outcome:?}")))
+        }
+        fn render_call(&self, _args: &serde_json::Value) -> String {
+            "stub call".to_string()
+        }
+        fn render_result(&self, _args: &serde_json::Value, _result: ResultView<'_>) -> String {
+            "stub result".to_string()
+        }
+    }
+
+    /// The one question [`UserProbeTool`] puts through `ToolContext.user`.
+    fn user_probe_question() -> Question {
+        Question {
+            question: "Which?".to_string(),
+            header: None,
+            options: vec![
+                hephaestus_tools::QuestionOption {
+                    label: "a".to_string(),
+                    description: None,
+                },
+                hephaestus_tools::QuestionOption {
+                    label: "b".to_string(),
+                    description: None,
+                },
+            ],
+            multiple: false,
+        }
+    }
+
+    /// A `UserOperations` test double that records every question list it is handed and answers
+    /// each with [`FakeUser::answer`] — used only to prove [`Agent::set_user`] wiring reaches
+    /// `ToolContext.user` (the T3a brief); `hephaestus_tools::testutil::RecordingUser` is
+    /// `pub(crate)` to that crate and unreachable from here, the same reason [`FakeWeb`] above
+    /// keeps its own local double.
+    struct FakeUser {
+        calls: Mutex<Vec<Vec<Question>>>,
+    }
+
+    impl FakeUser {
+        /// The one outcome every `ask` answers — chosen so it cannot be mistaken for `NoUser`'s
+        /// own `NobodyToAsk`.
+        fn answer() -> AskOutcome {
+            AskOutcome::Answered(vec![Answer {
+                selected: vec!["b".to_string()],
+                text: None,
+            }])
+        }
+    }
+
+    impl UserOperations for FakeUser {
+        fn ask(&self, questions: &[Question]) -> AskOutcome {
+            self.calls.lock().unwrap().push(questions.to_vec());
+            FakeUser::answer()
+        }
+    }
+
+    /// A `Tool` that asks [`user_probe_question`] through `ToolContext.user` and reports the
+    /// outcome's `Debug` text as its plain output — the probe `agent_*_user_*` tests below use to
+    /// observe what `Agent::set_user` (or its absence) actually wires into the `ToolContext`
+    /// `run_step` builds. Named "read" so the v1 allowlist lets it run without an approval.
+    struct UserProbeTool;
+
+    impl Tool for UserProbeTool {
+        fn name(&self) -> &'static str {
+            "read"
+        }
+        fn description(&self) -> &'static str {
+            "no-op test stub"
+        }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        }
+        fn prompt_snippet(&self) -> &'static str {
+            "stub"
+        }
+        fn execute(
+            &self,
+            ctx: &ToolContext<'_>,
+            _args: serde_json::Value,
+        ) -> Result<ToolOutput, ToolFailure> {
+            let outcome = ctx.user.ask(&[user_probe_question()]);
             Ok(ToolOutput::plain(format!("{outcome:?}")))
         }
         fn render_call(&self, _args: &serde_json::Value) -> String {
@@ -3326,6 +3429,11 @@ mod tests {
         probe_ingredients(dir, Box::new(WebProbeTool))
     }
 
+    /// [`probe_ingredients`] over [`UserProbeTool`].
+    fn user_probe_ingredients(dir: &Path) -> ProbeIngredients {
+        probe_ingredients(dir, Box::new(UserProbeTool))
+    }
+
     /// The probe tool's plain output, read back out of a sink a completed turn just ran
     /// against — `agent` must already be done being used by the time this is called (NLL:
     /// its internal `&mut sink` borrow must have ended), exactly like every other turn-level
@@ -3496,6 +3604,89 @@ mod tests {
             *web.calls.lock().unwrap(),
             vec![(WEB_PROBE_URL.to_string(), WEB_PROBE_MAX_TEXT_BYTES)],
             "the double must see the probe's one call, url and cap verbatim"
+        );
+        assert_turn_validates_clean(&sink);
+    }
+
+    // ---- Agent::set_user (the T3a brief) ----
+
+    /// An `Agent` that never calls `set_user` reaches `ToolContext.user` as `NoUser` — its one
+    /// answer, `NobodyToAsk`. This is what a child session gets (it never wires one), so it is
+    /// also the proof that a child's `ask_user` cannot reach a human even if the tool were there.
+    #[test]
+    fn agent_with_no_set_user_defaults_to_no_user() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("user-probe-default");
+        let (tools, provider, policy, approver, cfg) = user_probe_ingredients(&dir);
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(
+            read_probe_output(&sink),
+            format!("{:?}", AskOutcome::NobodyToAsk)
+        );
+        assert_turn_validates_clean(&sink);
+    }
+
+    /// `Agent::set_user` wires the seam into every `ToolContext` `run_step` builds for the rest of
+    /// the turn — the probe tool reaches the wired double (it records the question, and its
+    /// answer comes back), not `NoUser`.
+    #[test]
+    fn agent_set_user_wires_the_seam_into_tool_context() {
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let dir = temp_dir("user-probe-wired");
+        let (tools, provider, policy, approver, cfg) = user_probe_ingredients(&dir);
+        let user = FakeUser {
+            calls: Mutex::new(Vec::new()),
+        };
+
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![provider],
+            tools,
+            policy,
+            approver,
+            cfg,
+        )
+        .unwrap();
+        agent.set_user(&user);
+        agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("go")],
+            )
+            .unwrap();
+
+        assert_eq!(
+            read_probe_output(&sink),
+            format!("{:?}", FakeUser::answer())
+        );
+        assert_eq!(
+            *user.calls.lock().unwrap(),
+            vec![vec![user_probe_question()]],
+            "the double must see the probe's one question list, verbatim"
         );
         assert_turn_validates_clean(&sink);
     }

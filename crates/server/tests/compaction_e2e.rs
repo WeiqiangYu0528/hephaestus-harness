@@ -358,7 +358,7 @@ fn submit_turn(server: &mut Server, id: u64, session: &SessionId) -> Vec<ServerM
 }
 
 /// Every `stream/event` notification's underlying `Event`, in the order the server emitted
-/// them. Exhaustive over `Notification`'s three variants, no `_` arm — the same discipline
+/// them. Exhaustive over `Notification`'s variants, no `_` arm — the same discipline
 /// `crates/server/src/dispatch.rs`'s own `frame_labels` test helper already applies.
 fn streamed_events(frames: &[ServerMessage]) -> Vec<Event> {
     frames
@@ -367,9 +367,10 @@ fn streamed_events(frames: &[ServerMessage]) -> Vec<Event> {
             ServerMessage::Response(_) => None,
             ServerMessage::Notification(n) => match &n.notification {
                 Notification::Event { event, .. } => Some(event.clone()),
-                Notification::ApprovalRequest { .. } | Notification::ApprovalResolved { .. } => {
-                    None
-                }
+                Notification::ApprovalRequest { .. }
+                | Notification::ApprovalResolved { .. }
+                | Notification::QuestionRequest { .. }
+                | Notification::QuestionResolved { .. } => None,
             },
         })
         .collect()
