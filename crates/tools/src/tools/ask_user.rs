@@ -13,9 +13,11 @@
 //!
 //! **What the model writes reaches a human's screen.** Every text of a call (the question, a
 //! header, a label, a description) is trimmed once, capped in characters, and refused if it holds a
-//! control character, a bidirectional control or a zero-width character (`Field`, `banned`): a
-//! client puts it on a card as written, and a direction override or an invisible character there is
-//! text the human cannot read as it is.
+//! control character, a bidirectional control or an invisible zero-width character (`Field`,
+//! `banned`): a client puts it on a card as written, and a direction override or an invisible
+//! character there is text the human cannot read as it is. Two zero-width characters are the
+//! exception, because ordinary text needs them: U+200C and U+200D join, or keep apart, letters in
+//! Persian and Indic scripts, and U+200D builds emoji such as a woman and a laptop (FX-b item 6).
 //!
 //! **No policy lives here.** Whether the call may run (it always may: asking the human needs no
 //! approval from the human) is `core`'s `AllowlistPolicy`; whether anybody is there to hear it is
@@ -401,10 +403,14 @@ impl Field {
 ///   where `multiline`;
 /// - the bidirectional controls, which let one text reorder the text around it (U+202E turns the
 ///   rest of the line backwards);
-/// - the zero-width characters, which are text a human cannot see.
+/// - the invisible zero-width characters, which are text a human cannot see: U+200B, U+2060 and
+///   U+FEFF. **U+200C and U+200D are not among them** (FX-b item 6): the zero-width non-joiner and
+///   joiner are letters' glue in Persian and Indic scripts (a Persian verb prefix cannot be spelled
+///   without the first) and U+200D builds emoji such as a woman and a laptop, so refusing them
+///   refused ordinary text; they pass, and reach the card as written.
 ///
-/// The lists are the FX-a brief's (coordinator, 2026-10-06). Ordinary text in any script, an
-/// emoji among it, passes.
+/// The lists are the FX-a brief's (coordinator, 2026-10-06), less the two joiners. Ordinary text in
+/// any script, an emoji among it, passes.
 fn banned(c: char, multiline: bool) -> Option<&'static str> {
     match c {
         '\n' if multiline => None,
@@ -415,9 +421,7 @@ fn banned(c: char, multiline: bool) -> Option<&'static str> {
         | '\u{200F}'
         | '\u{202A}'..='\u{202E}'
         | '\u{2066}'..='\u{2069}' => Some("a text-direction control"),
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' => {
-            Some("a zero-width character")
-        }
+        '\u{200B}' | '\u{2060}' | '\u{FEFF}' => Some("a zero-width character"),
         _ => None,
     }
 }
@@ -1061,8 +1065,69 @@ mod tests {
 
     #[test]
     fn a_zero_width_character_is_refused_in_every_field() {
-        let zero_width = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'];
+        // U+200B, U+2060 and U+FEFF. U+200C and U+200D are NOT here any more: they are the two
+        // joiners ordinary text needs (`the_two_joiners_are_accepted_in_every_field`).
+        let zero_width = ['\u{200b}', '\u{2060}', '\u{feff}'];
         assert_refused_in_every_field(&zero_width);
+    }
+
+    /// FX-b item 6. U+200C (zero-width non-joiner) and U+200D (zero-width joiner) are part of
+    /// ordinary text: they join, or keep apart, letters in Persian and Indic scripts, and U+200D
+    /// builds emoji sequences. An earlier fix refused them with the invisible characters; they are
+    /// accepted now, in every field and wherever in the text they sit, and handed on unchanged.
+    #[test]
+    fn the_two_joiners_are_accepted_in_every_field() {
+        let texts = [
+            // Persian: a non-joiner inside "I want" (can not be typed correctly without it).
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            // Devanagari: a consonant, a virama and a joiner give the half form of KA before SSA.
+            "\u{915}\u{94d}\u{200d}\u{937}",
+            // Emoji: a woman, a joiner, a laptop.
+            "\u{1f469}\u{200d}\u{1f4bb}",
+            // At either edge of a text of ordinary letters.
+            "ab\u{200c}cd",
+            "ab\u{200d}cd",
+        ];
+        for slot in SLOTS {
+            for text in texts {
+                assert_eq!(
+                    accepted(slot, text),
+                    Some(text.to_string()),
+                    "{slot:?} {text:?}: the joiner must reach the card as written"
+                );
+            }
+        }
+    }
+
+    /// The case the brief names: a label with a ZWJ emoji, 👩‍💻, in a whole call.
+    #[test]
+    fn a_label_containing_a_zwj_emoji_is_accepted() {
+        let label = "\u{1f469}\u{200d}\u{1f4bb} Developer";
+        assert_eq!(
+            label.chars().count(),
+            13,
+            "three for the emoji, a space, nine letters"
+        );
+        assert_eq!(accepted(Slot::Label, label), Some(label.to_string()));
+        assert_eq!(
+            accepted(Slot::Label, "\u{1f469}\u{200d}\u{1f4bb}"),
+            Some("\u{1f469}\u{200d}\u{1f4bb}".to_string())
+        );
+    }
+
+    /// Accepting the joiners opens nothing else: next to one, each of the three invisible
+    /// characters that stay refused is still refused, and still named.
+    #[test]
+    fn a_joiner_does_not_excuse_the_zero_width_characters_beside_it() {
+        for slot in SLOTS {
+            for (refused, code) in [
+                ('\u{200b}', "U+200B"),
+                ('\u{2060}', "U+2060"),
+                ('\u{feff}', "U+FEFF"),
+            ] {
+                refused_naming(slot, &format!("ab\u{200d}{refused}\u{200c}cd"), &[code]);
+            }
+        }
     }
 
     #[test]
