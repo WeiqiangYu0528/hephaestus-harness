@@ -127,7 +127,7 @@ capability, both tiers plus the wire method, cost **zero** change to `events::SC
 | `events` | Event vocabulary, `EventLog`, projection, closed-surface invariant | — |
 | `protocol` | JSON-RPC client API (+ future MCP-compatible extension API) | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized into event vocabulary | events |
-| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md) / websearch (docs/design/websearch.md), config-gated: advertised only when a search key is configured, reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
+| `tools` | read / write / edit / bash / grep / glob / todo (experiment, docs/design/todo.md) / memory (docs/design/memory.md) / webfetch (docs/design/webfetch.md) / ask_user (docs/design/ask-user.md; always advertised, reaching the human only through the `UserOperations` seam `server` implements) / websearch (docs/design/websearch.md), config-gated: advertised only when a search key is configured, reaching the network only through the `WebOperations` seam `server` implements, plus the two conditional MCP proxy tools mcp_search / mcp_call behind `catalog_with` (docs/design/mcp.md §2.2) — advertised only when servers are configured, and reaching `mcp` only through the `McpOperations` seam `server` implements | events |
 | `sandbox` | `confine(argv, policy) → argv' + Enforcement`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto) | — |
 | `vcs` | git snapshot capture and unified-diff rendering; drives the git binary, depends on nothing | — |
 | `mcp` | MCP client: stdio + HTTP JSON-RPC, tools only; drives child processes and `ureq` | events |
@@ -301,6 +301,14 @@ real daemon takes that path any more.
    never on dispatch. This is a new entry 4: the hooks entry that hooks.md §9 calls "entry 4" has
    been entry 3 since the strike above. `dispatch.rs`'s module doc carries the same paragraph
    (there it is that file's third exception); the rest is in docs/design/websearch.md.
+5. `approval/remembered` (`list` / `remove`) (`PinStore`, `crates/server/src/mcp_pins.rs`,
+   2026-10-06) — `list` answers from the pin store's memory and reads no file. `remove` re-reads
+   `<state root>/mcp-approvals.json` and writes it back atomically (a scratch file, then a rename,
+   mode `0600`) without the one entry: file IO on the dispatch thread, on a click in Settings,
+   never inside a turn. A daemon with no pin store (every test double) answers an empty list, so
+   every existing `handle` test stays pure. A turn thread's own "Allow always" write
+   (`PinStore::pin_bash` and its siblings, inside `Policy::remember`) is not this entry: it runs
+   on the turn thread. The rest is in docs/design/bash-approvals.md.
 
 **What this list still does not enumerate, named rather than left implicit (concurrent-turns-
 plan.md Task 4, Global Constraint 5): `vcs` capture — twice per turn, `Baseline` at `turn/submit`
@@ -1031,6 +1039,30 @@ rules in short form.)
   can still run. **Version cost:** `SCHEMA_VERSION`/`PROTOCOL_VERSION`/`DB_SCHEMA_VERSION` +0,
   `DaemonRecord` +0 fields (its file name changed), zero lines of code in `core` and `web/`.
   **Gaps (§13):** a cross-session eviction collision, no Electron notice, no retention sweep.
+
+  **The `ask_user` tool has landed** (2026-10-06) — spec [ask-user.md](docs/design/ask-user.md).
+  Mid-turn the model asks the human one to four multiple-choice questions, and the answers return as
+  the tool result. A threaded turn holds a `ThreadedUser` that parks the turn thread while the
+  dispatch thread records the question and never blocks. The inline test path and every child
+  session get `NoUser`, and a child is never offered the tool. **Version cost:**
+  `PROTOCOL_VERSION` 25 → 26, `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, `catalog()` +1, no new
+  crate, dependency or `Capability` arm. **Gaps (§9):** on a gateway daemon "nobody to ask" never
+  fires, so a question with no client connected waits up to 30 minutes; the TUI has no modal yet;
+  the Mac app's Approve menu does nothing for a question; a half-filled web card resets when the
+  session changes.
+
+  **"Allow always" for bash has landed** (2026-10-06) — spec
+  [bash-approvals.md](docs/design/bash-approvals.md). It used to remember nothing for `bash`. It now
+  remembers a command prefix for the project (`git push origin main` → `git push`, `python3 x.py`
+  → `python3`), and Settings lists and removes it. A command with a redirect, a variable prefix, a
+  substitution, a wrapper like `sudo` or a flag where the subcommand belongs always asks. The pin
+  store now writes by read-modify-write, so two project daemons stop dropping each other's pins.
+  **Version cost:** `PROTOCOL_VERSION` 26 → 27 (`approval/remembered`),
+  `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0, `catalog()` +0, no new crate, dependency or `Capability`
+  arm, one dispatch-thread IO entry (5, above). **Gaps (§9):** a remembered bare name such as `rm`
+  is broad; MCP approvals are not listed in Settings; a daemon keeps its own in-memory copy of the
+  pin file; a numeric argument is now a clean literal, and a follow-up to keep a `number` that
+  holds an expansion opaque was in flight.
 
 ## Where the docs are
 

@@ -685,6 +685,12 @@ network, and `.git/hooks`, `.git/config`, the `.git` path, `.mcp.json` and `heph
 read-only. The `PermissionMode` enum above therefore has three arms; its doc in
 `crates/events/src/mode.rs` was amended with it.
 
+*Dated note, 2026-10-06 ([bash-approvals.md](bash-approvals.md)).* Argument 3 above is now true for
+`bash` as well. Until this date, "Allow always" on a bash approval remembered nothing. It now
+remembers a command prefix for the project, and Settings lists and removes it. Plan is not widened
+by it: Plan re-checks every bash `Allow` against `PLAN_SAFE_COMMANDS`, so a command that passes only
+because of a remembered prefix is still `Deny` there.
+
 ### 3.2 What each mode means, per tool class
 
 The mode is a function of what `Policy::decide` can see — `(&ToolCallRef, &Path)`, i.e. the tool

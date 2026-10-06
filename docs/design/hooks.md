@@ -1066,7 +1066,7 @@ generalizes. That is the wrong finding to buy.
 | Hephaestus | On the wire |
 |---|---|
 | `read` / `write` / `edit` / `bash` / `grep` / `glob` | `Read` / `Write` / `Edit` / `Bash` / `Grep` / `Glob` |
-| `todo`, `memory`, `task`, `mcp_search`, `mcp_call` | unchanged — no claude-code counterpart exists, and inventing one would be a lie about compatibility |
+| `todo`, `memory`, `ask_user`, `task`, `mcp_search`, `mcp_call` | unchanged — no claude-code counterpart exists, and inventing one would be a lie about compatibility. `ask_user` is a namesake, not a counterpart (added 2026-10-06, [ask-user.md](ask-user.md)): claude-code's `AskUserQuestion` takes different arguments (ours has `multiple`, theirs `multiSelect`), so a hook written for that tool must not match this one by name |
 
 **This is not a per-surface special case; it is the same move mcp.md already made and named.**
 mcp.md:1123-1128: *"MCP's own types … are a **third** vocabulary, translated at `crates/mcp`'s

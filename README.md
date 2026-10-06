@@ -17,7 +17,7 @@ with provenance from deep-research reports on 10 existing harnesses, lives in
 | `events` | Event vocabulary + closed-surface invariant | — |
 | `protocol` | Client API + MCP-compatible extension API | events |
 | `providers` | Anthropic + OpenAI-compatible, normalized to events | events |
-| `tools` | read / write / edit / bash / grep / glob | events |
+| `tools` | read / write / edit / bash / grep / glob / todo / memory / webfetch / ask_user, plus `websearch` and the two MCP proxy tools when configured | events |
 | `sandbox` | `confine(argv, policy) → argv' + enforcement label`; macOS Seatbelt + Linux bubblewrap, file writes (plus a network deny and read-only carve-outs, used by Auto mode) | — |
 | `core` | Agent loop, steering, ToolOrchestrator, error taxonomy | events, providers, tools, sandbox |
 | `server` | Owns the event log, serves the client protocol | core, protocol, events |
@@ -35,7 +35,8 @@ Hephaestus keeps its own state out of your project folder, under `$HEPH_STATE_DI
   oversized tool outputs) beside it.
 - `daemons/<key>.json` — the running daemon's registry record (mode 0600), with its `<key>.log`
   beside it.
-- `mcp.json`, `hooks.json`, `mcp-approvals.json` — user-scope config and MCP approvals.
+- `mcp.json`, `hooks.json`, `mcp-approvals.json` — user-scope config, and what you approved with
+  "Allow always" (MCP tools, web hosts, the search provider, bash command prefixes per project).
 
 Files you write or curate stay in the project: `hephaestus.toml`, `.mcp.json`, and `.hephaestus/`
 (memory and skills).
