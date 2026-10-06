@@ -336,7 +336,8 @@ pub struct Capabilities {
 pub enum Capability {
     /// `session/create`, `session/resume`, `session/list`, `session/close`, `session/delete`,
     /// `session/setMode` (docs/design/permission-modes.md §6.1's doc repair, Amendment 5 —
-    /// `session/delete` had been silently omitted here since that method landed).
+    /// `session/delete` had been silently omitted here since that method landed),
+    /// `session/fork` (the fork/rewind brief, 2026-10-06).
     Sessions,
     /// `log/append`.
     Append,
@@ -366,7 +367,9 @@ pub enum Capability {
     /// affordance — paste an image — across two capability checks, so a client could not grey
     /// out one button with one test.
     Blobs,
-    /// `turn/diff` (diffs-plan.md Task 8, diffs.md §5.3). Served in BOTH splits, unconditionally
+    /// `turn/diff` (diffs-plan.md Task 8, diffs.md §5.3) and `workspace/undoRestore` (the
+    /// fork/rewind brief, 2026-10-06 — it drives the same `vcs` crate, so it takes the same arm
+    /// rather than minting one). Served in BOTH splits, unconditionally
     /// — the same standing as `Models` and `Blobs`: the test it passes is "a build with the
     /// `vcs` crate linked, i.e. every build", not anything about the control inbox. `turn/diff`
     /// reads two object ids out of a stored event and shells out to `git`; a bare `Server::new`

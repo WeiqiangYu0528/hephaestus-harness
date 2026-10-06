@@ -104,7 +104,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use crate::ObjectId;
-use crate::git::Git;
+use crate::git::{Git, Outcome};
 use crate::snapshot::{
     Committed, ProbeResult, RefUpdate, StepOutput, Stopped, TempIndexGuard, commit_worktree,
     escape_ref_segment, probe_root, step_output,
@@ -298,10 +298,107 @@ pub fn restore(
     }
 }
 
+/// [`find_restore_snapshot`]'s return channel — the commit a safety snapshot's ref names, or why
+/// there is none to report. See `lib.rs` for why this is not [`crate::VcsStatus`]. Exhaustive
+/// matches, no `_` arm.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SnapshotLookup {
+    /// `refs/hephaestus/restores/<session>/<label>` exists and names this commit.
+    Found {
+        /// The safety snapshot [`restore`] took under that name, a valid `target` for a later
+        /// `restore`.
+        commit: ObjectId,
+    },
+    /// Nothing is anchored under that session and label — or `session` or `label` cannot be a
+    /// ref-name segment at all, which is the same answer: no such snapshot.
+    Unknown,
+    /// `root` is not inside a git repository (or is one this crate refuses, the same shapes
+    /// `capture` reports this way).
+    NoRepository,
+    /// `git` is not on `PATH`.
+    GitUnavailable {
+        /// A trimmed, bounded diagnostic.
+        detail: String,
+    },
+    /// A `git` call exceeded the snapshot timeout.
+    Timeout,
+    /// A `git` call ran and failed, or named something that is not an object id.
+    Failed {
+        /// A trimmed, bounded diagnostic.
+        detail: String,
+    },
+}
+
+/// Resolve the safety snapshot [`restore`] anchored at `refs/hephaestus/restores/<session>/
+/// <label>` to its commit id — what lets a caller undo a restore from the two names it kept,
+/// without ever being handed (or trusting) a raw object id. `session` and `label` go through the
+/// same escaping [`restore`] applies, so they can only ever name a ref under that one prefix.
+///
+/// Total — never panics, never returns `Result` (Global Constraint 17). Reads only; creates
+/// nothing.
+#[must_use]
+pub fn find_restore_snapshot(root: &Path, session: &str, label: &str) -> SnapshotLookup {
+    let git = Git::new(root);
+
+    // The repository first, so "this is not a repository" is not reported as "no such snapshot".
+    match probe_root(&git) {
+        ProbeResult::Found { .. } => {}
+        ProbeResult::NoRepository => return SnapshotLookup::NoRepository,
+        ProbeResult::GitUnavailable { detail } => return SnapshotLookup::GitUnavailable { detail },
+        ProbeResult::Timeout => return SnapshotLookup::Timeout,
+        ProbeResult::Failed { detail } => return SnapshotLookup::Failed { detail },
+    }
+
+    // Only validated segments reach the argv, exactly as in `restore`: no `..`, no `/` (it is
+    // escaped), nothing that can name a ref outside `refs/hephaestus/restores/`.
+    let (Some(session_segment), Some(label_segment)) =
+        (escape_ref_segment(session), escape_ref_segment(label))
+    else {
+        return SnapshotLookup::Unknown;
+    };
+    // `^{commit}` peels a tag and refuses a tree or a blob, so a hit is always a commit id.
+    let spec = format!("refs/hephaestus/restores/{session_segment}/{label_segment}^{{commit}}");
+    // A read: `0` stands in for the clock reading, as it does in `manifest`.
+    let outcome = git.run(
+        &[
+            OsStr::new("rev-parse"),
+            OsStr::new("--verify"),
+            OsStr::new("--quiet"),
+            OsStr::new(&spec),
+        ],
+        0,
+    );
+    match outcome {
+        Outcome::Completed {
+            code: Some(0),
+            stdout,
+            ..
+        } => {
+            let commit = ObjectId::new(String::from_utf8_lossy(&stdout).trim().to_string());
+            if commit.as_validated_hex().is_some() {
+                SnapshotLookup::Found { commit }
+            } else {
+                SnapshotLookup::Failed {
+                    detail: bounded_detail(&stdout),
+                }
+            }
+        }
+        // `--verify --quiet` exits 1, silently, for a ref that is absent or not a commit — and for
+        // a name git refuses (`.hidden`, `x.lock`), which `restore` could never have created.
+        Outcome::Completed { code: Some(1), .. } => SnapshotLookup::Unknown,
+        Outcome::Completed { stderr, .. } => SnapshotLookup::Failed {
+            detail: bounded_detail(&stderr),
+        },
+        Outcome::TimedOut => SnapshotLookup::Timeout,
+        Outcome::Spawn(err) => SnapshotLookup::GitUnavailable {
+            detail: bounded_detail(err.to_string().as_bytes()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::{Git, Outcome};
     use crate::{CaptureResult, ChangeStatus, ManifestResult, Stage};
     use std::collections::BTreeMap;
     use std::ffi::{OsStr, OsString};
@@ -1392,6 +1489,90 @@ mod tests {
         assert!(
             !dir.path().join(".git/modules").exists(),
             "a restore must not migrate a nested git directory into .git/modules"
+        );
+    }
+
+    // ---- the lookup the undo path uses ----
+
+    #[test]
+    fn a_restores_safety_snapshot_is_found_by_session_and_label() {
+        let dir = TempDir::new("lookup");
+        init_repo(dir.path());
+        write(dir.path(), "a.txt", b"v1\n");
+        let target = capture_commit(dir.path(), "session", "1");
+        write(dir.path(), "a.txt", b"v2\n");
+        let before = expect_restored(restore(
+            dir.path(),
+            &target,
+            "session",
+            "r1",
+            TEST_TIMESTAMP,
+        ));
+
+        assert_eq!(
+            find_restore_snapshot(dir.path(), "session", "r1"),
+            SnapshotLookup::Found { commit: before }
+        );
+        // Another label in the same session, and another session with the same label: nothing.
+        assert_eq!(
+            find_restore_snapshot(dir.path(), "session", "r2"),
+            SnapshotLookup::Unknown
+        );
+        assert_eq!(
+            find_restore_snapshot(dir.path(), "other", "r1"),
+            SnapshotLookup::Unknown
+        );
+    }
+
+    #[test]
+    fn the_lookup_only_reads_the_restores_namespace() {
+        let dir = TempDir::new("lookup-namespace");
+        init_repo(dir.path());
+        write(dir.path(), "a.txt", b"v1\n");
+        // `capture` anchors `refs/hephaestus/turns/session/1/base`: a real commit, under a
+        // namespace this lookup must not reach by any choice of names. A decoy sits at the exact
+        // path a lookup into the wrong namespace would resolve for `("session", "decoy")`, so
+        // that mistake is a hit here and not a quiet miss.
+        let commit = capture_commit(dir.path(), "session", "1");
+        git_ok(
+            dir.path(),
+            &[
+                "update-ref",
+                "refs/hephaestus/turns/session/decoy",
+                commit.as_str(),
+            ],
+        );
+        assert_eq!(
+            find_restore_snapshot(dir.path(), "session", "decoy"),
+            SnapshotLookup::Unknown
+        );
+
+        for (session, label) in [
+            ("session", "1"),
+            ("", "r1"),
+            ("session", ""),
+            ("..", "r1"),
+            ("session", "../turns"),
+            ("session/../..", "r1"),
+            ("session", "1/../../turns/session/1/base"),
+            ("turns", "session/1/base"),
+            ("session", ".hidden"),
+            ("session", "r1.lock"),
+        ] {
+            assert_eq!(
+                find_restore_snapshot(dir.path(), session, label),
+                SnapshotLookup::Unknown,
+                "session {session:?}, label {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lookup_reports_a_directory_that_is_not_a_repository() {
+        let dir = TempDir::new("lookup-no-repo");
+        assert_eq!(
+            find_restore_snapshot(dir.path(), "session", "r1"),
+            SnapshotLookup::NoRepository
         );
     }
 }

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use hephaestus_events::{
-    BlobHash, CompactionStrategy, Event, ObjectId, ParentLink, PermissionMode, Seq, SessionId,
-    SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnId,
+    BlobHash, CompactionStrategy, Event, FileChange, ObjectId, ParentLink, PermissionMode, Seq,
+    SessionId, SteerChannel, SteerItemId, StepId, SurfaceRange, Timestamp, ToolCallId, TurnId,
 };
 
 use crate::rpc::{ApprovalId, Capabilities, QuestionId};
@@ -338,6 +338,49 @@ pub enum Response {
         /// then webfetch hosts by scope, then the websearch provider.
         items: Vec<RememberedApproval>,
     },
+    /// Answers `session/fork`: the new session, and — for a rewind — what restoring the
+    /// workspace changed (the fork/rewind brief, 2026-10-06).
+    SessionForked {
+        /// The new session's summary: `forked_from` names the source session and the last `Seq`
+        /// copied into it, `parent` is `None`, and `cwd` and `model` are the source's.
+        summary: SessionSummary,
+        /// `Some` exactly when the request carried `restore_files: true`; an explicit `null`
+        /// otherwise, never an omitted member.
+        restored: Option<RestoreSummary>,
+    },
+    /// Answers `workspace/undoRestore`.
+    WorkspaceRestored {
+        /// What this restore changed. Its `label` names the safety snapshot THIS restore took of
+        /// the files as they were, so a client can undo the undo.
+        restored: RestoreSummary,
+    },
+}
+
+/// What a restore of the workspace did, as `session/fork` (a rewind) and `workspace/undoRestore`
+/// report it (the fork/rewind brief, 2026-10-06). `session` and `label` together name the safety
+/// snapshot the restore took of the files as they were just BEFORE it ran, kept under a git ref of
+/// the daemon's own: send both back, unchanged, in `workspace/undoRestore` to put those files
+/// back. Neither is ever a git object id — a client never names one.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct RestoreSummary {
+    /// The session whose namespace holds the safety snapshot. For a rewind, the SOURCE session
+    /// (the one that was forked), not the new one.
+    pub session: SessionId,
+    /// This restore's own name inside that namespace: unique, and safe as a ref-name segment. An
+    /// opaque string to a client — it is never parsed, shown as a time or built, only sent back.
+    pub label: String,
+    /// What the restore changed, from the snapshot of the files as they were before it to the
+    /// state it restored — the same `FileChange` a turn's `WorkspaceSnapshotted` carries, in
+    /// `git`'s own order. A file the restore deleted is `Deleted`, one it brought back `Added`.
+    pub files: Vec<FileChange>,
+    /// `true` when `files` is not the whole list: the change set exceeded the cap and `files` is
+    /// a prefix (`omitted_files` says how many are missing), or the list could not be computed at
+    /// all — then `files` is empty and `omitted_files` is `0`, and the restore itself still
+    /// happened.
+    pub truncated: bool,
+    /// How many files `files` could not carry. `0` unless `truncated`, and `0` when the list could
+    /// not be computed.
+    pub omitted_files: u32,
 }
 
 /// One thing "Allow always" made the daemon remember, as `approval/remembered` reports it (the T2a
@@ -533,7 +576,11 @@ impl Response {
     ///
     /// 25 -> 26 (the T2a brief, 2026-10-06 — a delta, never a literal): `RememberedApprovals` is
     /// the only addition, answering `approval/remembered`.
-    pub const VARIANTS: usize = 26;
+    ///
+    /// 26 -> 28 (the fork/rewind brief, 2026-10-06 — a delta, never a literal): `SessionForked`
+    /// and `WorkspaceRestored` are the two additions, answering `session/fork` and
+    /// `workspace/undoRestore`.
+    pub const VARIANTS: usize = 28;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -565,6 +612,8 @@ impl Response {
         "mcp_servers",
         "question_recorded",
         "remembered_approvals",
+        "session_forked",
+        "workspace_restored",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -596,6 +645,8 @@ impl Response {
             Response::McpServers { .. } => "mcp_servers",
             Response::QuestionRecorded { .. } => "question_recorded",
             Response::RememberedApprovals { .. } => "remembered_approvals",
+            Response::SessionForked { .. } => "session_forked",
+            Response::WorkspaceRestored { .. } => "workspace_restored",
         }
     }
 }
@@ -1004,7 +1055,41 @@ mod tests {
                 path: "/home/u/.hephaestus/mcp-approvals.json".to_string(),
                 items: sample_remembered_approvals(),
             },
+            Response::SessionForked {
+                summary: sample_session_summary(),
+                restored: Some(sample_restore_summary()),
+            },
+            Response::WorkspaceRestored {
+                restored: sample_restore_summary(),
+            },
         ]
+    }
+
+    /// A restore that changed one file of each interesting shape: a modified text file, and a
+    /// deleted one.
+    fn sample_restore_summary() -> RestoreSummary {
+        RestoreSummary {
+            session: SessionId::new("s1"),
+            label: "1700000000000".to_string(),
+            files: vec![
+                FileChange {
+                    path: "src/main.rs".to_string(),
+                    previous_path: None,
+                    status: hephaestus_events::ChangeStatus::Modified,
+                    added: Some(3),
+                    removed: Some(1),
+                },
+                FileChange {
+                    path: "notes.txt".to_string(),
+                    previous_path: None,
+                    status: hephaestus_events::ChangeStatus::Deleted,
+                    added: Some(0),
+                    removed: Some(12),
+                },
+            ],
+            truncated: false,
+            omitted_files: 0,
+        }
     }
 
     /// One entry of each kind, as the store lists them: this project's bash prefix first.
@@ -1082,8 +1167,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            25,
-            "Response has 25 variants (Models is exercised separately)"
+            27,
+            "Response has 27 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -1152,6 +1237,8 @@ mod tests {
             "mcp_servers",
             "question_recorded",
             "remembered_approvals",
+            "session_forked",
+            "workspace_restored",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -1267,6 +1354,69 @@ mod tests {
             empty,
             serde_json::json!({ "type": "remembered_approvals", "path": "", "items": [] })
         );
+    }
+
+    /// PINNED WIRE SHAPE for the two new answers (the fork/rewind brief, 2026-10-06):
+    /// `session_forked` is `{type, summary, restored}` with `restored` an explicit `null` for a
+    /// plain fork, and `workspace_restored` is `{type, restored}`; a `RestoreSummary` is
+    /// `{session, label, files, truncated, omitted_files}`.
+    #[test]
+    fn restore_summary_wire_shape_is_pinned() {
+        let restored = serde_json::to_value(sample_restore_summary()).unwrap();
+        assert_eq!(
+            restored,
+            serde_json::json!({
+                "session": "s1",
+                "label": "1700000000000",
+                "files": [
+                    {
+                        "path": "src/main.rs",
+                        "previous_path": null,
+                        "status": "modified",
+                        "added": 3,
+                        "removed": 1,
+                    },
+                    {
+                        "path": "notes.txt",
+                        "previous_path": null,
+                        "status": "deleted",
+                        "added": 0,
+                        "removed": 12,
+                    },
+                ],
+                "truncated": false,
+                "omitted_files": 0,
+            })
+        );
+
+        let undone = serde_json::to_value(Response::WorkspaceRestored {
+            restored: sample_restore_summary(),
+        })
+        .unwrap();
+        assert_eq!(undone["type"], "workspace_restored");
+        assert_eq!(undone["restored"], restored);
+
+        let plain = serde_json::to_value(Response::SessionForked {
+            summary: sample_session_summary(),
+            restored: None,
+        })
+        .unwrap();
+        assert_eq!(plain["type"], "session_forked");
+        assert_eq!(
+            plain["restored"],
+            serde_json::Value::Null,
+            "a plain fork reports an explicit null, not an omitted member: {plain}"
+        );
+        assert_eq!(
+            plain["summary"],
+            serde_json::to_value(sample_session_summary()).unwrap()
+        );
+        let rewound = serde_json::to_value(Response::SessionForked {
+            summary: sample_session_summary(),
+            restored: Some(sample_restore_summary()),
+        })
+        .unwrap();
+        assert_eq!(rewound["restored"], restored);
     }
 
     /// The three `kind` spellings a client matches on, pinned like `WebsearchKeySource`'s: a

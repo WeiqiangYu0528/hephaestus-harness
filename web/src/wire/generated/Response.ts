@@ -13,6 +13,7 @@ import type { PermissionMode } from "./PermissionMode";
 import type { QuestionId } from "./QuestionId";
 import type { RememberedApproval } from "./RememberedApproval";
 import type { RepairAction } from "./RepairAction";
+import type { RestoreSummary } from "./RestoreSummary";
 import type { ScannedRootView } from "./ScannedRootView";
 import type { Seq } from "./Seq";
 import type { SessionId } from "./SessionId";
@@ -352,4 +353,19 @@ path: string,
  * Everything remembered, each kind in its own order: this project's bash prefixes first,
  * then webfetch hosts by scope, then the websearch provider.
  */
-items: Array<RememberedApproval>, };
+items: Array<RememberedApproval>, } | { "type": "session_forked", 
+/**
+ * The new session's summary: `forked_from` names the source session and the last `Seq`
+ * copied into it, `parent` is `None`, and `cwd` and `model` are the source's.
+ */
+summary: SessionSummary, 
+/**
+ * `Some` exactly when the request carried `restore_files: true`; an explicit `null`
+ * otherwise, never an omitted member.
+ */
+restored: RestoreSummary | null, } | { "type": "workspace_restored", 
+/**
+ * What this restore changed. Its `label` names the safety snapshot THIS restore took of
+ * the files as they were, so a client can undo the undo.
+ */
+restored: RestoreSummary, };

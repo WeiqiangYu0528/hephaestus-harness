@@ -97,9 +97,9 @@ use hephaestus_protocol::{
     ApprovalId, Capabilities, Capability, ClientMessage, ContextView, ErrorData, EventDraft,
     JsonRpcNotification, JsonRpcResponse, JsonRpcVersion, McpServersAction, ModelProfileView,
     NoSnapshotReason, Notification, Outcome, PROTOCOL_VERSION, QuestionAnswer, QuestionId,
-    RememberedApprovalsAction, RepairAction, Request, RequestId, Response, RpcError,
-    ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView, SkillView,
-    VersionKind, WebsearchKeyAction, WebsearchKeySource,
+    RememberedApprovalsAction, RepairAction, Request, RequestId, Response, RestoreSummary,
+    RpcError, ScannedRootView, ServerMessage, SessionErrorKind, SkillInvocation, SkillSkippedView,
+    SkillView, VersionKind, WebsearchKeyAction, WebsearchKeySource,
 };
 // `HiddenFilter` is named directly only inside this module's own tests (fixture literals for
 // `Request::ListSessions { hidden, .. }`) — production code just threads the `hidden` field
@@ -4635,6 +4635,21 @@ impl Server {
             Request::RememberedApprovals(action) => {
                 self.dispatch_remembered_approvals(id, &action, emit)
             }
+
+            // The fork/rewind brief (2026-10-06): `session/fork` joins `Capability::Sessions` and
+            // `workspace/undoRestore` joins `Capability::Diffs` in `handle_emit`'s gate. On the
+            // inline path `controls.rs`'s mid-turn classifier has no arm for either and defers
+            // them until the turn returns; on a threaded daemon every request reaches this match
+            // whether or not a turn is live — so each handler refuses by itself, against the turn
+            // registry, whenever the source session or the shared workspace is busy.
+            Request::ForkSession {
+                session,
+                before_turn,
+                restore_files,
+            } => self.dispatch_fork_session(id, session, before_turn, restore_files, emit),
+            Request::UndoRestore { session, label } => {
+                self.dispatch_undo_restore(id, session, label, emit)
+            }
         }
     }
 
@@ -7899,6 +7914,378 @@ impl Server {
         }
     }
 
+    /// The first session of this daemon with a live turn, as the refusal a request that needs the
+    /// workspace to itself answers: every session of the daemon shares one working tree, so a
+    /// restore of it while ANY turn runs would pull files out from under that turn. `None` on a
+    /// bare `Server` (`self.turn_threads` is `false` there: a turn runs inline, on the caller's own
+    /// thread, and cannot overlap another request). `self.turns` is a `BTreeMap`, so "first" is the
+    /// lowest session id and the answer is deterministic.
+    fn any_turn_in_flight(&self) -> Option<ErrorData> {
+        if !self.turn_threads {
+            return None;
+        }
+        self.turns
+            .keys()
+            .next()
+            .map(|busy| ErrorData::TurnInFlight {
+                session: busy.clone(),
+            })
+    }
+
+    /// `session/fork` (the fork/rewind brief, user rulings 2026-10-06): a new session holding
+    /// `source`'s conversation up to a chosen point, and — with `restore_files` — the workspace
+    /// put back to how it was at that point first. The source is never changed. See
+    /// [`Request::ForkSession`] for the contract and `crate::fork` for where a fork may cut.
+    ///
+    /// In this order, so that nothing a client could be refused for happens before the refusal:
+    ///
+    /// 1. The source must exist and not be deleted, and must have no live turn
+    ///    (`TurnInFlight { session }`).
+    /// 2. `restore_files` needs a `before_turn` (`-32602`).
+    /// 3. The cut ([`crate::fork::fork_point`]): a turn the session never had, or a cut that falls
+    ///    inside a background task's life, is `-32602`. Checked BEFORE the files are touched, so
+    ///    the only thing left that can fail after a restore is the store.
+    /// 4. A rewind only: any session of the daemon with a live turn refuses
+    ///    (`TurnInFlight { session: <the busy one> }`); the turn's `WorkspaceSnapshotted` must exist
+    ///    and be `Captured` (`NoSnapshot`, exactly as `turn/diff` answers); then
+    ///    [`Server::restore_workspace`] puts the files back to its `base`, the workspace as it was
+    ///    when that turn was submitted. Anything but a restored worktree is an error naming what
+    ///    happened, and no fork is created.
+    /// 5. [`SessionStore::fork_session`], and the answer, `Response::SessionForked`. If the store
+    ///    fails after a restore, the error says the files WERE restored and how to undo that.
+    ///
+    /// A fork logs nothing of its own beyond its copied events: no `SessionStart` hook fires for
+    /// it (one fires when it is resumed, as for any session), and a restore is not journalled — its
+    /// record is the git ref the safety snapshot leaves behind.
+    ///
+    /// **Runs git, and SQLite, on the dispatch thread** — a rewind is `git add`, `write-tree`,
+    /// `commit-tree` and `read-tree` children — exactly as the per-turn snapshot (`vcs::capture`)
+    /// and `turn/diff` already do; both block only this append server, between other sessions'
+    /// turns' own appends (concurrent-turns.md §3.4's priced cost). A plain fork runs no git.
+    fn dispatch_fork_session(
+        &mut self,
+        id: RequestId,
+        source: SessionId,
+        before_turn: Option<TurnId>,
+        restore_files: bool,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let summary = match self.store().session_summary(&source) {
+            Ok(summary) => summary,
+            Err(e) => return emit(store_error(Some(id), e, Some(&source))),
+        };
+        if summary.hidden {
+            return emit(error_data_with_message(
+                Some(id),
+                ErrorData::Session {
+                    session: source.clone(),
+                    state: SessionErrorKind::Hidden,
+                },
+                format!(
+                    "session {} was deleted and cannot be forked",
+                    source.as_str()
+                ),
+            ));
+        }
+        if let Some(refusal) = self.turn_in_flight_for(&source) {
+            return emit(error_data(Some(id), refusal));
+        }
+        if restore_files && before_turn.is_none() {
+            return emit(error_frame(
+                Some(id),
+                RpcError::invalid_params(
+                    "restore_files needs before_turn: say which message to rewind to",
+                ),
+            ));
+        }
+
+        // The whole log, from disk: the cut and the snapshot lookup both read it.
+        let events = match self.store().get_events(&source, Seq(0), u32::MAX, None) {
+            Ok(events) => events,
+            Err(e) => return emit(store_error(Some(id), e, Some(&source))),
+        };
+        let at = match crate::fork::fork_point(&events, before_turn) {
+            Ok(at) => at,
+            Err(error) => {
+                return emit(error_frame(
+                    Some(id),
+                    RpcError::invalid_params(fork_point_refusal(&source, &error)),
+                ));
+            }
+        };
+
+        let restored = match before_turn {
+            Some(turn) if restore_files => {
+                if let Some(busy) = self.any_turn_in_flight() {
+                    return emit(error_data(Some(id), busy));
+                }
+                // `turn/diff`'s own lookup and refusals: no `WorkspaceSnapshotted` is
+                // `NoSuchTurn`, one that is not `Captured` is `NotCaptured` carrying its status.
+                let status = match crate::fork::turn_snapshot(&events, turn) {
+                    Some(status) => status,
+                    None => {
+                        return emit(error_data(
+                            Some(id),
+                            ErrorData::NoSnapshot {
+                                session: source,
+                                turn,
+                                reason: Box::new(NoSnapshotReason::NoSuchTurn),
+                            },
+                        ));
+                    }
+                };
+                let base = match status {
+                    VcsStatus::Captured { base, .. } => base,
+                    other => {
+                        return emit(error_data(
+                            Some(id),
+                            ErrorData::NoSnapshot {
+                                session: source,
+                                turn,
+                                reason: Box::new(NoSnapshotReason::NotCaptured { status: other }),
+                            },
+                        ));
+                    }
+                };
+                // `base`: the workspace as it was when `turn` was submitted.
+                let target = hephaestus_vcs::ObjectId::new(base.as_str().to_string());
+                match self.restore_workspace(&source, &summary.cwd, &target) {
+                    Ok(restored) => Some(restored),
+                    Err(refusal) => {
+                        let data = if refusal.target_missing {
+                            ErrorData::NoSnapshot {
+                                session: source,
+                                turn,
+                                reason: Box::new(NoSnapshotReason::RefsMissing),
+                            }
+                        } else {
+                            ErrorData::Storage {
+                                detail: refusal.message.clone(),
+                                io_kind: None,
+                            }
+                        };
+                        return emit(error_data_with_message(Some(id), data, refusal.message));
+                    }
+                }
+            }
+            _ => None,
+        };
+
+        match self.store_mut().fork_session(&source, at) {
+            Ok((fork, _next_seq)) => match self.store().session_summary(&fork) {
+                Ok(mut fork_summary) => {
+                    // The enrichments `session/resume` gives the summary it answers with.
+                    fork_summary.context_window = self
+                        .ingredients
+                        .context_window(Path::new(&fork_summary.cwd), &fork_summary.model);
+                    fork_summary.title = self.title_for(&fork);
+                    fork_summary.mode = Some(permission_mode_in_force(
+                        self.store()
+                            .log(&fork)
+                            .expect("resident: fork_session just loaded it")
+                            .events(),
+                    ));
+                    emit(ok(
+                        Some(id),
+                        Response::SessionForked {
+                            summary: fork_summary,
+                            restored,
+                        },
+                    ));
+                }
+                Err(e) => emit(store_error(Some(id), e, Some(&fork))),
+            },
+            Err(e) => match restored {
+                // The files are already back: say so, and how to undo it, rather than leave a
+                // client believing nothing happened.
+                Some(restored) => {
+                    let message = format!(
+                        "the files were restored (undo with workspace/undoRestore, session {}, \
+                         label {}), but the fork could not be created: {e}",
+                        restored.session.as_str(),
+                        restored.label
+                    );
+                    emit(error_data_with_message(
+                        Some(id),
+                        map_store_error(e, Some(&source)),
+                        message,
+                    ));
+                }
+                None => emit(store_error(Some(id), e, Some(&source))),
+            },
+        }
+    }
+
+    /// `workspace/undoRestore` (the fork/rewind brief): puts the workspace back the way the safety
+    /// snapshot named by `session` and `label` holds it — the undo of a rewind, and itself undoable
+    /// from the new label the answer carries. See [`Request::UndoRestore`].
+    ///
+    /// The `session` is only the namespace the snapshot was kept under and the place to find the
+    /// workspace (its `cwd`); it need not be live, or even visible. In this order: the session must
+    /// exist; any session of the daemon with a live turn refuses (`TurnInFlight`); the pair is
+    /// resolved by [`hephaestus_vcs::find_restore_snapshot`], which validates both strings as
+    /// ref-name segments and reads nothing outside `refs/hephaestus/restores/` — an unknown pair is
+    /// `-32602`, and a client never names a git object; then [`Server::restore_workspace`] with a
+    /// NEW label in the same namespace.
+    ///
+    /// **Runs git on the dispatch thread**, exactly as `session/fork`'s rewind does and as the
+    /// per-turn snapshot already does.
+    fn dispatch_undo_restore(
+        &mut self,
+        id: RequestId,
+        session: SessionId,
+        label: String,
+        emit: &mut dyn FnMut(ServerMessage),
+    ) {
+        let summary = match self.store().session_summary(&session) {
+            Ok(summary) => summary,
+            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        };
+        if let Some(busy) = self.any_turn_in_flight() {
+            return emit(error_data(Some(id), busy));
+        }
+        let storage = |detail: String| ErrorData::Storage {
+            detail,
+            io_kind: None,
+        };
+        let target = match hephaestus_vcs::find_restore_snapshot(
+            Path::new(&summary.cwd),
+            session.as_str(),
+            &label,
+        ) {
+            hephaestus_vcs::SnapshotLookup::Found { commit } => commit,
+            hephaestus_vcs::SnapshotLookup::Unknown => {
+                return emit(error_frame(
+                    Some(id),
+                    RpcError::invalid_params(format!(
+                        "session {} has no saved restore point named {label:?}",
+                        session.as_str()
+                    )),
+                ));
+            }
+            hephaestus_vcs::SnapshotLookup::NoRepository => {
+                let message = "the workspace is not inside a git repository, so there is nothing \
+                               to restore from"
+                    .to_string();
+                return emit(error_data_with_message(
+                    Some(id),
+                    storage(message.clone()),
+                    message,
+                ));
+            }
+            hephaestus_vcs::SnapshotLookup::GitUnavailable { detail } => {
+                let message = format!("git is not available: {detail}");
+                return emit(error_data_with_message(
+                    Some(id),
+                    storage(message.clone()),
+                    message,
+                ));
+            }
+            hephaestus_vcs::SnapshotLookup::Timeout => {
+                let message = "git did not answer in time; nothing was changed".to_string();
+                return emit(error_data_with_message(
+                    Some(id),
+                    storage(message.clone()),
+                    message,
+                ));
+            }
+            hephaestus_vcs::SnapshotLookup::Failed { detail } => {
+                let message = format!("looking up the saved restore point failed: {detail}");
+                return emit(error_data_with_message(
+                    Some(id),
+                    storage(message.clone()),
+                    message,
+                ));
+            }
+        };
+        match self.restore_workspace(&session, &summary.cwd, &target) {
+            Ok(restored) => emit(ok(Some(id), Response::WorkspaceRestored { restored })),
+            Err(refusal) => emit(error_data_with_message(
+                Some(id),
+                storage(refusal.message.clone()),
+                refusal.message,
+            )),
+        }
+    }
+
+    /// The one place a workspace is restored — `session/fork`'s rewind and `workspace/undoRestore`
+    /// both come here, so their labels, their file lists and their refusals cannot drift apart.
+    /// Takes a safety snapshot of the worktree under `refs/hephaestus/restores/<session>/<label>`
+    /// (a NEW label: the injected clock's milliseconds, [`crate::fork::restore_label`]) and makes
+    /// the worktree match `target`; the `RestoreSummary` carries that `session` and `label`, so the
+    /// caller can undo it, and the files it changed, `vcs::manifest` from the snapshot to `target`.
+    ///
+    /// Anything but a restored worktree is a [`RestoreRefusal`] whose message names what happened,
+    /// and says where the files as they were are saved whenever the worktree may have been
+    /// touched. Git runs on the calling (dispatch) thread.
+    fn restore_workspace(
+        &self,
+        session: &SessionId,
+        cwd: &str,
+        target: &hephaestus_vcs::ObjectId,
+    ) -> Result<RestoreSummary, RestoreRefusal> {
+        let now = self.clock.now();
+        let label = crate::fork::restore_label(now);
+        let commit_timestamp = i64::try_from(now.0 / 1000).unwrap_or(i64::MAX);
+        let refusal = |message: String| RestoreRefusal {
+            target_missing: false,
+            message,
+        };
+        match hephaestus_vcs::restore(
+            Path::new(cwd),
+            target,
+            session.as_str(),
+            &label,
+            commit_timestamp,
+        ) {
+            hephaestus_vcs::RestoreResult::Restored { root, before } => {
+                let (files, truncated, omitted_files) = crate::vcs_map::restore_files_to_wire(
+                    hephaestus_vcs::manifest(Path::new(&root), &before, target),
+                );
+                Ok(RestoreSummary {
+                    session: session.clone(),
+                    label,
+                    files,
+                    truncated,
+                    omitted_files,
+                })
+            }
+            hephaestus_vcs::RestoreResult::NoRepository => Err(refusal(
+                "the workspace is not inside a git repository, so its files cannot be restored; \
+                 nothing was changed"
+                    .to_string(),
+            )),
+            hephaestus_vcs::RestoreResult::GitUnavailable { detail } => Err(refusal(format!(
+                "git is not available ({detail}); nothing was changed"
+            ))),
+            hephaestus_vcs::RestoreResult::Timeout => Err(refusal(
+                "git did not answer in time; nothing was changed".to_string(),
+            )),
+            hephaestus_vcs::RestoreResult::UnknownTarget => Err(RestoreRefusal {
+                target_missing: true,
+                message: "the saved copy of the files this restore goes back to is no longer in \
+                          the repository; nothing was changed"
+                    .to_string(),
+            }),
+            hephaestus_vcs::RestoreResult::Failed {
+                detail,
+                before: None,
+            } => Err(refusal(format!(
+                "restoring the files failed before anything was changed: {detail}"
+            ))),
+            hephaestus_vcs::RestoreResult::Failed {
+                detail,
+                before: Some(before),
+            } => Err(refusal(format!(
+                "restoring the files failed part-way ({detail}), so the workspace may be \
+                 part-restored; the files as they were are saved at \
+                 refs/hephaestus/restores/{}/{label} ({})",
+                session.as_str(),
+                before.as_str()
+            ))),
+        }
+    }
+
     /// THE notification fan-out helper for the non-turn paths (spec amendment 39f6d6e; amended
     /// by §6.4.2, and by plan Task 4). Used by every non-sink path that mints real seqs —
     /// `log/append`, `session/close`, and `session/resume`'s repairs — so the streaming
@@ -9437,6 +9824,31 @@ pub fn auto_mode_refusal(label: &str) -> String {
     format!("auto mode needs an enforcing sandbox; this host reports: {label}")
 }
 
+/// Why a restore of the workspace did not leave it restored: the sentence that names what happened
+/// (and, if the worktree may have been touched, where the files as they were are saved), and
+/// whether the snapshot it was to go back to is gone from the repository — the one cause a rewind
+/// answers with its own typed error (`NoSnapshot { RefsMissing }`) rather than `Storage`.
+struct RestoreRefusal {
+    /// `vcs::restore` found the commit it was asked to go back to absent from the repository.
+    target_missing: bool,
+    /// What happened, for the client to show.
+    message: String,
+}
+
+/// The `-32602` sentence for a cut `crate::fork::fork_point` refused.
+fn fork_point_refusal(session: &SessionId, error: &crate::fork::ForkPointError) -> String {
+    match error {
+        crate::fork::ForkPointError::UnknownTurn(turn) => {
+            format!("session {} has no turn {}", session.as_str(), turn.0)
+        }
+        crate::fork::ForkPointError::UnsettledChild(child) => format!(
+            "cannot fork here: the background task {} started earlier had not finished at this \
+             point; fork a later point, or resume this session first",
+            child.as_str()
+        ),
+    }
+}
+
 /// Builds a successful `ServerMessage::Response`. `pub(crate)` since the §6.4 split:
 /// `controls.rs`'s mid-turn acks (`Response::Interrupted`/`Steered`) are built with the same
 /// helper so the wire shape cannot drift between the idle and mid-turn paths.
@@ -9743,7 +10155,11 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::QuestionResponse { .. }
         // `RememberedApprovals` carries only an action tag and, for `remove`, an `id` string — no
         // `ContentBlock` anywhere in its shape either (the T2a brief).
-        | Request::RememberedApprovals(_) => false,
+        | Request::RememberedApprovals(_)
+        // `ForkSession` carries a session id, an optional turn id and a flag; `UndoRestore` a
+        // session id and a label — no `ContentBlock` anywhere in either (the fork/rewind brief).
+        | Request::ForkSession { .. }
+        | Request::UndoRestore { .. } => false,
     }
 }
 

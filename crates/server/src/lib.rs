@@ -15,6 +15,10 @@ pub mod credentials;
 // needs to name it, the same visibility `compaction_map` above already has.
 mod delegate;
 pub mod dispatch;
+// The fork/rewind brief (2026-10-06): where a fork may cut, plus the small pure helpers
+// `session/fork` and `workspace/undoRestore` share — crate-private, the visibility `delegate`/
+// `hooks` above have, since `dispatch.rs` is its only caller.
+mod fork;
 // hooks-plan.md Task 10 (hooks.md §4.2, §9): `ServerToolHooks` and the two shared
 // execution/logging functions every hook point runs through — `pub(crate)` throughout, the
 // same visibility `delegate`/`compaction_map` above have, since `dispatch.rs` is this module's

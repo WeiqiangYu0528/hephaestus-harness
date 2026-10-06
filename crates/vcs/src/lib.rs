@@ -22,7 +22,10 @@
 //! `restore.rs`, and the one entry point that WRITES the user's worktree — the other four only
 //! read it — so it must only ever be called on an explicit user request, never on a model's
 //! behalf. Nothing in `core` or `tools` can reach it (neither depends on this crate), and its argv
-//! stays "a fixed argv the model cannot influence" (diffs.md §2.9).
+//! stays "a fixed argv the model cannot influence" (diffs.md §2.9). `find_restore_snapshot` is a
+//! sixth entry point, read-only and also backed by `restore.rs`: it resolves the ref `restore`
+//! anchored its safety snapshot at, so a restore can be undone from the two names its caller kept
+//! and never from a raw object id.
 //!
 //! `probe` and `capture` no longer return `VcsStatus`, and this is a deliberate, documented
 //! narrowing of Task 1's stub typing (diffs-plan.md Task 3: "Task 1 typed all entry points as
@@ -49,7 +52,7 @@ mod status;
 
 pub use manifest::{ChangeStatus, FileChange, ManifestResult};
 pub use render::RenderResult;
-pub use restore::RestoreResult;
+pub use restore::{RestoreResult, SnapshotLookup};
 pub use snapshot::{CaptureResult, ProbeResult};
 pub use status::{ObjectId, Stage, VcsStatus};
 
@@ -122,6 +125,14 @@ pub fn restore(
     restore::restore(root, target, session, label, commit_timestamp)
 }
 
+/// Resolve the safety snapshot [`restore`] anchored under `refs/hephaestus/restores/<session>/
+/// <label>` to its commit id, so a restore can be undone from the two names its caller kept and
+/// never from a raw object id. Implemented by `restore.rs`; see its doc comment.
+#[must_use]
+pub fn find_restore_snapshot(root: &std::path::Path, session: &str, label: &str) -> SnapshotLookup {
+    restore::find_restore_snapshot(root, session, label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +198,17 @@ mod tests {
                 1_700_000_000
             ),
             RestoreResult::NoRepository
+        );
+    }
+
+    // `find_restore_snapshot`'s exhaustive tests live in `restore.rs`; this is the same thin
+    // wiring check, against a path that is not a repository.
+
+    #[test]
+    fn find_restore_snapshot_dispatches_to_the_restore_module() {
+        assert_eq!(
+            find_restore_snapshot(Path::new("/nonexistent"), "session-1", "label-1"),
+            SnapshotLookup::NoRepository
         );
     }
 

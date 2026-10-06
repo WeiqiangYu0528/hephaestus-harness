@@ -1996,6 +1996,11 @@ impl<W: Write> App<W> {
             // so this is the `Response::McpServers` shape again: a forced compile-time arm with no
             // caller.
             Response::RememberedApprovals { .. } => {}
+            // `session/fork`'s and `workspace/undoRestore`'s answers (the fork/rewind brief): no
+            // TUI code path sends either request — forking and rewinding are offered from the web
+            // client — so these are the `Response::RememberedApprovals` shape again: forced
+            // compile-time arms with no caller.
+            Response::SessionForked { .. } | Response::WorkspaceRestored { .. } => {}
         }
     }
 }

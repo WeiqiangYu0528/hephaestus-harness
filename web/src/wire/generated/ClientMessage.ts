@@ -249,4 +249,28 @@ question: QuestionId,
  * `null` on the wire — means the human dismissed the question set without answering,
  * which the model is told in so many words.
  */
-answers: Array<QuestionAnswer> | null, } } | { "method": "approval/remembered", "params": RememberedApprovalsAction });
+answers: Array<QuestionAnswer> | null, } } | { "method": "approval/remembered", "params": RememberedApprovalsAction } | { "method": "session/fork", "params": { 
+/**
+ * The session to fork. It is never changed.
+ */
+session: SessionId, 
+/**
+ * `Some(turn)`: fork BEFORE that turn. The new session holds every event up to the point
+ * where `turn` was submitted — the previous turn's last event and whatever was logged
+ * between the two turns (a mode change, the previous turn's snapshot) — and nothing the
+ * submission of `turn` itself appended. `None`: the whole log. Absent means `None`.
+ */
+before_turn: TurnId | null, 
+/**
+ * `true` also restores the workspace to how it was when `before_turn` was submitted.
+ * Needs `before_turn`. Absent means `false`.
+ */
+restore_files: boolean, } } | { "method": "workspace/undoRestore", "params": { 
+/**
+ * The session the restore was made from: `RestoreSummary::session`.
+ */
+session: SessionId, 
+/**
+ * Which safety snapshot of that session to restore: `RestoreSummary::label`.
+ */
+label: string, } });

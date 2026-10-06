@@ -200,6 +200,34 @@ pub(crate) fn compose_workspace_snapshot(
     }
 }
 
+/// The file list a restore reports (`RestoreSummary`): `vcs::manifest(before, target)`, the call
+/// `vcs::restore`'s own doc names for "what did it change", mapped like a turn's snapshot list —
+/// 1:1, in `git`'s own order, `truncated`/`omitted_files` passed through.
+///
+/// A manifest that could not be computed (`GitUnavailable`, `Timeout`, `Failed`) is not "nothing
+/// changed": the restore HAS happened, and an empty list reported as complete would say it did
+/// nothing. It maps to the one honest thing the wire shape can say, an empty list marked
+/// `truncated` with `0` omitted ("this is not all of it, and not even a count of the rest").
+/// Exhaustive, no `_` arm.
+pub(crate) fn restore_files_to_wire(
+    manifest: vcs::ManifestResult,
+) -> (Vec<events::FileChange>, bool, u32) {
+    match manifest {
+        vcs::ManifestResult::Computed {
+            files,
+            truncated,
+            omitted_files,
+        } => (
+            files.into_iter().map(file_change_to_wire).collect(),
+            truncated,
+            omitted_files,
+        ),
+        vcs::ManifestResult::GitUnavailable { .. }
+        | vcs::ManifestResult::Timeout
+        | vcs::ManifestResult::Failed { .. } => (Vec::new(), true, 0),
+    }
+}
+
 /// Maps a [`vcs::RenderResult`] that did **not** produce `Rendered` into the [`events::VcsStatus`]
 /// `dispatch.rs`'s `dispatch_turn_diff` (diffs-plan.md Task 9) reports inside
 /// `ErrorData::NoSnapshot::NotCaptured` — the render-time counterpart of what
@@ -561,5 +589,56 @@ mod tests {
         assert!(files.is_empty());
         assert!(truncated);
         assert_eq!(omitted, 7);
+    }
+
+    #[test]
+    fn restore_files_to_wire_maps_a_computed_manifest_one_to_one() {
+        let manifest = vcs::ManifestResult::Computed {
+            files: vec![
+                vcs::FileChange {
+                    path: "b.txt".to_string(),
+                    previous_path: None,
+                    status: vcs::ChangeStatus::Deleted,
+                    added: Some(0),
+                    removed: Some(4),
+                },
+                vcs::FileChange {
+                    path: "a.txt".to_string(),
+                    previous_path: None,
+                    status: vcs::ChangeStatus::Modified,
+                    added: None,
+                    removed: None,
+                },
+            ],
+            truncated: true,
+            omitted_files: 9,
+        };
+        let (files, truncated, omitted) = restore_files_to_wire(manifest);
+        // `git`'s order, not a sorted one.
+        let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["b.txt", "a.txt"]);
+        assert_eq!(files[0].status, events::ChangeStatus::Deleted);
+        assert_eq!(files[0].removed, Some(4));
+        assert_eq!(files[1].added, None, "a binary file's count stays absent");
+        assert!(truncated);
+        assert_eq!(omitted, 9);
+    }
+
+    #[test]
+    fn restore_files_to_wire_never_reports_a_failed_manifest_as_nothing_changed() {
+        for manifest in [
+            vcs::ManifestResult::GitUnavailable {
+                detail: "no git on PATH".to_string(),
+            },
+            vcs::ManifestResult::Timeout,
+            vcs::ManifestResult::Failed {
+                detail: "fatal".to_string(),
+            },
+        ] {
+            let (files, truncated, omitted) = restore_files_to_wire(manifest);
+            assert!(files.is_empty());
+            assert!(truncated, "an unknown list must not read as a complete one");
+            assert_eq!(omitted, 0);
+        }
     }
 }

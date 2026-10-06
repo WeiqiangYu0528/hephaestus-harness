@@ -342,6 +342,65 @@ pub enum Request {
     /// is not in the list is refused `-32602`, as `mcp/servers`' `remove` of an unknown name is.
     #[serde(rename = "approval/remembered")]
     RememberedApprovals(RememberedApprovalsAction),
+
+    /// Starts a new session that holds an existing session's conversation up to a chosen point,
+    /// and optionally puts the workspace files back the way they were at that point (the
+    /// fork/rewind brief, user rulings 2026-10-06). The source session is left exactly as it is.
+    /// Answers `Response::SessionForked`.
+    ///
+    /// **Fork** (`restore_files: false`): the new session carries the source's `cwd` and model,
+    /// `forked_from` naming the source and the last `Seq` copied, and every source event up to
+    /// that point at the SAME `Seq` it had there. No file changes.
+    ///
+    /// **Rewind** (`restore_files: true`): first the workspace files are restored to how they
+    /// were when `before_turn` was submitted — everything changed since, by whoever changed it
+    /// (the agent, a bash side effect, the user's own edit); files `.gitignore` ignores are left
+    /// alone — and then the fork is made. The files as they were just before the restore are kept
+    /// under the `session`/`label` the answer names, and `workspace/undoRestore` puts them back.
+    /// The restore covers the WHOLE repository the session's `cwd` is in, not only that
+    /// directory.
+    ///
+    /// Refused `-32010 TurnInFlight` while the source has a live turn — and, for a rewind, while
+    /// ANY session of the daemon has one, because the workspace is shared. A rewind of a turn with
+    /// no captured snapshot is refused `-32008 NoSnapshot`, exactly as `turn/diff` is. A
+    /// `before_turn` the session never had, a `restore_files` with no `before_turn`, and a cut
+    /// that falls inside a background task's life are refused `-32602`.
+    ///
+    /// Gated by `Capability::Sessions`. Git runs on the dispatch thread, as the per-turn snapshot
+    /// does.
+    #[serde(rename = "session/fork")]
+    ForkSession {
+        /// The session to fork. It is never changed.
+        session: SessionId,
+        /// `Some(turn)`: fork BEFORE that turn. The new session holds every event up to the point
+        /// where `turn` was submitted — the previous turn's last event and whatever was logged
+        /// between the two turns (a mode change, the previous turn's snapshot) — and nothing the
+        /// submission of `turn` itself appended. `None`: the whole log. Absent means `None`.
+        #[serde(default)]
+        before_turn: Option<TurnId>,
+        /// `true` also restores the workspace to how it was when `before_turn` was submitted.
+        /// Needs `before_turn`. Absent means `false`.
+        #[serde(default)]
+        restore_files: bool,
+    },
+    /// Undoes a restore: puts the workspace back the way the safety snapshot named by `session`
+    /// and `label` holds it. Answers `Response::WorkspaceRestored`, whose `label` names the safety
+    /// snapshot THIS restore took of the files as they are now, so the undo can itself be undone.
+    ///
+    /// A client never names a git object: it sends back the two strings a
+    /// `RestoreSummary` gave it, and the server resolves the snapshot from its own refs. An
+    /// unknown `session`/`label` is refused `-32602`; a live turn on any session is refused
+    /// `-32010 TurnInFlight`, because the workspace is shared.
+    ///
+    /// Gated by `Capability::Diffs`, the workspace-snapshot arm `turn/diff` holds. Git runs on the
+    /// dispatch thread, as the per-turn snapshot does.
+    #[serde(rename = "workspace/undoRestore")]
+    UndoRestore {
+        /// The session the restore was made from: `RestoreSummary::session`.
+        session: SessionId,
+        /// Which safety snapshot of that session to restore: `RestoreSummary::label`.
+        label: String,
+    },
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -547,7 +606,8 @@ impl Request {
             | Request::ListSessions { .. }
             | Request::CloseSession { .. }
             | Request::DeleteSession { .. }
-            | Request::SetMode { .. } => Some(Capability::Sessions),
+            | Request::SetMode { .. }
+            | Request::ForkSession { .. } => Some(Capability::Sessions),
             Request::Append { .. } => Some(Capability::Append),
             Request::GetEvents { .. } | Request::GetEventsBySeq { .. } => {
                 Some(Capability::EventStream)
@@ -566,7 +626,9 @@ impl Request {
             }
             Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
-            Request::TurnDiff { .. } => Some(Capability::Diffs),
+            // `workspace/undoRestore` is the other half of the workspace-snapshot surface
+            // `turn/diff` reads — it drives the same `vcs` crate — so it joins that arm.
+            Request::TurnDiff { .. } | Request::UndoRestore { .. } => Some(Capability::Diffs),
             Request::Compact { .. } => Some(Capability::Compaction),
             // `question/respond` is `approval/respond`'s sibling — the human answering something
             // a blocked turn asked — and joins its arm: no capability the spec does not name.
@@ -632,6 +694,9 @@ impl Request {
             // Daemon-level: what was remembered belongs to the daemon's state directory, never to
             // a session.
             Request::RememberedApprovals(_) => None,
+            // Both name the session whose conversation or safety snapshot they act on.
+            Request::ForkSession { session, .. } => Some(session),
+            Request::UndoRestore { session, .. } => Some(session),
         }
     }
 
@@ -665,6 +730,8 @@ impl Request {
             Request::McpServers(_) => "mcp/servers",
             Request::QuestionResponse { .. } => "question/respond",
             Request::RememberedApprovals(_) => "approval/remembered",
+            Request::ForkSession { .. } => "session/fork",
+            Request::UndoRestore { .. } => "workspace/undoRestore",
         }
     }
 
@@ -700,6 +767,8 @@ impl Request {
         "mcp/servers",
         "question/respond",
         "approval/remembered",
+        "session/fork",
+        "workspace/undoRestore",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -933,13 +1002,28 @@ mod tests {
                 }),
                 "approval/remembered",
             ),
+            (
+                Request::ForkSession {
+                    session: SessionId::new("s1"),
+                    before_turn: Some(TurnId(2)),
+                    restore_files: true,
+                },
+                "session/fork",
+            ),
+            (
+                Request::UndoRestore {
+                    session: SessionId::new("s1"),
+                    label: "1700000000000".to_string(),
+                },
+                "workspace/undoRestore",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 27, "Request has 27 variants");
+        assert_eq!(variants.len(), 29, "Request has 29 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -1118,6 +1202,28 @@ mod tests {
             );
         }
 
+        // The fork/rewind brief: `session/fork` is a session method and takes `Sessions`;
+        // `workspace/undoRestore` drives the `vcs` crate and takes `Diffs`. No new arm.
+        for (before_turn, restore_files) in [(None, false), (Some(TurnId(1)), true)] {
+            assert_eq!(
+                Request::ForkSession {
+                    session: SessionId::new("s1"),
+                    before_turn,
+                    restore_files,
+                }
+                .capability(),
+                Some(Capability::Sessions)
+            );
+        }
+        assert_eq!(
+            Request::UndoRestore {
+                session: SessionId::new("s1"),
+                label: "1".to_string(),
+            }
+            .capability(),
+            Some(Capability::Diffs)
+        );
+
         // Every other method lands in the served set (docs/design/server-crate.md §5.3):
         // `Sessions`, `Append`, `EventStream`, `Projection`, `Models`, `Blobs`, `Diffs`
         // (diffs.md §5.3 — served in BOTH splits, unconditionally, joining `Models` and
@@ -1243,6 +1349,75 @@ mod tests {
                 "{malformed}"
             );
         }
+    }
+
+    /// PINNED WIRE SHAPE for `session/fork` and `workspace/undoRestore` (the fork/rewind brief,
+    /// 2026-10-06). `before_turn` and `restore_files` are `#[serde(default)]`: a bare
+    /// `{"session":..}` is a plain fork of the whole log with no file changes. `undoRestore` has
+    /// no defaults: both strings must be present.
+    #[test]
+    fn session_fork_and_undo_restore_serde_shape() {
+        let rewind = Request::ForkSession {
+            session: SessionId::new("s1"),
+            before_turn: Some(TurnId(2)),
+            restore_files: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&rewind).unwrap(),
+            r#"{"method":"session/fork","params":{"session":"s1","before_turn":2,"restore_files":true}}"#
+        );
+        let plain = Request::ForkSession {
+            session: SessionId::new("s1"),
+            before_turn: None,
+            restore_files: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"method":"session/fork","params":{"session":"s1","before_turn":null,"restore_files":false}}"#
+        );
+        // Both fields may be left out, and mean exactly that plain fork.
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"method":"session/fork","params":{"session":"s1"}}"#
+            )
+            .unwrap(),
+            plain
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"method":"session/fork","params":{"session":"s1","before_turn":2,"restore_files":true}}"#
+            )
+            .unwrap(),
+            rewind
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"method":"session/fork","params":{}}"#).is_err()
+        );
+
+        let undo = Request::UndoRestore {
+            session: SessionId::new("s1"),
+            label: "1700000000000".to_string(),
+        };
+        let json = serde_json::to_string(&undo).unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"workspace/undoRestore","params":{"session":"s1","label":"1700000000000"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), undo);
+        for malformed in [
+            r#"{"method":"workspace/undoRestore","params":{"session":"s1"}}"#,
+            r#"{"method":"workspace/undoRestore","params":{"label":"1"}}"#,
+            r#"{"method":"workspace/undoRestore","params":{"session":"s1","label":7}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(malformed).is_err(),
+                "{malformed}"
+            );
+        }
+        assert_eq!(rewind.method(), "session/fork");
+        assert_eq!(undo.method(), "workspace/undoRestore");
+        assert_eq!(rewind.session(), Some(&SessionId::new("s1")));
+        assert_eq!(undo.session(), Some(&SessionId::new("s1")));
     }
 
     #[test]

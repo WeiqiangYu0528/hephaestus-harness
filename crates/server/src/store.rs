@@ -765,6 +765,209 @@ impl SessionStore {
         Ok((session_id, next_seq))
     }
 
+    /// Starts a session that holds `source`'s conversation through `at` (the fork/rewind brief,
+    /// 2026-10-06): the source's `cwd` and `model`, `parent: None`, `forked_from: Some(source,
+    /// at)`, its own `SessionStarted` as `Seq(0)`, and then every source event with
+    /// `0 < seq <= at`, in order, each with its ORIGINAL timestamp.
+    ///
+    /// **Every copied event lands on the `Seq` it had in the source** — a `Shadow`, a
+    /// `StreamDelta` source list and every other pointer into the log keep meaning what they
+    /// meant — and that is checked per event, not assumed. Each goes in through the ordinary,
+    /// validated [`EventLog::append`], so a prefix that is not a legal log is refused here and not
+    /// found on a later load. The `Preamble` is copied byte for byte, on purpose: it is the one
+    /// per session, and an identical prefix is what lets a provider's prompt cache hit.
+    ///
+    /// **One transaction** writes the `sessions` row and every event row, so after any failure
+    /// nothing of the fork exists. The fork is then LOADED, the way any stored session is
+    /// ([`load`](SessionStore::load)): the todo list, the permission mode, "the first turn already
+    /// had its prelude" and every other fold are computed by the code that already computes them,
+    /// and the `next_seq`/`last_turn`/`last_step` cached on the row are checked against the log by
+    /// that same load. The one limit is `load`'s own: a session loaded before any turn has run has
+    /// no frozen skills catalog to show on its first turn (`LoadedSession::skills_catalog`).
+    ///
+    /// The source is only READ, from disk — which is authoritative (`get_events`' own doc) — so it
+    /// need not be loaded, and its rows, its in-memory state and its poisoned flag are never
+    /// touched. A closed source is fine: it is its conversation that is copied. `at` must name a
+    /// real event, and the range must hold neither `SessionEnded` nor `SessionHidden`: the fork is
+    /// open and visible, and `load` rejects a log whose `SessionHidden` its row does not match. The
+    /// cut `server::fork::fork_point` computes never reaches either.
+    pub fn fork_session(
+        &mut self,
+        source: &SessionId,
+        at: Seq,
+    ) -> Result<(SessionId, Seq), StoreError> {
+        let (cwd, model, schema_version): (String, String, i64) = self
+            .conn
+            .query_row(
+                "SELECT cwd, model, schema_version FROM sessions WHERE id = ?1",
+                params![source.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::UnknownSession(source.clone()),
+                other => StoreError::Sqlite(other),
+            })?;
+        // The gate `load` applies: rows written under another event vocabulary are not rows to
+        // copy into, and re-validate as, a session of this one.
+        if schema_version != i64::from(hephaestus_events::SCHEMA_VERSION) {
+            return Err(StoreError::EventSchemaVersion {
+                session: source.clone(),
+                found: u32::try_from(schema_version).unwrap_or(u32::MAX),
+                expected: hephaestus_events::SCHEMA_VERSION,
+            });
+        }
+        let copied = self.events_through(source, at)?;
+
+        let now_ms = self.clock.now_ms();
+        let fork_id = self.next_session_id(now_ms);
+        let mut log = EventLog::new(fork_id.clone());
+        log.append(
+            Timestamp(now_ms),
+            EventBody::Journal(JournalEvent::SessionStarted {
+                cwd: cwd.clone(),
+                model: model.clone(),
+                parent: None,
+                forked_from: Some(ParentLink {
+                    session: source.clone(),
+                    at,
+                }),
+            }),
+        )
+        .map_err(StoreError::Append)?;
+
+        // The maxima `load` re-derives from the same events and compares with the row.
+        let mut last_turn: Option<TurnId> = None;
+        let mut last_step: Option<StepId> = None;
+        for event in &copied {
+            match &event.body {
+                EventBody::Journal(
+                    JournalEvent::SessionEnded { .. } | JournalEvent::SessionHidden,
+                ) => {
+                    return Err(StoreError::Inconsistent {
+                        session: source.clone(),
+                        detail: format!(
+                            "a fork may not copy the event that ends or hides a session \
+                             (Seq({}) of the source)",
+                            event.seq.0
+                        ),
+                    });
+                }
+                EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) => {
+                    last_turn = Some(last_turn.map_or(*turn, |t| t.max(*turn)));
+                }
+                EventBody::Journal(JournalEvent::StepStarted { step }) => {
+                    last_step = Some(last_step.map_or(*step, |s| s.max(*step)));
+                }
+                _ => {}
+            }
+            let seq = log
+                .append(event.at, event.body.clone())
+                .map_err(StoreError::Append)?;
+            if seq != event.seq {
+                return Err(StoreError::Inconsistent {
+                    session: source.clone(),
+                    detail: format!(
+                        "a copied event would land on Seq({}) in the fork but was Seq({}) in the \
+                         source",
+                        seq.0, event.seq.0
+                    ),
+                });
+            }
+        }
+
+        let next_seq = log.next_seq();
+        {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO sessions (
+                    id, cwd, model, schema_version, created_at, updated_at, next_seq,
+                    parent_session, parent_seq, forked_from_session, forked_from_seq, closed_at,
+                    last_turn, last_step_turn, last_step_step
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, NULL, ?10, ?11, ?12)",
+                params![
+                    fork_id.as_str(),
+                    cwd,
+                    model,
+                    i64::from(hephaestus_events::SCHEMA_VERSION),
+                    now_ms as i64,
+                    now_ms as i64,
+                    next_seq.0 as i64,
+                    source.as_str(),
+                    at.0 as i64,
+                    last_turn.map(|t| i64::from(t.0)),
+                    last_step.map(|s| i64::from(s.turn.0)),
+                    last_step.map(|s| s.step as i64),
+                ],
+            )?;
+            for event in log.events() {
+                insert_event_row(&tx, &event.to_row()?)?;
+            }
+            tx.commit()?;
+        }
+
+        // Loaded back like any stored session. Rows that read back as no session at all are a
+        // defect, not something a caller can cause — and the one way left for a fork to exist
+        // after a failure, so they go too.
+        if let Err(error) = self.load(&fork_id) {
+            self.open.remove(&fork_id);
+            let _ = (|| -> Result<(), rusqlite::Error> {
+                let tx = self.conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM events WHERE session = ?1",
+                    params![fork_id.as_str()],
+                )?;
+                tx.execute(
+                    "DELETE FROM sessions WHERE id = ?1",
+                    params![fork_id.as_str()],
+                )?;
+                tx.commit()
+            })();
+            return Err(error);
+        }
+        Ok((fork_id, next_seq))
+    }
+
+    /// `source`'s events with `0 < seq <= at`, read from disk in `Seq` order — and only if every
+    /// one of them is there: an `at` past the last event, or a row missing from the middle, is
+    /// `Inconsistent`, never a shorter copy.
+    fn events_through(&self, source: &SessionId, at: Seq) -> Result<Vec<Event>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, at, body FROM events WHERE session = ?1 AND seq > 0 AND seq <= ?2 \
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(
+            params![source.as_str(), i64::try_from(at.0).unwrap_or(i64::MAX)],
+            |row| {
+                let seq: i64 = row.get(0)?;
+                let at: i64 = row.get(1)?;
+                let body: String = row.get(2)?;
+                Ok((seq as u64, at as u64, body))
+            },
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, at_ms, body_json) = row?;
+            events.push(hephaestus_events::row_to_event(
+                seq,
+                source.as_str(),
+                at_ms,
+                &body_json,
+            )?);
+        }
+        if events.len() as u64 != at.0 {
+            return Err(StoreError::Inconsistent {
+                session: source.clone(),
+                detail: format!(
+                    "a fork at Seq({}) needs {} events after the first, and the log holds {}",
+                    at.0,
+                    at.0,
+                    events.len()
+                ),
+            });
+        }
+        Ok(events)
+    }
+
     /// Lists sessions, newest-first, optionally filtered to one `cwd`.
     /// Lists sessions, newest-first, optionally filtered to one `cwd`, and filtered by
     /// `hidden` (Task 12, spec §3.3). The hidden predicate lands in the SQL `WHERE`, not
@@ -4999,5 +5202,329 @@ mod tests {
             child_len_after_first, child_len_after_second,
             "a second resume must not close the child's already-closed turn a second time"
         );
+    }
+
+    // ---- fork_session (the fork/rewind brief, 2026-10-06) ----
+
+    /// A source with two turns' worth of events and what the dispatch layer would add between
+    /// them: 0 SessionStarted, 1 Preamble, 2 TurnStarted(0), 3 StepStarted(0,0), 4 UserMessage,
+    /// 5 TurnEnded(0), 6 TurnStarted(1), 7 StepStarted(1,0), 8 UserMessage, 9 TurnEnded(1). Every
+    /// event has a timestamp of its own (`seq * 10`), so a copy that re-stamped them would show.
+    fn two_turn_source(store: &mut SessionStore) -> SessionId {
+        let (source, _) = store
+            .create_session("/work/project", "claude", None, None)
+            .unwrap();
+        store
+            .append(
+                &source,
+                &[
+                    preamble_draft(10),
+                    turn_started_draft(20, 0),
+                    step_started_draft(30, StepId::new(0, 0)),
+                    user_message_draft(40, StepId::new(0, 0), 0),
+                    turn_ended_draft(50, 0, TurnEndReason::Completed),
+                    turn_started_draft(60, 1),
+                    step_started_draft(70, StepId::new(1, 0)),
+                    user_message_draft(80, StepId::new(1, 0), 0),
+                    turn_ended_draft(90, 1, TurnEndReason::Completed),
+                ],
+            )
+            .unwrap();
+        source
+    }
+
+    fn all_events(store: &SessionStore, session: &SessionId) -> Vec<Event> {
+        store.get_events(session, Seq(0), 10_000, None).unwrap()
+    }
+
+    fn row_counts(store: &SessionStore, source: &SessionId) -> (i64, i64) {
+        let sessions = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        let others = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE session != ?1",
+                params![source.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (sessions, others)
+    }
+
+    #[test]
+    fn fork_session_copies_the_prefix_seq_for_seq_with_the_original_timestamps() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let before = all_events(&store, &source);
+        let source_summary = store.session_summary(&source).unwrap();
+
+        let (fork, next_seq) = store.fork_session(&source, Seq(5)).unwrap();
+
+        assert_eq!(next_seq, Seq(6));
+        let forked = all_events(&store, &fork);
+        assert_eq!(
+            forked.len(),
+            6,
+            "SessionStarted, then source Seq(1)..=Seq(5)"
+        );
+        // Seq(0) is the fork's own, naming where it came from.
+        assert_eq!(forked[0].seq, Seq(0));
+        assert_eq!(forked[0].session, fork);
+        match &forked[0].body {
+            EventBody::Journal(JournalEvent::SessionStarted {
+                cwd,
+                model,
+                parent,
+                forked_from,
+            }) => {
+                assert_eq!(cwd, "/work/project");
+                assert_eq!(model, "claude");
+                assert_eq!(*parent, None);
+                assert_eq!(
+                    *forked_from,
+                    Some(ParentLink {
+                        session: source.clone(),
+                        at: Seq(5),
+                    })
+                );
+            }
+            other => panic!("expected SessionStarted, got {other:?}"),
+        }
+        // Everything else is the source's, on the same `Seq`, with the same body and timestamp.
+        for seq in 1..=5usize {
+            assert_eq!(forked[seq].seq, before[seq].seq, "Seq({seq})");
+            assert_eq!(forked[seq].at, before[seq].at, "timestamp of Seq({seq})");
+            assert_eq!(forked[seq].body, before[seq].body, "body of Seq({seq})");
+            assert_eq!(forked[seq].session, fork);
+        }
+        // Nothing past the cut: turn 1 is not in the fork.
+        assert!(forked.iter().all(|event| !matches!(
+            &event.body,
+            EventBody::Journal(JournalEvent::TurnStarted { turn, .. }) if *turn == TurnId(1)
+        )));
+
+        // The row: lineage, the cached counters `load` verified, and the source's cwd and model.
+        let summary = store.session_summary(&fork).unwrap();
+        assert_eq!(summary.parent, None);
+        assert_eq!(
+            summary.forked_from,
+            Some(ParentLink {
+                session: source.clone(),
+                at: Seq(5),
+            })
+        );
+        assert_eq!(summary.cwd, "/work/project");
+        assert_eq!(summary.model, "claude");
+        assert_eq!(summary.next_seq, Seq(6));
+        assert_eq!(summary.last_turn, Some(TurnId(0)));
+        assert_eq!(summary.last_step, Some(StepId::new(0, 0)));
+        assert!(!summary.closed && !summary.hidden);
+
+        // The source is exactly as it was: events, row, and residency.
+        assert_eq!(all_events(&store, &source), before);
+        assert_eq!(store.session_summary(&source).unwrap(), source_summary);
+    }
+
+    #[test]
+    fn a_fork_is_a_live_session_and_a_turn_in_it_never_reaches_the_source() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let (fork, _) = store.fork_session(&source, Seq(5)).unwrap();
+        let source_before = all_events(&store, &source);
+
+        // The fork's own next turn continues the numbering: its `last_turn` came from the copy.
+        let seqs = store
+            .append(
+                &fork,
+                &[
+                    turn_started_draft(100, 1),
+                    turn_ended_draft(110, 1, TurnEndReason::Completed),
+                ],
+            )
+            .unwrap();
+        assert_eq!(seqs, vec![Seq(6), Seq(7)]);
+        assert_eq!(
+            store.session_summary(&fork).unwrap().last_turn,
+            Some(TurnId(1))
+        );
+        assert_eq!(all_events(&store, &source), source_before);
+        assert_eq!(store.session_summary(&source).unwrap().next_seq, Seq(10));
+    }
+
+    #[test]
+    fn a_fork_survives_a_reopen_of_the_store() {
+        let path = temp_db_path();
+        let (source, fork) = {
+            let mut store = SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+            let source = two_turn_source(&mut store);
+            let (fork, _) = store.fork_session(&source, Seq(9)).unwrap();
+            (source, fork)
+        };
+
+        let mut reopened = SessionStore::open(&path, Box::new(FixedClock::new(5_000))).unwrap();
+        let (next_seq, repairs) = reopened.resume(&fork).unwrap();
+        assert_eq!(next_seq, Seq(10));
+        assert!(repairs.is_empty(), "a fork needs no repair: {repairs:?}");
+        assert_eq!(
+            reopened.session_summary(&fork).unwrap().forked_from,
+            Some(ParentLink {
+                session: source,
+                at: Seq(9),
+            })
+        );
+    }
+
+    #[test]
+    fn forking_at_seq_zero_copies_nothing_and_starts_a_blank_numbering() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let (fork, next_seq) = store.fork_session(&source, Seq(0)).unwrap();
+        assert_eq!(next_seq, Seq(1));
+        assert_eq!(all_events(&store, &fork).len(), 1);
+        let summary = store.session_summary(&fork).unwrap();
+        assert_eq!((summary.last_turn, summary.last_step), (None, None));
+    }
+
+    #[test]
+    fn fork_session_refuses_a_missing_source_and_a_point_past_the_log() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let before = row_counts(&store, &source);
+
+        match store.fork_session(&SessionId::new("nope"), Seq(1)) {
+            Err(StoreError::UnknownSession(id)) => assert_eq!(id, SessionId::new("nope")),
+            other => panic!("expected UnknownSession, got {other:?}"),
+        }
+        // The log ends at Seq(9): there is no Seq(10) to cut at.
+        match store.fork_session(&source, Seq(10)) {
+            Err(StoreError::Inconsistent { session, .. }) => assert_eq!(session, source),
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+        assert_eq!(
+            row_counts(&store, &source),
+            before,
+            "a refusal creates nothing"
+        );
+        assert_eq!(store.open.len(), 1, "and loads nothing");
+    }
+
+    #[test]
+    fn fork_session_refuses_a_source_written_under_another_event_schema() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET schema_version = schema_version - 1 WHERE id = ?1",
+                params![source.as_str()],
+            )
+            .unwrap();
+        match store.fork_session(&source, Seq(5)) {
+            Err(StoreError::EventSchemaVersion { session, .. }) => assert_eq!(session, source),
+            other => panic!("expected EventSchemaVersion, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_closed_source_can_be_forked_but_never_through_the_event_that_closed_it() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let ended = store
+            .close_session(&source, SessionEndReason::Closed)
+            .unwrap();
+        assert_eq!(ended, Seq(10));
+        let before = row_counts(&store, &source);
+
+        match store.fork_session(&source, ended) {
+            Err(StoreError::Inconsistent { session, .. }) => assert_eq!(session, source),
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+        assert_eq!(row_counts(&store, &source), before);
+
+        let (fork, _) = store.fork_session(&source, Seq(9)).unwrap();
+        let summary = store.session_summary(&fork).unwrap();
+        assert!(!summary.closed, "the fork is a live session");
+        store
+            .append(&fork, &[turn_started_draft(200, 2)])
+            .expect("and takes new events");
+    }
+
+    #[test]
+    fn a_hidden_sessions_marker_is_never_copied_into_a_fork() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        let hidden = store.hide_session(&source).unwrap();
+        assert_eq!(hidden, Seq(10));
+        // `load` would reject a fork whose log holds a `SessionHidden` its row does not: the
+        // copy must be refused before anything is written.
+        match store.fork_session(&source, hidden) {
+            Err(StoreError::Inconsistent { .. }) => {}
+            other => panic!("expected Inconsistent, got {other:?}"),
+        }
+        assert_eq!(row_counts(&store, &source), (1, 0));
+    }
+
+    /// Test 6 of the brief: a failure halfway through the copy leaves no session row and no
+    /// event rows. The failure is a SQLite trigger on the store's own connection that aborts the
+    /// insert of the fork's fifth event, so the production code carries no test seam.
+    #[test]
+    fn a_failure_halfway_through_the_copy_leaves_no_session_row_and_no_event_rows() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER inject_a_failure BEFORE INSERT ON events WHEN NEW.seq = 4 \
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        match store.fork_session(&source, Seq(9)) {
+            Err(StoreError::Sqlite(error)) => {
+                assert!(error.to_string().contains("injected failure"), "{error}");
+            }
+            other => panic!("expected the injected Sqlite failure, got {other:?}"),
+        }
+        assert_eq!(
+            row_counts(&store, &source),
+            (1, 0),
+            "the source's row only: no fork row, no fork event rows"
+        );
+        assert_eq!(store.open.len(), 1, "no fork is resident either");
+
+        // The store is not left wedged: with the failure gone the same fork succeeds.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER inject_a_failure;")
+            .unwrap();
+        let (fork, _) = store.fork_session(&source, Seq(9)).unwrap();
+        assert_eq!(all_events(&store, &fork).len(), 10);
+    }
+
+    #[test]
+    fn a_fork_that_cannot_be_loaded_back_leaves_nothing_of_itself_either() {
+        let mut store = open_memory_store(1_000);
+        let source = two_turn_source(&mut store);
+        // Corrupt the fork's own row as it is inserted, so it commits cleanly and then fails the
+        // `next_seq` check `load` makes — the one way a fork could exist after a failure.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER corrupt_the_fork AFTER INSERT ON sessions \
+                 WHEN NEW.forked_from_session IS NOT NULL \
+                 BEGIN UPDATE sessions SET next_seq = next_seq + 1 WHERE id = NEW.id; END;",
+            )
+            .unwrap();
+
+        match store.fork_session(&source, Seq(9)) {
+            Err(StoreError::Inconsistent { detail, .. }) => {
+                assert!(detail.contains("next_seq"), "{detail}");
+            }
+            other => panic!("expected Inconsistent from the load, got {other:?}"),
+        }
+        assert_eq!(row_counts(&store, &source), (1, 0));
+        assert_eq!(store.open.len(), 1);
     }
 }
