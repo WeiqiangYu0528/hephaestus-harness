@@ -735,6 +735,112 @@ fn approval_remembered_lists_removes_and_the_removal_holds_after_a_reopen() {
     let _ = std::fs::remove_dir_all(pin_path.parent().unwrap());
 }
 
+/// FX-b item 3, end to end. The daemon's workspace is the canonical project path, and sessions
+/// reach the project through a trailing slash and through a symlink — a pin keyed by the session's
+/// own spelling used to be honoured and never listed, so the human could not remove it. A pin the
+/// human gave through one spelling is honoured through the other, listed by `approval/remembered`
+/// (which filters by the workspace), and removable; a pin given in another directory is neither
+/// honoured here nor listed.
+#[test]
+fn a_pin_made_through_another_spelling_of_the_project_is_honoured_listed_and_removable() {
+    let pin_path = pin_file_path("spelling");
+    let store = open_store(&pin_path);
+    let project = project_dir("spelling");
+    let other = project_dir("spelling-other");
+    let holder = std::env::temp_dir().join(format!("heph-bash-remember-links-{}", unique_suffix()));
+    std::fs::create_dir_all(&holder).expect("create the symlink holder");
+    let link = holder.join("link");
+    std::os::unix::fs::symlink(&project, &link).expect("symlink to the project");
+    let slashed = PathBuf::from(format!("{}/", project.display()));
+    let other_slashed = PathBuf::from(format!("{}/", other.display()));
+
+    let human = Human::answering(&[
+        ApprovalDecision::AllowAlways, // touch one, through the trailing slash
+        ApprovalDecision::AllowAlways, // printf x, in the other directory
+        ApprovalDecision::Deny,        // printf y, through the symlink: not this project's pin
+        ApprovalDecision::Deny,        // touch three, after the removal
+    ]);
+    let mut server = server_with(
+        vec![
+            bash_turn("s1", "touch one"),
+            bash_turn("s2", "touch two"),
+            bash_turn("s3", "printf x"),
+            bash_turn("s4", "printf y"),
+            bash_turn("s5", "touch three"),
+        ],
+        Some(Arc::clone(&store)),
+        &human,
+        Some(&project),
+    );
+    let via_slash = create_session(&mut server, 10, &slashed);
+    let via_link = create_session(&mut server, 11, &link);
+    let in_other = create_session(&mut server, 12, &other_slashed);
+
+    // 1. Approved through the trailing slash.
+    let events = run_turn(&mut server, 20, &via_slash);
+    assert!(ran(&events, "s1"));
+    assert_eq!(human.commands_asked(), ["touch one"]);
+
+    // 2. The same prefix through the symlink runs with no approval: one key for one directory.
+    let events = run_turn(&mut server, 30, &via_link);
+    assert!(ran(&events, "s2"));
+    assert_eq!(human.commands_asked(), ["touch one"], "no second prompt");
+
+    // 3. A pin given in another directory...
+    let events = run_turn(&mut server, 40, &in_other);
+    assert!(ran(&events, "s3"));
+    assert_eq!(human.commands_asked(), ["touch one", "printf x"]);
+    // 4. ...is not honoured in this project,
+    let events = run_turn(&mut server, 50, &via_link);
+    assert!(
+        denied(&events, "s4"),
+        "the pin for the other directory is not this project's"
+    );
+    assert_eq!(
+        human.commands_asked(),
+        ["touch one", "printf x", "printf y"]
+    );
+
+    // 5. ...and is not listed: this project's list holds only `touch`, under the canonical path.
+    let (_, items) = list_remembered(&mut server, 60);
+    let bash: Vec<&RememberedApproval> = items
+        .iter()
+        .filter(|item| item.kind == RememberedKind::Bash)
+        .collect();
+    assert_eq!(bash.len(), 1, "{items:?}");
+    assert_eq!(bash[0].label, "touch");
+    assert_eq!(bash[0].project.as_deref(), project.to_str());
+
+    // 6. It is removable, from the id the listing gave.
+    let out = server.handle(msg(
+        61,
+        Request::RememberedApprovals(RememberedApprovalsAction::Remove {
+            id: bash[0].id.clone(),
+        }),
+    ));
+    match expect_response(&out) {
+        Response::RememberedApprovals { items, .. } => assert!(
+            items.iter().all(|item| item.kind != RememberedKind::Bash),
+            "{items:?}"
+        ),
+        other => panic!("expected RememberedApprovals, got {other:?}"),
+    }
+
+    // 7. Gone for every spelling: the next `touch` asks again, and with `Deny` it does not run.
+    let events = run_turn(&mut server, 70, &via_slash);
+    assert!(denied(&events, "s5"));
+    assert!(!project.join("three").exists());
+    assert_eq!(
+        human.commands_asked(),
+        ["touch one", "printf x", "printf y", "touch three"]
+    );
+
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&other);
+    let _ = std::fs::remove_dir_all(&holder);
+    let _ = std::fs::remove_dir_all(pin_path.parent().unwrap());
+}
+
 /// A daemon with no pin store answers an empty list with no path, and nothing is there to remove.
 #[test]
 fn approval_remembered_on_a_daemon_with_no_pin_store_is_an_empty_list() {

@@ -97,9 +97,16 @@
 //! through [`PinStore::mutate`]: re-read and decode the file as it is NOW, apply only this change
 //! (one insert or one remove) to what was read, write the result atomically
 //! (`crate::credentials::write_private_file`, the writer `credentials.json` and `mcp.json` share),
-//! and make the same change in memory. A narrow window remains between the read and the rename — no
-//! file lock — which a human clicking "Allow always" in two daemons within the same few
-//! milliseconds could hit; closing it is a lock file this store has no other use for.
+//! and make the same change in memory. **The window between the read and the rename is closed by a
+//! lock file (FX-b item 5, 2026-10-06).** The whole of a write runs under an exclusive `flock` on
+//! `<file>.lock`, beside the approvals file (created `0600`, never deleted; not a lock on the
+//! approvals file itself, which every write replaces by rename). Before it, a daemon that had read
+//! the file just before another removed a pin wrote that pin back, and two daemons writing at once
+//! could drop one of the two changes — the window this note used to call narrow, and which the
+//! two-daemons test reproduces in its first round. The wait is bounded ([`FILE_LOCK_WAIT`], 2 s,
+//! against the 5 ms the held section takes): a lock that cannot be taken in time fails the write
+//! like any failed write — the pin still holds in this daemon's memory, and `approval/remembered`'s
+//! `remove` says it was not saved — and never hangs a policy decision.
 //!
 //! # Duplicated directory/file checks — a recorded debt, not an oversight
 //!
@@ -149,6 +156,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -305,8 +313,35 @@ fn bash_key_of(project: &str, prefix: &[String]) -> Option<String> {
 
 /// [`bash_key_of`] for a path. `None` as well when the path is not UTF-8: two directories that
 /// differ only in invalid bytes must not share a key, so such a project simply remembers nothing.
+/// The caller passes the path through [`project_spelling`] first.
 fn bash_key(project: &Path, prefix: &[String]) -> Option<String> {
     bash_key_of(project.to_str()?, prefix)
+}
+
+/// The ONE spelling of a project directory that a bash pin is written under
+/// ([`PinStore::pin_bash`]), looked up under (`BashApprovals::remembered`) and listed under
+/// ([`PinStore::remembered_list`]): its canonical path, or the path as given when that cannot be
+/// resolved (it does not exist, or permissions refuse it). FX-b item 3: `pin_bash` and `remembered`
+/// used to key the project exactly as the session spelled it (`/work/p/`, a symlink) while
+/// `remembered_list` filters by the daemon's canonical workspace, so such a pin was enforced and
+/// never listed, and the human could not remove it. All three go through this one function now,
+/// so the key written, the key looked up and the key listed are one string for one directory.
+///
+/// **Where the filesystem is touched, and why not cached.** One `realpath`, and only where a
+/// project becomes a key: after an `AllowAlways` (`pin_bash`), on a click in Settings
+/// (`remembered_list`), and in `remembered` only for a command the allowlist already rejected
+/// (an allowlisted line, and every other tool, never asks the store) and only while the store
+/// holds at least one bash pin (with none there is nothing to find). The answer is not memoised:
+/// a cached one would keep applying a pin to whatever a re-pointed symlink now names, where this
+/// follows the directory the turn's commands really run in. A turn-start site (`wrap_pin_policy`)
+/// would save the call but needs a new field on [`PinningPolicy`] and an adapter, and would leave
+/// `pin_bash` and `remembered` callable with raw spellings.
+///
+/// A pin written before this change under a spelling that is not canonical stays in the file,
+/// no longer matched and no longer listed: the command asks again, and the new approval is keyed
+/// canonically (no migration pre-1.0, CLAUDE.md).
+fn project_spelling(project: &Path) -> PathBuf {
+    std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf())
 }
 
 /// What [`PinStore::observe`] learned about one server — the fields `JournalEvent::
@@ -740,6 +775,103 @@ fn open_or_create_records(path: &Path) -> Result<Records, PinStoreError> {
     }
 }
 
+/// The sidecar file that serializes every read-modify-write of the approvals file ACROSS
+/// processes: `<file>.lock`, beside it, created `0600` and never deleted. Not a lock on the
+/// approvals file itself — [`write_private_file`] replaces that file by rename, so a lock on the
+/// old inode would guard nothing once the new one is in place.
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// How long a write waits for another daemon's write to finish before it gives up
+/// ([`FileLock::take`]).
+///
+/// PROVENANCE: measured 2026-10-06 on this repository's host (macOS, Darwin 25.6, APFS): 80
+/// consecutive `pin_bash` writes — the whole held section: a read, an encode, a scratch file
+/// written and synced, a rename — against a file that grows to 7.8 KB, three runs: minimum 2.8 ms,
+/// median 5.2 to 5.9 ms, 90th percentile 7.1 ms, worst 14.2 ms. 2 s is 140 times that worst case:
+/// room for a busy disk (the sync is most of the time), without letting a wedged daemon hold this
+/// one's dispatch thread — `approval/remembered`'s `remove` writes there, and every session's
+/// appends wait behind it — for anything near the 30 minutes an approval waits
+/// (`APPROVAL_TIMEOUT` in `controls.rs`).
+const FILE_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a waiting [`FileLock::take`] tries again. The held section is about 5 ms (the
+/// measurement above), so polling at 5 ms adds about one section's latency to a write that has to
+/// wait and costs almost no CPU; it is the interval `crates/vcs/src/git.rs`'s `POLL_INTERVAL`
+/// uses for its child-process wait.
+const FILE_LOCK_POLL: Duration = Duration::from_millis(5);
+
+/// An exclusive advisory lock on [`lock_path`], held until this value drops (FX-b item 5). The
+/// whole of a write — re-read, change, atomic rename — happens under it, so two project daemons
+/// sharing one approvals file serialize at the file instead of overwriting each other: before
+/// this, a daemon that read the file just before another removed a pin wrote that pin back.
+///
+/// **Bounded, never blocking.** `std::fs::File::try_lock` is polled every [`FILE_LOCK_POLL`] for
+/// at most the store's wait ([`FILE_LOCK_WAIT`]). A lock that cannot be taken in time is a
+/// [`PinStoreError::Io`] of kind `TimedOut` naming the lock file, which every caller already
+/// handles as a failed write (the pin still holds in this daemon's memory, and `forget` says the
+/// removal was not saved), so a policy decision never hangs on another process. The lock is the
+/// kernel's `flock`, released when the file closes: a daemon that dies holding it frees it.
+struct FileLock {
+    /// Held only for its `Drop`: closing the file releases the lock.
+    _held: fs::File,
+}
+
+impl FileLock {
+    /// Takes the lock beside `path`, creating the sidecar `0600` if it is not there, waiting at
+    /// most `wait`. A sidecar that is a symlink or not a regular file is refused, as the approvals
+    /// file itself is ([`open_or_create_records`]).
+    fn take(path: &Path, wait: Duration) -> Result<Self, PinStoreError> {
+        let lock = lock_path(path);
+        match fs::symlink_metadata(&lock) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(PinStoreError::NotARegularFile { path: lock });
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(PinStoreError::Io { path: lock, source }),
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock)
+            .map_err(|source| PinStoreError::Io {
+                path: lock.clone(),
+                source,
+            })?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLock { _held: file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(PinStoreError::Io {
+                            path: lock,
+                            source: io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!(
+                                    "another daemon held the approvals lock for more than {} ms",
+                                    wait.as_millis()
+                                ),
+                            ),
+                        });
+                    }
+                    std::thread::sleep(FILE_LOCK_POLL);
+                }
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(PinStoreError::Io { path: lock, source });
+                }
+            }
+        }
+    }
+}
+
 /// A SHA-256 hex digest over `bytes` — `mcp::fingerprint`'s canonical bytes, hashed here with
 /// the `sha2` `server` already depends on (mcp.md §1.3, §6.3). Mirrors
 /// `crate::blob::content_address`'s own one-line shape.
@@ -787,7 +919,8 @@ fn hex_sha256(bytes: &[u8]) -> String {
 /// map: whichever daemon pinned last dropped everything the others had pinned since they started.
 /// The write now goes through [`PinStore::mutate`], which re-reads the file, applies only its own
 /// one change, and writes atomically (this module's "One file, several daemons"). The in-process
-/// argument above is unchanged and still what serializes two turn threads.
+/// argument above is unchanged and still what serializes two turn threads. The cross-process half
+/// is the file lock (FX-b item 5; this module's "One file, several daemons").
 pub struct PinStore {
     path: PathBuf,
     /// The server definitions and pool every fingerprint is computed from — behind a lock because
@@ -796,6 +929,9 @@ pub struct PinStore {
     /// lock is held across a connection, and a swap never waits for one.
     binding: Mutex<Arc<Binding>>,
     records: Mutex<Records>,
+    /// How long a write waits for the file lock ([`FILE_LOCK_WAIT`]); a field only so a test can
+    /// shorten it.
+    lock_wait: Duration,
 }
 
 /// What a [`PinStore`] answers `status`/`observe` questions about: the resolved server
@@ -840,6 +976,7 @@ impl PinStore {
             path,
             binding: Mutex::new(Arc::new(Binding { servers, pool })),
             records: Mutex::new(records),
+            lock_wait: FILE_LOCK_WAIT,
         })
     }
 
@@ -889,6 +1026,14 @@ impl PinStore {
             servers: BTreeMap::new(),
         }));
         Self::open(path, pool, BTreeMap::new())
+    }
+
+    /// This store, waiting `wait` for the file lock instead of [`FILE_LOCK_WAIT`] — so the test of
+    /// the timeout path does not cost two seconds.
+    #[cfg(test)]
+    fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// Computes the CURRENT fingerprint for `(server, tool)` — the live definition, never a
@@ -1205,7 +1350,8 @@ impl PinStore {
         prefix: &[String],
         at: Timestamp,
     ) -> Result<(), PinStoreError> {
-        let Some(key) = bash_key(project, prefix) else {
+        let project = project_spelling(project);
+        let Some(key) = bash_key(&project, prefix) else {
             return Ok(());
         };
         let pin = BashPin {
@@ -1230,6 +1376,9 @@ impl PinStore {
     /// `id` is the entry's file key (`bash:…`, `webfetch:example.com`, `websearch:tavily`), which
     /// [`Self::forget`] takes back; a client treats it as opaque.
     pub fn remembered_list(&self, project: &Path) -> Vec<RememberedApproval> {
+        // The same spelling `pin_bash` wrote under and `remembered` reads under, so a pin the
+        // daemon enforces is a pin Settings lists (FX-b item 3).
+        let project = project_spelling(project);
         let records = self.records.lock().expect("pin store mutex poisoned");
         let project = project.to_str();
         let bash = records
@@ -1306,8 +1455,15 @@ impl PinStore {
     /// Re-reads the file (through [`open_or_create_records`], so a symlink, a loose mode or a
     /// document that does not decode is refused here exactly as at open, and a missing file is
     /// an empty one), applies `change` to what was read and writes the result atomically and
-    /// private ([`write_private_file`]). Takes no lock: both callers hold `self.records`'.
+    /// private ([`write_private_file`]).
+    ///
+    /// Both callers hold `self.records`' guard, which serializes this process's threads; the
+    /// exclusive file lock taken here ([`FileLock`], FX-b item 5) serializes the other daemons
+    /// sharing the file, and is held across the read, the change and the rename, so no daemon's
+    /// write is built on a read another's write has already outdated. A lock that cannot be taken
+    /// in time is this function's `Err`, before anything is read or written.
     fn rewrite_file(&self, change: &dyn Fn(&mut Records)) -> Result<(), PinStoreError> {
+        let _lock = FileLock::take(&self.path, self.lock_wait)?;
         let mut on_disk = open_or_create_records(&self.path)?;
         change(&mut on_disk);
         write_private_file(&self.path, &encode_records(&on_disk)).map_err(|source| {
@@ -1336,7 +1492,19 @@ fn search_label(provider: &str) -> String {
 /// ([`bash_key`]) is never remembered.
 impl BashApprovals for PinStore {
     fn remembered(&self, project: &Path, prefix: &[String]) -> bool {
-        let Some(key) = bash_key(project, prefix) else {
+        // Nothing remembered for any project: nothing to find, so no filesystem call either
+        // ([`project_spelling`]'s doc says where the call is and is not made).
+        if self
+            .records
+            .lock()
+            .expect("pin store mutex poisoned")
+            .bash
+            .is_empty()
+        {
+            return false;
+        }
+        let project = project_spelling(project);
+        let Some(key) = bash_key(&project, prefix) else {
             return false;
         };
         self.records
@@ -3665,7 +3833,10 @@ mod tests {
             .expect("pin_bash must succeed");
         assert!(store.remembered(project, &push));
         // Another directory, another spelling of this one, a shorter or a longer prefix, another
-        // program: none of them is the same key.
+        // program: none of them is the same key. (`PROJECT` does not exist, so it cannot be
+        // resolved and is keyed as given — the fallback — and `/work/p/` stays a key of its own.
+        // For a directory that DOES exist every spelling is one key:
+        // `a_bash_pin_is_one_key_for_every_spelling_of_an_existing_project`.)
         assert!(!store.remembered(Path::new("/work/q"), &push));
         assert!(!store.remembered(Path::new("/work/p/"), &push));
         assert!(!store.remembered(project, &words(&["git"])));
@@ -3678,6 +3849,102 @@ mod tests {
         assert!(reopened.remembered(project, &push));
         assert!(!reopened.remembered(Path::new("/work/q"), &push));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A project directory created for real, as its canonical path. `PROJECT` and its like do not
+    /// exist, and the macOS temp directory is itself a symlink (`/var` -> `/private/var`), so the
+    /// spelling `temp_dir` builds is not the canonical one.
+    fn real_project(name: &str) -> PathBuf {
+        let dir = temp_dir(name);
+        fs::create_dir_all(&dir).expect("create the project directory");
+        dir.canonicalize()
+            .expect("canonicalize the project directory")
+    }
+
+    /// FX-b item 3. `pin_bash` and `remembered` used to key a prefix by the project exactly as the
+    /// session spelled it, while `remembered_list` filters by the daemon's canonical workspace: a
+    /// trailing slash or a symlink made the pin honoured but never listed, so the human could not
+    /// remove it. One normalisation now (the canonical path, as given when it cannot be resolved)
+    /// serves all three: a pin written through ANY spelling of an existing directory is looked up
+    /// through every spelling, listed under the one canonical string, and removable — and a pin
+    /// for another directory is none of that.
+    #[test]
+    fn a_bash_pin_is_one_key_for_every_spelling_of_an_existing_project() {
+        use std::os::unix::fs::symlink;
+
+        let project = real_project("bash-spellings-project");
+        let elsewhere = real_project("bash-spellings-elsewhere");
+        let holder = temp_dir("bash-spellings-links");
+        fs::create_dir_all(&holder).expect("create the symlink holder");
+        let link = holder.join("link");
+        symlink(&project, &link).expect("symlink to the project");
+        let spelled =
+            |base: &Path, suffix: &str| PathBuf::from(format!("{}{suffix}", base.display()));
+        let spellings = [
+            ("canonical", project.clone()),
+            ("trailing slash", spelled(&project, "/")),
+            ("dot component", spelled(&project, "/.")),
+            ("dot and slash", spelled(&project, "/./")),
+            ("symlink", link.clone()),
+            ("symlink, trailing slash", spelled(&link, "/")),
+        ];
+        let push = words(&["git", "push"]);
+
+        for (written_through, spelling) in &spellings {
+            let dir = temp_dir("bash-spellings");
+            let store = web_store(&dir);
+            store
+                .pin_bash(spelling, &push, Timestamp(7))
+                .expect("pin_bash must succeed");
+
+            for (asked_through, asked) in &spellings {
+                assert!(
+                    store.remembered(asked, &push),
+                    "written through {written_through}, looked up through {asked_through}"
+                );
+                let listed = store.remembered_list(asked);
+                assert_eq!(
+                    listed.len(),
+                    1,
+                    "written through {written_through}, listed through {asked_through}: {listed:?}"
+                );
+                assert_eq!(listed[0].kind, RememberedKind::Bash);
+                assert_eq!(listed[0].label, "git push");
+                assert_eq!(
+                    listed[0].project.as_deref(),
+                    project.to_str(),
+                    "one canonical string, whatever the spelling"
+                );
+            }
+
+            // Another directory: neither honoured nor listed.
+            assert!(!store.remembered(&elsewhere, &push), "{written_through}");
+            assert!(
+                store.remembered_list(&elsewhere).is_empty(),
+                "{written_through}"
+            );
+
+            // Removable, from the id the listing gave, and the removal holds in the file.
+            let id = store.remembered_list(&project)[0].id.clone();
+            assert!(
+                store.forget(&id).expect("forget must succeed"),
+                "{written_through}"
+            );
+            for (asked_through, asked) in &spellings {
+                assert!(
+                    !store.remembered(asked, &push),
+                    "removed, yet looked up through {asked_through}"
+                );
+                assert!(store.remembered_list(asked).is_empty());
+            }
+            drop(store);
+            let reopened = web_store(&dir);
+            assert!(!reopened.remembered(&project, &push), "{written_through}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&elsewhere);
+        let _ = fs::remove_dir_all(&holder);
     }
 
     /// A pin that cannot be keyed — an empty prefix or project, a part holding the NUL the key
@@ -3865,6 +4132,181 @@ mod tests {
         let text = file_text(&path);
         assert!(!text.contains("webfetch:example.com"), "{text}");
         assert!(text.contains("bash:/work/q"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// FX-b item 5. Two daemons share one approvals file and every write is a read-modify-write:
+    /// read the file, change it, rename the result over it. With no lock the writer that renames
+    /// last carries a stale read, so a pin one daemon just removed is written back by the other,
+    /// or a pin the other just added is dropped. Here `remover` takes a pin out while `adder` puts
+    /// a different one in, released together, round after round; afterwards the file — read
+    /// afresh — holds the added pin and not the removed one.
+    #[test]
+    fn two_daemons_removing_and_adding_at_once_lose_neither_change() {
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 30;
+        let dir = temp_dir("two-daemons-lock");
+        let path = pin_file(&dir);
+        let remover = web_store(&dir);
+        let adder = PinStore::open_without_mcp(path.clone()).expect("a second daemon opens it");
+        let project = Path::new(PROJECT);
+        for round in 0..ROUNDS {
+            let victim = words(&["victim", &round.to_string()]);
+            let added = words(&["added", &round.to_string()]);
+            remover
+                .pin_bash(project, &victim, Timestamp(1))
+                .expect("pin_bash must succeed");
+            let victim_id = remover
+                .remembered_list(project)
+                .into_iter()
+                .find(|item| item.label == format!("victim {round}"))
+                .expect("the pin just made is listed")
+                .id;
+
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(remover.forget(&victim_id).expect("forget must succeed"));
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    adder
+                        .pin_bash(project, &added, Timestamp(2))
+                        .expect("pin_bash must succeed");
+                });
+            });
+
+            let on_disk = PinStore::open_without_mcp(path.clone()).expect("reopen the file");
+            assert!(
+                !on_disk.remembered(project, &victim),
+                "round {round}: the removed pin came back"
+            );
+            assert!(
+                on_disk.remembered(project, &added),
+                "round {round}: the added pin was lost"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The sidecar lock is created by the first write, `0600`, beside the approvals file (which
+    /// stays `0600` too), and is left in place.
+    #[test]
+    fn the_lock_file_is_created_0600_beside_the_approvals_file_and_left_in_place() {
+        let dir = temp_dir("lock-file-mode");
+        let path = pin_file(&dir);
+        let store = web_store(&dir);
+        let project = Path::new(PROJECT);
+        store
+            .pin_bash(project, &words(&["git", "push"]), Timestamp(1))
+            .expect("pin_bash must succeed");
+
+        let lock = lock_path(&path);
+        assert_eq!(lock, dir.join("mcp-approvals.json.lock"));
+        let meta = fs::metadata(&lock).expect("the first write creates the sidecar");
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        store
+            .pin_bash(project, &words(&["npm", "run", "dev"]), Timestamp(2))
+            .expect("a second write reuses it");
+        assert!(lock.is_file(), "never deleted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The lock excludes a second taker until the first drops it, and the wait is bounded: a
+    /// taker that cannot get it in time is a `TimedOut` naming the lock file, after about the
+    /// bound and not much longer.
+    #[test]
+    fn a_held_lock_excludes_a_second_taker_until_it_drops_and_the_wait_is_bounded() {
+        let dir = temp_dir("lock-exclusion");
+        let path = pin_file(&dir);
+        let _store = web_store(&dir);
+        let first = FileLock::take(&path, Duration::from_millis(500)).expect("free, taken at once");
+
+        let bound = Duration::from_millis(100);
+        let started = Instant::now();
+        let refused = FileLock::take(&path, bound);
+        let waited = started.elapsed();
+        match refused {
+            Err(PinStoreError::Io {
+                path: named,
+                source,
+            }) => {
+                assert_eq!(named, lock_path(&path));
+                assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+            }
+            Err(other) => panic!("expected a TimedOut Io error, got {other:?}"),
+            Ok(_) => panic!("a held lock was taken a second time"),
+        }
+        assert!(waited >= bound, "it waited out the bound: {waited:?}");
+        assert!(
+            waited < Duration::from_secs(5),
+            "and gave up soon after it: {waited:?}"
+        );
+
+        drop(first);
+        FileLock::take(&path, Duration::from_millis(500)).expect("free again once dropped");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write that cannot take the lock in time fails the way a failed write already does: the
+    /// `Err` names the timeout, the file is untouched, the pin the human just gave still holds in
+    /// this daemon's memory, and a `forget` is gone from memory with an `Err` saying it was not
+    /// saved. Nothing hangs, and the next write — the lock free again — goes through.
+    #[test]
+    fn a_write_that_cannot_take_the_lock_in_time_fails_like_a_failed_write() {
+        let dir = temp_dir("lock-timeout-write");
+        let path = pin_file(&dir);
+        let store = web_store(&dir).with_lock_wait(Duration::from_millis(100));
+        let project = Path::new(PROJECT);
+        let push = words(&["git", "push"]);
+        let dev = words(&["npm", "run", "dev"]);
+        store
+            .pin_bash(project, &push, Timestamp(1))
+            .expect("pin_bash must succeed");
+        let before = file_text(&path);
+
+        let held = FileLock::take(&path, Duration::from_millis(500)).expect("another daemon");
+        match store.pin_bash(project, &dev, Timestamp(2)) {
+            Err(PinStoreError::Io { source, .. }) => {
+                assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected a TimedOut Io error, got {other:?}"),
+        }
+        assert_eq!(file_text(&path), before, "nothing was written");
+        assert!(
+            store.remembered(project, &dev),
+            "the pin just given holds in memory, as it does for any failed write"
+        );
+
+        let id = store
+            .remembered_list(project)
+            .into_iter()
+            .find(|item| item.label == "git push")
+            .expect("listed")
+            .id;
+        assert!(
+            store.forget(&id).is_err(),
+            "the removal was not saved, and says so"
+        );
+        assert!(
+            !store.remembered(project, &push),
+            "gone from memory at once"
+        );
+        assert_eq!(file_text(&path), before, "the file still holds it");
+
+        drop(held);
+        store
+            .pin_bash(project, &words(&["make", "build"]), Timestamp(3))
+            .expect("the lock is free again");
+        assert!(file_text(&path).contains("make"));
         let _ = fs::remove_dir_all(&dir);
     }
 
