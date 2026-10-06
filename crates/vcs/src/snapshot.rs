@@ -19,9 +19,17 @@
 //!
 //! Nothing in this module returns `Result<_, VcsStatus>` (or any `Result` at all) and nothing
 //! uses `?` on the way to a caller — Global Constraint 17 reads "a task that adds a `?` where a
-//! `VcsStatus` belongs has broken the doctrine," and the private [`StepResult`] helper below
+//! `VcsStatus` belongs has broken the doctrine," and the crate-private [`StepOutput`] helper below
 //! exists so every early return is an explicit `match` producing a plain value, never sugar over
 //! an error channel.
+//!
+//! # Shared with `restore`
+//!
+//! [`commit_worktree`] is diffs.md §2.5 step 2 as a function — private index, `add -A`,
+//! `write-tree`, `commit-tree` with no parent, `update-ref` — and `restore.rs` runs the very same
+//! one to take its safety snapshot, so there is one copy of those steps, not two. The private
+//! index belongs to the CALLER (a [`TempIndexGuard`]): `capture` is done with it afterwards,
+//! `restore` goes on to rewrite the worktree through it.
 //!
 //! # The one sanctioned caller-string-to-argv path (Global Constraint 9)
 //!
@@ -124,7 +132,7 @@ pub fn probe(root: &Path) -> ProbeResult {
 /// parameter: `resolve_repo`'s own resolving call hardcodes `0` internally (`git.rs`'s own doc —
 /// a read-only `rev-parse` needs no real clock reading), exactly as this function's previous
 /// body already reasoned for `probe`'s own zero.
-fn probe_root(git: &Git) -> ProbeResult {
+pub(crate) fn probe_root(git: &Git) -> ProbeResult {
     match git.resolve_repo() {
         RepoResolution::Resolved { work_tree, .. } => ProbeResult::Found {
             root: work_tree.to_string_lossy().into_owned(),
@@ -218,11 +226,93 @@ pub fn capture(
         }
     };
 
-    let tmp_index = temp_index_path(&session_segment, &turn_segment, side_segment);
-    let _index_guard = TempIndexGuard {
-        path: tmp_index.clone(),
-    };
-    let index_env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", tmp_index.as_os_str())];
+    let index = TempIndexGuard::new(&session_segment, &turn_segment, side_segment);
+    let message =
+        format!("hephaestus workspace snapshot: session={session} turn={turn} side={side_segment}");
+    // The one sanctioned caller-string-to-argv path (Global Constraint 9): `session_segment` and
+    // `turn_segment` are already escaped, so `ref_name` can never walk outside
+    // `refs/hephaestus/turns/`.
+    let ref_name = format!("refs/hephaestus/turns/{session_segment}/{turn_segment}/{side_segment}");
+
+    match commit_worktree(
+        &git,
+        &index,
+        &message,
+        &ref_name,
+        RefUpdate::Overwrite,
+        commit_timestamp,
+    ) {
+        Committed::Commit(commit) => CaptureResult::Captured {
+            root: resolved_root,
+            commit: ObjectId::new(commit),
+        },
+        Committed::Stopped(stopped) => stopped.into_capture_result(side),
+    }
+}
+
+/// How [`commit_worktree`]'s last step points its ref at the new commit.
+pub(crate) enum RefUpdate {
+    /// `git update-ref <ref> <commit>`: create the ref, or move it if it exists — what `capture`
+    /// wants, since capturing the same side of the same turn again re-points the same ref.
+    Overwrite,
+    /// `git update-ref <ref> <commit> <all-zero id>`: create the ref, or fail if it already exists
+    /// (atomically, inside `git`) — what `restore` wants. A safety snapshot's ref is the only
+    /// thing keeping the pre-restore files reachable; a later call must not be able to move it.
+    CreateOnly,
+}
+
+/// Why one of the shared `git` steps did not finish. Each caller maps it onto its own result type
+/// — [`Stopped::into_capture_result`] below, `restore.rs` for [`crate::RestoreResult`] — which is
+/// why it carries no stage and no snapshot id.
+pub(crate) enum Stopped {
+    /// The step exited non-zero (its bounded stderr), or printed no object id where it owed one.
+    Failed {
+        /// A trimmed, bounded diagnostic.
+        detail: String,
+    },
+    /// The step exceeded the snapshot timeout and was killed.
+    TimedOut,
+    /// `git` could not be started.
+    GitUnavailable {
+        /// A trimmed, bounded diagnostic.
+        detail: String,
+    },
+}
+
+impl Stopped {
+    /// `capture`'s own mapping: the failure, tagged with the side that was asked for.
+    fn into_capture_result(self, stage: Stage) -> CaptureResult {
+        match self {
+            Stopped::Failed { detail } => CaptureResult::Failed { stage, detail },
+            Stopped::TimedOut => CaptureResult::Timeout { stage },
+            Stopped::GitUnavailable { detail } => CaptureResult::GitUnavailable { detail },
+        }
+    }
+}
+
+/// What [`commit_worktree`] ended with.
+pub(crate) enum Committed {
+    /// The commit object id `commit-tree` printed; the ref now points at it.
+    Commit(String),
+    /// A step did not finish and nothing after it ran.
+    Stopped(Stopped),
+}
+
+/// diffs.md §2.5 step 2, shared by [`capture`] and `restore.rs` (this module's "Shared with
+/// `restore`" section): stage the whole worktree into the private `index`, write it as a tree,
+/// commit that with no parent and point `ref_name` at the commit. `ref_name` is built by the caller
+/// from segments [`escape_ref_segment`] has already escaped; `message` is the commit message.
+/// Total — never panics, never returns `Result`. Leaves `index` populated (it now equals the
+/// worktree), which is exactly what `restore` needs next; removing it is the guard's job.
+pub(crate) fn commit_worktree(
+    git: &Git,
+    index: &TempIndexGuard,
+    message: &str,
+    ref_name: &str,
+    ref_update: RefUpdate,
+    commit_timestamp: i64,
+) -> Committed {
+    let index_env = index.env();
 
     // Step 2a: `GIT_INDEX_FILE=<tmp> git add -A --` — stage the whole worktree into the private
     // index. `--` terminates option parsing before any path (diffs.md §2.9); there are no paths
@@ -232,99 +322,93 @@ pub fn capture(
         commit_timestamp,
         &index_env,
     );
-    if let StepResult::Bail(status) = step_result(add_outcome, side.clone()) {
-        return status;
+    if let StepOutput::Stopped(stopped) = step_output(add_outcome) {
+        return Committed::Stopped(stopped);
     }
 
     // Step 2b: `GIT_INDEX_FILE=<tmp> git write-tree` -> tree ObjectId.
     let write_tree_outcome =
         git.run_with_env(&[OsStr::new("write-tree")], commit_timestamp, &index_env);
-    let tree_id = match step_result(write_tree_outcome, side.clone()) {
-        StepResult::Stdout(stdout) => match parse_object_id(&stdout) {
+    let tree_id = match step_output(write_tree_outcome) {
+        StepOutput::Stdout(stdout) => match parse_object_id(&stdout) {
             Some(id) => id,
             None => {
-                return CaptureResult::Failed {
-                    stage: side,
+                return Committed::Stopped(Stopped::Failed {
                     detail: "git write-tree produced no object id".to_string(),
-                };
+                });
             }
         },
-        StepResult::Bail(status) => return status,
+        StepOutput::Stopped(stopped) => return Committed::Stopped(stopped),
     };
 
     // Step 2c: `git commit-tree <tree> -m <message>` -> commit ObjectId, NO parent. Does not
     // touch the index at all, so `index_env` is not applied here.
-    let message =
-        format!("hephaestus workspace snapshot: session={session} turn={turn} side={side_segment}");
     let commit_tree_outcome = git.run(
         &[
             OsStr::new("commit-tree"),
             OsStr::new(&tree_id),
             OsStr::new("-m"),
-            OsStr::new(&message),
+            OsStr::new(message),
         ],
         commit_timestamp,
     );
-    let commit_id = match step_result(commit_tree_outcome, side.clone()) {
-        StepResult::Stdout(stdout) => match parse_object_id(&stdout) {
+    let commit_id = match step_output(commit_tree_outcome) {
+        StepOutput::Stdout(stdout) => match parse_object_id(&stdout) {
             Some(id) => id,
             None => {
-                return CaptureResult::Failed {
-                    stage: side,
+                return Committed::Stopped(Stopped::Failed {
                     detail: "git commit-tree produced no object id".to_string(),
-                };
+                });
             }
         },
-        StepResult::Bail(status) => return status,
+        StepOutput::Stopped(stopped) => return Committed::Stopped(stopped),
     };
 
-    // Step 2d: `git update-ref refs/hephaestus/turns/<session>/<turn>/<side> <commit>` — the one
-    // sanctioned caller-string-to-argv path (Global Constraint 9): `session_segment` and
-    // `turn_segment` are already escaped, so `ref_name` can never walk outside
-    // `refs/hephaestus/turns/`.
-    let ref_name = format!("refs/hephaestus/turns/{session_segment}/{turn_segment}/{side_segment}");
-    let update_ref_outcome = git.run(
-        &[
-            OsStr::new("update-ref"),
-            OsStr::new(&ref_name),
-            OsStr::new(&commit_id),
-        ],
-        commit_timestamp,
-    );
-    if let StepResult::Bail(status) = step_result(update_ref_outcome, side) {
-        return status;
+    // Step 2d: `git update-ref <ref_name> <commit>` — the caller-built `ref_name` is the one
+    // sanctioned caller-string-to-argv path (Global Constraint 9). The all-zero old value that
+    // makes `CreateOnly` atomic must be as long as the repository's object ids (40 or 64), which
+    // `commit-tree` just told us.
+    let zero_id = "0".repeat(commit_id.len());
+    let mut update_ref_args = vec![
+        OsStr::new("update-ref"),
+        OsStr::new(ref_name),
+        OsStr::new(&commit_id),
+    ];
+    match ref_update {
+        RefUpdate::Overwrite => {}
+        RefUpdate::CreateOnly => update_ref_args.push(OsStr::new(&zero_id)),
+    }
+    let update_ref_outcome = git.run(&update_ref_args, commit_timestamp);
+    if let StepOutput::Stopped(stopped) = step_output(update_ref_outcome) {
+        return Committed::Stopped(stopped);
     }
 
-    CaptureResult::Captured {
-        root: resolved_root,
-        commit: ObjectId::new(commit_id),
-    }
+    Committed::Commit(commit_id)
 }
 
-/// The outcome of one `git` step inside [`capture`]: either its stdout, or a [`CaptureResult`]
-/// the caller should return immediately. A plain enum, not `Result` — see this module's top doc
-/// comment on why `capture` never uses `?`.
-enum StepResult {
+/// The outcome of one `git` step: either its stdout, or the [`Stopped`] reason the caller turns
+/// into its own result and returns. A plain enum, not `Result` — see this module's top doc comment
+/// on why nothing here uses `?`.
+pub(crate) enum StepOutput {
     /// The step exited zero; its stdout.
     Stdout(Vec<u8>),
-    /// The step did not succeed; the [`CaptureResult`] `capture` should return as-is.
-    Bail(CaptureResult),
+    /// The step did not succeed.
+    Stopped(Stopped),
 }
 
-/// Turns one [`Outcome`] into a [`StepResult`], tagging a failure with `stage`.
-fn step_result(outcome: Outcome, stage: Stage) -> StepResult {
+/// Turns one [`Outcome`] into a [`StepOutput`].
+pub(crate) fn step_output(outcome: Outcome) -> StepOutput {
     match outcome {
         Outcome::Completed {
             code: Some(0),
             stdout,
             ..
-        } => StepResult::Stdout(stdout),
-        Outcome::Completed { stderr, .. } => StepResult::Bail(CaptureResult::Failed {
-            stage,
+        } => StepOutput::Stdout(stdout),
+        Outcome::Completed { stderr, .. } => StepOutput::Stopped(Stopped::Failed {
             detail: bounded_detail(&stderr),
         }),
-        Outcome::TimedOut => StepResult::Bail(CaptureResult::Timeout { stage }),
-        Outcome::Spawn(err) => StepResult::Bail(CaptureResult::GitUnavailable {
+        Outcome::TimedOut => StepOutput::Stopped(Stopped::TimedOut),
+        Outcome::Spawn(err) => StepOutput::Stopped(Stopped::GitUnavailable {
             detail: bounded_detail(err.to_string().as_bytes()),
         }),
     }
@@ -359,7 +443,7 @@ fn parse_object_id(stdout: &[u8]) -> Option<String> {
 /// and percent-escaping only one of the two dots would still leave a component `git` itself
 /// refuses. An empty segment is rejected too: `refs/hephaestus/turns//<turn>/<side>` is a
 /// doubled slash, forbidden by the same man page.
-fn escape_ref_segment(raw: &str) -> Option<String> {
+pub(crate) fn escape_ref_segment(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.contains("..") {
         return None;
     }
@@ -392,21 +476,42 @@ fn temp_index_path(session_segment: &str, turn_segment: &str, side_segment: &str
     ))
 }
 
-/// Removes the isolated index file [`capture`] created, unconditionally — on every early return
-/// as well as the happy path (diffs-plan.md Task 3: "the removal is unconditional via a `Drop`
-/// guard, not a happy-path `remove_file`"). A leaked file is harmless (diffs.md §2.5's own
+/// Owns the isolated index a snapshot stages into and removes it, unconditionally — on every early
+/// return as well as the happy path (diffs-plan.md Task 3: "the removal is unconditional via a
+/// `Drop` guard, not a happy-path `remove_file`"). A leaked file is harmless (diffs.md §2.5's own
 /// wording), but this guard means none is ever leaked, which is what
-/// `capture_leaves_no_temp_index_file_behind` below proves. `remove_file` failing (the file was
-/// never created, e.g. because `capture` bailed before `git add` ran) is not itself a defect —
-/// there is nothing to report a failure to from inside a `Drop` impl, and no caller reads this
-/// guard's outcome — so the error is discarded.
-struct TempIndexGuard {
+/// `capture_leaves_no_temp_index_file_behind` below and `restore.rs`'s own cleanup tests prove.
+/// `remove_file` failing (the file was never created, e.g. because the caller bailed before `git
+/// add` ran) is not itself a defect — there is nothing to report a failure to from inside a `Drop`
+/// impl, and no caller reads this guard's outcome — so the error is discarded.
+pub(crate) struct TempIndexGuard {
     path: PathBuf,
+}
+
+impl TempIndexGuard {
+    /// A guard for a fresh, uniquely named index path ([`temp_index_path`]). Creates no file —
+    /// `git add` does, through `GIT_INDEX_FILE`.
+    pub(crate) fn new(session_segment: &str, turn_segment: &str, side_segment: &str) -> Self {
+        Self {
+            path: temp_index_path(session_segment, turn_segment, side_segment),
+        }
+    }
+
+    /// The environment that points one `git` call at this index instead of the repository's own
+    /// (diffs.md §2.5 step 2's whole isolation mechanism).
+    pub(crate) fn env(&self) -> [(&'static str, &OsStr); 1] {
+        [("GIT_INDEX_FILE", self.path.as_os_str())]
+    }
 }
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        // A `git` killed at the snapshot timeout while it was rewriting the index leaves
+        // `<index>.lock` behind; nothing else would ever remove it.
+        let mut lock = self.path.clone().into_os_string();
+        lock.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock));
     }
 }
 

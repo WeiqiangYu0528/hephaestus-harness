@@ -204,6 +204,22 @@
 //!    entirely rather than half-protected: cheaper to state than to prove safe, and this crate's
 //!    callers already treat `Unsupported`/`NoRepository` as an ordinary, honest outcome, never an
 //!    error that fails the turn.
+//! 6. **Lazy fetch from a planted promisor remote (found while adding `restore`, which runs `git
+//!    cat-file` on an object id its caller chose).** A `.git/config` declaring
+//!    `core.repositoryformatversion=1`, `extensions.partialClone=<remote>` and
+//!    `remote.<remote>.promisor=true` makes git answer a lookup of a missing object by FETCHING
+//!    it, and fetching from a local-path remote runs `remote.<remote>.uploadpack` as a command
+//!    (measured, git 2.50.1: `git cat-file -t <unknown id>` ran a planted `uploadpack` and created
+//!    its marker; with `GIT_NO_LAZY_FETCH=1`, or with `GIT_ALLOW_PROTOCOL=none`, it did not — the
+//!    latter even with the planter's own `protocol.file.allow=always` in the config). The same hole
+//!    was open to `manifest` and `render`, whose `diff-tree`/`diff` take caller-chosen ids too.
+//!    **Fix:** [`apply_environment`] sets both on every call. `GIT_NO_LAZY_FETCH` needs git >= 2.44
+//!    and older git ignores it; `GIT_ALLOW_PROTOCOL` is older than this crate's 2.31 floor and makes
+//!    any fetch that does start fail before it spawns anything, so it is what is expected to close
+//!    the hole on the Linux git 2.39 this section also measured. NOT re-measured on 2.39: only
+//!    2.50.1 was to hand, and there the promisor-remote test still passes with `GIT_NO_LAZY_FETCH`
+//!    removed, which is what 2.39 amounts to. That test is in `restore.rs`, and
+//!    `environment_matches_section_2_7_exactly` pins both variables.
 //!
 //! `core.attributesFile=/dev/null` + `GIT_ATTR_NOSYSTEM=1` do **not** cover an in-tree
 //! `.gitattributes` (measured, unchanged from the original finding: a planted filter still ran)
@@ -983,6 +999,18 @@ fn apply_environment(
     // Never take index.lock — a concurrent `git` in the user's own terminal must not fail
     // because of us.
     command.env("GIT_OPTIONAL_LOCKS", "0");
+    // Never fetch a missing object from a promisor remote (defect 6 in this module's doc comment).
+    // A repository whose config declares `extensions.partialClone` + `remote.<name>.promisor`
+    // answers a lookup of an object it does not hold by fetching it, which runs
+    // `remote.<name>.uploadpack` host-side (measured: git 2.50.1, `git cat-file -t <unknown id>`).
+    // Two switches, because neither alone covers every git this crate runs on:
+    // `GIT_NO_LAZY_FETCH=1` turns the on-demand fetch off (git >= 2.44; older git ignores it), and
+    // `GIT_ALLOW_PROTOCOL=none` — a list naming no transport — makes any fetch that does start die
+    // in `transport_check_allowed` before it spawns anything, on every git. The variable beats
+    // config: with the planter's own `protocol.file.allow=always` in `.git/config` the marker still
+    // did not appear. No call this crate makes needs a remote object or a transport.
+    command.env("GIT_NO_LAZY_FETCH", "1");
+    command.env("GIT_ALLOW_PROTOCOL", "none");
     command.env("LC_ALL", "C");
     command.env("TZ", "UTC");
 
@@ -1385,6 +1413,8 @@ mod tests {
 
         assert_eq!(get("GIT_TERMINAL_PROMPT"), Some("0"));
         assert_eq!(get("GIT_OPTIONAL_LOCKS"), Some("0"));
+        assert_eq!(get("GIT_NO_LAZY_FETCH"), Some("1"));
+        assert_eq!(get("GIT_ALLOW_PROTOCOL"), Some("none"));
         assert_eq!(get("LC_ALL"), Some("C"));
         assert_eq!(get("TZ"), Some("UTC"));
         assert_eq!(get("GIT_AUTHOR_NAME"), Some(GIT_IDENTITY_NAME));

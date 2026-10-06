@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
-//! Git integration: workspace snapshot capture and unified-diff rendering (diffs.md, gui.md §8
-//! item 9). This crate drives the `git` binary as a blocking child process — it is not a tool
-//! (`tools::catalog` gains nothing; the model never issues a `git` call through this crate,
-//! diffs.md §1.2), not a policy or sandbox client (the argv is fixed and the model cannot
+//! Git integration: workspace snapshot capture, unified-diff rendering and restore (diffs.md,
+//! gui.md §8 item 9). This crate drives the `git` binary as a blocking child process — it is not
+//! a tool (`tools::catalog` gains nothing; the model never issues a `git` call through this
+//! crate, diffs.md §1.2), not a policy or sandbox client (the argv is fixed and the model cannot
 //! influence it, diffs.md §2.9), and not a store (no SQLite, `server` alone owns the writer).
 //!
 //! Internal dependencies: NONE (`ALLOWED["vcs"] = set()`, diffs.md §1.1). External
@@ -18,7 +18,11 @@
 //! finish in time, did it succeed" axis: never `Result` (Global Constraint 17; diffs.md §3.1
 //! borrows `sandbox::confine`'s doctrine intact). `probe` and `capture` are real as of Task 3,
 //! backed by `snapshot.rs`; `manifest` and `render` are real as of Task 4, backed by
-//! `manifest.rs` and `render.rs` respectively.
+//! `manifest.rs` and `render.rs` respectively. `restore` (rewind) is the fifth, backed by
+//! `restore.rs`, and the one entry point that WRITES the user's worktree — the other four only
+//! read it — so it must only ever be called on an explicit user request, never on a model's
+//! behalf. Nothing in `core` or `tools` can reach it (neither depends on this crate), and its argv
+//! stays "a fixed argv the model cannot influence" (diffs.md §2.9).
 //!
 //! `probe` and `capture` no longer return `VcsStatus`, and this is a deliberate, documented
 //! narrowing of Task 1's stub typing (diffs-plan.md Task 3: "Task 1 typed all entry points as
@@ -39,11 +43,13 @@ mod config;
 mod git;
 mod manifest;
 mod render;
+mod restore;
 mod snapshot;
 mod status;
 
 pub use manifest::{ChangeStatus, FileChange, ManifestResult};
 pub use render::RenderResult;
+pub use restore::RestoreResult;
 pub use snapshot::{CaptureResult, ProbeResult};
 pub use status::{ObjectId, Stage, VcsStatus};
 
@@ -97,6 +103,25 @@ pub fn render(
     render::render(root, base, head, paths)
 }
 
+/// Rewind the worktree to `target`, a commit id an earlier [`capture`] produced: takes a safety
+/// snapshot of what is there now (a no-parent commit under
+/// `refs/hephaestus/restores/<session>/<label>`, returned as `before`), then makes every path a
+/// snapshot covers match `target` — differing files rewritten, files `target` lacks deleted,
+/// ignored files left alone — without touching the real index, `HEAD`, the branch or any other
+/// ref. The list of restored files is `manifest(root, &before, target)`. `commit_timestamp` is
+/// Unix seconds, caller-supplied, exactly as for [`capture`]. Implemented by `restore.rs`; see
+/// its doc comment for the plumbing, what it does not cover, and what a failure leaves behind.
+#[must_use]
+pub fn restore(
+    root: &std::path::Path,
+    target: &ObjectId,
+    session: &str,
+    label: &str,
+    commit_timestamp: i64,
+) -> RestoreResult {
+    restore::restore(root, target, session, label, commit_timestamp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +171,23 @@ mod tests {
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    // `restore`'s exhaustive tests live in `restore.rs`; this is the same thin wiring check: that
+    // `lib.rs`'s public `restore` dispatches to `restore::restore` and not to a stale stub.
+
+    #[test]
+    fn restore_dispatches_to_the_restore_module() {
+        assert_eq!(
+            restore(
+                Path::new("/nonexistent"),
+                &ObjectId::new("a".repeat(40)),
+                "session-1",
+                "label-1",
+                1_700_000_000
+            ),
+            RestoreResult::NoRepository
+        );
     }
 
     #[test]
