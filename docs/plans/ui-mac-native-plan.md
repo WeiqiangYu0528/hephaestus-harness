@@ -56,6 +56,8 @@ Coordinator defaults. Each is reversible and flagged at handover:
   SVGs behind the same module.
 - D5. **No mic button and no reasoning-effort picker.** Hephaestus has neither feature, and
   macOS dictation already works in any text field.
+  *2026-10-08:* the reasoning-effort picker now exists, as the composer's "Thinking" chip beside the model
+  picker (`ui/ThinkingChip.tsx`, [effort.md](../design/effort.md) §6). The mic decision stands.
 - D6. A run of consecutive tool calls collapses into **one work row** such as "Read files, Ran
   commands", which expands to the existing tool cards. This follows t3code's work groups
   (`t3code/apps/web/src/components/chat/MessagesTimeline.logic.ts` ~665-770).

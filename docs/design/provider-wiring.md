@@ -334,6 +334,10 @@ and the hardcoded params read from config. `UreqTransport`, `OpenAiProvider`, `A
 `models: BTreeMap<String, ProviderProfile>` — the `[models.<name>]` tables — and
 `build_agent_parts` resolves the session's `model` against it instead of ignoring the argument.
 
+*Amended 2026-10-08:* `ProviderProfile` gains two optional keys, `reasoning_efforts` and `reasoning_effort`, and
+`RequestParams` gains `reasoning_effort`, which `build_agent_parts` fills from the profile. See
+[effort.md](effort.md) §2 and §3.
+
 ### 3.4 `server` — `LiveIngredients`
 
 ```rust
@@ -580,6 +584,10 @@ doc, `crates/core/src/discovery.rs`, for the full rationale).
 >    from `data[].id`, curated to the chat families (`gpt-*` / `o<digit>*` / `chatgpt*`)
 >    because the endpoint also lists embeddings, audio, and image models. Cap 20 models per
 >    source — a roster, not a catalog dump.
+
+*Amended 2026-10-08:* rung 1 also asks Ollama which thinking levels each kept model accepts, with one
+`POST /api/show` per model. That is up to 21 calls on that rung, not one, and the first call that gets no
+answer ends the probe. See [effort.md](effort.md) §3.
 
 **Synthesis.** The first source's first model becomes the default `[provider]` profile; every
 other discovered model becomes a `[models.<tag>]` entry keyed by its tag. One key is skipped

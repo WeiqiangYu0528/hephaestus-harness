@@ -1098,6 +1098,20 @@ rules in short form.)
   ignored now but tracked in the snapshot is overwritten without a copy; a session inside a submodule
   checkout gets no snapshots; a fork copies the whole log on the dispatch thread with no bound.
 
+  **The thinking level has landed** (2026-10-08) — spec [effort.md](docs/design/effort.md). A turn can say
+  how hard the model thinks, from the levels its model reports. The level is a field in the API request,
+  never prompt text: the OpenAI-compatible dialect sends `reasoning_effort` and the Anthropic dialect ignores
+  it. A profile lists its levels in `hephaestus.toml` (`reasoning_efforts`, `reasoning_effort`); with no
+  config, discovery asks Ollama's `/api/show` once per model. `turn/submit` carries the choice as `effort`,
+  and the server refuses a level the session's model does not list (`-32602`). The web client has a
+  "Thinking" chip beside the model picker, kept per session; the TUI has no control. **Version cost:**
+  `PROTOCOL_VERSION` 28 → 29 (three fields, no method), `SCHEMA_VERSION`/`DB_SCHEMA_VERSION` +0 (no event: the
+  level a request used shows in the log only through `params_digest`), `catalog()` +0, no new crate,
+  dependency or `Capability` arm; entry 1 of the dispatch-thread IO list above now also makes up to 20
+  `/api/show` calls. **Gaps (§8):** Anthropic thinking is not wired, so a profile that lists levels for it
+  shows a picker that does nothing; the level is not logged by value; the TUI cannot set it; discovery learns
+  levels only from Ollama.
+
   **Security fixes, 2026-10-06.** Fix batches FX-a, FX-b and FX-c closed holes found in the day's own
   work. `50b9502`: a line that sets or exports a shell variable (`PATH=/tmp/evil:$PATH; ls`) was `Allow`;
   it now always asks and is never remembered (the hole is older than "Allow always"). `74a505c` and FX-c:

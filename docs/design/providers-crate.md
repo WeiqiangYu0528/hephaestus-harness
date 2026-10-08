@@ -102,6 +102,10 @@ additions earn their place, and nothing in the v1 cut-line requests extended thi
 *history* path still handles `ContentBlock::Thinking`, because an imported Claude Code session
 (design.md 3.9) can carry thinking blocks into the log — see §4.1 and §10 Q2.
 
+*2026-10-08:* `RequestParams` now has one such field, `reasoning_effort: Option<String>`. Only the
+OpenAI-compatible dialect sends it, and there is still no extended-thinking budget. See
+[effort.md](effort.md) §2.
+
 ### 2.2 Blocking, pull-based, and no threads
 
 **Ruled: `Provider::stream` returns a blocking `Iterator`.** No async runtime, no callback
@@ -1219,6 +1223,9 @@ Recorded rather than discovered later.
 5. **`Delta::Thinking` is normalized but unreachable in v1**, since `RequestParams` cannot
    request extended thinking (§2.1). The path is implemented and fixture-tested so enabling
    thinking is a params change, not a normalizer change.
+   *2026-10-08:* `RequestParams` now carries a reasoning level, `reasoning_effort` (OpenAI-compatible
+   dialect only; [effort.md](effort.md) §2). It is not a request for extended thinking, so nothing asks
+   Anthropic for it.
 6. **A truncated stream from an OpenAI-compatible endpoint that omits `finish_reason` reads as
    `EndTurn`.** Accepted, not overlooked — the direct consequence of §5.3's tolerance rule 3,
    ruled in at §10 Q3. A crashed local server and a polite one that never sends `finish_reason`
