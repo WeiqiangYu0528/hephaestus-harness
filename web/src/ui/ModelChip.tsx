@@ -9,8 +9,9 @@
 // A session's model is FIXED at creation (CLAUDE.md: `/model` starts a new session), and the chip
 // says so where it matters -- in the popover's header and the confirm strip's sentence, and in the
 // trigger's tooltip -- rather than in a permanent line of text beside it, which the compact row no
-// longer has room for. There is no reasoning-effort picker and so no qualifier after the name
-// (ui-mac-native-plan.md D5: Hephaestus has no such feature).
+// longer has room for. There is no qualifier after the name: the model's thinking level has a chip
+// of its own, `ui/ThinkingChip.tsx`, directly after this one (the T4b brief; ui-mac-native-plan.md
+// D5 predates it).
 //
 // This file owns nothing about HOW a model switch actually happens -- `runtime/reducer.ts`'s
 // `switch_model` case already runs the full unsubscribe -> create -> subscribe chain

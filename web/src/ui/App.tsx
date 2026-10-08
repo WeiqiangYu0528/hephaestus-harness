@@ -44,6 +44,7 @@ import {
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
+  thinkingViewFor,
   turnIsRunning,
   webSearchKeyBusy,
 } from "../runtime/store";
@@ -77,6 +78,7 @@ import { forkedFromName } from "./sessionCard";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
 import type { ThemeChoice } from "./theme";
+import { loadEffort, saveEffort } from "./thinkingModel";
 import { TracePane } from "./TracePane";
 import type { SessionLogState } from "./TracePane";
 import { Transcript } from "./Transcript";
@@ -761,6 +763,20 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
       store.dispatch({ type: "draft_seed_applied" });
     }
   }, [draftSeed, activeId, draftStore, store]);
+  // The thinking picker's choice survives a reload (the T4b brief): each time a session comes on screen,
+  // read what was saved for it and hand it to the reducer, which fills the session in only if nothing was
+  // chosen for it in this tab (`restore_effort` never overrides a choice). `handleSetEffort` below does the
+  // saving. `localStorage` is a per-viewer convenience: with it blocked this finds nothing and the picker
+  // starts on Default, as it does for any new session.
+  useEffect(() => {
+    if (activeId === null) {
+      return;
+    }
+    const saved = loadEffort(activeId);
+    if (saved !== null) {
+      store.dispatch({ type: "restore_effort", session: activeId, level: saved });
+    }
+  }, [activeId, store]);
   const activeStatus = sessionStatus(state);
   // Whether the "approval" status above is, in words, a question (`awaitingQuestion`'s own doc): the
   // header chip and the active sidebar card read "Needs your answer" instead of "Needs approval".
@@ -797,6 +813,17 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   const models = state.entry.kind === "ready" ? state.entry.models : [];
   const currentModelName = state.entry.kind === "ready" ? state.entry.summary.model : "";
   const dialectFor = (model: string): string | null => dialectForModel(models, model);
+  // The thinking picker (the T4b brief): the reducer's own view of the active session's levels for the
+  // chip, and the one place a choice is both dispatched and saved. `null` -- no chip -- for a model that
+  // lists no levels. Never gated on a running turn: a change applies from the next message.
+  const thinking = thinkingViewFor(state);
+  const handleSetEffort = (level: string | null): void => {
+    if (activeId === null) {
+      return;
+    }
+    store.dispatch({ type: "set_effort", session: activeId, level });
+    saveEffort(activeId, level);
+  };
   // gui.md §8 item 7 (batch G2): `ui/Transcript.tsx` never imports `Connected`/`Capabilities`/
   // `AppState.blobObjectUrls` itself (Constraint 14) -- this is the one place that reads both
   // and hands the component a narrow, already-decided context instead.
@@ -1053,6 +1080,8 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
         models={models}
         currentModelName={currentModelName}
         onSwitchModel={modelChip.onSwitchModel}
+        thinking={thinking}
+        onSetEffort={handleSetEffort}
         mode={state.mode}
         modePendingTo={state.modePendingTo}
         modeChipDisabled={isOrdinarySlotBusy(state)}

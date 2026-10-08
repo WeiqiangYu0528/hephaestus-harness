@@ -26,7 +26,7 @@ function connected(overrides: Partial<Connected> = {}): Connected {
 }
 
 function model(name: string): ModelProfileView {
-  return { name, model_tag: `${name}-tag`, dialect: "anthropic", base_url: "http://127.0.0.1:11434" };
+  return { name, model_tag: `${name}-tag`, dialect: "anthropic", base_url: "http://127.0.0.1:11434", efforts: [], default_effort: null };
 }
 
 function session(overrides: Partial<SessionSummary> = {}): SessionSummary {

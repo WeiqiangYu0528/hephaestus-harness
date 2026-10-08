@@ -33,6 +33,8 @@ function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
     model_tag: "qwen3.8:27b-mlx",
     dialect: "openai (ollama)",
     base_url: "http://127.0.0.1:11434",
+    efforts: [],
+    default_effort: null,
     ...overrides,
   };
 }

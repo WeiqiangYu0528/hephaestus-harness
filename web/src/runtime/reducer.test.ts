@@ -247,7 +247,7 @@ describe("update", () => {
     expect(effects).toEqual([
       {
         type: "send_request",
-        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }] } },
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }], effort: null } },
       },
     ]);
   });
@@ -370,7 +370,7 @@ describe("update", () => {
       expect(effects).toEqual([
         {
           type: "send_request",
-          body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "run the command" }] } },
+          body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "run the command" }], effort: null } },
         },
       ]);
 
@@ -911,7 +911,7 @@ describe("App::submit_line's three-way branch, ported (Task 14)", () => {
     expect(effects).toEqual([
       {
         type: "send_request",
-        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued line" }] } },
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued line" }], effort: null } },
       },
     ]);
     // Still exactly one echo for "queued line" -- the drain never re-echoes it.
@@ -1221,7 +1221,7 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
         type: "send_request",
         body: {
           method: "turn/submit",
-          params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] },
+          params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }], effort: null },
         },
       },
     ]);
@@ -1287,7 +1287,7 @@ describe("the sidebar's row is derived from the event stream once a turn runs an
     const [afterSubmit, submitEffects] = update(readyStateWithRoster(), { type: "submit_turn", text: "hello" });
     expect(afterSubmit.turn).toBe("running");
     expect(submitEffects).toEqual([
-      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }] } } },
+      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hello" }], effort: null } } },
     ]);
 
     // concurrent-turns.md §2.4: the reply lands at ACCEPTANCE, before the turn has run. It frees
@@ -1360,7 +1360,7 @@ describe("the sidebar's row is derived from the event stream once a turn runs an
     expect(effects).toEqual([
       {
         type: "send_request",
-        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }] } },
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "queued while bystander" }], effort: null } },
       },
     ]);
     expect(drained.pendingIntent).toBeNull();
@@ -1380,7 +1380,7 @@ describe("the sidebar's row is derived from the event stream once a turn runs an
     expect(effects).toEqual([
       {
         type: "send_request",
-        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "second" }] } },
+        body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "second" }], effort: null } },
       },
     ]);
     expect(afterReply.pendingIntent).toBeNull();
@@ -1602,7 +1602,7 @@ describe("canStopButton (F6: the Stop-button gate, extracted and independently t
 // =========================================================================================
 
 function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
-  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", ...overrides };
+  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", efforts: [], default_effort: null, ...overrides };
 }
 
 function summary(overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -2559,7 +2559,7 @@ describe("turnBySession / sessionStatusFor (Task 10, concurrent-turns.md §9.1 i
     expect(afterSubmit.queuedSubmit).toBeNull();
     expect(afterSubmit.turn).toBe("running");
     expect(submitEffects).toEqual([
-      { type: "send_request", body: { method: "turn/submit", params: { session: s2, content: [{ type: "text", text: "different session, ordinary send" }] } } },
+      { type: "send_request", body: { method: "turn/submit", params: { session: s2, content: [{ type: "text", text: "different session, ordinary send" }], effort: null } } },
     ]);
     // `s1`'s own state is still exactly as it was -- the different-session submit contended for
     // nothing belonging to it.
@@ -3115,6 +3115,7 @@ describe("submit_turn carries every staged entry of pendingAttachments", () => {
               { type: "image", hash: hash("h1"), mime: "image/png", width: 9, height: 9 },
               { type: "image", hash: hash("h2"), mime: "image/png", width: 3, height: 3 },
             ],
+            effort: null,
           },
         },
       },
@@ -3144,7 +3145,7 @@ describe("submit_turn carries every staged entry of pendingAttachments", () => {
   it("an ordinary submit with NO staged attachments is unaffected (regression: text-only submits keep sending exactly one content block)", () => {
     const [, effects] = update(readyStateWithBlobs(), { type: "submit_turn", text: "hi" });
     expect(effects).toEqual([
-      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hi" }] } } },
+      { type: "send_request", body: { method: "turn/submit", params: { session: sessionId("s1"), content: [{ type: "text", text: "hi" }], effort: null } } },
     ]);
   });
 });
@@ -3993,7 +3994,7 @@ describe("submit_skill", () => {
         type: "send_request",
         body: {
           method: "turn/submit",
-          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }] },
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }], effort: null },
         },
       },
     ]);
@@ -4007,7 +4008,7 @@ describe("submit_skill", () => {
         type: "send_request",
         body: {
           method: "turn/submit",
-          params: { session: sessionId("s1"), content: [], skills: [{ name: "release-notes", arguments: null }] },
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "release-notes", arguments: null }], effort: null },
         },
       },
     ]);
@@ -4092,7 +4093,7 @@ describe("submit_skill deferred behind an in-flight awaiting_skills catalog refr
         type: "send_request",
         body: {
           method: "turn/submit",
-          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }] },
+          params: { session: sessionId("s1"), content: [], skills: [{ name: "code-review", arguments: "src/auth.rs" }], effort: null },
         },
       },
     ]);

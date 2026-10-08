@@ -527,8 +527,8 @@ describe("childSessionIdsOf -- the distinct child sessions of the active transcr
 
 describe("dialectForModel -- the Sidebar's provider-monogram lookup", () => {
   const roster: ModelProfileView[] = [
-    { name: "fast", model_tag: "gpt-x-mini", dialect: "openai", base_url: "http://127.0.0.1:11434" },
-    { name: "claude-sonnet", model_tag: "claude-sonnet", dialect: "anthropic", base_url: "https://api.anthropic.com" },
+    { name: "fast", model_tag: "gpt-x-mini", dialect: "openai", base_url: "http://127.0.0.1:11434", efforts: [], default_effort: null },
+    { name: "claude-sonnet", model_tag: "claude-sonnet", dialect: "anthropic", base_url: "https://api.anthropic.com", efforts: [], default_effort: null },
   ];
 
   it("is the dialect of the profile whose NAME the session's model reads back as", () => {

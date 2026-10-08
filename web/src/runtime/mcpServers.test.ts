@@ -43,7 +43,7 @@ function connectedFixture(): Connected {
 }
 
 function model(): ModelProfileView {
-  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x" };
+  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", efforts: [], default_effort: null };
 }
 
 function summary(): SessionSummary {

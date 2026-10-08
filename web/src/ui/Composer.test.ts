@@ -461,7 +461,7 @@ describe("StopButton -- a round red button with a small white square", () => {
 // The whole composer, statically rendered
 // ---------------------------------------------------------------------------------------------
 
-const MODEL: ModelProfileView = { name: "scripted-daemon", model_tag: "scripted-daemon", dialect: "anthropic", base_url: "http://127.0.0.1:1" };
+const MODEL: ModelProfileView = { name: "scripted-daemon", model_tag: "scripted-daemon", dialect: "anthropic", base_url: "http://127.0.0.1:1", efforts: [], default_effort: null };
 const NO_HEAT: ComposerHeat = { bodyTokens: null, bodyBudget: null, justCompacted: false, sessionTokens: null };
 
 function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
@@ -479,6 +479,8 @@ function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
     models: [MODEL],
     currentModelName: "scripted-daemon",
     onSwitchModel: () => {},
+    thinking: null,
+    onSetEffort: () => {},
     mode: "ask",
     modePendingTo: null,
     modeChipDisabled: false,
@@ -582,6 +584,16 @@ describe("Composer -- the bottom row's order: + , model, permission, ring, then 
     const order = ["data-attach-image", "data-model-chip", "data-mode-chip", "data-heat-gauge", 'aria-label="send message"'].map((needle) => markup.indexOf(needle));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it("a model that lists levels puts the thinking chip directly after the model picker (T4b); one that lists none draws no chip", () => {
+    const withLevels = renderComposer({ thinking: { efforts: ["none", "low", "medium", "xhigh"], defaultEffort: "medium", chosen: null } });
+    const order = ["data-attach-image", "data-model-chip", "data-thinking-chip", "data-mode-chip", "data-heat-gauge", 'aria-label="send message"'].map((needle) =>
+      withLevels.indexOf(needle),
+    );
+    expect(order.every((position) => position >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(renderComposer({ thinking: null })).not.toContain("data-thinking-chip");
   });
 
   it("running with Stop offered: the same, with Stop last (the far right); and no Send/Steer with nothing typed", () => {

@@ -39,6 +39,8 @@ import type { Outcome, RequestBody } from "./slot";
 import { resolveModel } from "./commands";
 import { diffKey, shouldIssueDiffFetch } from "./diffs";
 import type { DiffFetchState } from "./diffs";
+import { effortInForce, modelOfSession } from "./thinking";
+import type { ThinkingView } from "./thinking";
 import {
   FORK_BUSY,
   FORK_NOT_CONNECTED,
@@ -717,6 +719,15 @@ export interface AppState {
    * dialog is closed by every session switch ({@link installSessionForSwitch}): it asks about one
    * message of one session and means nothing in another. */
   readonly forks: ForkState;
+  /** The thinking level each session's person chose (the T4b brief; `ui/ThinkingChip.tsx`), by
+   * session: a level name, or `null` for an explicit Default. A session with NO entry has never been
+   * chosen for, which reads as Default too -- the difference is only that {@link restore_effort} may
+   * fill an absent entry from `localStorage` but never overrides a present one. Per session and in
+   * this tab's memory, so nothing about a session switch resets it and a session started anew starts
+   * on Default; `ui/App.tsx` saves each choice per session and restores it after a reload. The value
+   * is NOT checked against the roster when it is stored: the roster can change after the choice, so
+   * every reader goes through {@link effortInForce} with the model's `efforts` of that moment. */
+  readonly effortBySession: ReadonlyMap<SessionId, string | null>;
 }
 
 /** THE single source of truth for "is SESSION's turn running right now" (F9 fix, generalised to
@@ -964,6 +975,20 @@ export type AppEvent =
    * is the cancellation the server defines, and swallowing it here would leave a picker unable
    * to take back a mid-turn choice. Omitted, the cycle runs exactly as before. */
   | { readonly type: "set_mode"; readonly target?: PermissionMode }
+  /** The thinking picker's choice (the T4b brief; `ui/ThinkingChip.tsx` through `ui/App.tsx`):
+   * `level` is a level name from the session's model's `efforts`, or `null` for Default. Pure client
+   * state -- no request, no busy check, no notice: unlike `set_mode` there is nothing for the server
+   * to agree to, because the level rides on the NEXT `turn/submit` ({@link AppState.effortBySession}).
+   * So the chip is never disabled, and a choice made while a turn runs applies to the next message,
+   * not the running turn. `session` is named by the caller rather than read off the state, so a
+   * choice can never land on a session other than the one the person saw it made on. */
+  | { readonly type: "set_effort"; readonly session: SessionId; readonly level: string | null }
+  /** A choice read back from `localStorage` after a reload (`ui/App.tsx`, once per session on screen):
+   * the same as {@link set_effort} except that it only FILLS a session nothing was chosen for in this
+   * tab, and never overrides a choice -- Default included -- already made. Without that, switching
+   * back to a session whose picker was just set to Default (a `removeItem` that the browser refused)
+   * would resurrect the old level. */
+  | { readonly type: "restore_effort"; readonly session: SessionId; readonly level: string }
   /** The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): dispatched by
    * `ui/Composer.tsx` every time the menu transitions from closed to open (the first time the
    * draft starts with `/` for this session, and again on every re-open) -- issues `skill/list` on
@@ -1291,6 +1316,7 @@ export function initialState(): AppState {
     rememberedApprovals: INITIAL_REMEMBERED_APPROVALS,
     queuedRememberedList: false,
     forks: initialForks(),
+    effortBySession: new Map(),
   };
 }
 
@@ -1330,6 +1356,59 @@ function contentBlocksFor(text: string, attachments: readonly PendingAttachment[
     }
   }
   return blocks;
+}
+
+/** The thinking level the ACTIVE session's next `turn/submit` carries (the T4b brief): the person's
+ * choice for that session while its model's `efforts` still lists it, `null` -- Default -- otherwise
+ * (nothing chosen, a model that lists none, or a roster that changed under the choice; see
+ * {@link effortInForce}). Read from the state at the moment the request is BUILT, not when the
+ * message was typed: a line that waits in {@link AppState.queuedSubmit} or
+ * {@link AppState.queuedBeforeReady} goes out with the level in force when it is sent, because "a
+ * change made while a turn runs applies to the next message" and the line has not been sent yet. */
+function effortForSubmit(state: Pick<AppState, "entry" | "effortBySession">): string | null {
+  if (state.entry.kind !== "ready") {
+    return null;
+  }
+  const model = modelOfSession(state.entry.models, state.entry.summary.model);
+  const chosen = state.effortBySession.get(state.entry.summary.id) ?? null;
+  return effortInForce(chosen, model === null ? [] : model.efforts);
+}
+
+/** What `ui/ThinkingChip.tsx` is shown for the active session: the roster's levels and default for
+ * its model and the stored choice (unchecked -- the chip reads it through {@link effortInForce}
+ * too). `null`, so no chip, with no session, for a session whose model is not in the roster, and for
+ * a model that lists no levels. */
+export function thinkingViewFor(state: Pick<AppState, "entry" | "effortBySession">): ThinkingView | null {
+  if (state.entry.kind !== "ready") {
+    return null;
+  }
+  const model = modelOfSession(state.entry.models, state.entry.summary.model);
+  if (model === null || model.efforts.length === 0) {
+    return null;
+  }
+  return {
+    efforts: model.efforts,
+    defaultEffort: model.default_effort,
+    chosen: state.effortBySession.get(state.entry.summary.id) ?? null,
+  };
+}
+
+/** THE ONE PLACE a `turn/submit` request is built (the T4b brief): every one of this file's five
+ * `turn/submit` sites calls this, so none can send a turn without saying how hard to think. `effort`
+ * is always present -- `null` for Default, as the generated `turn/submit` type requires -- and comes
+ * from {@link effortForSubmit}. `skills` is left out of the frame entirely when absent, exactly as
+ * the five literals this replaced did (the server defaults it). A steer (`turn/steer`) is built
+ * elsewhere and never carries a level: it belongs to `turn/submit` only. */
+function turnSubmitRequest(
+  state: Pick<AppState, "entry" | "effortBySession">,
+  session: SessionId,
+  content: ContentBlock[],
+  skills?: readonly { readonly name: string; readonly arguments: string | null }[],
+): RequestBody {
+  const effort = effortForSubmit(state);
+  return skills === undefined
+    ? { method: "turn/submit", params: { session, content, effort } }
+    : { method: "turn/submit", params: { session, content, skills: [...skills], effort } };
 }
 
 /** Replaces `summary` in `sessions` (matched by id) or appends it -- the sidebar's own upsert
@@ -1875,7 +1954,7 @@ function flushQueuedBeforeReady(state: AppState): [Pick<AppState, "queuedBeforeR
     // against one (`AppState.pendingAttachments`'s own doc -- `blob/put` needs a session to
     // attach to), the same "no attachment" shape a mid-turn steer or `queuedSubmit`'s own queued
     // line already uses for the identical reason.
-    requestEffects([{ method: "turn/submit", params: { session, content: textContent(text) } }]),
+    requestEffects([turnSubmitRequest(state, session, textContent(text))]),
   ];
 }
 
@@ -1955,7 +2034,7 @@ function sendSkillInvocation(applied: AppState, name: string, args: string | nul
   const session = applied.entry.summary.id;
   return [
     { ...applied, turn: "running" },
-    requestEffects([{ method: "turn/submit", params: { session, content: [], skills: [{ name, arguments: args }] } }]),
+    requestEffects([turnSubmitRequest(applied, session, [], [{ name, arguments: args }])]),
   ];
 }
 
@@ -2997,9 +3076,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         }
         return [
           { ...afterTurn, queuedSubmit: null, turn: "running" },
-          requestEffects([
-            { method: "turn/submit", params: { session: state.entry.summary.id, content: textContent(queued) } },
-          ]),
+          requestEffects([turnSubmitRequest(state, state.entry.summary.id, textContent(queued))]),
         ];
       }
       if (state.pendingIntent !== null) {
@@ -3160,9 +3237,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
             queuedSubmit = null;
             turn = "running";
             drainEffects.push(
-              ...requestEffects([
-                { method: "turn/submit", params: { session: state.entry.summary.id, content: textContent(text) } },
-              ]),
+              ...requestEffects([turnSubmitRequest(state, state.entry.summary.id, textContent(text))]),
             );
           }
           // NO `session/list` REFRESH FIRES HERE ANY MORE EITHER (2026-09-21, the Playwright
@@ -3488,7 +3563,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       state.chat.pushPendingEcho(event.text, stagedImages);
       return [
         { ...applied, turn: "running", pendingAttachments: [] },
-        requestEffects([{ method: "turn/submit", params: { session, content: contentBlocksFor(event.text, attachments) } }]),
+        requestEffects([turnSubmitRequest(state, session, contentBlocksFor(event.text, attachments))]),
       ];
     }
 
@@ -4043,6 +4118,27 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const target = event.target ?? NEXT_MODE[state.mode];
       const effects = requestEffects([{ method: "session/setMode", params: { session, mode: target } }]);
       return [{ ...applied, pendingIntent: { kind: "awaiting_set_mode" } }, effects];
+    }
+
+    // The thinking picker (the T4b brief): a pure write to {@link AppState.effortBySession}. No
+    // request and no `isOrdinarySlotBusy` check -- the level is read when a `turn/submit` is BUILT
+    // ({@link turnSubmitRequest}), so choosing one mid-turn costs nothing and applies from the next
+    // message. A fresh `Map` each time: the state is replaced, never mutated, so a subscriber sees
+    // the change.
+    case "set_effort": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      return [{ ...applied, effortBySession: new Map(state.effortBySession).set(event.session, event.level) }, []];
+    }
+
+    // A choice read back from `localStorage`: fills an ABSENT entry only. An entry that is present --
+    // a level, or the explicit `null` of "Default" -- was made in this tab and wins over a stored
+    // value that is older by definition.
+    case "restore_effort": {
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (state.effortBySession.has(event.session)) {
+        return [applied, []];
+      }
+      return [{ ...applied, effortBySession: new Map(state.effortBySession).set(event.session, event.level) }, []];
     }
 
     // The composer's own `/` menu opening (skills.md §10.2, skills-plan.md Task 16): `skill/list`

@@ -48,7 +48,7 @@ import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElemen
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
-import type { SkillsCatalog } from "../runtime/store";
+import type { SkillsCatalog, ThinkingView } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
@@ -61,6 +61,7 @@ import type { RingTone } from "./ring";
 import { RING_CENTER, RING_RADIUS, RING_SIZE, RING_STROKE, dashFor, dashedTrackFor, ringAriaLabel, ringFor, ringTitle } from "./ring";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
+import { ThinkingChip } from "./ThinkingChip";
 import type { ImageRenderContext } from "./Transcript";
 
 /** The draft's own leading slash-command token, lowercased -- `""` before anything is typed
@@ -556,6 +557,13 @@ export interface ComposerProps {
    * `AppEvent` `/model <name>` already produces (`ui/ModelChip.tsx`'s `modelChipHandlers`),
    * never a second path. */
   readonly onSwitchModel: (name: string) => void;
+  /** `thinkingViewFor(state)` (`runtime/reducer.ts`), threaded down from `ui/App.tsx` like `models`
+   * above: the active session's thinking levels, default and stored choice (the T4b brief), or `null`
+   * when its model lists none -- `ThinkingChip` then renders no chip at all. */
+  readonly thinking: ThinkingView | null;
+  /** A thinking level was chosen (`null` is Default): `ui/App.tsx` dispatches `set_effort` and saves
+   * the choice per session. Never gated on a running turn -- a change applies from the next message. */
+  readonly onSetEffort: (level: string | null) => void;
   /** `AppState.mode` verbatim (permission-modes-plan.md Task 9) -- threaded down to `ModeChip`,
    * which renders nothing at all for `null` (Ruling P7's "not yet loaded" window). */
   readonly mode: PermissionMode | null;
@@ -683,6 +691,8 @@ export function Composer({
   models,
   currentModelName,
   onSwitchModel,
+  thinking,
+  onSetEffort,
   mode,
   modePendingTo,
   modeChipDisabled,
@@ -1045,11 +1055,12 @@ export function Composer({
           // 38px bottom row).
           className="slim-scroll block max-h-40 min-h-[52px] w-full field-sizing-content resize-none bg-transparent px-[14px] pt-[12px] pb-[4px] text-[13px] leading-[18px] text-body outline-none placeholder:text-muted"
         />
-        {/* THE BOTTOM ROW, left to right: attach, model picker, permission dropdown, context
-            ring, then (`ml-auto`) the actions. Each of the three pickers returns `null` when it
-            has nothing to show (`ModelChip` on an empty roster, Constraint 2; `ModeChip` on an
-            unloaded mode, Ruling P7), which simply closes the gap -- the ring is a property of
-            the SESSION, not of the roster, so it stays either way. */}
+        {/* THE BOTTOM ROW, left to right: attach, model picker, thinking level, permission
+            dropdown, context ring, then (`ml-auto`) the actions. Each of the three pickers returns
+            `null` when it has nothing to show (`ModelChip` on an empty roster, Constraint 2;
+            `ThinkingChip` on a model that lists no levels; `ModeChip` on an unloaded mode, Ruling
+            P7), which simply closes the gap -- the ring is a property of the SESSION, not of the
+            roster, so it stays either way. */}
         <div data-composer-strip className="flex items-center gap-1 px-[8px] pt-[2px] pb-[8px]">
           {/* The file-picker button (this batch's own brief, item 2): a plain round `+`, muted,
               filling on hover. The real picker UI is the hidden native `<input type="file">` just
@@ -1079,6 +1090,9 @@ export function Composer({
             aria-hidden="true"
           />
           <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
+          {/* The T4b brief's thinking level, directly after the model it belongs to; nothing at all
+              when the session's model lists no levels (`thinking` is `null`). */}
+          <ThinkingChip view={thinking} onSelect={onSetEffort} />
           {/* permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13), now the
               dropdown of ui-mac-native-plan.md D8: `onSetMode` names the mode chosen; `onToggleMode`
               (the old cycle) is only its fallback. */}

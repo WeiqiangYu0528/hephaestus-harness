@@ -4,7 +4,7 @@ import { BUILTIN_SLASH_VERBS, parseCommand, resolveModel, resolveSlashLine } fro
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 
 function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
-  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", ...overrides };
+  return { name: "default", model_tag: "gpt-4o", dialect: "openai", base_url: "http://x", efforts: [], default_effort: null, ...overrides };
 }
 
 describe("parseCommand", () => {

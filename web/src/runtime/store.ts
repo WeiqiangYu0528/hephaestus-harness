@@ -39,12 +39,19 @@ export {
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
+  thinkingViewFor,
   turnExecutionServed,
   turnIsRunning,
   turnIsRunningFor,
   turnNoteText,
   webSearchKeyBusy,
 } from "./reducer";
+// The T4b brief's thinking-level picker, the same Constraint-14 reason once more: `ui/App.tsx` hands
+// `ui/ThinkingChip.tsx` the reducer's own view of the active session's levels (`thinkingViewFor`,
+// above, and its TYPE), and `ui/thinkingModel.ts` reads a stored choice through the SAME rule the
+// reducer applies when it builds a `turn/submit` (`effortInForce`), so the chip and the wire agree.
+export type { ThinkingView } from "./thinking";
+export { effortInForce } from "./thinking";
 // Task 15's own commands domain: `ui/App.tsx` (the composer's own `/`-command interception) and
 // `ui/Composer.tsx` (its `/` menu's built-in verb list) need `runtime/commands.ts`'s pure
 // classifier -- re-exported here for the same Constraint-14 reason as every other `runtime/`
