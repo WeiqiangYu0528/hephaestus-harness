@@ -4,9 +4,9 @@
 // and a rewind has files to put back, and never this actual monorepo checkout (which is itself a
 // repository and must not be rewound).
 //
-// WRITTEN BUT NOT RUN by the task that wrote it: the Rust half (`session/fork`,
-// `workspace/undoRestore`) was being finished beside it, and this suite needs a built
-// `scripted_daemon` and `npm --prefix web run build`. The coordinator runs the e2e suite once, alone.
+// WRITTEN WITHOUT BEING RUN by the task that wrote it (the Rust half, `session/fork` and
+// `workspace/undoRestore`, was being finished beside it). First run 2026-10-06, by the coordinator:
+// flows 1 to 4 passed; flow 5 held its turn open with a fixture that cannot hold one (see there).
 //
 // TWO SCRIPTED TURNS. The scripted model answers the first message with plain text and the second by
 // `write`ing `hello.txt` into the project, so there is something for a rewind to the second message to
@@ -37,13 +37,11 @@ import { fileURLToPath } from "node:url";
 import type { Page } from "@playwright/test";
 
 import { daemonUrl, expect, readMethodLog, spawnDaemon, test } from "../harness";
-import { openMore, submit, submitAndAwaitAccepted, submitAndAwaitIdle } from "./helpers";
+import { openMore, submitAndAwaitAccepted, submitAndAwaitIdle } from "./helpers";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
-const KEEP_POLLING_PLAN = join(HERE, "..", "plans", "keep-polling.json");
-/** Must match `plans/keep-polling.json`'s own `end_when_context_mentions` exactly (`steering.spec.ts`
- * restates it for the same reason): the scripted turn ends the moment this text reaches the model. */
-const STEER_NEEDLE = "STEER-NEEDLE-7f3a2b";
+/** Flow 5's turn: one `ask_user` question, then a closing line (the plan `ask-user.spec.ts` drives). */
+const ASK_USER_PLAN = join(HERE, "..", "plans", "ask-user.json");
 
 /** The dialog's body, the brief's text exactly (not imported from `src/`: this is an independent check
  * that the page says what the brief said). */
@@ -56,6 +54,8 @@ const WAIT_TIP = "Wait for the turn to finish";
 
 const FIRST = "first question";
 const SECOND = "second question";
+/** Flow 5's one message: the model answers it with an `ask_user` question and waits. */
+const ASKING = "pick a database for me";
 
 /** Two scripted turns -- a plain answer, then one that writes `hello.txt` -- in a temp file the caller
  * removes. */
@@ -339,14 +339,21 @@ test.describe("flow 4: no git repository", () => {
 
 test.describe("flow 5: while a turn runs", () => {
   test("every fork and rewind control is disabled with `Wait for the turn to finish`, and they are enabled again when it ends", async ({ page }) => {
-    const daemon = await spawnDaemon({ plan: KEEP_POLLING_PLAN, workspace: "plain" });
+    // THE TURN IS HELD STILL on the model's `ask_user` question (`ask-user.spec.ts`'s fixture): it runs
+    // for exactly as long as the question is open and nothing arrives meanwhile, so the transcript does
+    // not move under the menus. `keep-polling.json` cannot hold a turn: it spins fifty `bash echo` steps in
+    // about two seconds and ends in a step-limit failure, and the rows it adds scroll the transcript,
+    // which closes an open message menu (`ui/MessageActions.tsx` closes it on any scroll). Driven that
+    // way, this flow lost its menu in 15 of 24 runs under load (2026-10-06).
+    const daemon = await spawnDaemon({ plan: ASK_USER_PLAN, workspace: "plain" });
     try {
       await page.goto(daemonUrl(daemon));
       const root = page.locator("[data-conn]");
       await expect(root).toHaveAttribute("data-conn", "connected");
 
-      // A turn that does not end until the needle reaches the model.
-      await submitAndAwaitAccepted(page, "start a long turn");
+      await submitAndAwaitAccepted(page, ASKING);
+      const card = page.getByTestId("question-card");
+      await expect(card).toBeVisible();
       await expect(root).toHaveAttribute("data-turn", "running");
 
       // The header's Fork session.
@@ -358,7 +365,7 @@ test.describe("flow 5: while a turn runs", () => {
       await expect(more).toHaveCount(0);
 
       // The message's two items.
-      const menu = await openMessageMenu(page, "start a long turn");
+      const menu = await openMessageMenu(page, ASKING);
       for (const name of ["Fork from here", "Rewind to here…"]) {
         const item = menu.getByRole("menuitem", { name });
         await expect(item).toHaveAttribute("aria-disabled", "true");
@@ -367,9 +374,10 @@ test.describe("flow 5: while a turn runs", () => {
       await page.keyboard.press("Escape");
       await expect(menu).toHaveCount(0);
 
-      // End the turn by steering the needle in; the controls come back (rewind stays disabled: this
+      // End the turn by dismissing the question; the controls come back (rewind stays disabled: this
       // directory is not a repository, so there is no snapshot to rewind to).
-      await submit(page, STEER_NEEDLE);
+      await card.getByRole("button", { name: "Skip", exact: true }).click();
+      await expect(card).toHaveCount(0);
       await expect(root).toHaveAttribute("data-turn", "idle");
       await expect(page.locator('[data-chat-kind="workspace_snapshotted"]')).toHaveCount(1);
 
@@ -377,9 +385,11 @@ test.describe("flow 5: while a turn runs", () => {
       await expect(idleMore.locator('[data-menu-item="fork"]')).not.toHaveAttribute("aria-disabled", "true");
       await page.keyboard.press("Escape");
 
-      const idleMenu = await openMessageMenu(page, "start a long turn");
+      const idleMenu = await openMessageMenu(page, ASKING);
       await expect(idleMenu.getByRole("menuitem", { name: "Fork from here" })).not.toHaveAttribute("aria-disabled", "true");
-      await expect(idleMenu.getByRole("menuitem", { name: "Rewind to here…" })).toHaveAttribute("title", NO_SNAPSHOT_TIP);
+      const idleRewind = idleMenu.getByRole("menuitem", { name: "Rewind to here…" });
+      await expect(idleRewind).toHaveAttribute("aria-disabled", "true");
+      await expect(idleRewind).toHaveAttribute("title", NO_SNAPSHOT_TIP);
     } finally {
       await daemon.stop();
     }

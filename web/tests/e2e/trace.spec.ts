@@ -158,8 +158,10 @@ test.describe("trace: cold load, before any turn is submitted (assertion 1)", ()
       await expect(viewGroup.getByRole("menuitemradio", { name: "Transcript", exact: true })).toHaveAttribute("aria-checked", "true");
       await expect(viewGroup.getByRole("menuitemradio", { name: "Trace", exact: true })).toHaveAttribute("aria-checked", "false");
 
-      // The menu's other three rows are the panel openers; opening the menu switched nothing.
-      await expect(menu.getByRole("menuitem")).toHaveText(["Status", "Keyboard shortcuts", "Settings"]);
+      // The menu's plain rows, in `ui/menuModel.ts`'s order: with a session on screen (the cold load
+      // already has one) its own "Fork session" block comes first, then the three panel openers.
+      // Opening the menu switched nothing.
+      await expect(menu.getByRole("menuitem")).toHaveText(["Fork session", "Status", "Keyboard shortcuts", "Settings"]);
       await expect(root).toHaveAttribute("data-view", "transcript");
     } finally {
       await daemon.stop();
