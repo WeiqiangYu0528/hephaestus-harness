@@ -341,6 +341,7 @@ impl AgentIngredients for Ingredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -443,6 +444,7 @@ fn submit_turn(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            effort: None,
             skills: vec![],
         },
     ))
@@ -1472,6 +1474,7 @@ impl AgentIngredients for GrowthIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,

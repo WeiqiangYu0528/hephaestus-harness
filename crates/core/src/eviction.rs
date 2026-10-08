@@ -445,6 +445,7 @@ mod tests {
                 temperature: None,
                 top_p: None,
                 stop_sequences: vec![],
+                reasoning_effort: None,
             },
             eviction_dir: eviction_dir.to_path_buf(),
             drain_mode: hephaestus_events::DrainMode::OneAtATime,

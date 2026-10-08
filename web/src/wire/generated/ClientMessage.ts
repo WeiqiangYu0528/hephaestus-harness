@@ -159,7 +159,20 @@ content: Array<ContentBlock>,
  * already refuses that old client at `initialize` before it could send one (skills.md
  * §7.3).
  */
-skills: Array<SkillInvocation>, } } | { "method": "turn/steer", "params": { 
+skills: Array<SkillInvocation>, 
+/**
+ * How hard the model thinks on THIS turn: one of the `efforts` its `ModelProfileView`
+ * lists (`models/list`), by name. `None` — `null` or absent on the wire — means the
+ * turn does not choose, and the server sends the profile's own default level, or
+ * nothing at all (the model's own default). It applies to every step of this turn
+ * only; there is no session-level setting and no method to change one. A level the
+ * session's model does not list is refused `-32602` before anything is appended, as is
+ * any level for a model that lists none. `#[serde(default)]` for the same reason
+ * `skills` has it: ergonomics for a frame built before this field existed, not a
+ * compatibility promise, since `PROTOCOL_VERSION`'s bump in this same commit already
+ * refuses such a client at `initialize`.
+ */
+effort: string | null, } } | { "method": "turn/steer", "params": { 
 /**
  * The session being steered.
  */

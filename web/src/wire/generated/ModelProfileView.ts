@@ -4,7 +4,7 @@
 /**
  * One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
  * carry the parts, never a rendered label — a server must not decide a client's presentation
- * string). A **hand-built DTO with exactly these four fields and no blanket conversion from
+ * string). A **hand-built DTO with exactly these six fields and no blanket conversion from
  * `hephaestus_core::ingredients::ProviderProfile`** (Ruling D3): that omission is what stops
  * `api_key` from ever crossing this seam by accident, however `ProviderProfile` grows.
  */
@@ -27,4 +27,21 @@ dialect: string,
 /**
  * Origin only, e.g. `"http://127.0.0.1:11434"`.
  */
-base_url: string, };
+base_url: string, 
+/**
+ * The reasoning-effort levels this model accepts, in the order to show them (`"none"`,
+ * `"low"`, `"medium"`, ...) — the model's own names, as it reported them (Ollama's
+ * `/api/show`) or as the profile's `reasoning_efforts` lists them, never a fixed list.
+ * EMPTY means the model reports none: show no picker, and `turn/submit`'s `effort` must
+ * stay `null` (any level is refused `-32602`). A level named here is the only kind
+ * `turn/submit` accepts for a session of this model.
+ */
+efforts: Array<string>, 
+/**
+ * What the model does when a turn names no level, when that is known: the profile's own
+ * `reasoning_effort` (what the server sends when the turn does not choose), else the
+ * level the endpoint reported as the model's default (Ollama's `thinking.default`). `null`
+ * when neither is known — "the model's own default" is then all that can be said. Not
+ * necessarily one of `efforts`: it is what the endpoint reported, shown as-is.
+ */
+default_effort: string | null, };

@@ -681,6 +681,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: vec![],
+            reasoning_effort: None,
         }
     }
 

@@ -139,13 +139,25 @@ fn params_digest_value(params: &RequestParams) -> Value {
         temperature,
         top_p,
         stop_sequences,
+        reasoning_effort,
     } = params;
-    json!({
+    let mut digested = json!({
         "max_output_tokens": max_output_tokens,
         "temperature": temperature,
         "top_p": top_p,
         "stop_sequences": stop_sequences,
-    })
+    });
+    // `reasoning_effort` joins the digested object ONLY when a level is set. A request that
+    // chooses none must digest exactly as it did before the field existed (a `null` here would
+    // move every digest already in every log, and break the cache-break attribution of a
+    // session that spans the upgrade); a request that chooses one digests differently, which is
+    // how `RequestStarted.params_digest` shows that the level changed. Dialect-independent, like
+    // the rest of `build_witness`: `shape_anthropic` keeps the level out of the wire body but not
+    // out of this digest, so there is one digest rule, not one per dialect.
+    if let Some(effort) = reasoning_effort {
+        digested["reasoning_effort"] = json!(effort);
+    }
+    digested
 }
 
 /// `PrefixWitness::provider`, destructured from `ProviderConfig` so a field added there is a
@@ -516,6 +528,11 @@ pub fn shape_anthropic(
     if !params.stop_sequences.is_empty() {
         body.insert("stop_sequences".to_string(), json!(params.stop_sequences));
     }
+    // `params.reasoning_effort` is deliberately NOT sent: this harness does not request extended
+    // thinking from Anthropic at all yet, and asking for it needs signed thinking blocks carried
+    // through tool use — the same blocks `anthropic_content_blocks` drops when unsigned. Until
+    // that lands the field is ignored here, so these request bytes are the same with and without
+    // it (`anthropic_ignores_reasoning_effort` pins this). Only `shape_openai` sends it.
     body.insert("stream".to_string(), json!(true));
 
     Ok(ShapedRequest {
@@ -852,6 +869,17 @@ pub fn shape_openai(
     // `stop`, not Anthropic's `stop_sequences` — same reasoning as `max_tokens` above.
     if !params.stop_sequences.is_empty() {
         body.insert("stop".to_string(), json!(params.stop_sequences));
+    }
+    // `reasoning_effort`: the level NAME the model reported, as the top-level request field
+    // Ollama's `/v1/chat/completions` takes (measured 2026-10-06 on `qwen3.8:27b-mlx`:
+    // `"none"` turned thinking off, `"low"`/`"medium"`/`"xhigh"` kept it on) and OpenAI's own
+    // chat-completions API names the same way. A request field, never prompt text — Codex sends
+    // `reasoning: { effort }`, OpenCode maps one `reasoningEffort` per provider. `None` inserts
+    // NOTHING, not a `null`: such a request is byte-identical to what this function produced
+    // before the field existed (`an_openai_user_message_without_an_image_is_byte_identical_to_
+    // today` is the golden).
+    if let Some(effort) = &params.reasoning_effort {
+        body.insert("reasoning_effort".to_string(), json!(effort));
     }
     body.insert("stream".to_string(), json!(true));
     body.insert("stream_options".to_string(), json!({"include_usage": true}));

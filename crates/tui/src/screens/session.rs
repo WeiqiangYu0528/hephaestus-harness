@@ -786,18 +786,24 @@ mod tests {
                 model_tag: "claude-sonnet-4-5".to_string(),
                 dialect: "anthropic".to_string(),
                 base_url: "https://api.anthropic.com".to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
             },
             hephaestus_protocol::ModelProfileView {
                 name: "haiku".to_string(),
                 model_tag: "claude-haiku-4-5".to_string(),
                 dialect: "anthropic".to_string(),
                 base_url: "https://api.anthropic.com".to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
             },
             hephaestus_protocol::ModelProfileView {
                 name: "local".to_string(),
                 model_tag: "qwen3:8b".to_string(),
                 dialect: "openai".to_string(),
                 base_url: "http://127.0.0.1:11434".to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
             },
         ]
     }

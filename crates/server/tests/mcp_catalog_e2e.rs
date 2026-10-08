@@ -219,6 +219,7 @@ fn submit(server: &mut Server, id: u64, session: &SessionId, text: &str) {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            effort: None,
             skills: vec![],
         },
     ));
@@ -273,6 +274,9 @@ fn openai_agent_config() -> AgentConfig {
             top_p: None,
             stop_sequences: vec![],
             context_window: None,
+            reasoning_efforts: Vec::new(),
+            reasoning_effort: None,
+            reported_effort_default: None,
         },
         models: Default::default(),
         timeouts: Timeouts::default(),
@@ -387,6 +391,7 @@ impl AgentIngredients for Daemon {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -689,6 +694,7 @@ fn a_refused_first_submission_still_leaves_the_catalog_for_the_first_turn_that_r
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("first try")],
+            effort: None,
             skills: vec![SkillInvocation {
                 name: "no-such-skill".to_string(),
                 arguments: None,

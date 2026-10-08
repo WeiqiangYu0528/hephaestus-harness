@@ -3401,6 +3401,7 @@ mod tests {
                 hephaestus_protocol::Request::SubmitTurn {
                     session,
                     content: vec![hephaestus_events::ContentBlock::text("hello")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -4045,6 +4046,7 @@ mod tests {
                 hephaestus_protocol::Request::SubmitTurn {
                     session,
                     content: vec![hephaestus_events::ContentBlock::text("hello")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -4218,6 +4220,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: hephaestus_events::DrainMode::OneAtATime,
@@ -4372,6 +4375,7 @@ mod tests {
                 hephaestus_protocol::Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![hephaestus_events::ContentBlock::text("please run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),

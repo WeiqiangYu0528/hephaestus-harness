@@ -314,7 +314,20 @@ pub use view::*;
 /// `ErrorData::VARIANTS` +0 (a refusal rides `TurnInFlight`, `NoSnapshot` and `-32602`).
 /// `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both unchanged: a fork copies
 /// existing events into a new session, and a restore is never journalled — its record is a git ref.
-pub const PROTOCOL_VERSION: u32 = 28;
+///
+/// 28 -> 29 (the T4a brief, reasoning effort, coordinator rulings 2026-10-06): one bump covering
+/// three new fields on existing types and no new method — `Request::SubmitTurn.effort`
+/// (`Option<String>`, `#[serde(default)]`: the level this one turn thinks at) and
+/// `ModelProfileView.efforts` (`Vec<String>`: the levels the model reports, in the order to show
+/// them) and `ModelProfileView.default_effort` (`Option<String>`: what the model does when a turn
+/// names none, when known). A client built before this change can neither choose a level nor see
+/// which levels a model has. This change's delta to the protocol census is zero on every axis:
+/// `Request::METHODS` +0, `Response::VARIANTS` +0, `Notification::METHODS` +0, `Capability`'s arm
+/// count +0, `ErrorData::VARIANTS` +0 (a level the model does not list is refused `-32602`, an
+/// existing error). `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both unchanged:
+/// no new event, and the level a request used is visible in the log only through the existing
+/// `RequestStarted.params_digest`, which now covers it.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 #[cfg(test)]
 mod tests {
@@ -1243,13 +1256,20 @@ mod tests {
     /// the DELTA, not an absolute post-bump number — the same discipline as every test above. The
     /// next bump turns this into a static historical record, exactly as it did for the test
     /// before it.
+    ///
+    /// *Amended by the T4a brief (2026-10-06):* PROTOCOL_VERSION +1 (28 -> 29) for
+    /// `SubmitTurn.effort` and the two `ModelProfileView` fields, so this can no longer assert
+    /// against the LIVE `crate::PROTOCOL_VERSION` — the same fate the tests above recorded for
+    /// themselves one bump earlier. Kept as a static historical record of the fork/rewind brief's
+    /// own bump, exactly as that test's own comment predicted it would be.
     #[test]
     fn protocol_version_bumped_by_exactly_one_for_session_fork() {
         let before = 27;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
             before + 1,
-            "the fork/rewind brief bumps PROTOCOL_VERSION by exactly one for session/fork"
+            28,
+            "historical record of the fork/rewind brief's own bump, kept as a delta rather than \
+             rewritten now that the T4a brief's reasoning effort has moved the constant again"
         );
     }
 
@@ -1294,6 +1314,25 @@ mod tests {
             baseline_response_variants + 2,
             "the fork/rewind brief adds exactly two Response variants, SessionForked and \
              WorkspaceRestored"
+        );
+    }
+
+    /// The T4a brief (reasoning effort, 2026-10-06): `PROTOCOL_VERSION` moves by exactly one, once,
+    /// for `SubmitTurn.effort`, `ModelProfileView.efforts` and `ModelProfileView.default_effort` —
+    /// three fields on existing types are one protocol change, not three, and no method, response,
+    /// notification, capability or error is added with them (the census tests above keep their
+    /// deltas). A client built before this change can neither choose a level nor see which levels a
+    /// model has. `before` is the value this constant carried immediately before this change
+    /// landed (the fork/rewind brief's own result), so this asserts the DELTA, not an absolute
+    /// post-bump number — the same discipline as every test above. The next bump turns this into a
+    /// static historical record, exactly as it did for the test before it.
+    #[test]
+    fn protocol_version_bumped_by_exactly_one_for_reasoning_effort() {
+        let before = 28;
+        assert_eq!(
+            crate::PROTOCOL_VERSION,
+            before + 1,
+            "the T4a brief bumps PROTOCOL_VERSION by exactly one for the reasoning-effort fields"
         );
     }
 }

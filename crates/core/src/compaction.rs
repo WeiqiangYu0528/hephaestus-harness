@@ -1359,6 +1359,7 @@ mod tests {
                 temperature: None,
                 top_p: None,
                 stop_sequences: vec![],
+                reasoning_effort: None,
             },
             eviction_dir: PathBuf::from("/tmp/session/evicted"),
             drain_mode: DrainMode::OneAtATime,

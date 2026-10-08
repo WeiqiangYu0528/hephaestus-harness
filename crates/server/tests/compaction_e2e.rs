@@ -239,6 +239,7 @@ impl AgentIngredients for GrowthIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -352,6 +353,7 @@ fn submit_turn(server: &mut Server, id: u64, session: &SessionId) -> Vec<ServerM
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("go")],
+            effort: None,
             skills: vec![],
         },
     ))

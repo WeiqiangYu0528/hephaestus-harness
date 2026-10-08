@@ -228,6 +228,27 @@ pub struct ProviderProfile {
     /// [`crate::config::SessionConfig::context_window`] via [`build_agent_parts`].
     #[serde(default)]
     pub context_window: Option<u32>,
+    /// The reasoning-effort levels this model accepts, in the order a picker shows them
+    /// (`"none"`, `"low"`, `"medium"`, ...). Empty — the default, and what a table that omits
+    /// the key parses to — means the model reports none: no picker is offered and no
+    /// `reasoning_effort` field is ever sent on a turn's choice. The names are the model's own
+    /// (zero-config discovery reads them from Ollama's `/api/show`, `discovery.rs`); this crate
+    /// holds no fixed list. An explicit `hephaestus.toml` is never probed, so its levels come
+    /// from this key alone.
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    /// The level every request of this profile is sent at when the turn does not choose one.
+    /// `None` — the default — sends no field at all, so the model runs at its own default. When
+    /// `reasoning_efforts` is non-empty this must be one of them: `cli`'s loader refuses a
+    /// file that says otherwise, like the shadowed-key check beside it.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// The level the endpoint itself says the model uses when no `reasoning_effort` is sent
+    /// (Ollama's `thinking.default`), so the model roster can show which level is the default.
+    /// Only discovery fills this: it is NOT a TOML key (`serde(skip)`), because a hand-written
+    /// file states what it sends in `reasoning_effort` and nothing about the endpoint.
+    #[serde(skip)]
+    pub reported_effort_default: Option<String>,
 }
 
 /// The wire dialect a [`ProviderProfile`] speaks. A CLOSED enum — this is `core`'s own config
@@ -389,6 +410,12 @@ pub fn build_agent_parts(
                 temperature: profile.temperature,
                 top_p: profile.top_p,
                 stop_sequences: profile.stop_sequences.clone(),
+                // The profile's own default level — what a request is sent at when its turn
+                // does not choose one, and `None` (no field sent) when the profile names none.
+                // A turn that does choose replaces it afterwards, in the server, through
+                // `SessionConfig::choose_reasoning_effort`; a child session never does, so it
+                // keeps this.
+                reasoning_effort: profile.reasoning_effort.clone(),
             },
             eviction_dir: cwd.join(".hephaestus-evicted"),
             drain_mode: DrainMode::OneAtATime,
@@ -520,6 +547,38 @@ mod tests {
         assert_eq!(providers[0].name(), "anthropic");
         assert_eq!(session.params.model, "gpt-5.2");
         assert_eq!(session.params.max_output_tokens, 1024);
+    }
+
+    /// The T4a brief: `reasoning_efforts` and `reasoning_effort` parse (here through serde, the
+    /// way `cli`'s TOML loader reaches them), default to "none reported / send nothing", and
+    /// the profile's `reasoning_effort` is what `build_agent_parts` leaves in the session's
+    /// `RequestParams` — the level a turn that does not choose one is sent at. A profile that
+    /// omits the key sends nothing. `reported_effort_default` is not a file key: a file that
+    /// writes it is ignored, and discovery alone fills it.
+    #[test]
+    fn build_agent_parts_carries_the_profiles_reasoning_effort() {
+        let cfg: AgentConfig = serde_json::from_str(
+            r#"{
+                "provider":{"dialect":"openai","base_url":"http://127.0.0.1:11434","model":"test-model",
+                            "reasoning_efforts":["none","low","high"],"reasoning_effort":"low",
+                            "reported_effort_default":"high"},
+                "models":{
+                    "plain":{"dialect":"openai","base_url":"http://127.0.0.1:11434","model":"plain-model"}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.provider.reasoning_efforts, ["none", "low", "high"]);
+        assert_eq!(cfg.provider.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(cfg.provider.reported_effort_default, None);
+        assert!(cfg.models["plain"].reasoning_efforts.is_empty());
+        assert_eq!(cfg.models["plain"].reasoning_effort, None);
+
+        let cwd = Path::new("/tmp/some-session");
+        let (_p, _t, _pol, _a, session) = build_agent_parts(&cfg, cwd, "none").unwrap();
+        assert_eq!(session.params.reasoning_effort.as_deref(), Some("low"));
+        let (_p, _t, _pol, _a, session) = build_agent_parts(&cfg, cwd, "plain").unwrap();
+        assert_eq!(session.params.reasoning_effort, None);
     }
 
     /// An unknown session model surfaces `resolve_profile`'s error through

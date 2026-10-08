@@ -367,6 +367,120 @@ fn load_rejects_zero_context_window_on_named_profile() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The T4a brief: `reasoning_efforts` (the levels a model accepts, in the order to show them)
+/// and `reasoning_effort` (the level sent when a turn does not choose) parse straight through
+/// `load`, on `[provider]` and on `[models.<name>]` alike, into the profile. A table that omits
+/// both gets an empty list and `None` — the ordinary case, which sends no field at all. A
+/// `reasoning_effort` with no list is accepted: there is nothing for it to disagree with.
+#[test]
+fn load_parses_reasoning_effort_keys_into_the_profiles() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "reasoning-effort-keys",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         reasoning_efforts = [\"none\", \"low\", \"medium\", \"xhigh\"]\n\
+         reasoning_effort = \"low\"\n\
+         \n\
+         [models.plain]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"llama3\"\n\
+         \n\
+         [models.listed]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://api.openai.com\"\n\
+         model = \"o4-mini\"\n\
+         reasoning_efforts = [\"low\", \"high\"]\n\
+         \n\
+         [models.unlisted]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:8080\"\n\
+         model = \"local\"\n\
+         reasoning_effort = \"high\"\n",
+    );
+
+    let cfg = config::load(Some(&path))
+        .expect("a well-formed file should load")
+        .expect("an existing, well-formed file should produce Some(cfg)");
+
+    assert_eq!(
+        cfg.provider.reasoning_efforts,
+        ["none", "low", "medium", "xhigh"],
+        "the list keeps the order the file wrote"
+    );
+    assert_eq!(cfg.provider.reasoning_effort.as_deref(), Some("low"));
+    assert!(cfg.models["plain"].reasoning_efforts.is_empty());
+    assert_eq!(cfg.models["plain"].reasoning_effort, None);
+    assert_eq!(cfg.models["listed"].reasoning_efforts, ["low", "high"]);
+    assert_eq!(cfg.models["listed"].reasoning_effort, None);
+    assert!(cfg.models["unlisted"].reasoning_efforts.is_empty());
+    assert_eq!(
+        cfg.models["unlisted"].reasoning_effort.as_deref(),
+        Some("high")
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A `reasoning_effort` that is not in its own non-empty `reasoning_efforts` names a level the
+/// model was said not to accept: the loader stops hard on it, like a shadowed `[models.*]` key
+/// or a zero `context_window`, on the default profile ...
+#[test]
+fn load_rejects_a_default_reasoning_effort_the_default_profile_does_not_list() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "reasoning-effort-not-listed-default",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         reasoning_efforts = [\"low\", \"high\"]\n\
+         reasoning_effort = \"medium\"\n",
+    );
+
+    let err = config::load(Some(&path)).expect_err("an unlisted reasoning_effort must fail loud");
+    assert!(
+        err.contains("[provider].reasoning_effort")
+            && err.contains("medium")
+            && err.contains("low")
+            && err.contains("high"),
+        "the error should name the key, the level and the listed levels: {err}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// ... and on a named `[models.<name>]` table, which the error names.
+#[test]
+fn load_rejects_a_default_reasoning_effort_a_named_profile_does_not_list() {
+    let _env = EnvGuard::acquire();
+    let path = write_temp_toml(
+        "reasoning-effort-not-listed-named",
+        "[provider]\n\
+         dialect = \"openai\"\n\
+         base_url = \"http://127.0.0.1:11434\"\n\
+         model = \"qwen3.8:27b-mlx\"\n\
+         \n\
+         [models.gpt]\n\
+         dialect = \"openai\"\n\
+         base_url = \"https://api.openai.com\"\n\
+         model = \"gpt-5.2\"\n\
+         reasoning_efforts = [\"low\", \"high\"]\n\
+         reasoning_effort = \"xhigh\"\n",
+    );
+
+    let err = config::load(Some(&path)).expect_err("an unlisted reasoning_effort must fail loud");
+    assert!(
+        err.contains("[models.gpt].reasoning_effort") && err.contains("xhigh"),
+        "the error should name the offending table, key and level: {err}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn malformed_config_is_error() {
     let _env = EnvGuard::acquire();

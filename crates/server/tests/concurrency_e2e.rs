@@ -242,6 +242,7 @@ impl Client {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -398,6 +399,7 @@ fn a_threaded_turn_completes_and_appends_workspace_snapshotted() {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -454,6 +456,7 @@ fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("first")],
+                    effort: None,
                     skills: vec![],
                 },
             );
@@ -472,6 +475,7 @@ fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("second, while busy")],
+                    effort: None,
                     skills: vec![],
                 },
             );
@@ -519,6 +523,7 @@ fn submitting_with_max_turns_already_at_zero_is_refused_immediately() {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("never runs")],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -567,6 +572,7 @@ fn submit_turn_msg(id: u64, session: hephaestus_events::SessionId) -> ClientMess
         request: Request::SubmitTurn {
             session,
             content: vec![ContentBlock::text("hello")],
+            effort: None,
             skills: vec![],
         },
     }
@@ -1038,6 +1044,7 @@ fn a_second_sessions_submit_past_max_turns_is_refused_globally_and_appends_nothi
                 Request::SubmitTurn {
                     session: session_b.clone(),
                     content: vec![ContentBlock::text("second session, never runs")],
+                    effort: None,
                     skills: vec![],
                 },
             );

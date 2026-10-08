@@ -300,6 +300,7 @@ impl AgentIngredients for Ingredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -429,6 +430,7 @@ fn submit_turn(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            effort: None,
             skills: vec![],
         },
     ))
@@ -1268,6 +1270,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run sleep")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1337,6 +1340,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("go again")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1421,6 +1425,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run sleep")],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -1464,6 +1469,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run sleep")],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -1543,6 +1549,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run sleep")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1607,6 +1614,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("write it")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1694,6 +1702,7 @@ fn a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("wait, then delegate")],
+            effort: None,
             skills: vec![],
         },
     );

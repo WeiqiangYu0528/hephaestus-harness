@@ -543,6 +543,7 @@ mod tests {
             .send(Request::SubmitTurn {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
+                effort: None,
                 skills: vec![],
             })
             .expect("the submit fills the empty slot");
@@ -583,6 +584,7 @@ mod tests {
             .send(Request::SubmitTurn {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
+                effort: None,
                 skills: vec![],
             })
             .expect("id 1: the submit");

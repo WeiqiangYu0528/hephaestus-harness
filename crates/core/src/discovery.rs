@@ -8,7 +8,10 @@
 //!
 //! The ladder, in order (all found sources MERGED into one config):
 //! 1. a running Ollama at its documented default port — probed with a plain unauthenticated
-//!    listing; a connect failure just means "not running" and is skipped silently;
+//!    listing; a connect failure just means "not running" and is skipped silently. Each kept
+//!    model is then asked, once, which reasoning-effort levels it accepts
+//!    (`POST /api/show`, `probe_thinking`); an answer that is missing or malformed means "no
+//!    levels", never a warning;
 //! 2. `ANTHROPIC_API_KEY` — a set key whose listing FAILS is a warning, not silence: the
 //!    user expressed intent by exporting the key, so a dead listing is worth a line;
 //! 3. `OPENAI_API_KEY` — same warning rule, with the listing curated down to chat models
@@ -42,6 +45,7 @@ use hephaestus_providers::{
 
 use crate::config::{
     DISCOVERY_CONNECT_TIMEOUT_MS, DISCOVERY_MODEL_CAP, DISCOVERY_RESPONSE_TIMEOUT_MS,
+    DISCOVERY_SHOW_MAX_BODY_BYTES,
 };
 use crate::ingredients::{
     AgentConfig, Dialect, ProviderProfile, Timeouts, default_max_output_tokens,
@@ -98,6 +102,19 @@ struct Source {
     base_url: &'static str,
     api_key: String,
     models: Vec<String>,
+    /// The reasoning-effort levels each model in `models` reported, by tag. Only Ollama is asked
+    /// (`probe_thinking`); a tag with no entry reported none.
+    thinking: BTreeMap<String, ThinkingLevels>,
+}
+
+/// What Ollama's `POST /api/show` said about one model's thinking levels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThinkingLevels {
+    /// `thinking.values`, as level names, in the order Ollama listed them. Never empty: a model
+    /// that reported none has no `ThinkingLevels` at all.
+    efforts: Vec<String>,
+    /// `thinking.default`, when it names a level.
+    default: Option<String>,
 }
 
 /// Runs the discovery ladder and synthesizes one merged [`AgentConfig`]
@@ -113,13 +130,18 @@ pub fn discover(env: &dyn Fn(&str) -> Option<String>, transport: &dyn Transport)
     // Rung 1: Ollama. This is a PROBE, not a configured endpoint — a connect failure or
     // timeout simply means the daemon is not running, and silence is the honest rendering.
     match list_models(CatalogDialect::Openai, OLLAMA_BASE_URL, "", transport) {
-        Ok(models) if !models.is_empty() => sources.push(Source {
-            name: "ollama",
-            dialect: Dialect::Openai,
-            base_url: OLLAMA_BASE_URL,
-            api_key: String::new(),
-            models: capped(models),
-        }),
+        Ok(models) if !models.is_empty() => {
+            let models = capped(models);
+            let thinking = probe_thinking(OLLAMA_BASE_URL, &models, transport);
+            sources.push(Source {
+                name: "ollama",
+                dialect: Dialect::Openai,
+                base_url: OLLAMA_BASE_URL,
+                api_key: String::new(),
+                models,
+                thinking,
+            });
+        }
         Ok(_) => warnings.push(format!(
             "ollama is running at {OLLAMA_BASE_URL} but serves no models — `ollama pull <model>`"
         )),
@@ -171,6 +193,9 @@ pub fn discover(env: &dyn Fn(&str) -> Option<String>, transport: &dyn Transport)
                     base_url,
                     api_key: key,
                     models: capped(models),
+                    // Only Ollama reports reasoning-effort levels; a hosted model's are named
+                    // in `hephaestus.toml` (`reasoning_efforts`) or not at all.
+                    thinking: BTreeMap::new(),
                 });
             }
             Err(err) => warnings.push(format!(
@@ -203,6 +228,74 @@ pub fn discover_config(
 ) -> (Option<AgentConfig>, Vec<String>) {
     let discovery = discover(env, transport);
     (discovery.config, discovery.warnings)
+}
+
+/// Asks Ollama which reasoning-effort levels each of `tags` accepts: one `POST {base_url}/api/show`
+/// with body `{"model":"<tag>"}` per kept model, through [`Transport::post_json`]. A model that
+/// reports levels gets an entry; a model whose answer is missing, malformed, over
+/// [`DISCOVERY_SHOW_MAX_BODY_BYTES`] or an HTTP error has none, and that is NEVER an error or a
+/// warning — an older Ollama has no such key, and the picker simply does not appear.
+///
+/// An answer carrying a status is about THAT model only, so the next is still asked. No answer
+/// at all (refused, timed out) ends the probe: every remaining model would wait out the same
+/// budget, and a probe at startup must never hang the launch (provider-wiring spec §3.9) —
+/// [`DISCOVERY_MODEL_CAP`] of them in a row would.
+///
+/// Ollama only: this is its `/api/show` shape, measured 2026-10-06 on `qwen3.8:27b-mlx`
+/// (`"thinking":{"values":[false,"low","medium","xhigh"],"default":"medium"}`); no other source
+/// is asked, and explicit configuration is never probed.
+fn probe_thinking(
+    base_url: &str,
+    tags: &[String],
+    transport: &dyn Transport,
+) -> BTreeMap<String, ThinkingLevels> {
+    let url = format!("{base_url}/api/show");
+    let headers = [("content-type", "application/json".to_string())];
+    let mut found = BTreeMap::new();
+    for tag in tags {
+        let body = serde_json::json!({ "model": tag }).to_string();
+        match transport.post_json(&url, &headers, body.as_bytes(), "ollama") {
+            Ok(text) => {
+                if let Some(levels) = parse_thinking(&text) {
+                    found.insert(tag.clone(), levels);
+                }
+            }
+            Err(err) if err.status.is_some() => {}
+            Err(_) => break,
+        }
+    }
+    found
+}
+
+/// `thinking.values` and `thinking.default` out of one `/api/show` reply, or `None` when the
+/// reply names no level. `false` is the level `"none"`, `true` names no level and is skipped
+/// (so does anything that is not a non-empty string), strings are kept as written and in order,
+/// and a repeat adds nothing. The default gets the same reading: a string, or `false` for
+/// `"none"`. Reads at most [`DISCOVERY_SHOW_MAX_BODY_BYTES`]; a longer reply is not parsed.
+fn parse_thinking(text: &str) -> Option<ThinkingLevels> {
+    if text.len() > DISCOVERY_SHOW_MAX_BODY_BYTES {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_str(text).ok()?;
+    let thinking = reply.get("thinking")?;
+    let level_of = |value: &serde_json::Value| match value {
+        serde_json::Value::Bool(false) => Some("none".to_string()),
+        serde_json::Value::String(name) if !name.is_empty() => Some(name.clone()),
+        _ => None,
+    };
+    let mut efforts: Vec<String> = Vec::new();
+    for value in thinking.get("values")?.as_array()? {
+        if let Some(level) = level_of(value)
+            && !efforts.contains(&level)
+        {
+            efforts.push(level);
+        }
+    }
+    if efforts.is_empty() {
+        return None;
+    }
+    let default = thinking.get("default").and_then(level_of);
+    Some(ThinkingLevels { efforts, default })
 }
 
 /// The dedicated short-timeout transport the discovery probes ride
@@ -266,7 +359,10 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
 
 /// A synthesized profile: dialect/base/key from the source, tag from the listing, request
 /// params exactly as `ProviderProfile`'s serde defaults would fill them for an equivalent
-/// hand-written file (that is the whole synthesis contract, spec §3.9).
+/// hand-written file (that is the whole synthesis contract, spec §3.9) — except that an Ollama
+/// model's `reasoning_efforts` and `reported_effort_default` are what its own `/api/show`
+/// reported. `reasoning_effort` stays `None` even then: the reported default is shown in the
+/// roster, never sent, because sending nothing already means the model's default.
 ///
 /// `context_window` is ALWAYS `None` — never invented (compaction-plan.md Task 10,
 /// Constraint 9/§12 Q1): discovery knows a reachable endpoint's dialect and model tags, not
@@ -275,6 +371,7 @@ fn synthesize(sources: &[Source]) -> Option<AgentConfig> {
 /// (`SessionConfig::context_window`'s own doc), so this stays unconfigured until a user names
 /// it in a file.
 fn profile_for(source: &Source, tag: &str) -> ProviderProfile {
+    let thinking = source.thinking.get(tag);
     ProviderProfile {
         dialect: source.dialect,
         base_url: source.base_url.to_string(),
@@ -285,6 +382,9 @@ fn profile_for(source: &Source, tag: &str) -> ProviderProfile {
         top_p: None,
         stop_sequences: Vec::new(),
         context_window: None,
+        reasoning_efforts: thinking.map(|t| t.efforts.clone()).unwrap_or_default(),
+        reasoning_effort: None,
+        reported_effort_default: thinking.and_then(|t| t.default.clone()),
     }
 }
 
@@ -329,10 +429,40 @@ mod tests {
 
     const ANTHROPIC_FIXTURE: &str = r#"{"data":[{"type":"model","id":"claude-opus-4-6","display_name":"Claude Opus 4.6","created_at":"2026-01-05T00:00:00Z"},{"type":"model","id":"claude-haiku-4-5","display_name":"Claude Haiku 4.5","created_at":"2025-10-01T00:00:00Z"}],"has_more":false}"#;
 
+    /// Ollama's ACTUAL `POST /api/show` reply for `qwen3.8:27b-mlx`, captured live on the
+    /// development machine 2026-10-08 (Ollama 0.34.4) — verbatim, except that the two long text
+    /// keys, `license` and `modelfile` (about 23 KB of the 24,262 bytes), are left out.
+    const OLLAMA_SHOW_FIXTURE: &str = r#"{"thinking":{"values":[false,"low","medium","xhigh"],"default":"medium"},"parameters":"top_k                          20\ntop_p                          0.95\nmin_p                          0\npresence_penalty               0\nrepeat_penalty                 1\ntemperature                    1","template":"{{ .Prompt }}","details":{"parent_model":"","format":"safetensors","family":"qwen3_5","families":null,"parameter_size":"27.8B","quantization_level":"nvfp4"},"model_info":{"general.architecture":"qwen3_5","general.parameter_count":27781081984,"qwen3_5.block_count":64,"qwen3_5.context_length":262144,"qwen3_5.embedding_length":5120},"capabilities":["completion","vision","tools","thinking"],"modified_at":"2026-08-15T11:37:37.657056668+08:00","requires":"0.32.12"}"#;
+
+    /// An Ollama listing of several tags, for the tests that ask about more than one model.
+    fn ollama_listing(tags: &[&str]) -> String {
+        let data: Vec<String> = tags
+            .iter()
+            .map(|tag| {
+                format!(r#"{{"id":"{tag}","object":"model","created":1,"owned_by":"library"}}"#)
+            })
+            .collect();
+        format!(r#"{{"object":"list","data":[{}]}}"#, data.join(","))
+    }
+
+    /// What a fake `POST /api/show` answers for one model tag.
+    enum Show {
+        /// HTTP 200 with this body.
+        Body(String),
+        /// An answer with a status — an old Ollama's 404, an unknown tag.
+        Status(u16),
+        /// No answer at all: connection refused, or timed out.
+        Down,
+    }
+
     /// A URL→response table on the `Transport` seam: URLs absent from the table refuse the
-    /// connection (the not-running case); present ones return their canned body.
+    /// connection (the not-running case); present ones return their canned body. `POST
+    /// {base}/api/show` is answered per model tag from `shows`; a tag with no entry is `Down`.
     struct FakeTransport {
         responses: BTreeMap<String, String>,
+        shows: BTreeMap<String, Show>,
+        /// Every `post_json` call, as `(url, body)`, in order.
+        posts: std::cell::RefCell<Vec<(String, String)>>,
     }
 
     impl FakeTransport {
@@ -342,11 +472,31 @@ mod tests {
                     .iter()
                     .map(|(url, body)| (url.to_string(), body.to_string()))
                     .collect(),
+                shows: BTreeMap::new(),
+                posts: std::cell::RefCell::new(Vec::new()),
             }
         }
 
         fn nothing() -> Self {
             FakeTransport::new(&[])
+        }
+
+        fn with_show(mut self, tag: &str, show: Show) -> Self {
+            self.shows.insert(tag.to_string(), show);
+            self
+        }
+
+        fn posted_models(&self) -> Vec<String> {
+            self.posts
+                .borrow()
+                .iter()
+                .map(|(_, body)| {
+                    serde_json::from_str::<serde_json::Value>(body).unwrap()["model"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
         }
     }
 
@@ -358,7 +508,36 @@ mod tests {
             _body: &[u8],
             _provider: &str,
         ) -> Result<Box<dyn std::io::BufRead + Send>, ProviderError> {
-            panic!("discovery must never POST");
+            panic!("discovery must never POST for a completion");
+        }
+
+        fn post_json(
+            &self,
+            url: &str,
+            _headers: &[(&str, String)],
+            body: &[u8],
+            provider: &str,
+        ) -> Result<String, ProviderError> {
+            let body = String::from_utf8(body.to_vec()).expect("a JSON request body");
+            let model = serde_json::from_str::<serde_json::Value>(&body).unwrap()["model"]
+                .as_str()
+                .expect("the request names a model")
+                .to_string();
+            self.posts.borrow_mut().push((url.to_string(), body));
+            let status = match self.shows.get(&model) {
+                Some(Show::Body(text)) => return Ok(text.clone()),
+                Some(Show::Status(code)) => Some(*code),
+                Some(Show::Down) | None => None,
+            };
+            Err(ProviderError {
+                class: ErrorClass::Transport,
+                provider: provider.to_string(),
+                message: status.map_or("connection refused".to_string(), |code| {
+                    format!("HTTP {code}")
+                }),
+                status,
+                retry_after_ms: None,
+            })
         }
 
         fn get_json(
@@ -622,6 +801,199 @@ mod tests {
 
     /// An EMPTY (exported-but-blank) key is the same as unset — nothing probed, no warning
     /// (matches `cli`'s `non_empty_env` rule for the `HEPH_OPENAI_*` overlay).
+    /// The T4a brief: after the listing, one `POST {base}/api/show {"model":"<tag>"}` per kept
+    /// model. Ollama's live answer (`thinking.values` of `[false,"low","medium","xhigh"]`,
+    /// default `"medium"`) becomes the profile's levels — `false` is `"none"`, the order is
+    /// kept — and the reported default rides separately. Nothing is sent by default
+    /// (`reasoning_effort` stays `None`): sending nothing already means the model's default.
+    #[test]
+    fn ollama_show_levels_become_the_profile_efforts_and_the_reported_default() {
+        let transport = FakeTransport::new(&[("http://127.0.0.1:11434/v1/models", OLLAMA_FIXTURE)])
+            .with_show(
+                "qwen3.8:27b-mlx",
+                Show::Body(OLLAMA_SHOW_FIXTURE.to_string()),
+            );
+        let discovery = discover(&env_of(&[]), &transport);
+
+        let cfg = discovery.config.expect("ollama was reachable");
+        assert_eq!(
+            cfg.provider.reasoning_efforts,
+            ["none", "low", "medium", "xhigh"]
+        );
+        assert_eq!(
+            cfg.provider.reported_effort_default.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            cfg.provider.reasoning_effort, None,
+            "the reported default is never sent: sending nothing already means the model's default"
+        );
+        assert!(
+            discovery.warnings.is_empty(),
+            "levels are not news: {:?}",
+            discovery.warnings
+        );
+
+        assert_eq!(
+            *transport.posts.borrow(),
+            vec![(
+                "http://127.0.0.1:11434/api/show".to_string(),
+                r#"{"model":"qwen3.8:27b-mlx"}"#.to_string()
+            )]
+        );
+    }
+
+    /// A model whose `/api/show` has no `thinking` key (an older Ollama, a model that does not
+    /// think) has no levels, and that is silence, not a warning.
+    #[test]
+    fn a_model_without_thinking_has_no_levels() {
+        let body = r#"{"capabilities":["completion","tools"],"details":{"family":"llama"}}"#;
+        let transport = FakeTransport::new(&[("http://127.0.0.1:11434/v1/models", OLLAMA_FIXTURE)])
+            .with_show("qwen3.8:27b-mlx", Show::Body(body.to_string()));
+        let discovery = discover(&env_of(&[]), &transport);
+
+        let cfg = discovery.config.expect("ollama was reachable");
+        assert!(cfg.provider.reasoning_efforts.is_empty());
+        assert_eq!(cfg.provider.reported_effort_default, None);
+        assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+    }
+
+    /// An HTTP error from `/api/show` is that one model having no levels — no warning, no
+    /// error — and the next model is still asked.
+    #[test]
+    fn an_http_error_from_show_means_no_levels_for_that_model_only() {
+        let listing = ollama_listing(&["a-old", "b-new"]);
+        let transport =
+            FakeTransport::new(&[("http://127.0.0.1:11434/v1/models", listing.as_str())])
+                .with_show("a-old", Show::Status(404))
+                .with_show("b-new", Show::Body(OLLAMA_SHOW_FIXTURE.to_string()));
+        let discovery = discover(&env_of(&[]), &transport);
+
+        let cfg = discovery.config.expect("ollama was reachable");
+        assert!(cfg.provider.reasoning_efforts.is_empty(), "a-old got a 404");
+        assert_eq!(
+            cfg.models["b-new"].reasoning_efforts,
+            ["none", "low", "medium", "xhigh"],
+            "the probe went on to the next model"
+        );
+        assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+        assert_eq!(transport.posted_models(), ["a-old", "b-new"]);
+    }
+
+    /// What `thinking.values` may hold, case by case: `false` is `"none"`, `true` is skipped,
+    /// strings are kept as written and in order, a repeated or empty or non-string entry adds
+    /// nothing, and anything that is not a `thinking.values` array — or a body too large to be
+    /// the small document Ollama sends — is "no levels".
+    #[test]
+    fn thinking_values_are_read_leniently_and_a_malformed_answer_is_no_levels() {
+        let huge = format!(
+            r#"{{"thinking":{{"values":["low"]}},"license":"{}"}}"#,
+            "x".repeat(DISCOVERY_SHOW_MAX_BODY_BYTES)
+        );
+        let cases: Vec<(&str, String, Vec<&str>, Option<&str>)> = vec![
+            (
+                "true is skipped, false is none",
+                r#"{"thinking":{"values":[true,false]}}"#.to_string(),
+                vec!["none"],
+                None,
+            ),
+            (
+                "order kept, repeats and empties dropped, non-strings skipped",
+                r#"{"thinking":{"values":["high","low",false,"high","",3,null,["x"],"none"],"default":"low"}}"#
+                    .to_string(),
+                vec!["high", "low", "none"],
+                Some("low"),
+            ),
+            (
+                "a default of false is none",
+                r#"{"thinking":{"values":[false,"low"],"default":false}}"#.to_string(),
+                vec!["none", "low"],
+                Some("none"),
+            ),
+            (
+                "a default of true names no level",
+                r#"{"thinking":{"values":["low"],"default":true}}"#.to_string(),
+                vec!["low"],
+                None,
+            ),
+            ("no values key", r#"{"thinking":{"default":"low"}}"#.to_string(), vec![], None),
+            ("thinking is not an object", r#"{"thinking":true}"#.to_string(), vec![], None),
+            ("values is not an array", r#"{"thinking":{"values":"low"}}"#.to_string(), vec![], None),
+            ("only true", r#"{"thinking":{"values":[true]}}"#.to_string(), vec![], None),
+            ("not JSON", "<html>502</html>".to_string(), vec![], None),
+            ("not an object", "[1,2]".to_string(), vec![], None),
+            ("empty", String::new(), vec![], None),
+            ("over the body bound", huge, vec![], None),
+        ];
+        for (name, body, want, want_default) in cases {
+            let transport =
+                FakeTransport::new(&[("http://127.0.0.1:11434/v1/models", OLLAMA_FIXTURE)])
+                    .with_show("qwen3.8:27b-mlx", Show::Body(body));
+            let cfg = discover(&env_of(&[]), &transport)
+                .config
+                .expect("ollama was reachable");
+            assert_eq!(cfg.provider.reasoning_efforts, want, "{name}");
+            assert_eq!(
+                cfg.provider.reported_effort_default.as_deref(),
+                want_default,
+                "{name}"
+            );
+        }
+    }
+
+    /// An endpoint that does not answer at all (refused, timed out) is not asked about every
+    /// remaining model: a probe at startup must never hang the launch, and twenty timeouts in a
+    /// row would. Only the FIRST such failure is paid for; no warning either way.
+    #[test]
+    fn an_unreachable_show_stops_the_probe_after_one_failure() {
+        let listing = ollama_listing(&["one", "two", "three"]);
+        let transport =
+            FakeTransport::new(&[("http://127.0.0.1:11434/v1/models", listing.as_str())])
+                .with_show("one", Show::Down)
+                .with_show("two", Show::Body(OLLAMA_SHOW_FIXTURE.to_string()));
+        let discovery = discover(&env_of(&[]), &transport);
+
+        assert_eq!(transport.posted_models(), ["one"]);
+        let cfg = discovery.config.expect("ollama was reachable");
+        assert!(cfg.provider.reasoning_efforts.is_empty());
+        assert!(cfg.models["two"].reasoning_efforts.is_empty());
+        assert!(discovery.warnings.is_empty(), "{:?}", discovery.warnings);
+    }
+
+    /// Only Ollama is probed: a hosted source's models are never sent to `/api/show`, and the
+    /// roster profiles they become list no levels (explicit config is the only way to name
+    /// them).
+    #[test]
+    fn only_the_ollama_source_is_probed() {
+        let transport = FakeTransport::new(&[
+            ("http://127.0.0.1:11434/v1/models", OLLAMA_FIXTURE),
+            ("https://api.anthropic.com/v1/models", ANTHROPIC_FIXTURE),
+        ])
+        .with_show(
+            "qwen3.8:27b-mlx",
+            Show::Body(OLLAMA_SHOW_FIXTURE.to_string()),
+        );
+        let env = env_of(&[("ANTHROPIC_API_KEY", "sk-ant-test")]);
+        let cfg = discover(&env, &transport).config.expect("both reachable");
+
+        assert_eq!(transport.posted_models(), ["qwen3.8:27b-mlx"]);
+        assert!(
+            transport
+                .posts
+                .borrow()
+                .iter()
+                .all(|(url, _)| url == "http://127.0.0.1:11434/api/show")
+        );
+        assert_eq!(
+            cfg.provider.reasoning_efforts,
+            ["none", "low", "medium", "xhigh"]
+        );
+        for profile in cfg.models.values() {
+            assert!(profile.reasoning_efforts.is_empty(), "{}", profile.model);
+            assert_eq!(profile.reported_effort_default, None);
+        }
+    }
+
     #[test]
     fn blank_key_is_treated_as_unset() {
         let env = env_of(&[("ANTHROPIC_API_KEY", ""), ("OPENAI_API_KEY", "")]);

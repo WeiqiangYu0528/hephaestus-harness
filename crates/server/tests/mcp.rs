@@ -283,6 +283,7 @@ fn submit_turn(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            effort: None,
             skills: vec![],
         },
     ))
@@ -391,6 +392,9 @@ fn openai_agent_config() -> AgentConfig {
             top_p: None,
             stop_sequences: vec![],
             context_window: None,
+            reasoning_efforts: Vec::new(),
+            reasoning_effort: None,
+            reported_effort_default: None,
         },
         models: Default::default(),
         timeouts: Timeouts::default(),
@@ -574,6 +578,7 @@ impl AgentIngredients for McpFixtureIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,

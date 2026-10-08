@@ -291,6 +291,7 @@ impl AgentIngredients for Ingredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -415,6 +416,7 @@ fn submit_turn(
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
+            effort: None,
             skills: vec![],
         },
     ))
@@ -1191,6 +1193,7 @@ fn detached_child_of_auto_parent_denies_off_allowlist_bash() {
         Request::SubmitTurn {
             session: parent.clone(),
             content: vec![ContentBlock::text("background it")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1317,6 +1320,7 @@ fn threaded_auto_bash_cannot_reach_host_loopback() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("probe")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1405,6 +1409,7 @@ fn threaded_auto_bash_cannot_reach_host_loopback() {
         Request::SubmitTurn {
             session: control_session.clone(),
             content: vec![ContentBlock::text("probe")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1529,6 +1534,7 @@ fn threaded_blocking_child_inherits_auto_sandbox() {
         Request::SubmitTurn {
             session: parent.clone(),
             content: vec![ContentBlock::text("delegate")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -1637,6 +1643,7 @@ fn threaded_blocking_child_inherits_auto_sandbox() {
         Request::SubmitTurn {
             session: control_session.clone(),
             content: vec![ContentBlock::text("probe")],
+            effort: None,
             skills: vec![],
         },
     );

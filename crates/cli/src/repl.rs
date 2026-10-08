@@ -545,6 +545,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text(text)],
+                        effort: None,
                         skills: vec![],
                     },
                 )?;
@@ -953,6 +954,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![],
+                        effort: None,
                         skills: vec![hephaestus_protocol::SkillInvocation { name, arguments }],
                     },
                 )?;

@@ -16,6 +16,7 @@ fn params() -> RequestParams {
         temperature: Some(0.7),
         top_p: None,
         stop_sequences: vec![],
+        reasoning_effort: None,
     }
 }
 
@@ -1404,4 +1405,96 @@ fn shaping_diagnostics_are_not_clean_when_an_image_is_unresolved() {
         detail.to_lowercase().contains("blob"),
         "expected the unresolved-specific reason (not the unsupported one) in {detail}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Reasoning effort (the T4a brief): a request field, never prompt text, OpenAI dialect only
+// ---------------------------------------------------------------------------------------
+
+/// `Some(level)` is the top-level JSON field `"reasoning_effort": "<level>"` — what Ollama
+/// measured on 2026-10-06 (`/v1/chat/completions`, `"none"` turned thinking off) — and nothing
+/// else in the body moves.
+#[test]
+fn openai_some_reasoning_effort_is_a_top_level_field() {
+    let ctx = ctx_two_tool_turn();
+    let plain = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let mut with_effort = params();
+    with_effort.reasoning_effort = Some("low".to_string());
+    let shaped = shape_openai(&ctx, &with_effort, &config(), &FixtureBlobs::empty()).unwrap();
+
+    assert_eq!(shaped.body["reasoning_effort"], "low");
+    let mut without_the_field = shaped.body.clone();
+    without_the_field
+        .as_object_mut()
+        .unwrap()
+        .remove("reasoning_effort");
+    assert_eq!(
+        without_the_field, plain.body,
+        "the field must be the only difference"
+    );
+}
+
+/// `None` sends no field at all: no key, not even a `null`. The byte-for-byte half of this pin
+/// is `an_openai_user_message_without_an_image_is_byte_identical_to_today`, whose golden was
+/// captured before `reasoning_effort` existed and still passes with `params()` carrying `None`.
+#[test]
+fn openai_none_reasoning_effort_sends_no_field() {
+    let ctx = ctx_two_tool_turn();
+    let shaped = shape_openai(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    assert!(
+        shaped.body.get("reasoning_effort").is_none(),
+        "None must not even send a null: {}",
+        serde_json::to_string(&shaped.body).unwrap()
+    );
+    assert!(
+        !serde_json::to_string(&shaped.body)
+            .unwrap()
+            .contains("reasoning"),
+        "no spelling of the field may appear when no level is chosen"
+    );
+}
+
+/// The Anthropic dialect drops the field (this harness does not request extended thinking from
+/// Anthropic yet): the request bytes are the same with and without it.
+#[test]
+fn anthropic_ignores_reasoning_effort() {
+    let ctx = ctx_two_tool_turn();
+    let plain = shape_anthropic(&ctx, &params(), &config(), &FixtureBlobs::empty()).unwrap();
+    let mut with_effort = params();
+    with_effort.reasoning_effort = Some("high".to_string());
+    let shaped = shape_anthropic(&ctx, &with_effort, &config(), &FixtureBlobs::empty()).unwrap();
+
+    assert_eq!(
+        serde_json::to_vec(&shaped.body).unwrap(),
+        serde_json::to_vec(&plain.body).unwrap(),
+        "the Anthropic request bytes must not change"
+    );
+}
+
+/// The params digest covers the field, so `RequestStarted.params_digest` is where a log shows
+/// which level a request used: `Some("low")` and `None` digest differently, two levels digest
+/// differently, and `None` digests EXACTLY as it did before the field existed.
+#[test]
+fn params_digest_covers_reasoning_effort_and_none_digests_as_before() {
+    // FNV-1a 64 over `{"max_output_tokens":4096,"stop_sequences":[],"temperature":null,
+    // "top_p":null}` — the sorted-key JSON `params_digest_value` built before this field, for
+    // these params. Computed on 2026-10-08 at HEAD 334be53, BEFORE `RequestParams` gained
+    // `reasoning_effort`, by an independent FNV-1a in Python — not by running this code.
+    const DIGEST_BEFORE_THE_FIELD: &str = "c1c8bbfcc2434f18";
+
+    let ctx = ctx_two_tool_turn();
+    let digest_of = |effort: Option<&str>| {
+        let mut p = params();
+        p.temperature = None;
+        p.reasoning_effort = effort.map(str::to_string);
+        shape_openai(&ctx, &p, &config(), &FixtureBlobs::empty())
+            .unwrap()
+            .witness
+            .params_digest()
+    };
+
+    assert_eq!(digest_of(None), DIGEST_BEFORE_THE_FIELD);
+    assert_ne!(digest_of(Some("low")), digest_of(None));
+    assert_ne!(digest_of(Some("low")), digest_of(Some("medium")));
+    assert_eq!(digest_of(Some("low")), digest_of(Some("low")));
 }

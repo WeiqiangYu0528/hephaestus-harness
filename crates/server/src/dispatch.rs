@@ -932,6 +932,7 @@ impl AgentIngredients for EchoIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: hephaestus_events::DrainMode::OneAtATime,
@@ -948,6 +949,8 @@ impl AgentIngredients for EchoIngredients {
             model_tag: "echo".to_string(),
             dialect: "openai".to_string(),
             base_url: "http://echo.invalid".to_string(),
+            efforts: Vec::new(),
+            default_effort: None,
         }]
     }
 }
@@ -1101,6 +1104,7 @@ impl AgentIngredients for GatedIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: hephaestus_events::DrainMode::OneAtATime,
@@ -1119,6 +1123,8 @@ impl AgentIngredients for GatedIngredients {
             model_tag: "gated".to_string(),
             dialect: "openai".to_string(),
             base_url: "http://gated.invalid".to_string(),
+            efforts: Vec::new(),
+            default_effort: None,
         }]
     }
 }
@@ -1343,6 +1349,7 @@ impl AgentIngredients for TimedQueueIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: hephaestus_events::DrainMode::OneAtATime,
@@ -1357,6 +1364,8 @@ impl AgentIngredients for TimedQueueIngredients {
             model_tag: "timed".to_string(),
             dialect: "openai".to_string(),
             base_url: "http://timed.invalid".to_string(),
+            efforts: Vec::new(),
+            default_effort: None,
         }]
     }
 
@@ -2103,6 +2112,13 @@ fn profile_view(name: String, profile: &hephaestus_core::ProviderProfile) -> Mod
         model_tag: profile.model.clone(),
         dialect: dialect_tag(profile.dialect).to_string(),
         base_url: profile.base_url.clone(),
+        efforts: profile.reasoning_efforts.clone(),
+        // What a turn that names no level gets: the level the profile sends by default, else
+        // the one the endpoint reported as the model's own (see `ProviderProfile`'s fields).
+        default_effort: profile
+            .reasoning_effort
+            .clone()
+            .or_else(|| profile.reported_effort_default.clone()),
     }
 }
 
@@ -3454,6 +3470,8 @@ impl Server {
                         child,
                         brief,
                         Vec::new(),
+                        // A child's first turn is never a human's: it runs at the profile default.
+                        None,
                         &mut |_| {},
                     );
                 }
@@ -4467,7 +4485,8 @@ impl Server {
                 session,
                 content,
                 skills,
-            } => self.dispatch_submit_turn(id, session, content, skills, emit),
+                effort,
+            } => self.dispatch_submit_turn(id, session, content, skills, effort, emit),
 
             // The idle control-frame rows of spec §6.4.4's validation table (server-split-plan
             // Task 5). A control frame reaching `route` means NO turn is running: mid-turn
@@ -5501,6 +5520,37 @@ impl Server {
         })
     }
 
+    /// The T4a brief: why `level` cannot be the reasoning effort of a turn of a session created
+    /// with `model`, or `None` when it can. The levels are the roster's `efforts` for that model —
+    /// resolved the way `resolve_profile` resolves it (`""`/`"none"` is the default profile, the
+    /// roster's first entry; else a roster `name`; else a roster `model_tag`) — so the picker a
+    /// client shows and the check the server makes read the same list. A model the roster does
+    /// not name, or one that lists no levels, accepts none. The sentence is the `-32602`
+    /// message: it names the level and what the model does list, so a client can show it.
+    fn effort_refusal(&self, model: &str, level: &str) -> Option<String> {
+        let roster = self.ingredients.roster();
+        let entry = if model.is_empty() || model == "none" {
+            roster.first()
+        } else {
+            roster
+                .iter()
+                .find(|view| view.name == model)
+                .or_else(|| roster.iter().find(|view| view.model_tag == model))
+        };
+        let efforts = entry.map_or(&[][..], |view| view.efforts.as_slice());
+        if efforts.iter().any(|offered| offered == level) {
+            return None;
+        }
+        Some(if efforts.is_empty() {
+            format!("effort {level:?} is not available: model {model:?} lists no effort levels")
+        } else {
+            format!(
+                "effort {level:?} is not one of model {model:?}'s levels ({})",
+                efforts.join(", ")
+            )
+        })
+    }
+
     /// `turn/submit` (Task 10; streaming per the §6.4 split): builds a `core::Agent` over a
     /// [`StoreSink`] wrapping this session and runs one turn to completion. Turn events reach
     /// subscribers AT APPEND TIME (spec §6.4.2): the sink emits each `stream/event` the
@@ -5514,6 +5564,12 @@ impl Server {
         session: SessionId,
         content: Vec<ContentBlock>,
         skills: Vec<SkillInvocation>,
+        // The T4a brief: the reasoning-effort level THIS turn asked for (`turn/submit`'s
+        // `effort`), already known to be absent or one of the session model's `efforts` once
+        // the check just below the summary read has passed. `None` for every turn the server
+        // starts itself (a detached child's first turn, a wake-up turn): those use the profile
+        // default.
+        effort: Option<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 3: the acceptance-time refusal, checked FIRST — before
@@ -5553,6 +5609,14 @@ impl Server {
             Ok(summary) => summary,
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
+        // The T4a brief: a level the session's model does not list is refused here, with the
+        // bad-parameters error, BEFORE anything is appended (the first append below is the
+        // pending mode change) and before any provider is built. `None` is always accepted.
+        if let Some(level) = &effort
+            && let Some(refusal) = self.effort_refusal(&summary.model, level)
+        {
+            return emit(error_frame(Some(id), RpcError::invalid_params(refusal)));
+        }
         let turn = summary
             .last_turn
             .map(|t| TurnId(t.0 + 1))
@@ -5828,6 +5892,7 @@ impl Server {
                 frozen_skills_catalog,
                 mode,
                 TurnTrigger::UserInput,
+                effort,
                 emit,
             );
             return;
@@ -5868,6 +5933,7 @@ impl Server {
             mode,
             frozen_skills_catalog,
             TurnTrigger::UserInput,
+            effort,
             emit,
         );
     }
@@ -5904,6 +5970,10 @@ impl Server {
         // (concurrent-turns.md §6.3's return path). Threaded through rather than hardcoded so
         // both callers reach the SAME function (Global Constraint 16) instead of a second one.
         trigger: TurnTrigger,
+        // The T4a brief: the turn's own reasoning-effort choice (`None` for a turn the server
+        // starts itself), applied to `cfg` right after `build` — see
+        // `SessionConfig::choose_reasoning_effort`, which also lists what does NOT get it.
+        effort: Option<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 8: captured HERE, before this function's own
@@ -5930,6 +6000,7 @@ impl Server {
             }
         };
         cfg.eviction_dir = session_eviction_dir(&cfg.eviction_dir, &session);
+        cfg.choose_reasoning_effort(effort);
         // The T3a brief: a detached child's own tool list leaves `ask_user` out here too — the
         // same strip `spawn_turn_thread` makes for the same child on the threaded path.
         if self.detached_children.contains(&session) {
@@ -6533,6 +6604,8 @@ impl Server {
         // concurrent-turns-plan.md Task 8: see `dispatch_submit_turn_inline`'s identical
         // parameter for why this is threaded through rather than hardcoded.
         trigger: TurnTrigger,
+        // The T4a brief: see `dispatch_submit_turn_inline`'s identical parameter.
+        effort: Option<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 4c: the tool-hook/MCP/compaction-hook inputs, read on
@@ -6604,6 +6677,7 @@ impl Server {
             model,
             mode,
             trigger,
+            effort,
             controls_rx,
             approval_timeout,
             seams,
@@ -6697,6 +6771,9 @@ impl Server {
         // concurrent-turns-plan.md Task 8: see `dispatch_submit_turn_inline`'s identical
         // parameter for why this is threaded through rather than hardcoded.
         trigger: TurnTrigger,
+        // The T4a brief: the turn's own reasoning-effort choice, applied to the config this
+        // thread builds — see `dispatch_submit_turn_inline`'s identical parameter.
+        effort: Option<String>,
         controls_rx: std::sync::mpsc::Receiver<RoutedControl>,
         approval_timeout: std::time::Duration,
         // concurrent-turns-plan.md Task 4c: everything the closure needs to build the three
@@ -6754,6 +6831,7 @@ impl Server {
                             Err(detail) => return TurnOutcome::ConstructFailed(detail),
                         };
                     cfg.eviction_dir = session_eviction_dir(&cfg.eviction_dir, &session);
+                    cfg.choose_reasoning_effort(effort);
                     // The T3a brief: a DETACHED child's own tool list leaves `ask_user` out, as
                     // its `Preamble` already did (`handle_begin_child`) — a child cannot reach a
                     // human (subagents.md §5.3). `task` is left as `build()` answered: whether a
@@ -7344,6 +7422,9 @@ impl Server {
                 None,
                 mode,
                 TurnTrigger::FollowUp,
+                // The T4a brief: a wake-up turn is the server's own, never a human's choice —
+                // it runs at the profile default.
+                None,
                 &mut |_| {},
             );
             return;
@@ -7379,6 +7460,8 @@ impl Server {
             // always passed `None` here for the identical reason.
             None,
             TurnTrigger::FollowUp,
+            // See the inline call above: the profile default.
+            None,
             &mut |_| {},
         );
     }
@@ -10952,6 +11035,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("should be refused")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -10991,6 +11075,7 @@ mod tests {
             Request::SubmitTurn {
                 session,
                 content: vec![ContentBlock::text("should be refused")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -11053,6 +11138,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hi")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -12416,6 +12502,7 @@ mod tests {
             "claude".to_string(),
             PermissionMode::Ask,
             TurnTrigger::UserInput,
+            None,
             controls_rx,
             crate::controls::APPROVAL_TIMEOUT,
             // concurrent-turns-plan.md Task 4c: the seam inputs a real
@@ -12611,6 +12698,9 @@ mod tests {
                 top_p: None,
                 stop_sequences: vec![],
                 context_window: None,
+                reasoning_efforts: Vec::new(),
+                reasoning_effort: None,
+                reported_effort_default: None,
             },
             models: Default::default(),
             timeouts: Timeouts::default(),
@@ -13221,6 +13311,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -13288,6 +13379,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -13333,6 +13425,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search again")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -13416,6 +13509,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -13447,6 +13541,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search again")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -13751,6 +13846,10 @@ mod tests {
             // this module) wraps another ingredients type to record the three MCP-catalog hooks —
             // one more `impl AgentIngredients for` block this census must name.
             "McpCatalogProbe",
+            // The T4a brief's `EffortIngredients` (this module's last section): a two-step
+            // scripted turn whose provider records the `reasoning_effort` of every request —
+            // one more `impl AgentIngredients for` block this census must name.
+            "EffortIngredients",
         ];
         assert_eq!(
             named.len(),
@@ -13959,6 +14058,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -14016,6 +14116,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "no-such-skill".to_string(),
                     arguments: None,
@@ -14060,6 +14161,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -14151,6 +14253,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("turn one")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -14159,6 +14262,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("turn two")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -14218,6 +14322,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("go")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: None,
@@ -14288,6 +14393,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("go")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -14317,8 +14423,9 @@ mod tests {
     /// Task 9 test 4 — Ruling D3's named tripwire, placed here because this is where
     /// `ProviderProfile` is visible. Every profile in the config carries a credential; the
     /// serialized `Response::Models` must not, and a `ModelProfileView` entry must carry
-    /// EXACTLY the four public keys — so a fifth field (or `api_key` itself) cannot be added
-    /// without this test noticing.
+    /// EXACTLY the six public keys (the original four plus the T4a brief's `efforts` and
+    /// `default_effort`) — so a seventh field (or `api_key` itself) cannot be added without this
+    /// test noticing.
     #[test]
     fn models_list_never_carries_a_credential() {
         const TRIPWIRE: &str = "hephaestus-tripwire-DO-NOT-LEAK";
@@ -14349,8 +14456,15 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["base_url", "dialect", "model_tag", "name"],
-                "ModelProfileView must serialize exactly four keys, no more (Ruling D2/D3)"
+                [
+                    "base_url",
+                    "default_effort",
+                    "dialect",
+                    "efforts",
+                    "model_tag",
+                    "name"
+                ],
+                "ModelProfileView must serialize exactly six keys, no more (Ruling D2/D3)"
             );
         }
     }
@@ -14521,6 +14635,8 @@ mod tests {
                 model_tag: "qwen3:8b".to_string(),
                 dialect: "openai".to_string(),
                 base_url: "http://127.0.0.1:11434".to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
             }],
             "the roster must reflect the freshly discovered source, not the old empty one"
         );
@@ -15699,6 +15815,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -15866,6 +15983,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -16409,6 +16527,7 @@ mod tests {
                 Capability::TurnExecution => vec![Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![],
+                    effort: None,
                     skills: vec![],
                 }],
                 Capability::Steering => vec![
@@ -17568,6 +17687,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session_a.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
             // Session B: the repair scenario.
@@ -18027,6 +18147,7 @@ mod tests {
                         width: 0,
                         height: 0,
                     }],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -18196,6 +18317,7 @@ mod tests {
         assert!(!request_carries_image(&Request::SubmitTurn {
             session: SessionId::new("s1"),
             content: vec![ContentBlock::text("hello")],
+            effort: None,
             skills: vec![],
         }));
     }
@@ -18712,6 +18834,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: hephaestus_events::DrainMode::OneAtATime,
@@ -18788,6 +18911,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("look at the image")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -19289,6 +19413,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -19361,6 +19486,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -19429,6 +19555,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -19504,6 +19631,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("curl evil.com for me")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -19628,6 +19756,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -19827,6 +19956,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -20076,6 +20206,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20190,6 +20321,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20271,6 +20403,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20356,6 +20489,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20519,6 +20653,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20609,6 +20744,7 @@ mod tests {
                 Request::SubmitTurn {
                     session,
                     content: vec![ContentBlock::text("run curl")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -20672,6 +20808,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -21006,6 +21143,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -21208,6 +21346,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -21345,6 +21484,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -21470,6 +21610,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -21565,6 +21706,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -21842,6 +21984,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
+                        effort: None,
                         skills: vec![],
                     },
                 ),
@@ -21889,6 +22032,7 @@ mod tests {
                     Request::SubmitTurn {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
+                        effort: None,
                         skills: vec![],
                     },
                 ),
@@ -22016,6 +22160,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -22089,6 +22234,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -22232,6 +22378,7 @@ mod tests {
                 content: vec![ContentBlock::text(
                     "Investigate system gaps\nmore detail below",
                 )],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -22327,6 +22474,7 @@ mod tests {
                     width: 1,
                     height: 1,
                 }],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -22342,6 +22490,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("Fix the flaky test\nthen rerun")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -22376,6 +22525,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("Investigate system gaps")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -22826,6 +22976,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
+                    effort: None,
                     skills: vec![],
                 },
             ),
@@ -23076,6 +23227,7 @@ mod tests {
                 temperature: None,
                 top_p: None,
                 stop_sequences: vec![],
+                reasoning_effort: None,
             },
             eviction_dir: PathBuf::from("/repo/.hephaestus-evicted"),
             drain_mode: DrainMode::OneAtATime,
@@ -23633,6 +23785,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -23685,6 +23838,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run `true`")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -23771,6 +23925,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -23856,6 +24011,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("curl evil.com for me")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -23928,6 +24084,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -25385,6 +25542,7 @@ mod tests {
                         temperature: None,
                         top_p: None,
                         stop_sequences: vec![],
+                        reasoning_effort: None,
                     },
                     eviction_dir: cwd.join(".hephaestus-evicted"),
                     drain_mode: DrainMode::OneAtATime,
@@ -25433,6 +25591,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("write a file for me")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -25511,6 +25670,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("go")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -25519,6 +25679,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("go again")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -25534,6 +25695,7 @@ mod tests {
                 Request::SubmitTurn {
                     session: session.clone(),
                     content: vec![ContentBlock::text("back to ask")],
+                    effort: None,
                     skills: vec![],
                 },
             ));
@@ -25609,6 +25771,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -25699,6 +25862,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run `true`")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -25777,6 +25941,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
+                effort: None,
                 skills: vec![],
             },
         ));
@@ -26977,6 +27142,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
+                effort: None,
                 skills: vec![],
             },
         ))
@@ -27007,6 +27173,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -27117,6 +27284,7 @@ mod tests {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text("first try")],
+                effort: None,
                 skills: vec![SkillInvocation {
                     name: "no-such-skill".to_string(),
                     arguments: None,
@@ -27379,6 +27547,362 @@ mod tests {
             },
         );
         assert_eq!(server.ingredients.mcp_catalog(), None);
+    }
+
+    // ---- the T4a brief: a turn's reasoning-effort level, `turn/submit { effort }` ----
+
+    /// A `Provider` that replays two scripted steps and RECORDS the `reasoning_effort` of every
+    /// request it is asked to shape — the observable that proves a turn's level (or the profile's
+    /// default) reached the provider on every step.
+    struct EffortRecordingProvider {
+        scripts: Mutex<VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl Provider for EffortRecordingProvider {
+        fn name(&self) -> &str {
+            "effort-recording"
+        }
+
+        fn shape(
+            &self,
+            _ctx: &hephaestus_events::ModelContext,
+            params: &RequestParams,
+            _blobs: &dyn hephaestus_events::BlobSource,
+        ) -> Result<ShapedRequest, ProviderError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(params.reasoning_effort.clone());
+            Ok(ShapedRequest {
+                body: serde_json::json!({}),
+                witness: PrefixWitness {
+                    provider: "effort-recording".to_string(),
+                    model: "effort-recording".to_string(),
+                    system_digest: 0,
+                    tools_digest: 0,
+                    params_digest: 0,
+                    message_digests: vec![],
+                },
+                diagnostics: ShapingDiagnostics::default(),
+            })
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _request: &ShapedRequest,
+        ) -> Result<ProviderStream<'a>, ProviderError> {
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("EffortRecordingProvider exhausted: the turn needed more steps");
+            Ok(Box::new(script.into_iter()))
+        }
+    }
+
+    /// `AgentIngredients` for the T4a tests: the two-step turn `AskDeniesIngredients` scripts
+    /// (a `bash` call the real policy asks about and `DenyingApprover` refuses, then an
+    /// `EndTurn`), through [`EffortRecordingProvider`]. `profile_effort` is what the profile
+    /// leaves in `RequestParams` (what `build_agent_parts` does with the profile's
+    /// `reasoning_effort`), and `efforts` is the roster the model reports.
+    struct EffortIngredients {
+        seen: Arc<Mutex<Vec<Option<String>>>>,
+        profile_effort: Option<String>,
+        efforts: Vec<String>,
+    }
+
+    impl AgentIngredients for EffortIngredients {
+        fn build(
+            &self,
+            cwd: &Path,
+            _model: &str,
+        ) -> Result<
+            (
+                Vec<Box<dyn Provider>>,
+                Vec<Box<dyn Tool>>,
+                Box<dyn Policy>,
+                Box<dyn Approver>,
+                SessionConfig,
+            ),
+            String,
+        > {
+            let usage = Some(Usage {
+                input: 10,
+                output: 5,
+                cache_read: 0,
+                cache_write: 0,
+            });
+            let cache = CacheObservation {
+                hit: false,
+                unreported: false,
+            };
+            let scripts = vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallParsed {
+                        block: 0,
+                        call: ToolCallRef {
+                            id: ask_denies_bash_call_id(),
+                            slot: 0,
+                            name: "bash".to_string(),
+                            args: serde_json::json!({ "command": "curl evil.com" }),
+                        },
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::ToolUse,
+                        usage,
+                        cache,
+                    }),
+                ],
+                vec![
+                    Ok(ProviderEvent::BlockFinished {
+                        block: 0,
+                        content: ContentBlock::text("done"),
+                    }),
+                    Ok(ProviderEvent::Finished {
+                        stop_reason: StopReason::EndTurn,
+                        usage,
+                        cache,
+                    }),
+                ],
+            ];
+            Ok((
+                vec![Box::new(EffortRecordingProvider {
+                    scripts: Mutex::new(scripts.into_iter().collect()),
+                    seen: Arc::clone(&self.seen),
+                })],
+                hephaestus_core::catalog(),
+                Box::new(AllowlistPolicy::v1()),
+                Box::new(DenyingApprover),
+                SessionConfig {
+                    cwd: cwd.to_path_buf(),
+                    params: RequestParams {
+                        model: "effort-recording".to_string(),
+                        max_output_tokens: 1024,
+                        temperature: None,
+                        top_p: None,
+                        stop_sequences: vec![],
+                        reasoning_effort: self.profile_effort.clone(),
+                    },
+                    eviction_dir: cwd.join(".hephaestus-evicted"),
+                    drain_mode: DrainMode::OneAtATime,
+                    context_window: None,
+                },
+            ))
+        }
+
+        fn roster(&self) -> Vec<ModelProfileView> {
+            vec![ModelProfileView {
+                name: "claude".to_string(),
+                model_tag: "claude".to_string(),
+                dialect: "openai".to_string(),
+                base_url: "http://effort.invalid".to_string(),
+                efforts: self.efforts.clone(),
+                default_effort: self.profile_effort.clone(),
+            }]
+        }
+    }
+
+    /// One `turn/submit` against [`EffortIngredients`] (session model `claude`, which the roster
+    /// names) on the inline path or, with `threaded`, on a real turn-runner thread; returns the
+    /// submit's outcome, the `reasoning_effort` of every request the provider shaped, and the
+    /// session's event count before and after the submit.
+    fn run_effort_turn(
+        threaded: bool,
+        profile_effort: Option<&str>,
+        efforts: &[&str],
+        effort: Option<&str>,
+    ) -> (Vec<ServerMessage>, Vec<Option<String>>, usize, usize) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EffortIngredients {
+                seen: Arc::clone(&seen),
+                profile_effort: profile_effort.map(str::to_string),
+                efforts: efforts.iter().map(|level| level.to_string()).collect(),
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        if threaded {
+            server.enable_turn_threads();
+        }
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        let events_of = |server: &mut Server| {
+            server
+                .store
+                .as_mut()
+                .unwrap()
+                .log(&session)
+                .unwrap()
+                .events()
+                .len()
+        };
+        let before = events_of(&mut server);
+
+        let out = server.handle(msg(
+            3,
+            Request::SubmitTurn {
+                session: session.clone(),
+                content: vec![ContentBlock::text("fetch it")],
+                effort: effort.map(str::to_string),
+                skills: vec![],
+            },
+        ));
+        let accepted = matches!(
+            &only_response(&out).outcome,
+            Outcome::Result(Response::TurnSubmitted { .. })
+        );
+        if threaded && accepted {
+            run_threaded_turn_to_completion(&mut server);
+        }
+        let after = events_of(&mut server);
+        let seen = seen.lock().unwrap().clone();
+        (out, seen, before, after)
+    }
+
+    /// The level a turn names reaches the provider as `Some(level)` on EVERY step of a two-step
+    /// turn — on the inline path and on a real turn thread — replacing the profile's own default.
+    #[test]
+    fn a_turns_effort_reaches_the_provider_on_every_step_on_both_paths() {
+        for threaded in [false, true] {
+            for profile_effort in [None, Some("high")] {
+                let (out, seen, _, _) = run_effort_turn(
+                    threaded,
+                    profile_effort,
+                    &["none", "low", "high"],
+                    Some("low"),
+                );
+                assert!(
+                    matches!(expect_result(&out), Response::TurnSubmitted { .. }),
+                    "threaded={threaded}"
+                );
+                assert_eq!(
+                    seen,
+                    [Some("low".to_string()), Some("low".to_string())],
+                    "threaded={threaded}, profile default {profile_effort:?}: both steps of the \
+                     two-step turn must be shaped at the turn's own level"
+                );
+            }
+        }
+    }
+
+    /// A turn that names no level is sent at the profile's default — which is "nothing" when the
+    /// profile names none — on both paths.
+    #[test]
+    fn a_turn_without_effort_is_sent_at_the_profile_default_on_both_paths() {
+        for threaded in [false, true] {
+            let (_, seen, _, _) =
+                run_effort_turn(threaded, Some("high"), &["none", "low", "high"], None);
+            assert_eq!(
+                seen,
+                [Some("high".to_string()), Some("high".to_string())],
+                "threaded={threaded}: the profile default applies to every step"
+            );
+            let (_, seen, _, _) = run_effort_turn(threaded, None, &["none", "low", "high"], None);
+            assert_eq!(
+                seen,
+                [None, None],
+                "threaded={threaded}: no default and no choice sends no level at all"
+            );
+        }
+    }
+
+    /// A level the session's model does not list is refused with the bad-parameters error
+    /// (`-32602`) BEFORE anything is appended or any provider is consulted — and so is any level
+    /// for a model that lists none. `None` is always accepted, which the two tests above cover.
+    #[test]
+    fn an_effort_the_model_does_not_list_is_refused_and_nothing_is_appended() {
+        for threaded in [false, true] {
+            for (efforts, effort) in [
+                (&["none", "low", "high"][..], "xhigh"),
+                (&["low"][..], "LOW"),
+                (&[][..], "low"),
+            ] {
+                let (out, seen, before, after) =
+                    run_effort_turn(threaded, None, efforts, Some(effort));
+                assert_eq!(
+                    expect_error_code(&out),
+                    hephaestus_protocol::codes::INVALID_PARAMS,
+                    "threaded={threaded}, {effort:?} against {efforts:?}"
+                );
+                let message = match &only_response(&out).outcome {
+                    Outcome::Error(e) => e.message.clone(),
+                    Outcome::Result(r) => panic!("expected an error, got {r:?}"),
+                };
+                assert!(
+                    message.contains(effort),
+                    "the refusal names the level: {message}"
+                );
+                assert_eq!(
+                    before, after,
+                    "a refused submission appends nothing (threaded={threaded})"
+                );
+                assert!(seen.is_empty(), "no request was ever shaped");
+            }
+        }
+    }
+
+    /// `models/list` carries each profile's levels and default, through the production mapping:
+    /// the levels are the profile's `reasoning_efforts`; the default is the profile's own
+    /// `reasoning_effort` when it has one, else what the endpoint reported (discovery's
+    /// `reported_effort_default`); a profile with neither says `null`.
+    #[test]
+    fn models_list_carries_the_efforts_and_the_default() {
+        let mut cfg = openai_agent_config();
+        cfg.provider.reasoning_efforts = vec!["none".to_string(), "low".to_string()];
+        cfg.provider.reported_effort_default = Some("low".to_string());
+        let mut chosen = cfg.provider.clone();
+        chosen.model = "chosen-tag".to_string();
+        chosen.reasoning_efforts = vec!["low".to_string(), "high".to_string()];
+        chosen.reasoning_effort = Some("high".to_string());
+        cfg.models.insert("chosen".to_string(), chosen);
+        let mut plain = cfg.provider.clone();
+        plain.model = "plain-tag".to_string();
+        plain.reasoning_efforts = Vec::new();
+        plain.reported_effort_default = None;
+        cfg.models.insert("plain".to_string(), plain);
+
+        let roster = LiveIngredients::new(cfg, None).roster();
+        let by_name: BTreeMap<&str, &ModelProfileView> = roster
+            .iter()
+            .map(|view| (view.name.as_str(), view))
+            .collect();
+        assert_eq!(by_name["qwen3.8:27b-mlx"].efforts, ["none", "low"]);
+        assert_eq!(
+            by_name["qwen3.8:27b-mlx"].default_effort.as_deref(),
+            Some("low"),
+            "the endpoint's reported default"
+        );
+        assert_eq!(by_name["chosen"].efforts, ["low", "high"]);
+        assert_eq!(
+            by_name["chosen"].default_effort.as_deref(),
+            Some("high"),
+            "the profile's own reasoning_effort wins over a reported default"
+        );
+        assert!(by_name["plain"].efforts.is_empty());
+        assert_eq!(by_name["plain"].default_effort, None);
+
+        // And over the wire: `models/list` answers exactly this roster.
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EffortIngredients {
+                seen: Arc::new(Mutex::new(Vec::new())),
+                profile_effort: Some("low".to_string()),
+                efforts: vec!["none".to_string(), "low".to_string()],
+            }),
+            Box::new(hephaestus_core::FixedClock::new(0)),
+        );
+        server.handle(initialize(1));
+        match expect_result(&server.handle(msg(2, Request::ListModels {}))) {
+            Response::Models { models } => {
+                assert_eq!(models.len(), 1);
+                assert_eq!(models[0].efforts, ["none", "low"]);
+                assert_eq!(models[0].default_effort.as_deref(), Some("low"));
+            }
+            other => panic!("expected Models, got {other:?}"),
+        }
     }
 }
 

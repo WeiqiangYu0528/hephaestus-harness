@@ -972,6 +972,7 @@ mod tests {
             temperature: None,
             top_p: None,
             stop_sequences: vec![],
+            reasoning_effort: None,
         }
     }
 
@@ -3156,6 +3157,7 @@ mod tests {
                 temperature: None,
                 top_p: None,
                 stop_sequences: vec![],
+                reasoning_effort: None,
             },
             eviction_dir: dir.join("evicted"),
             drain_mode: hephaestus_events::DrainMode::OneAtATime,

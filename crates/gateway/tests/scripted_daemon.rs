@@ -557,6 +557,7 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -681,6 +682,7 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("keep going")],
+            effort: None,
             skills: vec![],
         },
     );

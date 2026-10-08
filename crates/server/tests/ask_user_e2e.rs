@@ -276,6 +276,7 @@ impl AgentIngredients for Ingredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -536,6 +537,7 @@ impl Client {
             Request::SubmitTurn {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
+                effort: None,
                 skills: vec![],
             },
         );
@@ -1498,6 +1500,7 @@ fn the_inline_path_answers_nobody_to_ask_instead_of_deadlocking() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("pick a database")],
+            effort: None,
             skills: vec![],
         },
     ));

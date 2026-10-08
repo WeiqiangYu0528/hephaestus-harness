@@ -151,6 +151,7 @@ impl AgentIngredients for QueueIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -527,6 +528,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -688,6 +690,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date again")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -921,6 +924,7 @@ fn disconnect_during_approval_wait_closes_the_turn_durably() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
+            effort: None,
             skills: vec![],
         },
     );

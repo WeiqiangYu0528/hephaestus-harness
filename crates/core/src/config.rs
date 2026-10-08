@@ -90,6 +90,18 @@ pub const DISCOVERY_RESPONSE_TIMEOUT_MS: u64 = 5_000;
 /// `hephaestus.toml` — discovery is the zero-config path, not the only path.
 pub const DISCOVERY_MODEL_CAP: usize = 20;
 
+/// The largest `POST /api/show` reply discovery will parse, per model, when it asks Ollama
+/// which reasoning-effort levels a model accepts. A longer body is treated as malformed — "no
+/// levels" — never parsed.
+///
+/// PROVENANCE: MEASURED LOCALLY — `qwen3.8:27b-mlx` on Ollama 0.34.4 answered 24,262 bytes on
+/// 2026-10-08, 23 KB of it the model's `license` and `modelfile` text; the reply carries no
+/// weights and nothing else that grows with the model. 1 MiB is about forty times that: no real
+/// reply is cut off, while an endpoint that answers a startup probe with something enormous
+/// cannot make discovery parse it, twenty times over. (`ureq` itself stops reading any one
+/// `read_to_string` body at 10 MiB, which is the transport's own bound on the bytes held.)
+pub const DISCOVERY_SHOW_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// The percent of the body budget (compaction.md §2.4) at which the preventive compaction
 /// trigger fires.
 ///
@@ -360,6 +372,25 @@ pub struct SessionConfig {
     /// than defaulting one: both directions of a wrong guessed window are harmful, so an absent
     /// window is reported as `Readiness::NoContextWindow`, never silently substituted.
     pub context_window: Option<u32>,
+}
+
+impl SessionConfig {
+    /// Applies one turn's own reasoning-effort choice to the requests this config shapes: the
+    /// level a request uses is the turn's choice if it made one, else the profile's default
+    /// (what [`crate::ingredients::build_agent_parts`] left in `params.reasoning_effort`), else
+    /// nothing — and `None` here leaves the profile's default exactly as it was.
+    ///
+    /// `server` calls this once, right after `AgentIngredients::build`, for an ordinary
+    /// `turn/submit` on both turn paths (threaded and inline). Nothing else does: a child
+    /// session builds its own `SessionConfig` and keeps the profile default, so does a manual
+    /// `turn/compact`, and the wake-up turn the server starts when a background child settles.
+    /// A compaction pass that runs INSIDE a turn shares that turn's config and so its level;
+    /// its summary request is shaped from the same `params` as the turn's steps.
+    pub fn choose_reasoning_effort(&mut self, effort: Option<String>) {
+        if effort.is_some() {
+            self.params.reasoning_effort = effort;
+        }
+    }
 }
 
 #[cfg(test)]

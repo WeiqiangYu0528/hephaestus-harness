@@ -103,6 +103,7 @@ pub fn load_with_env(
     if let Some(cfg) = &cfg {
         check_unreachable_profiles(cfg)?;
         check_context_windows(cfg)?;
+        check_reasoning_efforts(cfg)?;
     }
 
     Ok(cfg)
@@ -283,6 +284,35 @@ fn check_context_windows(cfg: &AgentConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Fails loud on a `reasoning_effort` that is not one of the same profile's own non-empty
+/// `reasoning_efforts`, on the default `[provider]` profile or any `[models.<name>]` table (the
+/// T4a brief): the file says the model accepts exactly those levels and then asks every turn to
+/// be sent at one it does not, so the endpoint would silently fall back to the model's default
+/// (Ollama's documented behaviour for an unknown name) and the setting would do nothing. Same
+/// hard-stop treatment as a shadowed `[models.*]` key or a zero `context_window`, and checked
+/// at the same point. A `reasoning_effort` beside an EMPTY `reasoning_efforts` is accepted: the
+/// file lists no levels, so there is nothing for it to disagree with.
+fn check_reasoning_efforts(cfg: &AgentConfig) -> Result<(), String> {
+    fn check(table: &str, profile: &ProviderProfile) -> Result<(), String> {
+        let Some(effort) = &profile.reasoning_effort else {
+            return Ok(());
+        };
+        if profile.reasoning_efforts.is_empty() || profile.reasoning_efforts.contains(effort) {
+            return Ok(());
+        }
+        Err(format!(
+            "{table}.reasoning_effort is {effort:?}, which is not one of {table}.reasoning_efforts \
+             ({}) — name one of those levels, or add it to the list",
+            profile.reasoning_efforts.join(", ")
+        ))
+    }
+    check("[provider]", &cfg.provider)?;
+    for (key, profile) in &cfg.models {
+        check(&format!("[models.{key}]"), profile)?;
+    }
+    Ok(())
+}
+
 /// Applies env > file precedence in place. An existing config (from a parsed file) gets its
 /// `base_url`/`model`/`api_key` overwritten by whichever of the three vars are set and
 /// non-empty.
@@ -356,6 +386,9 @@ fn env_only_config(
             // "never invent one" discipline as `discovery::profile_for` (compaction-plan.md
             // Task 10, Constraint 9/§12 Q1).
             context_window: None,
+            reasoning_efforts: Vec::new(),
+            reasoning_effort: None,
+            reported_effort_default: None,
         },
         // Env alone can only name ONE endpoint; named profiles exist only in a file.
         models: std::collections::BTreeMap::new(),

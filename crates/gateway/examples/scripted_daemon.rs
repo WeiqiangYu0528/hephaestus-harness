@@ -656,6 +656,9 @@ fn setup_mcp(cwd: &Path, state_dir: &Path) -> Result<McpBundle, String> {
             top_p: None,
             stop_sequences: vec![],
             context_window: None,
+            reasoning_efforts: Vec::new(),
+            reasoning_effort: None,
+            reported_effort_default: None,
         },
         models: std::collections::BTreeMap::new(),
         timeouts: Timeouts::default(),
@@ -1658,6 +1661,7 @@ impl AgentIngredients for QueueIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -1680,13 +1684,37 @@ impl AgentIngredients for QueueIngredients {
     /// spec written against this daemon could ever get past that screen. A one-entry roster is
     /// the minimal fix that makes the daemon's own advertised capability match what it can
     /// actually do (serve a session with the model `build()` unconditionally uses).
+    ///
+    /// T4b (the thinking-level picker, `web/tests/e2e/thinking-level.spec.ts`): the roster now has
+    /// TWO entries. The first, the default every session starts on, lists the thinking levels the
+    /// maintainer's own local model reports (`none`, `low`, `medium`, `xhigh`, default `medium` --
+    /// the T4b brief's "Default · Medium, Off, Low, Medium, Extra high"), so the composer's chip
+    /// has something to show. The second lists none, so the spec can switch to it through the
+    /// model chip and see the chip go away. Switching works against this daemon even though
+    /// `build()` ignores its model argument: `session/create { model }` stores the name it is given,
+    /// and the client reads `SessionSummary::model` back from that, not from `build()`'s config.
     fn roster(&self) -> Vec<ModelProfileView> {
-        vec![ModelProfileView {
-            name: "scripted-daemon".to_string(),
-            model_tag: "scripted-daemon".to_string(),
-            dialect: "anthropic".to_string(),
-            base_url: "http://127.0.0.1:0".to_string(),
-        }]
+        vec![
+            ModelProfileView {
+                name: "scripted-daemon".to_string(),
+                model_tag: "scripted-daemon".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "http://127.0.0.1:0".to_string(),
+                efforts: ["none", "low", "medium", "xhigh"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                default_effort: Some("medium".to_string()),
+            },
+            ModelProfileView {
+                name: "scripted-plain".to_string(),
+                model_tag: "scripted-plain".to_string(),
+                dialect: "anthropic".to_string(),
+                base_url: "http://127.0.0.1:0".to_string(),
+                efforts: Vec::new(),
+                default_effort: None,
+            },
+        ]
     }
 
     /// skills-plan.md Task 17 (this file's own header doc has the full rationale): always

@@ -6,8 +6,10 @@
 /// Everything about a request that is not the projected context. Supplied by `core` from the
 /// merged config (design.md 4.1); this crate has no defaults for any of it.
 ///
-/// No `thinking` / reasoning-effort field in v1: design.md 1.7, additions earn their place, and
-/// nothing in the v1 cut-line requests extended thinking (spec §2.1).
+/// The one thinking-related field is `reasoning_effort`: a level NAME the OpenAI-compatible
+/// dialect sends as a request field. There is still no extended-thinking BUDGET field and
+/// nothing requests extended thinking from Anthropic: that needs signed thinking blocks carried
+/// through tool use, and design.md 1.7 says additions earn their place (spec §2.1).
 #[derive(Clone, PartialEq, Debug)]
 pub struct RequestParams {
     /// The model identifier to request.
@@ -21,6 +23,16 @@ pub struct RequestParams {
     pub top_p: Option<f32>,
     /// Sequences that stop generation when produced.
     pub stop_sequences: Vec<String>,
+    /// How hard the model should think, as the level name the endpoint accepts (`"low"`,
+    /// `"medium"`, `"xhigh"`, `"none"`, ...). The names are whatever the model reports: this
+    /// crate holds no list of them. `None` sends no field at all, so the model runs at its own
+    /// default. Only the OpenAI-compatible dialect sends it, as the top-level
+    /// `reasoning_effort` request field; the Anthropic dialect drops it (see `shape_anthropic`).
+    /// A request field, never prompt text, as in the peer harnesses: Codex sends
+    /// `reasoning: { effort }` (`codex-rs/codex-api/src/common.rs`, `struct Reasoning`) and
+    /// OpenCode maps one `reasoningEffort` setting per provider
+    /// (`packages/opencode/src/provider/transform.ts`).
+    pub reasoning_effort: Option<String>,
 }
 
 /// Endpoint identity and credentials. This crate reads NO environment variable and NO file:

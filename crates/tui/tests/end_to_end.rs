@@ -2105,6 +2105,7 @@ impl AgentIngredients for QueueIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 // What `App::send_steer` requests, and what the server refuses to

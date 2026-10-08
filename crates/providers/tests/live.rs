@@ -156,6 +156,7 @@ fn live_anthropic_one_turn() {
         temperature: None,
         top_p: None,
         stop_sequences: vec![],
+        reasoning_effort: None,
     };
 
     let shaped = provider
@@ -184,6 +185,7 @@ fn live_anthropic_cache_prefix_hits_on_second_request() {
         temperature: None,
         top_p: None,
         stop_sequences: vec![],
+        reasoning_effort: None,
     };
 
     let shaped_first = provider
@@ -249,6 +251,7 @@ fn live_openai_compatible_one_turn() {
         temperature: None,
         top_p: None,
         stop_sequences: vec![],
+        reasoning_effort: None,
     };
 
     let shaped = provider

@@ -44,6 +44,33 @@ pub trait Transport {
             retry_after_ms: None,
         })
     }
+
+    /// POST a small JSON body and return the whole JSON answer — not a stream. Today's one
+    /// caller is zero-config discovery asking Ollama's `POST /api/show` which reasoning-effort
+    /// levels a model accepts. Errors are the same as [`get_json`](Transport::get_json)'s: a
+    /// non-2xx status is `Err(ProviderError)` with the body read and classified.
+    ///
+    /// Default implementation refuses honestly, exactly as `get_json`'s does: the streaming
+    /// fixture transports (`tests/end_to_end.rs`) and every fake `Transport` in `core` and
+    /// `server` exist to script SSE bodies and never issue this POST, so none of them is forced
+    /// to carry a dead method — while any transport that IS asked to POST JSON without
+    /// overriding this reports itself rather than pretending the endpoint answered.
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        provider: &str,
+    ) -> Result<String, ProviderError> {
+        let _ = (url, headers, body);
+        Err(ProviderError {
+            class: ErrorClass::Transport,
+            provider: provider.to_string(),
+            message: "this Transport does not implement post_json".to_string(),
+            status: None,
+            retry_after_ms: None,
+        })
+    }
 }
 
 /// `ureq`-backed transport.
@@ -157,46 +184,80 @@ impl Transport for UreqTransport {
         let response = request
             .call()
             .map_err(|err| transport_error(provider, &err))?;
-
-        let status = response.status().as_u16();
-        // Read the whole (small) body, then decide. A listing response is a bounded JSON
-        // document, not a stream; the read below runs under the per-request
-        // `timeout_recv_body` set above. On a 2xx the read error PROPAGATES — a body that
-        // timed out or died mid-read must be an `Err`, never a silently empty `Ok` (the
-        // stalled-body test below pins this); on a non-2xx the body is best-effort context
-        // for the error message, so there `unwrap_or_default` is honest.
-        let (parts, mut ureq_body) = response.into_parts();
-        let body_result = ureq_body.read_to_string();
-        if (200..300).contains(&status) {
-            return body_result.map_err(|err| transport_error(provider, &err));
-        }
-        let text = body_result.unwrap_or_default();
-
-        let response_headers: Vec<(String, String)> = parts
-            .headers
-            .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|v| (name.as_str().to_string(), v.to_string()))
-            })
-            .collect();
-        let wire = WireError::parse(&text);
-        let class = classify(Some(status), &wire);
-        let message = wire
-            .message
-            .clone()
-            .unwrap_or_else(|| format!("HTTP {status}"));
-
-        Err(ProviderError {
-            class,
-            provider: provider.to_string(),
-            message,
-            status: Some(status),
-            retry_after_ms: retry_after_ms(&response_headers),
-        })
+        json_response_text(provider, response)
     }
+
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        provider: &str,
+    ) -> Result<String, ProviderError> {
+        // The same trap `get_json` documents: the agent's `timeout_recv_response` bounds HEADERS
+        // ONLY, so the per-request `timeout_recv_body` is what stops a host that answers with
+        // headers and then stalls from hanging this call (and with it the discovery probe that
+        // makes it) forever. `post_json_bounds_a_stalled_body_read` pins it.
+        let mut request = self
+            .agent
+            .post(url)
+            .config()
+            .timeout_recv_body(Some(self.recv_body_timeout))
+            .build();
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+
+        let response = request
+            .send(body)
+            .map_err(|err| transport_error(provider, &err))?;
+        json_response_text(provider, response)
+    }
+}
+
+/// The tail `get_json` and `post_json` share: a whole (small) JSON body for a 2xx, a classified
+/// `Err` otherwise. A listing or an `/api/show` answer is a bounded JSON document, not a
+/// stream; the read below runs under the per-request `timeout_recv_body` the caller set, and
+/// `ureq` itself caps `read_to_string` at 10 MiB. On a 2xx the read error PROPAGATES — a body
+/// that timed out or died mid-read must be an `Err`, never a silently empty `Ok` (the
+/// stalled-body tests pin this); on a non-2xx the body is best-effort context for the error
+/// message, so there `unwrap_or_default` is honest.
+fn json_response_text(
+    provider: &str,
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<String, ProviderError> {
+    let status = response.status().as_u16();
+    let (parts, mut ureq_body) = response.into_parts();
+    let body_result = ureq_body.read_to_string();
+    if (200..300).contains(&status) {
+        return body_result.map_err(|err| transport_error(provider, &err));
+    }
+    let text = body_result.unwrap_or_default();
+
+    let response_headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|v| (name.as_str().to_string(), v.to_string()))
+        })
+        .collect();
+    let wire = WireError::parse(&text);
+    let class = classify(Some(status), &wire);
+    let message = wire
+        .message
+        .clone()
+        .unwrap_or_else(|| format!("HTTP {status}"));
+
+    Err(ProviderError {
+        class,
+        provider: provider.to_string(),
+        message,
+        status: Some(status),
+        retry_after_ms: retry_after_ms(&response_headers),
+    })
 }
 
 /// Maps a failure that happened before a response was received (connect, TLS, DNS, a timeout on
@@ -230,10 +291,10 @@ mod tests {
         })
     }
 
-    /// Reads and discards an HTTP/1.1 request off `stream`: the header block, then exactly
-    /// `Content-Length` more bytes if the request carried a body. Purely to drain the socket so
-    /// the client's write doesn't block; the fixture server never inspects the request.
-    fn drain_request(stream: &mut TcpStream) {
+    /// Reads an HTTP/1.1 request off `stream`: the header block, then exactly `Content-Length`
+    /// more bytes if the request carried a body. Mostly to drain the socket so the client's
+    /// write doesn't block; returns the request body for the one test that looks at it.
+    fn drain_request(stream: &mut TcpStream) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 512];
         loop {
@@ -253,13 +314,14 @@ mod tests {
                         .flatten()
                 })
                 .unwrap_or(0);
-            let already_read = buf.len() - (header_end + 4);
-            let remaining = content_length.saturating_sub(already_read);
+            let mut request_body = buf[header_end + 4..].to_vec();
+            let remaining = content_length.saturating_sub(request_body.len());
             if remaining > 0 {
-                let mut discard = vec![0u8; remaining];
-                stream.read_exact(&mut discard).expect("read request body");
+                let mut rest = vec![0u8; remaining];
+                stream.read_exact(&mut rest).expect("read request body");
+                request_body.extend_from_slice(&rest);
             }
-            return;
+            return request_body;
         }
     }
 
@@ -505,6 +567,81 @@ mod tests {
         let url = format!("http://{addr}/v1/models");
         let started = Instant::now();
         let result = transport.get_json(&url, &[], "test");
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "a stalled body must be an Err, not a hang");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the recv-body deadline must bound the stall (took {elapsed:?})"
+        );
+
+        handle.join().expect("handler thread");
+    }
+
+    /// `post_json` over a real socket: the request body reaches the server, and a 200 with a
+    /// JSON body comes back as the body text, whole. The server answers with the request body it
+    /// received, so a `Ok(text)` equal to what was sent proves both directions at once.
+    #[test]
+    fn loopback_post_json_sends_the_body_and_returns_the_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request_body = drain_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 content-type: application/json\r\n\
+                 content-length: {}\r\n\
+                 \r\n",
+                request_body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(&request_body).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let transport = test_transport();
+        let url = format!("http://{addr}/api/show");
+        let sent = br#"{"model":"qwen3.8:27b-mlx"}"#;
+        let headers = [("content-type", "application/json".to_string())];
+        let text = transport
+            .post_json(&url, &headers, sent, "test")
+            .expect("200 response");
+        assert_eq!(text.as_bytes(), sent);
+
+        handle.join().expect("handler thread");
+    }
+
+    /// `post_json` has the trap `get_json`'s doc comment names: `timeout_recv_response` bounds
+    /// HEADERS ONLY in `ureq` 3, so a host that sends headers promptly and then stalls mid-body
+    /// would hang the call forever. The per-request `timeout_recv_body` is the fix; this pins it
+    /// for the POST twin exactly as `get_json_bounds_a_stalled_body_read` does for the GET.
+    #[test]
+    fn post_json_bounds_a_stalled_body_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            drain_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: application/json\r\n\
+                      content-length: 64\r\n\
+                      \r\n\
+                      {\"da",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(4));
+        });
+
+        let transport = test_transport(); // 2s response budget = 2s recv-body budget
+        let url = format!("http://{addr}/api/show");
+        let started = Instant::now();
+        let result = transport.post_json(&url, &[], b"{}", "test");
         let elapsed = started.elapsed();
 
         assert!(result.is_err(), "a stalled body must be an Err, not a hang");

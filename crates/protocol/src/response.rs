@@ -726,7 +726,7 @@ pub enum CompactionUnavailable {
 
 /// One selectable model profile, as the server's configuration holds it (spec §4.2, Ruling D2:
 /// carry the parts, never a rendered label — a server must not decide a client's presentation
-/// string). A **hand-built DTO with exactly these four fields and no blanket conversion from
+/// string). A **hand-built DTO with exactly these six fields and no blanket conversion from
 /// `hephaestus_core::ingredients::ProviderProfile`** (Ruling D3): that omission is what stops
 /// `api_key` from ever crossing this seam by accident, however `ProviderProfile` grows.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
@@ -742,6 +742,19 @@ pub struct ModelProfileView {
     pub dialect: String,
     /// Origin only, e.g. `"http://127.0.0.1:11434"`.
     pub base_url: String,
+    /// The reasoning-effort levels this model accepts, in the order to show them (`"none"`,
+    /// `"low"`, `"medium"`, ...) — the model's own names, as it reported them (Ollama's
+    /// `/api/show`) or as the profile's `reasoning_efforts` lists them, never a fixed list.
+    /// EMPTY means the model reports none: show no picker, and `turn/submit`'s `effort` must
+    /// stay `null` (any level is refused `-32602`). A level named here is the only kind
+    /// `turn/submit` accepts for a session of this model.
+    pub efforts: Vec<String>,
+    /// What the model does when a turn names no level, when that is known: the profile's own
+    /// `reasoning_effort` (what the server sends when the turn does not choose), else the
+    /// level the endpoint reported as the model's default (Ollama's `thinking.default`). `null`
+    /// when neither is known — "the model's own default" is then all that can be said. Not
+    /// necessarily one of `efforts`: it is what the endpoint reported, shown as-is.
+    pub default_effort: Option<String>,
 }
 
 /// A summary of one session, as returned by `session/list`.
@@ -1155,6 +1168,8 @@ mod tests {
                     model_tag: "claude-x".to_string(),
                     dialect: "anthropic".to_string(),
                     base_url: "http://127.0.0.1:11434".to_string(),
+                    efforts: Vec::new(),
+                    default_effort: None,
                 }],
             },
         );
@@ -2049,7 +2064,8 @@ mod tests {
 
     /// T9 test 1 (spec §4.2's wire shape, both directions): `models/list` sends `params: {}`
     /// (not absent — an empty struct, not a unit variant), and `Response::Models` carries
-    /// exactly the four `ModelProfileView` fields per entry.
+    /// exactly the six `ModelProfileView` fields per entry (the T4a brief added `efforts` and
+    /// `default_effort` to spec §4.2's original four).
     #[test]
     fn models_list_serde_shape() {
         let request_json = serde_json::to_value(Request::ListModels {}).unwrap();
@@ -2066,6 +2082,8 @@ mod tests {
                 model_tag: "claude-sonnet-4-5".to_string(),
                 dialect: "anthropic".to_string(),
                 base_url: "https://api.anthropic.com".to_string(),
+                efforts: vec!["none".to_string(), "low".to_string()],
+                default_effort: Some("low".to_string()),
             }],
         };
         let value = serde_json::to_value(&response).unwrap();
@@ -2078,9 +2096,45 @@ mod tests {
                     "model_tag": "claude-sonnet-4-5",
                     "dialect": "anthropic",
                     "base_url": "https://api.anthropic.com",
+                    "efforts": ["none", "low"],
+                    "default_effort": "low",
                 }]
             })
         );
+    }
+
+    /// The T4a brief's request half: `turn/submit` carries `effort` as a plain string (or
+    /// `null`), and a frame that omits it — `#[serde(default)]`, like `skills` — decodes as
+    /// `None`, the turn that does not choose.
+    #[test]
+    fn submit_turn_effort_serde_shape() {
+        let chosen = Request::SubmitTurn {
+            session: SessionId::new("s1"),
+            content: vec![],
+            skills: vec![],
+            effort: Some("low".to_string()),
+        };
+        let json = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(json["params"]["effort"], "low");
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), chosen);
+
+        let omitted: Request = serde_json::from_value(serde_json::json!({
+            "method": "turn/submit",
+            "params": {"session": "s1", "content": []},
+        }))
+        .unwrap();
+        assert!(
+            matches!(omitted, Request::SubmitTurn { effort: None, .. }),
+            "an omitted effort is None: {omitted:?}"
+        );
+        let null_effort = serde_json::to_value(Request::SubmitTurn {
+            session: SessionId::new("s1"),
+            content: vec![],
+            skills: vec![],
+            effort: None,
+        })
+        .unwrap();
+        assert!(null_effort["params"]["effort"].is_null());
     }
 
     /// skills.md §7.1: `skill/list` sends `params: {"session": "s1"}`, and `Response::Skills`

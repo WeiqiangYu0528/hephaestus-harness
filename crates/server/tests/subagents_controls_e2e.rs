@@ -296,6 +296,7 @@ impl AgentIngredients for GatedSubagentIngredients {
                     temperature: None,
                     top_p: None,
                     stop_sequences: vec![],
+                    reasoning_effort: None,
                 },
                 eviction_dir: cwd.join(".hephaestus-evicted"),
                 drain_mode: DrainMode::OneAtATime,
@@ -644,6 +645,7 @@ fn interrupt_during_a_child_ends_child_then_parent_in_pinned_order() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -774,6 +776,7 @@ fn steer_during_a_child_never_reaches_the_child_and_lands_on_the_parent() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
+            effort: None,
             skills: vec![],
         },
     );
@@ -920,6 +923,7 @@ fn subscribing_to_the_child_while_it_runs_streams_its_remainder_live() {
         Request::SubmitTurn {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
+            effort: None,
             skills: vec![],
         },
     );
