@@ -169,6 +169,8 @@ export const SLOT_BOUND = [
   "stream/subscribe",
   "stream/unsubscribe",
   "turn/submit",
+  "team/submit",
+  "goal/submit",
   "blob/put",
   "blob/get",
   "turn/diff",
@@ -197,8 +199,10 @@ export const SLOT_BOUND = [
  * `turn/submit` that occupies the ordinary slot would never be sent and the question would wait
  * out its timeout. The server treats it as a control method too -- it names no session and is
  * answered while a turn runs. `runtime/slot.ts`'s `isControlMethod` is the second list this
- * addition touches: it is what routes the reply back as a `control_reply`. */
-export const CONTROL = ["approval/respond", "question/respond", "turn/steer", "turn/interrupt"] as const;
+ * addition touches: it is what routes the reply back as a `control_reply`.
+ * Local diagnostics also bypass the ordinary slot so a cold load or a
+ * comparison cannot delay the next prompt or consume its reply. */
+export const CONTROL = ["goal/control", "team/activity", "team/mode", "turn/preview", "session/search", "models/warm", "turn/compare", "approval/respond", "question/respond", "turn/steer", "turn/interrupt"] as const;
 
 /** PROVENANCE: NONE -- not a measured value, a closed list (Amendment 3's own table): every
  * `Request::METHODS` entry no web-client code path ever reaches. `log/append` is absent from

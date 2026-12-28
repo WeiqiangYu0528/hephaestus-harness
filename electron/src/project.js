@@ -170,16 +170,13 @@ export function userDataOverride(env) {
 
 /**
  * @typedef {{ canceled: boolean, filePaths: string[] }} OpenDialogResult
- * @typedef {(options: { properties: string[] }) => Promise<OpenDialogResult>} DialogFn
+ * @typedef {(options: { title: string, message: string, buttonLabel: string, properties: string[] }) => Promise<OpenDialogResult>} DialogFn
  */
 
 /**
- * Shows the OS's own folder picker (mac-app.md §5.4: `dialog.showOpenDialog({ properties:
- * ["openDirectory"] })`) via `dialogFn`, injected by the caller (real Electron's
- * `dialog.showOpenDialog` in `main.js`; a fake in `project.test.js`) rather than imported here --
- * this module never touches Electron state. Returns the chosen path UNCHANGED, or `null` on
- * cancel -- deliberately no validation of the path itself: `gui.js`'s `spawnGui` already owns
- * the one cwd guard (spec §2.5), and this function passing a raw, unvalidated path through is
+ * Label the native picker on macOS (message) and other platforms (title).
+ * The dialog is injected so tests can exercise the options without a window.
+ * The project guard in gui.js validates the selected path. Returning it verbatim is
  * what keeps that the ONLY guard rather than a second one that could disagree with it
  * (mac-app-plan.md Task 6 test 5).
  *
@@ -187,7 +184,9 @@ export function userDataOverride(env) {
  * @returns {Promise<string | null>}
  */
 export async function chooseProjectDirectory(dialogFn) {
-  const result = await dialogFn({ properties: ["openDirectory"] });
+  // macOS shows the message above the browser. Other platforms use the title.
+  const title = "Choose a project for Hephaestus";
+  const result = await dialogFn({ title, message: title, buttonLabel: "Choose Project", properties: ["openDirectory"] });
   if (!result || result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
     return null;
   }

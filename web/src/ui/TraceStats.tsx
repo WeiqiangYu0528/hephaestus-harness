@@ -4,10 +4,10 @@
 //
 // `traceStatsLine` returns ONE joined string, but §4.6/§4.9 both ask for something finer: "Every
 // figure is hoverable and every hover says where the number came from" and "each figure carries
-// `title` AND `aria-describedby`" -- a single blob of text cannot carry nine independent hover
+// `title` AND `aria-describedby`" -- a single blob of text cannot carry independent hover
 // targets. This file does not re-implement `traceStatsLine`'s FORMATTING (every number here is
 // built by `formatDuration`/`formatTokensPerSecond`/`formatCacheHitPercent`/`formatTokenCount`,
-// reused as-is, Global Constraint 10) -- it re-derives which of the nine `TraceFigure`s are
+// reused as-is, Global Constraint 10) -- it re-derives which `TraceFigure`s are
 // currently GATED IN, using the identical `> 0`/`cacheReported` checks `traceStatsLine` itself
 // applies (`traceFormat.ts`'s own table), so each one can carry its own `title` +
 // `aria-describedby` (`traceFigureProvenance`, already built for exactly this). The top-level
@@ -39,6 +39,9 @@ function buildRegisters(stats: TraceStatsData, tokens: TraceTokenTotals | null):
   }
   if (stats.llmMs > 0) {
     durations.push({ figure: "llmMs", text: `LLM ${formatDuration(stats.llmMs)}` });
+  }
+  if (stats.approvalMs > 0) {
+    durations.push({ figure: "approvalMs", text: `approval ${formatDuration(stats.approvalMs)}` });
   }
   if (stats.toolUnionMs > 0) {
     durations.push({ figure: "toolUnionMs", text: `tools ${formatDuration(stats.toolUnionMs)}` });

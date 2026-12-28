@@ -24,7 +24,7 @@ test("windowChromeOptions", async (t) => {
       titleBarStyle: "hiddenInset",
       trafficLightPosition: { x: 16, y: 16 },
       titleBarOverlay: true,
-      backgroundColor: "#1C1C1E",
+      backgroundColor: "#08090B",
     });
   });
 
@@ -33,7 +33,7 @@ test("windowChromeOptions", async (t) => {
   });
 
   await t.test("win32: only backgroundColor -- today's default frame is untouched", () => {
-    assert.deepEqual(windowChromeOptions("win32", true), { backgroundColor: "#1C1C1E" });
+    assert.deepEqual(windowChromeOptions("win32", true), { backgroundColor: "#08090B" });
   });
 
   await t.test(

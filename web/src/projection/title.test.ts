@@ -152,7 +152,8 @@ describe("sessionTitle -- the cap", () => {
     ["one over the cap loses its last character", [text(`${a50}a`)], a50],
     ["a 1000-character line is cut to the cap", [text("z".repeat(1000))], "z".repeat(50)],
     // No second trim after the cap: the 50th character here is the space, and it stays.
-    ["a cap landing after a space keeps that space", [text(`${a49} tail`)], `${a49} `],
+    ["trim a trailing space at the cap", [text(`${a49} tail`)], a49],
+    ["keep a whole word", [text(`${"a".repeat(47)} word`)], "a".repeat(47)],
     ["a cap landing before a space does not reach it", [text(`${a50} tail`)], a50],
     ["leading whitespace is trimmed BEFORE the cap counts", [text(`   ${"b".repeat(60)}`)], "b".repeat(50)],
     ["only the first line is capped, a later one never enters", [text(`${"q".repeat(60)}\nnext`)], "q".repeat(50)],
@@ -194,7 +195,7 @@ describe("sessionTitle -- cost", () => {
     // non-whitespace character on both sides, so this finishes in milliseconds.
     const started = performance.now();
     const title = sessionTitle([text(`a${" ".repeat(200_000)}b`)]);
-    expect(title).toBe(`a${" ".repeat(49)}`);
+    expect(title).toBe("a");
     expect(performance.now() - started).toBeLessThan(2000);
   });
 });

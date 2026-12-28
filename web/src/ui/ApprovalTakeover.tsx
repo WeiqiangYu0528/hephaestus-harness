@@ -60,7 +60,6 @@ export interface ApprovalPanelProps {
   readonly argumentText: Sanitized;
   readonly summary: Sanitized;
   readonly policy: Sanitized;
-  readonly callId: Sanitized;
   readonly queuedCount: number;
   readonly escapedNotice: string | null;
   readonly nonAsciiWarning: boolean;
@@ -68,7 +67,7 @@ export interface ApprovalPanelProps {
 
 /** Pure rendering only -- no keyboard handling, no sanitizing, nothing but spec §7.2's five
  * items, IN ORDER: the tool name (in the header row, beside the title), the arguments (full,
- * wrapped, scrollable, never truncated), the policy summary/label (de-emphasised), the call id
+ * wrapped, scrollable, never truncated), the policy summary/label (de-emphasised),
  * (dim), and -- in `ApprovalTakeover` below -- the three decisions in a row the layout reserves
  * so they can never be pushed off screen. */
 export function ApprovalPanel({
@@ -76,7 +75,6 @@ export function ApprovalPanel({
   argumentText,
   summary,
   policy,
-  callId,
   queuedCount,
   escapedNotice,
   nonAsciiWarning,
@@ -90,7 +88,7 @@ export function ApprovalPanel({
           hides, the same stance the arguments below take. */}
       <div className="flex items-center gap-2">
         <IconWarning size={15} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-accent" />
-        <h2 data-approval-title="true" className="shrink-0 text-[13px] leading-[18px] font-semibold text-strong">
+        <h2 data-approval-title="true" className="shrink-0 text-[15px] leading-[20px] font-semibold text-strong">
           Approval needed{queuedCount > 0 ? ` (+${queuedCount} queued)` : ""}
         </h2>
         <p data-approval-role="tool-name" className="min-w-0 font-mono text-[12px] leading-[18px] text-muted [overflow-wrap:anywhere]">
@@ -136,10 +134,6 @@ export function ApprovalPanel({
       <p data-approval-role="policy" aria-label="policy reason" className="mt-2 text-[12px] leading-[17px] text-muted">
         {summary} <em>({policy})</em>
       </p>
-      {/* 4. The call id, dim -- a correlation handle and nothing more. It is an identifier, so mono. */}
-      <p data-approval-role="call-id" className="mt-0.5 font-mono text-[11px] leading-[15px] text-muted">
-        {callId}
-      </p>
     </>
   );
 }
@@ -148,7 +142,7 @@ export function ApprovalPanel({
  * the model menu's confirm buttons use, 12px medium type, a colour transition only (nothing
  * scales or lifts). Each button adds its own fill/border/ink. */
 const DECISION_BUTTON_CLASS =
-  "inline-flex h-[28px] items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors duration-(--dur-fast) ease-(--ease)";
+  "inline-flex h-[34px] items-center gap-2 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-(--dur-fast) ease-(--ease)";
 
 export interface DecisionRowProps {
   /** Whether the single-key shortcuts looked armed at the last keydown -- see `ApprovalTakeover`'s
@@ -229,6 +223,8 @@ export function DecisionRow({ keysArmed, onDecide }: DecisionRowProps): ReactEle
 
 export interface ApprovalTakeoverProps {
   readonly pending: PendingApproval;
+  readonly onReview?: (() => void) | undefined;
+  readonly onDeclineAndStage?: () => void;
   /** How many MORE approvals sit behind this one -- `queue.length - 1`, computed by the caller
    * (`ui/App.tsx`) so this component never has to know about the whole queue, only the one it
    * is showing. */
@@ -326,6 +322,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 export function takeoverDecisionFor(
   event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat" | "target">,
 ): ApprovalDecision | null {
+  // A historical diff can be reviewed while a different command is waiting.
+  // Never treat keys inside that modal as permission decisions.
+  if (typeof Element !== "undefined" && event.target instanceof Element && event.target.closest("dialog[data-diff-review]")) {
+    return null;
+  }
   if (event.repeat || isEditableTarget(event.target)) {
     return null;
   }
@@ -415,7 +416,7 @@ export function makeTakeoverKeyHandler({ decide, mountedAt, onArmedChange }: Tak
   };
 }
 
-export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTakeoverProps): ReactElement {
+export function ApprovalTakeover({ pending, queuedCount, onDecide, onReview, onDeclineAndStage }: ApprovalTakeoverProps): ReactElement {
   // Whether the single-key shortcuts looked armed at the LAST keydown (`makeTakeoverKeyHandler`'s
   // `onArmedChange`). It starts `true` -- the key hints show, as they always have -- and only a
   // keydown can change it: with no timers in `ui/` nothing re-renders this card when the quiet
@@ -477,7 +478,6 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
   const toolName = sanitize(pending.prompt.name, "strict");
   const summary = sanitize(pending.prompt.summary, "strict");
   const policy = sanitize(pending.prompt.policy, "strict");
-  const callId = sanitize(pending.prompt.call, "strict");
   const rawArgument = singleArgumentText(pending.prompt.name, pending.prompt.args);
   // Sanitize ONLY -- no `wrap()` pass (F4/F3 fix, adversarial review 2026-08-29): the render
   // path used to wrap AFTER sanitizing (so a marker's own characters counted toward the line
@@ -491,12 +491,14 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
   // at render time, with zero rewriting.
   const sanitizedArgument = sanitize(rawArgument, "strict");
 
-  const flags = mergeSanitizeFlags([toolName.flags, summary.flags, policy.flags, callId.flags, sanitizedArgument.flags]);
+  const mismatch = pending.prompt.check_mismatch;
+  const selected = mismatch ? [mismatch.cwd, ...mismatch.commands].map((text) => sanitize(text, "strict")) : [];
+  const flags = mergeSanitizeFlags([toolName.flags, summary.flags, policy.flags, sanitizedArgument.flags, ...selected.map((s) => s.flags)]);
 
   return (
     // The composer's own outer wrapper, so the takeover occupies exactly the slot the composer
     // did and nothing around it moves when one replaces the other.
-    <div className="mx-auto w-full max-w-[800px] shrink-0 px-[26px] pt-[6px] pb-[15px]">
+    <div className="mx-auto w-full max-w-[800px] shrink-0 px-[26px] pt-[6px] pb-[22px] max-sm:px-4">
       {/* role="dialog" for accessibility; `data-approval-open` is this component's own Playwright
           hook (the `data-approval` attribute on the app root, Constraint 23 mechanism 3, is
           `ui/App.tsx`'s to set from `state.approvals.length`, not this component's). The card is
@@ -509,18 +511,37 @@ export function ApprovalTakeover({ pending, queuedCount, onDecide }: ApprovalTak
         aria-modal="true"
         aria-label="approval required"
         data-approval-open="true"
-        className="rounded-composer border border-rule-strong bg-surface-card p-[14px] shadow-composer"
+        className="max-h-[80vh] overflow-y-auto rounded-composer border border-rule-strong bg-surface-raised p-[18px] shadow-composer"
       >
         <ApprovalPanel
           toolName={toolName.text}
           argumentText={sanitizedArgument.text}
           summary={summary.text}
           policy={policy.text}
-          callId={callId.text}
           queuedCount={queuedCount}
           escapedNotice={escapedNoticeFor(flags)}
           nonAsciiWarning={flags.nonAscii}
         />
+        {(onReview || pending.prompt.matched_check) && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 text-[13px]">
+            {onReview && <button type="button" onClick={onReview} className="rounded-lg border border-rule px-3 py-1.5 font-medium hover:bg-surface-field">Review edits</button>}
+            {pending.prompt.matched_check && <span data-check-match className="text-muted">Matches selected check</span>}
+          </div>
+        )}
+        {mismatch && (
+          <aside data-check-mismatch role="note" className="mt-3 border-t border-rule pt-2 text-[13px] text-body">
+            <strong className="font-medium">This command won’t count toward your selected checks.</strong>
+            <div className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+              <p className="text-[12px] text-muted">Selected in {selected[0]?.text}</p>
+              {selected.slice(1).map((s, i) => <code className="block text-[12px]" key={i}>{s.text}</code>)}
+            </div>
+            {onDeclineAndStage && (
+              <button type="button" className="mt-1 text-accent hover:underline" onClick={onDeclineAndStage}>
+                Deny and stage checks for next turn
+              </button>
+            )}
+          </aside>
+        )}
         <DecisionRow keysArmed={keysArmed} onDecide={onDecide} />
       </section>
     </div>

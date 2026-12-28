@@ -87,6 +87,7 @@ export function QuestionTakeover({ pending, queuedCount, onAnswer, onDismiss }: 
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
+      if (event.target instanceof Element && event.target.closest("dialog[data-diff-review]")) return;
       const digit = digitForKeyEvent(event);
       if (digit !== null && !lockedRef.current) {
         setDrafts((current) => chooseByDigit(questions, current, digit));

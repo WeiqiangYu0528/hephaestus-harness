@@ -131,6 +131,169 @@ pub struct JsonRpcNotification {
     pub notification: Notification,
 }
 
+/// One team activation. Only validated reports and explicit sends are public.
+/// Model reasoning, prompts and the member's private log are never included.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamStep {
+    /// Scheduler-assigned role.
+    pub member: String,
+    /// Plan, work, review or synthesis.
+    pub phase: String,
+    /// Empty while waiting for a valid answer.
+    pub report: Option<String>,
+    /// Accepted direct messages as recipient and body pairs.
+    pub sent: Vec<(String, String)>,
+    /// Snapshot after this activation's latest action. Absent in legacy runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work: Option<TeamWork>,
+    /// Cumulative cost of the current run at this step. Absent for legacy runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stats: Option<TeamStats>,
+}
+
+/// Resource counters exclude work restored from prior checkpoints.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamStats {
+    /// Limits at submission time.
+    pub limits: crate::TeamLimits,
+    /// Number of model calls admitted.
+    pub calls: u32,
+    /// Total tool requests including verification and readbacks.
+    pub tools: u32,
+    /// Missing if any participant omitted usage.
+    pub tokens: Option<u32>,
+    /// Time spent on participant calls.
+    pub active_ms: u32,
+    /// Queued for a model slot.
+    pub waiting: bool,
+    /// Explanation when budget prevented further work.
+    pub blocked: Option<String>,
+    /// Explicit prior team, if any.
+    pub continuation: Option<crate::TeamLink>,
+}
+
+/// The server owns the board and records observed tool outcomes.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamWork {
+    /// Capabilities for the current run.
+    pub access: crate::TeamAccess,
+    /// Ordered work items shared by all members.
+    pub tasks: Vec<TeamTask>,
+    /// This activation's actions only. File contents stay in the tool log.
+    pub actions: Vec<TeamAction>,
+    /// Review disposition. Only the final workspace snapshot can certify a check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review: Option<TeamReview>,
+}
+
+/// Independent review outcome, distinct from the turn's lifecycle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamReview {
+    /// No successful edit was observed.
+    NoChanges,
+    /// The reviewer objected to the result.
+    ChangesRequested,
+    /// A check exited unsuccessfully.
+    CheckFailed,
+    /// A read, check or explicit review decision was missing.
+    Incomplete,
+    /// Reviewer accepted the result without any selected commands.
+    Untested,
+    /// Reviewer accepted and each selected process exited zero.
+    Reviewed,
+}
+
+/// A work item has at most one owner, including after completion.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamTask {
+    /// Stable within the team run.
+    pub id: u32,
+    /// Short description of the work.
+    pub title: String,
+    /// Absent before a worker claims the item.
+    pub owner: Option<String>,
+    /// True only after an accepted report.
+    pub done: bool,
+}
+
+/// A short summary of one operation in the parent session.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamAction {
+    /// Tool name.
+    pub tool: String,
+    /// Path, search expression or check command.
+    pub subject: String,
+    /// Absent while the tool is running or awaiting approval.
+    pub result: Option<String>,
+}
+
+/// A desktop team indexed by the parent turn. An inspector entry is read-only.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct TeamRunView {
+    /// Stable local history cursor.
+    pub id: u32,
+    /// Conversation that owns this run.
+    pub session: hephaestus_events::SessionId,
+    /// Parent turn number.
+    pub turn: hephaestus_events::TurnId,
+    /// Short excerpt of the initiating message.
+    pub goal: String,
+    /// Routing used for this run.
+    pub mode: crate::TeamMode,
+    /// Activations in execution order, including a pending or interrupted step.
+    pub steps: Vec<TeamStep>,
+    /// Current lifecycle, determined by the server's turn registry and journal.
+    pub status: TeamRunStatus,
+}
+
+/// Display state of an observed run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRunStatus {
+    /// A live parent still owns the run.
+    Running,
+    /// All participants finished normally.
+    Completed,
+    /// Interrupted by a person, disconnect or shutdown.
+    Stopped,
+    /// A worker failed or returned invalid output.
+    Failed,
+}
+
+/// Transient observations for the current turn. They never enter the session log,
+/// the model context, or verification. Sequence numbers refer to existing events.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnProgress {
+    /// Current team participant. Private inbox contents stay in the participant log.
+    Team {
+        /// Routing policy in effect for this turn.
+        mode: crate::TeamMode,
+        /// Complete bounded snapshot, including the role currently using the model.
+        steps: Vec<TeamStep>,
+    },
+    /// Residency reported by the local Ollama instance during a silent request.
+    Ollama {
+        /// RequestStarted sequence, unique even across retries of the same step.
+        request: hephaestus_events::Seq,
+        /// The requested model appeared in the server's running-model list.
+        loaded: bool,
+    },
+    /// A preview relative to the original worktree, replaced by the final snapshot.
+    Files {
+        /// Last observed tool event when the comparison began, including a running command.
+        through: hephaestus_events::Seq,
+        /// A bounded list of paths and line counts. No file content.
+        files: Vec<hephaestus_events::FileChange>,
+        /// Files outside the preview limit.
+        omitted: u32,
+    },
+}
+
 /// Server-pushed events, framed as JSON-RPC notifications (docs/design/server-crate.md §5.4).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "method", content = "params")]
@@ -142,6 +305,16 @@ pub enum Notification {
         session: SessionId,
         /// The event itself.
         event: Event,
+    },
+    /// A live observation for subscribers. No replay or acknowledgement is required.
+    #[serde(rename = "turn/progress")]
+    TurnProgress {
+        /// Session whose work was observed.
+        session: SessionId,
+        /// Never apply a late observation to a newer turn.
+        turn: hephaestus_events::TurnId,
+        /// Ephemeral state keyed to the event that prompted it.
+        progress: TurnProgress,
     },
     /// A tool call awaiting a human decision. Nothing generates these until `core` lands
     /// (docs/design/server-crate.md §7).
@@ -203,6 +376,7 @@ impl Notification {
     pub fn method(&self) -> &'static str {
         match self {
             Notification::Event { .. } => "stream/event",
+            Notification::TurnProgress { .. } => "turn/progress",
             Notification::ApprovalRequest { .. } => "approval/request",
             Notification::ApprovalResolved { .. } => "approval/resolved",
             Notification::QuestionRequest { .. } => "question/request",
@@ -217,11 +391,22 @@ impl Notification {
     /// drift test), and a list nothing checks is a list that drifts.
     pub const METHODS: &'static [&'static str] = &[
         "stream/event",
+        "turn/progress",
         "approval/request",
         "approval/resolved",
         "question/request",
         "question/resolved",
     ];
+}
+
+/// The pending shell command cannot count toward this turn's selected checks.
+/// Bash always starts in the session directory. A shell `cd` is part of the command.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
+pub struct CheckMismatch {
+    /// Fixed session working directory used by bash.
+    pub cwd: String,
+    /// The exact commands chosen at submission.
+    pub commands: Vec<String>,
 }
 
 /// What is being asked, and why.
@@ -238,6 +423,14 @@ impl Notification {
 /// trains a human to say yes to nothing in particular.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize, TS)]
 pub struct ApprovalPrompt {
+    /// Advisory only. A selection never authorizes execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub check_mismatch: Option<CheckMismatch>,
+    /// The selected command matched exactly. Execution still requires a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matched_check: Option<String>,
     /// The call awaiting approval — the correlation handle `approval/respond` is answered
     /// against, NOT something a human can read a command out of.
     pub call: ToolCallId,
@@ -657,10 +850,20 @@ mod tests {
                 session: SessionId::new("s1"),
                 event: sample_event(),
             },
+            Notification::TurnProgress {
+                session: SessionId::new("s1"),
+                turn: hephaestus_events::TurnId(0),
+                progress: TurnProgress::Ollama {
+                    request: hephaestus_events::Seq(1),
+                    loaded: true,
+                },
+            },
             Notification::ApprovalRequest {
                 approval: ApprovalId(0),
                 session: SessionId::new("s1"),
                 request: ApprovalPrompt {
+                    check_mismatch: None,
+                    matched_check: None,
                     call: ToolCallId::new("call_1"),
                     name: "bash".to_string(),
                     args: serde_json::json!({}),
@@ -1145,6 +1348,8 @@ mod tests {
                 approval: ApprovalId(7),
                 session: SessionId::new("s1"),
                 request: ApprovalPrompt {
+                    check_mismatch: None,
+                    matched_check: None,
                     call: ToolCallId::new("call_yo7r2z80"),
                     name: "bash".to_string(),
                     args: serde_json::json!({ "command": command }),

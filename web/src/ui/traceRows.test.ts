@@ -37,8 +37,10 @@ function sanitized(s: string): Sanitized {
 }
 
 describe("RAIL_GLYPH -- total over TraceRow[\"kind\"]", () => {
-  it("has exactly the five row kinds §4.4's table names, each with its own glyph", () => {
+  it("assigns a glyph to each row kind including provider compatibility", () => {
     expect(RAIL_GLYPH).toEqual({
+      compatibility: "none",
+      recovery: "none",
       input: "hollow",
       assistant: "solid",
       tool: "solid",

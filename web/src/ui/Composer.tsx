@@ -15,16 +15,9 @@
 // half-typed steer is still there when the takeover goes away and the composer comes back, instead
 // of vanishing with the unmounted state.
 //
-// THE macOS-NATIVE CARD (docs/plans/ui-mac-native-plan.md T6): one large rounded card
-// (`--surface-card`, a hairline border, the soft composer shadow), centred in the transcript's own
-// 800px column. Inside it, top to bottom: the pre-send attachment strip when there is one, the
-// borderless textarea, and a single bottom row -- the `+` attach button, the model picker
-// (`ui/ModelChip.tsx`), the permission dropdown (`ui/ModeChip.tsx`), the context ring, and at the
-// far right the round Send/Steer and Stop buttons. The ring (`ContextRing`, below) replaced the
-// horizontal bar gauge; every decision it makes is in `ui/ring.ts` and `ui/heat.ts` (pure, tested
-// with no DOM), and only its markup is here. Nothing about the `/` menu, `decideEnterAction`, the
-// Enter/Escape ordering, the paste/drop paths or the queued-submit contract changed with the
-// restyle: the same elements, the same accessible names, the same `data-*` hooks.
+// A single growing message field shares the row with the controls for this turn.
+// Session-wide model and effort controls live in the window toolbar. Attachments
+// appear above the field and optional verification commands expand below it.
 //
 // The 2026-09-04 batch (the maintainer's ask: "when we drop an image, can we review it like
 // ChatGPT / Claude Code desktop does?") widens paste-to-attach three ways -- drag-and-drop onto
@@ -44,24 +37,24 @@
 // own doc on `dispatch` is what makes looping safe: `update` applies synchronously on every call,
 // so N sequential dispatches from one `Promise.all` resolution stage N entries in the reducer's
 // `pendingAttachments`, in that exact order, with no interleaving possible from anything else.
-import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement } from "react";
+import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement, Ref } from "react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { BUILTIN_SLASH_VERBS, turnRunningPlaceholder } from "../runtime/store";
-import type { SkillsCatalog, ThinkingView } from "../runtime/store";
-import type { ModelProfileView } from "../wire/generated/ModelProfileView";
+import type { SkillsCatalog } from "../runtime/store";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
 import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
 import type { HeatInput, HeatReading } from "./heat";
 import { heatReading, tokenReadout } from "./heat";
-import { ICON_SIZE, ICON_STROKE, IconClose, IconImage, IconPlus, IconSend } from "./icons";
+import type { TeamAccess } from "../wire/generated/TeamAccess";
+import type { TeamMode } from "../wire/generated/TeamMode";
+import { TEAM_LABEL, teamProgressText, type TeamActivity } from "./teams";
+import { ICON_SIZE, ICON_STROKE, IconTeam, IconChecks, IconClose, IconImage, IconPlus, IconSend } from "./icons";
 import { ModeChip } from "./ModeChip";
-import { ModelChip } from "./ModelChip";
 import type { RingTone } from "./ring";
 import { RING_CENTER, RING_RADIUS, RING_SIZE, RING_STROKE, dashFor, dashedTrackFor, ringAriaLabel, ringFor, ringTitle } from "./ring";
 import { buildSkillMenuEntries, catalogChanged, fillTextFor, selectableIndices, SkillMenu } from "./SkillMenu";
 import { StopButton } from "./StopButton";
-import { ThinkingChip } from "./ThinkingChip";
 import type { ImageRenderContext } from "./Transcript";
 
 /** The draft's own leading slash-command token, lowercased -- `""` before anything is typed
@@ -130,9 +123,12 @@ export function decideEnterAction({
   return menuOpen && userNavigated ? "pick" : "submit";
 }
 
-// PROVENANCE: NONE -- copy, not a measured or tunable value: the reference screenshot's own
-// composer placeholder (docs/plans/ui-mac-native-plan.md T6), shown whenever no turn is running.
-export const IDLE_PLACEHOLDER = "Ask the agent to build, fix, or explain…";
+// PROVENANCE: NONE -- interface copy for follow-ups in an idle conversation.
+export const IDLE_PLACEHOLDER = "Message Hephaestus…";
+
+// Five turns lets the benchmark goal iterate without repeatedly spending
+// inference on a persistently failing check. The selection applies to one goal.
+const DEFAULT_GOAL_ATTEMPTS = 5;
 
 /** The textarea's placeholder: the idle sentence above, or -- while a turn is running --
  * `turnRunningPlaceholder` (`runtime/steering.ts`, which owns and tests the wording). Typing while
@@ -495,6 +491,8 @@ function AttachmentChip({
 }
 
 export interface ComposerProps {
+  readonly messageRef?: Ref<HTMLTextAreaElement>;
+  readonly showGuide?: boolean;
   /** The text in the box -- CONTROLLED, owned by `ui/App.tsx` through a {@link DraftStore} (adversarial
    * review B, 2026-10-01). It used to be this component's own `useState`, which an approval takeover
    * destroyed: App unmounts the composer for as long as an approval is pending, so a steer typed
@@ -518,7 +516,19 @@ export interface ComposerProps {
    * queued line, none of which echo anything) -- coordinator addendum item 11 (batch W8):
    * this component clears the draft ONLY on `true`, so a refused submission's text survives
    * instead of vanishing into a request that never left the composer. */
-  readonly onSubmit: (text: string) => boolean;
+  readonly onSubmit: (text: string, checks?: readonly string[], team?: TeamMode, access?: TeamAccess, maxAttempts?: number) => boolean;
+  readonly teamMode?: TeamMode | null;
+  readonly continuedTurn?: number | null;
+  readonly onClearContinuation?: () => void;
+  readonly teamPending?: boolean;
+  readonly teamActivity?: TeamActivity | null;
+  readonly onTeamSettings?: () => void;
+  readonly onSelectTeam?: () => void;
+  /** Only present for a ready session accepting a new turn. */
+  readonly suggestedCheck?: string | undefined;
+  readonly checkStore?: DraftStore | undefined;
+  readonly canSelectChecks?: boolean;
+  readonly stopping?: boolean;
   /** `Esc` mid-turn, or the Stop button: dispatches `interrupt_turn`. */
   readonly onInterrupt: () => void;
   /** A paste, drop, or pick carried an image file (gui.md §8 item 7, batch G2) -- dispatches
@@ -546,24 +556,6 @@ export interface ComposerProps {
    * only, no wire call (widened from the single-slot batch's own no-argument
    * `() => void`, since there is no longer only one entry to name). */
   readonly onRemoveAttachment: (localId: number) => void;
-  /** `ui/ModelChip.tsx`'s own gate (Constraint 2): the roster `runtime/entry.ts` fetched at
-   * entry, verbatim -- an empty array (unreachable in practice once `entry.kind === "ready"`,
-   * `ModelChip`'s own doc explains why) renders no chip at all, never a placeholder one. */
-  readonly models: readonly ModelProfileView[];
-  /** `state.entry.summary.model` verbatim (Constraint 10) -- the ONLY place this client reads
-   * "what model is this session on," threaded down from `ui/App.tsx`. */
-  readonly currentModelName: string;
-  /** The confirm strip's own "start new session" button -- dispatches the SAME `switch_model`
-   * `AppEvent` `/model <name>` already produces (`ui/ModelChip.tsx`'s `modelChipHandlers`),
-   * never a second path. */
-  readonly onSwitchModel: (name: string) => void;
-  /** `thinkingViewFor(state)` (`runtime/reducer.ts`), threaded down from `ui/App.tsx` like `models`
-   * above: the active session's thinking levels, default and stored choice (the T4b brief), or `null`
-   * when its model lists none -- `ThinkingChip` then renders no chip at all. */
-  readonly thinking: ThinkingView | null;
-  /** A thinking level was chosen (`null` is Default): `ui/App.tsx` dispatches `set_effort` and saves
-   * the choice per session. Never gated on a running turn -- a change applies from the next message. */
-  readonly onSetEffort: (level: string | null) => void;
   /** `AppState.mode` verbatim (permission-modes-plan.md Task 9) -- threaded down to `ModeChip`,
    * which renders nothing at all for `null` (Ruling P7's "not yet loaded" window). */
   readonly mode: PermissionMode | null;
@@ -677,22 +669,44 @@ export function DraftComposer({ draftStore, ...props }: DraftComposerProps): Rea
   return <Composer {...props} draft={draft} onDraftChange={draftStore.set} />;
 }
 
+// PROVENANCE: NONE -- editable request shown when the user selects only checks (docs/design/verification.md).
+export const CHECK_ONLY_MESSAGE = "Run the selected checks on the current workspace and report the results.";
+
+/** A check is matched byte for byte after the user submits it. Never parse shell syntax. */
+export function parseChecks(draft: string): { commands: string[]; problem: string | null } {
+  const commands = draft.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (commands.length > 8) return { commands, problem: "Choose up to 8 checks." };
+  if (new Set(commands).size !== commands.length) return { commands, problem: "Remove duplicate commands." };
+  if (commands.some((c) => c.includes("\0") || c.includes("\r") || new TextEncoder().encode(c).length > 1024)) {
+    return { commands, problem: "Use a single line of up to 1024 bytes per command." };
+  }
+  return { commands, problem: null };
+}
+
 export function Composer({
+  messageRef,
+  showGuide,
   draft: text,
   onDraftChange: setText,
   running,
   canStop,
   onSubmit,
+  teamMode = null,
+  continuedTurn = null,
+  onClearContinuation,
+  teamPending = false,
+  teamActivity = null,
+  onTeamSettings,
+  onSelectTeam,
+  checkStore,
+  suggestedCheck,
+  canSelectChecks = true,
+  stopping = false,
   onInterrupt,
   onAttachImage,
   attachment,
   imageContext,
   onRemoveAttachment,
-  models,
-  currentModelName,
-  onSwitchModel,
-  thinking,
-  onSetEffort,
   mode,
   modePendingTo,
   modeChipDisabled,
@@ -711,6 +725,34 @@ export function Composer({
   // gives: hovering a drag over the form puts no byte on the wire by itself, only an eventual
   // `onAttachImage` (via `handleDrop`) does.
   const [dropActive, setDropActive] = useState(false);
+  const [emptyChecks] = useState(createDraftStore);
+  const store = checkStore ?? emptyChecks;
+  const checkDraft = useSyncExternalStore(store.subscribe, store.get, store.get);
+  const [showChecks, setShowChecks] = useState(false);
+  const [maxAttempts, setMaxAttempts] = useState(DEFAULT_GOAL_ATTEMPTS);
+  const goalCommand = /^\/goal(?: |$)/i.test(text.trim());
+  const goalDraft = goalCommand && !/^\/goal +(pause|resume|clear|status)$/i.test(text.trim());
+  const [teamSelected, setTeamSelected] = useState(continuedTurn !== null);
+  const [access, setAccess] = useState<TeamAccess>();
+  const checkInput = useRef<HTMLTextAreaElement>(null);
+  const checksOpen = checkStore !== undefined && ((canSelectChecks && showChecks) || checkDraft.length > 0);
+  const { commands, problem } = parseChecks(checkDraft);
+  // Never turn a draft with parked checks into an unchecked steer during catch-up.
+  const planMode = (modePendingTo ?? mode) === "plan";
+  const teamConflict = teamSelected && (goalCommand || attachment.kind !== "empty" ||
+    (access !== "edit" && checkDraft.trim() !== "") || (access === "edit" && planMode));
+  const teamBlocked = teamActivity !== null || (teamSelected && (teamConflict || teamPending || !teamMode || !canSelectChecks || running));
+  const goalError = goalCommand && teamSelected ? "Turn off Team before starting a goal."
+    : goalDraft && attachment.kind !== "empty" ? "Remove attachments before starting a goal."
+    : goalDraft && !canSelectChecks && !/^\/goal$/i.test(text.trim()) ? "Wait for the current turn to finish."
+    : null;
+  const checkError = commands.length > 0 && !canSelectChecks
+    ? "Wait for this session to be ready to send checks."
+    : commands.length > 0 && /^\/goal$/i.test(text.trim())
+    ? "Enter the objective after /goal before sending your checks."
+    : commands.length > 0 && !goalDraft && text.trimStart().startsWith("/")
+    ? "Checks apply to a new message. Remove them before sending a slash command."
+    : problem;
   // The file-picker button's own hidden `<input type="file">` -- `handleAttachClick` forwards
   // the click to it rather than this component owning any native file-picker UI of its own.
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -733,7 +775,9 @@ export function Composer({
   // query (e.g. Escape then immediately retyping the same character).
   const [userNavigated, setUserNavigated] = useState(false);
   const menuQuery = menuQueryFor(text);
-  const menuVisible = menuQuery !== null && !menuDismissed;
+  // Once the objective starts, the skill popover must neither cover the
+  // attempt controls nor compete with Send for the ordinary request slot.
+  const menuVisible = !teamSelected && menuQuery !== null && !menuDismissed && !/^\/goal /i.test(text.trimStart());
   const menuEntries = menuVisible ? buildSkillMenuEntries(menuQuery, skillsCatalog) : [];
   const menuSelectable = selectableIndices(menuEntries);
 
@@ -860,7 +904,7 @@ export function Composer({
   }
 
   function submit(): void {
-    const trimmed = text.trim();
+    const trimmed = text.trim() || (!teamSelected && commands.length > 0 ? CHECK_ONLY_MESSAGE : "");
     if (trimmed.length === 0) {
       return;
     }
@@ -868,8 +912,18 @@ export function Composer({
     // `onSubmit` says the line was actually accepted (echoed or queued) -- a refused submit
     // (disconnected, no session yet, or a second line queued while one is already waiting)
     // must leave the draft exactly as typed, so the human never has to retype it.
-    const accepted = onSubmit(trimmed);
+    if (stopping || teamBlocked || goalError !== null || checkError !== null) {
+      return;
+    }
+    const accepted = goalCommand ? onSubmit(trimmed, commands, undefined, undefined, maxAttempts)
+      : teamSelected && teamMode ? onSubmit(trimmed, commands, teamMode, access)
+      : commands.length === 0 ? onSubmit(trimmed) : onSubmit(trimmed, commands);
     if (accepted) {
+      setTeamSelected(false);
+      setMaxAttempts(DEFAULT_GOAL_ATTEMPTS);
+      setAccess(undefined);
+      store.set("");
+      setShowChecks(false);
       setText("");
     }
   }
@@ -969,9 +1023,8 @@ export function Composer({
     // is an honest "does nothing special" rather than a submit shortcut in disguise.
   }
 
-  // Whether there is anything to send -- the same trim `submit` applies, so a whitespace-only
-  // draft is empty for the button exactly as it is for Enter.
-  const draftEmpty = text.trim().length === 0;
+  // A user can also request just the selected checks, with no edit.
+  const draftEmpty = stopping || teamBlocked || goalError !== null || (text.trim().length === 0 && (teamSelected || commands.length === 0)) || checkError !== null;
   const actions = composerActionsFor({ running, canStop, draftEmpty });
 
   return (
@@ -995,24 +1048,70 @@ export function Composer({
       // a dashed accent outline over an accent tint -- the user's own action, "where a drop would
       // land", in the colour the focus ring and Send already use.
       data-drop-active={dropActive || undefined}
-      className="mx-auto w-full max-w-[800px] shrink-0 px-[26px] pt-[6px] pb-[15px]"
+      data-welcome={showGuide || undefined}
+      className="mx-auto w-full max-w-[800px] shrink-0 px-[26px] pt-[6px] pb-[22px] max-sm:px-4 data-welcome:max-w-[704px] data-welcome:pb-3"
     >
       <div
-        // THE CARD: 16px radius, `--surface-card`, a hairline border and the soft composer
-        // shadow. `relative` anchors the `/` menu above it; NOT `overflow-hidden`, which would
-        // clip that menu. Focus shows here, on the card, as an accent-tinted border
-        // (`focus-within`) rather than as a ring on the textarea. The fill is swapped, not
-        // layered, while a drop is active: two `bg-*` utilities on one element resolve by
-        // stylesheet order, not class order.
+        // Leave overflow visible for the command and permission menus.
         className={
-          "relative rounded-composer border border-rule-strong shadow-composer transition-colors duration-(--dur-fast) ease-(--ease) focus-within:border-accent/60 " +
-          (dropActive ? "bg-tint-accent outline-2 -outline-offset-2 outline-dashed outline-accent" : "bg-surface-card")
+          "relative rounded-composer border border-rule shadow-composer transition-colors duration-(--dur-fast) ease-(--ease) focus-within:border-rule-strong " +
+          (dropActive ? "bg-tint-accent outline-2 -outline-offset-2 outline-dashed outline-accent" : "bg-surface-raised")
         }
       >
+        {goalError ? <p role="alert" className="px-4 pt-3 text-[12px] text-danger">{goalError}</p>
+          : goalDraft ? (
+            <div className="flex flex-wrap items-center gap-3 px-4 pt-3 text-[12px] text-muted" data-goal-draft>
+              <label className="flex items-center gap-1" title="Each attempt is one turn and may include several tool calls.">
+                Up to
+                <select aria-label="Goal attempt limit" value={maxAttempts}
+                  className="rounded-md bg-surface-selected px-1 py-0.5 font-medium text-strong"
+                  onChange={(event) => setMaxAttempts(Number(event.target.value))}>
+                  {Array.from({ length: 20 }, (_, index) => <option key={index} value={index + 1}>{index + 1}</option>)}
+                </select>
+                {maxAttempts === 1 ? "attempt" : "attempts"} · one turn each
+              </label>
+              {!checksOpen && checkStore && canSelectChecks && (
+                <button type="button" className="font-medium text-body hover:underline" onClick={() => setShowChecks(true)}>Add checks</button>
+              )}
+            </div>
+          ) : null}
+        {teamActivity && !stopping ? (
+          <p role="status" data-team-progress className="px-4 pt-3 text-[12px] text-muted">
+            {teamProgressText(teamActivity)}
+          </p>
+        ) : teamSelected ? (
+          <div data-team-selected className="flex flex-wrap items-center gap-2 px-4 pt-3 text-[12px] text-muted">
+            {continuedTurn !== null ? (
+              <span className="font-medium text-strong">{teamMode && TEAM_LABEL[teamMode]} · From turn {continuedTurn}</span>
+            ) : <button type="button" onClick={onTeamSettings} className="shrink-0 font-medium text-strong hover:underline"
+              title="Change team mode in Settings">
+              {teamMode ? TEAM_LABEL[teamMode] : "Agent"} team
+            </button>}
+            <div role="group" aria-label="Team access" className="flex gap-0.5 rounded-lg bg-surface-field p-0.5">
+              {([undefined, "inspect", "edit"] as const).map((value) => (
+                <button key={value ?? "discuss"} type="button" aria-pressed={access === value}
+                  disabled={!teamMode || teamPending || (value === "edit" ? planMode : checkDraft.trim() !== "")}
+                  title={value === "edit" && planMode ? "Plan mode is read-only" : undefined}
+                  onClick={() => { setAccess(value); setShowChecks(false); }}
+                  className={"rounded-md px-2 py-1 disabled:opacity-40 " + (access === value ? "bg-surface-raised font-medium text-strong shadow-sm" : "hover:text-strong")}>
+                  {value === "edit" ? "Edit" : value === "inspect" ? "Inspect" : "Discuss"}
+                </button>
+              ))}
+            </div>
+            <span role="status">{access === "edit" && planMode ? "Plan mode is read-only."
+              : teamConflict ? "Remove images and checks, or turn off Team."
+              : teamPending ? "Loading team mode…"
+              : !teamMode ? "Open Settings to reload the team mode."
+              : access === "edit" ? (commands.length ? "One writer. One reviewer runs your checks." : "One writer. One reviewer.")
+              : access === "inspect" ? "Read and search project files."
+              : continuedTurn !== null ? "Includes prior team context. No tools."
+              : "Only this message is shared. No files or tools."}</span>
+            {access === "edit" && !checksOpen && checkStore && !planMode && (
+              <button type="button" onClick={() => setShowChecks(true)} className="font-medium text-strong hover:underline">Add checks</button>
+            )}
+          </div>
+        ) : null}
         <AttachmentStrip attachment={attachment} imageContext={imageContext} onRemove={onRemoveAttachment} />
-        {/* skills.md §10.2 (skills-plan.md Task 16): the composer's own `/` menu, anchored to the
-            card so it floats ABOVE the whole composer -- the same upward-popover idiom
-            `ui/ModelChip.tsx`'s own menu already uses one row down. */}
         {menuVisible ? (
           <SkillMenu
             entries={menuEntries}
@@ -1022,46 +1121,7 @@ export function Composer({
             onPick={pickMenuEntry}
           />
         ) : null}
-        {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
-            landing focus target -- unaffected by Task 13's "no autofocus" ruling, which binds the
-            APPROVAL TAKEOVER's own buttons only (a different component, rendered instead of this
-            one, never alongside it). */}
-        <textarea
-          value={text}
-          onChange={(event) => {
-            setText(event.target.value);
-            // Any edit re-arms the menu (skills.md §10.2): a human backspacing back to a bare
-            // "/" after dismissing the menu with a pick expects it to reopen, not stay closed
-            // forever for the rest of the session.
-            setMenuDismissed(false);
-            // Typing is not navigation (decideEnterAction's own doc) -- an edit right after an
-            // Escape-close, on the SAME filtered query, would otherwise leave a stale
-            // `userNavigated` behind for the render-time reset (keyed on `menuResetKey`) to miss.
-            setUserNavigated(false);
-          }}
-          onKeyDown={handleKeyDown}
-          onPaste={handlePaste}
-          placeholder={placeholderFor(running)}
-          autoFocus
-          aria-label="message"
-          rows={2}
-          // Transparent, borderless and ringless: the card is the field. 13px over an 18px line;
-          // `min-h-[52px]` is two rows plus the padding, and `field-sizing-content` makes the box
-          // grow with its text up to `max-h-40` (160px, the cap it has always had), where it
-          // scrolls instead. Where a browser does not support `field-sizing`, it stays two rows
-          // and scrolls -- nothing breaks. `outline-none` quiets the global `:focus-visible` ring
-          // on this one element; the card's `focus-within` border says "focused" instead. The
-          // `pb-[4px]` brings the whole card to the measured ~92px (2px borders + 52px field +
-          // 38px bottom row).
-          className="slim-scroll block max-h-40 min-h-[52px] w-full field-sizing-content resize-none bg-transparent px-[14px] pt-[12px] pb-[4px] text-[13px] leading-[18px] text-body outline-none placeholder:text-muted"
-        />
-        {/* THE BOTTOM ROW, left to right: attach, model picker, thinking level, permission
-            dropdown, context ring, then (`ml-auto`) the actions. Each of the three pickers returns
-            `null` when it has nothing to show (`ModelChip` on an empty roster, Constraint 2;
-            `ThinkingChip` on a model that lists no levels; `ModeChip` on an unloaded mode, Ruling
-            P7), which simply closes the gap -- the ring is a property of the SESSION, not of the
-            roster, so it stays either way. */}
-        <div data-composer-strip className="flex items-center gap-1 px-[8px] pt-[2px] pb-[8px]">
+        <div data-composer-strip className="flex items-end gap-1 p-3">
           {/* The file-picker button (this batch's own brief, item 2): a plain round `+`, muted,
               filling on hover. The real picker UI is the hidden native `<input type="file">` just
               below; this button only forwards a click to it (`handleAttachClick`). Refusals
@@ -1072,12 +1132,13 @@ export function Composer({
           <button
             type="button"
             onClick={handleAttachClick}
+            disabled={teamSelected}
             data-attach-image
             aria-label="attach image"
             title="attach image"
-            className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full text-muted transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected"
+            className="mb-px flex size-8 shrink-0 items-center justify-center rounded-full text-body transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected"
           >
-            <IconPlus size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <IconPlus size={19} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
           <input
             ref={fileInputRef}
@@ -1089,42 +1150,133 @@ export function Composer({
             tabIndex={-1}
             aria-hidden="true"
           />
-          <ModelChip models={models} currentModelName={currentModelName} onSwitchModel={onSwitchModel} />
-          {/* The T4b brief's thinking level, directly after the model it belongs to; nothing at all
-              when the session's model lists no levels (`thinking` is `null`). */}
-          <ThinkingChip view={thinking} onSelect={onSetEffort} />
-          {/* permission-modes-plan.md Task 9 (permission-modes.md §12.1's Ruling P13), now the
-              dropdown of ui-mac-native-plan.md D8: `onSetMode` names the mode chosen; `onToggleMode`
-              (the old cycle) is only its fallback. */}
-          <ModeChip mode={mode} pendingTo={modePendingTo} disabled={modeChipDisabled} onToggle={onToggleMode} onSetMode={onSetMode} />
-          <ContextRing reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            {/* Send / Steer: ONE round 28px button, the same `submit` either way
-                (`composerActionsFor` decides which exists and whether it is enabled). Filled
-                accent when it has something to send -- the user's own voice and the primary
-                action, the plan's colour roles -- and a quiet `bg-surface-field` disc, really
-                `disabled`, when it does not. The accessible name does not change with the turn:
-                "send message" names what this control's ROLE in the form always is (the one
-                control that dispatches the draft), stable across the state change the same way
-                `aria-label="message"` on the textarea never changes either; the tooltip carries
-                the word (Send / "Steer the running turn"). */}
-            {actions.primary !== null ? (
-              <button
-                type="submit"
-                aria-label="send message"
-                title={actions.primary.title}
-                disabled={!actions.primary.enabled}
-                className={
-                  "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full transition-colors duration-(--dur-fast) ease-(--ease) " +
-                  (actions.primary.enabled ? "bg-accent text-on-accent hover:bg-accent-hover" : "bg-surface-field text-faint")
-                }
-              >
-                <IconSend size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          {/* The "zero keystrokes of ceremony" Done criterion (Task 10) means the composer IS the
+              landing focus target -- unaffected by Task 13's "no autofocus" ruling, which binds the
+              APPROVAL TAKEOVER's own buttons only (a different component, rendered instead of this
+              one, never alongside it). */}
+          <textarea
+            ref={messageRef}
+            aria-describedby={showGuide && mode !== null ? "permission-guide" : undefined}
+            value={text}
+            onChange={(event) => {
+              setText(event.target.value);
+              // Any edit re-arms the menu (skills.md §10.2): a human backspacing back to a bare
+              // "/" after dismissing the menu with a pick expects it to reopen, not stay closed
+              // forever for the rest of the session.
+              setMenuDismissed(false);
+              // Typing is not navigation (decideEnterAction's own doc) -- an edit right after an
+              // Escape-close, on the SAME filtered query, would otherwise leave a stale
+              // `userNavigated` behind for the render-time reset (keyed on `menuResetKey`) to miss.
+              setUserNavigated(false);
+            }}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            placeholder={teamActivity ? "Draft your next message…" : teamSelected ? (continuedTurn !== null ? "Follow up with this team…" : "Give the team a goal…") : commands.length > 0 ? CHECK_ONLY_MESSAGE : showGuide ? "Describe a task…" : placeholderFor(running)}
+            autoFocus
+            aria-label="message"
+            rows={1}
+            className="slim-scroll block max-h-40 min-h-[34px] min-w-0 flex-1 field-sizing-content resize-none bg-transparent px-1.5 py-1.5 text-[15px] leading-[22px] text-body outline-none placeholder:text-faint"
+          />
+          <div className="flex min-h-[34px] shrink-0 items-center gap-1">
+            <ModeChip mode={mode} pendingTo={modePendingTo} disabled={modeChipDisabled} onToggle={onToggleMode} onSetMode={onSetMode} />
+            {onTeamSettings && (teamSelected || (canSelectChecks && !running)) ? (
+              <button type="button" aria-label="Team" aria-pressed={teamSelected}
+                disabled={!teamSelected && (goalCommand || teamPending || attachment.kind !== "empty" || checkDraft.trim() !== "")}
+                title={teamMode ? `Ask a team · ${TEAM_LABEL[teamMode]}` : "Ask a team"}
+                onClick={(event) => {
+                  if (!teamSelected) onSelectTeam?.();
+                  if (continuedTurn !== null) onClearContinuation?.();
+                  setAccess(undefined);
+                  setTeamSelected(!teamSelected);
+                  setShowChecks(false);
+                  event.currentTarget.form?.querySelector<HTMLTextAreaElement>('textarea[aria-label="message"]')?.focus();
+                }}
+                className={"flex h-[28px] shrink-0 items-center rounded-md px-1.5 text-[12px] hover:bg-surface-selected disabled:opacity-40 " +
+                  (teamSelected ? "bg-surface-selected text-strong" : "text-muted")}>
+                <IconTeam size={17} strokeWidth={ICON_STROKE} aria-hidden="true" />
               </button>
             ) : null}
-            {actions.stop ? <StopButton onStop={onInterrupt} /> : null}
+            {checkStore !== undefined && canSelectChecks && (!teamSelected || access === "edit") ? (
+              <button type="button" aria-expanded={checksOpen} aria-label="Verification checks"
+                title="Choose checks for this turn" onClick={() => {
+                  if (checksOpen && checkDraft.length > 0) {
+                    checkInput.current?.focus();
+                  } else {
+                    setShowChecks(!checksOpen);
+                  }
+                }}
+                className={"flex h-[28px] shrink-0 items-center gap-1 rounded-md px-1.5 text-[12px] hover:bg-surface-selected " +
+                  (checksOpen ? "text-accent" : "text-muted")}>
+                <IconChecks size={17} strokeWidth={ICON_STROKE} aria-hidden="true" />
+                <span className="sr-only">Checks</span>{commands.length || null}
+              </button>
+            ) : null}
+            {!showGuide || heat.bodyTokens !== null || heat.sessionTokens !== null ? (
+              <ContextRing reading={heatReading(heat)} readout={tokenReadout(heat.sessionTokens)} />
+            ) : null}
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {/* Send / Steer: ONE round 34px button, the same `submit` either way
+                  (`composerActionsFor` decides which exists and whether it is enabled). Filled
+                  accent when it has something to send -- the user's own voice and the primary
+                  action, the button's normal state -- and a quiet `bg-surface-field` disc, really
+                  `disabled`, when it does not. The accessible name does not change with the turn:
+                  "send message" names what this control's ROLE in the form always is (the one
+                  control that dispatches the draft), stable across the state change the same way
+                  `aria-label="message"` on the textarea never changes either; the tooltip carries
+                  the word (Send / "Steer the running turn"). */}
+              {actions.primary !== null ? (
+                <button
+                  type="submit"
+                  aria-label="send message"
+                  title={teamSelected ? "Send to team" : actions.primary.title}
+                  disabled={!actions.primary.enabled}
+                  className={
+                    "flex size-[34px] shrink-0 items-center justify-center rounded-full transition-colors duration-(--dur-fast) ease-(--ease) " +
+                    (actions.primary.enabled ? "bg-accent text-on-accent hover:bg-accent-hover" : "bg-surface-field text-faint")
+                  }
+                >
+                  <IconSend size={19} strokeWidth={2.25} aria-hidden="true" />
+                </button>
+              ) : null}
+              {stopping ? (
+                <span role="status" className="px-2 text-[13px] text-muted">Stopping…</span>
+              ) : actions.stop ? <StopButton onStop={onInterrupt} /> : null}
+            </div>
           </div>
         </div>
+        {checksOpen ? (
+          <div className="mx-4 mb-3 rounded-xl bg-surface-well px-3 py-2">
+            <div className="flex items-center justify-between gap-2 text-[12px] text-body">
+              <label htmlFor="verification-checks" className="font-medium">Verification checks</label>
+              <button type="button" onClick={() => { store.set(""); setShowChecks(false); }}
+                aria-label="Remove verification checks" className="text-muted hover:text-body">
+                <IconClose size={14} aria-hidden="true" />
+              </button>
+            </div>
+            <textarea
+              ref={checkInput}
+              id="verification-checks"
+              value={checkDraft}
+              rows={2}
+              spellCheck={false}
+              autoCapitalize="off"
+              onChange={(event) => store.set(event.target.value)}
+              placeholder="One test command per line"
+              aria-invalid={checkError !== null}
+              aria-describedby="verification-hint"
+              className="slim-scroll my-1 block max-h-32 w-full field-sizing-content resize-none bg-transparent font-mono text-[12px] leading-[18px] text-body outline-none placeholder:text-muted"
+            />
+            {suggestedCheck && canSelectChecks && !commands.includes(suggestedCheck) && commands.length < 8 && (
+              <button type="button" data-suggested-check className="mb-1 text-left text-[12px] text-muted hover:text-body"
+                onClick={() => store.set([checkDraft.trimEnd(), suggestedCheck].filter(Boolean).join("\n"))}>
+                Add from README · <code className="text-body">{suggestedCheck}</code>
+              </button>
+            )}
+            <p id="verification-hint" className={checkError ? "text-[11px] text-danger" : "text-[11px] text-muted"}>
+              {checkError ?? "One exact shell command per line, up to 8. The agent still needs normal permissions."}
+            </p>
+          </div>
+        ) : null}
       </div>
     </form>
   );

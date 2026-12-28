@@ -18,11 +18,7 @@ export interface PendingApproval {
   readonly prompt: ApprovalPrompt;
 }
 
-/** Front-first, exactly like the Rust `Vec<PendingApproval>` it ports (`session.rs:67`): index
- * `0` is the one on screen, everything after it is "+N queued". A plain array, never a queue
- * class of its own -- Global Constraint 9's own reasoning (no ordering that reaches a rendered
- * string may come from anything but an explicit array), and there is nothing here a `Map`/`Set`
- * would help with. */
+/** Prompts in arrival order. Each session has its own front prompt. */
 export type ApprovalQueue = readonly PendingApproval[];
 
 export function initialApprovalQueue(): ApprovalQueue {
@@ -75,7 +71,7 @@ export function requestApproval(
 }
 
 export interface ResolvedOutcome extends GateOutcome {
-  /** `true` iff the dismissed id was the FRONT of the queue -- the one actually on screen. A
+  /** `true` iff the dismissed id was at the front of this session’s queue. A
    * queued-but-never-shown entry silently disappearing needs no notice (the human never saw
    * it); the one currently answering a takeover getting pulled out from under them does. */
   readonly wasOpen: boolean;
@@ -86,7 +82,7 @@ export interface ResolvedOutcome extends GateOutcome {
  * the matching id is removed (a SILENT no-op for an unknown id -- `approval/resolved` may
  * legitimately name an approval this connection was sent before it unsubscribed, spec §1.5's
  * rejected-alternative 3, so an unmatched id is never an error). */
-export function resolveApproval(queue: ApprovalQueue, approval: ApprovalId, approvalsServed: boolean): ResolvedOutcome {
+export function resolveApproval(queue: ApprovalQueue, approval: ApprovalId, session: SessionId, approvalsServed: boolean): ResolvedOutcome {
   if (!approvalsServed) {
     return {
       queue,
@@ -94,8 +90,8 @@ export function resolveApproval(queue: ApprovalQueue, approval: ApprovalId, appr
       wasOpen: false,
     };
   }
-  const wasOpen = queue[0]?.approval === approval;
-  return { queue: queue.filter((p) => p.approval !== approval), banner: null, wasOpen };
+  const wasOpen = queue.find((p) => p.session === session)?.approval === approval;
+  return { queue: queue.filter((p) => p.session !== session || p.approval !== approval), banner: null, wasOpen };
 }
 
 /** Case (b) of spec §7.5's "two clients, one approval": an `ApprovalDecided` JOURNAL event
@@ -107,9 +103,10 @@ export function resolveApproval(queue: ApprovalQueue, approval: ApprovalId, appr
  * journal vocabulary never carries the protocol-side `ApprovalId` at all), removed wherever it
  * sits in the queue -- front or merely queued -- with the same "was it open" distinction
  * {@link resolveApproval} makes. */
-export function dismissDecided(queue: ApprovalQueue, call: ToolCallId): { readonly queue: ApprovalQueue; readonly wasOpen: boolean } {
-  const wasOpen = queue[0]?.prompt.call === call;
-  return { queue: queue.filter((p) => p.prompt.call !== call), wasOpen };
+export function dismissDecided(queue: ApprovalQueue, call: ToolCallId, session: SessionId): { readonly queue: ApprovalQueue; readonly wasOpen: boolean } {
+  const target = queue.find((p) => p.session === session && p.prompt.call === call);
+  const wasOpen = target !== undefined && queue.find((p) => p.session === session) === target;
+  return { queue: queue.filter((p) => p !== target), wasOpen };
 }
 
 export interface AnswerOutcome {
@@ -117,22 +114,11 @@ export interface AnswerOutcome {
   readonly approval: ApprovalId;
 }
 
-/** `approval.rs:73-85`'s `answer`, ported: pops the FRONT prompt (opening the next queued one
- * merely by virtue of index `0` changing -- there is no separate "open" pointer to move) and
- * hands back the id an `ApprovalResponse` control frame answers. `null` when the queue is
- * already empty (a stray key with nothing to answer -- unreachable through the UI, since the
- * takeover renders only when the queue is non-empty, but a defensive no-op rather than a throw).
- *
- * THE ENTRY LEAVES THE QUEUE HERE, not when the `ApprovalRecorded` reply arrives
- * (`approval.rs:69-71`'s own doc, verbatim reasoning): the answer is already on the wire the
- * moment this returns, so leaving the takeover up until the reply lands would invite a second
- * answer to an approval the server has already consumed. */
-export function answerFront(queue: ApprovalQueue): AnswerOutcome | null {
-  const front = queue[0];
-  if (front === undefined) {
-    return null;
-  }
-  return { queue: queue.slice(1), approval: front.approval };
+/** A click answers just the rendered card. Reject it when it has gone away
+ * or another prompt now heads this session's queue. */
+export function answerFront(queue: ApprovalQueue, card: PendingApproval | undefined): AnswerOutcome | null {
+  if (!card || queue.find((p) => p.session === card.session) !== card) return null;
+  return { queue: queue.filter((p) => p !== card), approval: card.approval };
 }
 
 /** The four-key vocabulary the takeover answers on (`approval.rs:55-65`'s `handle_key` --

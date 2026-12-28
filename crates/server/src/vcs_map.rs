@@ -94,7 +94,7 @@ fn change_status_to_wire(status: vcs::ChangeStatus) -> events::ChangeStatus {
 }
 
 /// `vcs::FileChange` -> `events::FileChange`, field for field.
-fn file_change_to_wire(change: vcs::FileChange) -> events::FileChange {
+pub(crate) fn file_change_to_wire(change: vcs::FileChange) -> events::FileChange {
     events::FileChange {
         path: change.path,
         previous_path: change.previous_path,
@@ -114,7 +114,9 @@ fn compose_capture_status(
     head: vcs::CaptureResult,
 ) -> vcs::VcsStatus {
     match baseline {
-        vcs::CaptureResult::Captured { root, commit: base } => match head {
+        vcs::CaptureResult::Captured {
+            root, commit: base, ..
+        } => match head {
             vcs::CaptureResult::Captured { commit: head, .. } => {
                 vcs::VcsStatus::Captured { root, base, head }
             }
@@ -408,6 +410,7 @@ mod tests {
         let baseline = vcs::CaptureResult::NoRepository;
         let head = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("b".repeat(40)),
         };
         let (status, files, truncated, omitted) = compose_workspace_snapshot(baseline, head, None);
@@ -421,6 +424,7 @@ mod tests {
     fn head_failure_wins_over_a_successful_baseline() {
         let baseline = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("a".repeat(40)),
         };
         let head = vcs::CaptureResult::Timeout {
@@ -440,10 +444,12 @@ mod tests {
     fn manifest_failure_reports_a_manifest_stage_failure_not_a_false_captured() {
         let baseline = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("a".repeat(40)),
         };
         let head = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("b".repeat(40)),
         };
         let manifest = Some(vcs::ManifestResult::Failed {
@@ -467,10 +473,12 @@ mod tests {
     fn manifest_timeout_reports_a_manifest_stage_timeout() {
         let baseline = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("a".repeat(40)),
         };
         let head = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("b".repeat(40)),
         };
         let (status, ..) =
@@ -487,10 +495,12 @@ mod tests {
     fn both_captured_and_manifest_computed_yields_captured_with_the_mapped_files() {
         let baseline = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("a".repeat(40)),
         };
         let head = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("b".repeat(40)),
         };
         let manifest = Some(vcs::ManifestResult::Computed {
@@ -574,10 +584,12 @@ mod tests {
     fn both_captured_truncated_manifest_passes_truncation_through() {
         let baseline = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("a".repeat(40)),
         };
         let head = vcs::CaptureResult::Captured {
             root: "/repo".to_string(),
+            tree: vcs::ObjectId::new("f".repeat(40)),
             commit: vcs::ObjectId::new("b".repeat(40)),
         };
         let manifest = Some(vcs::ManifestResult::Computed {

@@ -374,6 +374,7 @@ fn label(m: &ServerMessage) -> String {
             }
         }
         ServerMessage::Notification(n) => match &n.notification {
+            Notification::TurnProgress { .. } => "progress".to_string(),
             Notification::Event { event, .. } => format!("event:{}", event.kind()),
             Notification::ApprovalRequest { approval, .. } => {
                 format!("notif:approval_request:{}", approval.0)
@@ -529,6 +530,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -691,6 +693,7 @@ fn full_lifecycle_streams_controls_and_closes_cleanly() {
             session: session.clone(),
             content: vec![ContentBlock::text("run date again")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -925,6 +928,7 @@ fn disconnect_during_approval_wait_closes_the_turn_durably() {
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );

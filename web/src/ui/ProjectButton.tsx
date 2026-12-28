@@ -166,7 +166,7 @@ function ProjectRow({
   return (
     // The wrapper carries the row's whole box -- the search field's own gutter (`mx-[10px]`) and the
     // gap under it -- and is the popover's positioning context.
-    <div ref={anchorRef} className="relative mx-[10px] mb-[6px] shrink-0">
+    <div ref={anchorRef} className="relative mx-3 mt-1 mb-2 shrink-0">
       {/* The accessible name is load-bearing in the negative: it must not contain "session",
           "stop", "status", "close" or "new". The e2e suite matches names by case-insensitive
           substring (`new session`, `/stop/i`, `status`, `close status`, `close shortcuts`), so a
@@ -192,13 +192,13 @@ function ProjectRow({
           activateProjectButton(menuOffered, event.currentTarget.getBoundingClientRect(), onRequestMenu, () => setPopoverOpen((open) => !open))
         }
         className={
-          "flex h-[28px] w-full items-center gap-1.5 rounded-[7px] px-2 text-left text-[13px] text-strong transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
+          "flex h-10 w-full items-center gap-2.5 rounded-control px-2 text-left text-[14px] text-strong transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
           (popoverShown ? "bg-surface-selected" : "hover:bg-surface-selected")
         }
       >
-        <IconFolder size={14} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-muted" />
-        <span className="min-w-0 flex-1 truncate font-medium">{projectName(workspace)}</span>
-        <IconChevronDown size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-muted" />
+        <IconFolder size={19} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-accent" />
+        <span className="min-w-0 flex-1 truncate font-semibold">{projectName(workspace)}</span>
+        <IconChevronDown size={15} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-muted" />
       </button>
       {popoverShown ? <ProjectPopover workspace={workspace} anchorRef={anchorRef} onClose={closePopover} /> : null}
     </div>

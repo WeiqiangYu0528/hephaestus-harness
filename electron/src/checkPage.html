@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Check a local page</title>
+<style>
+  :root { color-scheme: light dark; font: 13px -apple-system,BlinkMacSystemFont,sans-serif; background:Canvas; color:CanvasText; --line:color-mix(in srgb,CanvasText 16%,transparent); }
+  body { margin: 26px auto; width:min(92%,700px); }
+  h1 {font-size:22px;letter-spacing:-.5px;margin:0 0 6px}
+  p {margin:0;line-height:1.5;color:color-mix(in srgb,CanvasText 65%,transparent)}
+  form {margin:22px 0;display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .full {grid-column:1 / -1}
+  label {display:grid;gap:6px;font-weight:500}
+  input,select,button {border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;min-width:0;background:Canvas;color:inherit}
+  input,select {width:100%;box-sizing:border-box}
+  button {padding:8px 17px;cursor:pointer;background:CanvasText;color:Canvas;font-weight:500}
+  button:disabled {opacity:.45;cursor:default}
+  footer {display:flex;align-items:center;gap:12px;justify-content:space-between}
+  small {font:inherit;font-size:12px;opacity:.7}
+  #status {font-weight:600;overflow-wrap:anywhere}
+  #results {margin:12px 0 32px;display:grid;gap:12px}
+  summary {cursor:pointer;white-space:pre-wrap;overflow-wrap:anywhere}
+  img {width:100%;border:1px solid var(--line);border-radius:10px;margin-top:10px}
+  a {color:inherit}
+  details {border-top:1px solid var(--line);padding-top:12px;line-height:1.5}
+</style>
+<h1>Check a local page</h1>
+<p>Test an accessible element in light and dark appearances, then resize the page.</p>
+<form>
+  <label class="full">Development URL<input name="url" autocomplete="off" required placeholder="http://localhost:5173/"></label>
+  <label>Role<select name="role"><option>navigation</option><option>complementary</option><option>main</option><option>heading</option><option>button</option><option>textbox</option><option>link</option></select></label>
+  <label>Accessible name<input name="name" maxlength="200" placeholder="e.g. sessions"></label>
+  <label class="full">Expected result<select name="check">
+    <option value="edges">Flush left, flush top and full viewport height</option>
+    <option value="visible">Visible in the viewport</option></select></label>
+  <label class="full">Click a button first <small>Optional · exact accessible name · clicked once per appearance</small><input name="click" maxlength="200" placeholder="e.g. Show sidebar"></label>
+  <p class="full">Run only on a trusted project. Each appearance starts in a temporary profile. The check permits GET and HEAD requests to this origin. Screenshots stay in this window unless saved.</p>
+  <footer class="full"><small>1280 × 800 and 1024 × 700</small><button disabled>Run check</button></footer>
+</form>
+<div id="status" role="status"></div><div id="results"></div>
+</html>

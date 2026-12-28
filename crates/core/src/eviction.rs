@@ -28,16 +28,10 @@ use crate::sink::{Clock, EventSink, SinkError};
 /// the step-2 `Seq` again when the body was oversized but the side-car preview file at step 4
 /// could not be written (design §7's amendment: that write is non-fatal, since the full result
 /// is already durable in the log by step 2; the degradation is logged as
-/// `RecoveryApplied { FallBack }`, never as a `SinkError`). **When `tool.journal_mirror` returns
-/// `Some` (docs/design/todo.md §4.4, todo-plan.md Task 4), step 2 mints TWO `Seq`s in one
-/// `append_batch` instead of appending once — the `ToolResult`'s and, immediately after it, the
-/// mirror's. The `Seq` steps 3-7 measure and (if evicted) supersede is always the `ToolResult`'s,
-/// the first of the two, never the mirror's — so `evict_if_oversized` still targets the same
-/// node it always has, and the contract above is otherwise unchanged: this function's own return
-/// value is still "whichever event was appended last", which for a mirrored call under the
-/// threshold is that same `ToolResult` `Seq` (the mirror sits beside it, not after it in the
-/// steps this return value tracks), and for a mirrored call that gets evicted is still the
-/// `Shadow`'s `Seq` at step 7, exactly as for an unmirrored call.**
+/// `RecoveryApplied { FallBack }`, never as a `SinkError`). A tool's optional journal
+/// mirror follows its result in the same batch. Spawned workers also supply a
+/// `ToolCallFinished` directly before that result via [`record_execution`].
+/// Only the surface result's `Seq` is eligible for eviction.
 // The eight parameters are the plan's own signature (core-crate-plan.md Task 5), reproducing
 // tools spec §7 verbatim: each is a distinct seam (sink, clock, fs) or fact (cfg, tool, call,
 // step, result) the sequence needs, not an accretion to trim.
@@ -51,6 +45,23 @@ pub fn record_result(
     call: &ToolCallRef,
     step: StepId,
     result: Result<ToolOutput, ToolFailure>,
+) -> Result<Seq, SinkError> {
+    record_execution(sink, clock, fs, cfg, tool, call, step, result, None)
+}
+
+/// Workers supply timing and shell status. Inline calls and unresolved tools
+/// have no worker measurement and must never fabricate one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_execution(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    fs: &dyn FsOperations,
+    cfg: &SessionConfig,
+    tool: &dyn Tool,
+    call: &ToolCallRef,
+    step: StepId,
+    result: Result<ToolOutput, ToolFailure>,
+    finished: Option<JournalEvent>,
 ) -> Result<Seq, SinkError> {
     // Step 1 (tools §2): map into the outcome vocabulary. `outcome()` keeps only `body` and
     // discards `eviction_hint` (tool.rs's own doc on `outcome()`), so the hint must be read off
@@ -81,33 +92,21 @@ pub fn record_result(
         slot: call.slot,
         outcome: tool_outcome,
     };
-    let seq = match mirror {
-        // todo.md §4.4: the mirror rides the SAME `append_batch` as the `ToolResult` — never
-        // two separate `append`s — so the log can never hold an echo without its mirror (or a
-        // mirror without its echo). `EventSink::append_batch` is "ALL OR NOTHING" on
-        // `SinkError::Invariant` (`crate::sink::EventSink`'s own doc), which is what makes that
-        // pairing true of the durable log rather than merely of the happy path. The returned
-        // `Seq` is the `ToolResult`'s — the first draft — never the mirror's.
-        Some(mirror_event) => {
-            let drafts = [
-                (
-                    clock.now(),
-                    EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
-                ),
-                (clock.now(), EventBody::Journal(mirror_event)),
-            ];
-            let seqs = sink.append_batch(&drafts)?;
-            *seqs
-                .first()
-                .expect("append_batch with two drafts mints two seqs or returns Err")
-        }
-        // Every other tool (Global Constraint 9's six, and any future tool that does not
-        // override `journal_mirror`): the existing single-`append` path, unchanged byte for
-        // byte.
-        None => sink.append(
-            clock.now(),
-            EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone())),
-        )?,
+    // Publish the measurement immediately before its result in one transaction.
+    // A subscriber can resolve the card once, with no transient success. The
+    // optional tool mirror still follows the result. Eviction always targets the
+    // surface row, regardless of how many journal rows flank it.
+    let at = clock.now();
+    let body = EventBody::Surface(SurfaceEvent::ToolResult(tool_result.clone()));
+    let seq = if finished.is_none() && mirror.is_none() {
+        sink.append(at, body)?
+    } else {
+        let mut drafts = Vec::with_capacity(3);
+        drafts.extend(finished.map(|event| (at, EventBody::Journal(event))));
+        let result_index = drafts.len();
+        drafts.push((at, body));
+        drafts.extend(mirror.map(|event| (at, EventBody::Journal(event))));
+        sink.append_batch(&drafts)?[result_index]
     };
 
     evict_if_oversized(

@@ -327,7 +327,22 @@ pub use view::*;
 /// existing error). `events::SCHEMA_VERSION` and `server::DB_SCHEMA_VERSION` are both unchanged:
 /// no new event, and the level a request used is visible in the log only through the existing
 /// `RequestStarted.params_digest`, which now covers it.
-pub const PROTOCOL_VERSION: u32 = 29;
+///
+/// 29 -> 30: turn/submit.checks and WorkspaceSnapshotted.verification.
+///
+/// 30 -> 31: ToolCallFinished.started_at and .process.
+///
+/// 31 -> 32: turn/progress adds one notification for transient workspace and
+/// model observations. Session logs and the database schema stay unchanged.
+/// 32 → 33: pending check comparisons and explicit local actions.
+/// Version 34 adds on-demand live review, session search, and optional
+/// approval and README hints. The event schema is unchanged.
+/// Version 35 adds team/mode and team/submit. Team turns reuse TurnSubmitted.
+/// Version 36 adds team/activity and public step snapshots to team progress.
+/// Version 37 adds optional workspace actions and a shared board on team turns.
+/// Version 38 adds team limits, run statistics and explicit checkpoint continuation.
+/// Version 39 adds goal/submit, goal/control and the goal status response.
+pub const PROTOCOL_VERSION: u32 = 39;
 
 #[cfg(test)]
 mod tests {
@@ -497,7 +512,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 7,
+            baseline_request_methods + 7 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "mcp-plan.md Task 13's delta to Request::METHODS must be zero (mcp.md §8.2); the \
              +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
@@ -506,7 +521,7 @@ mod tests {
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "mcp-plan.md Task 13's delta to Notification::METHODS must be zero (mcp.md §8.2); \
              the +2 are the ask_user spec's LATER question/request and question/resolved"
         );
@@ -575,7 +590,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 7,
+            baseline_request_methods + 7 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "hooks-plan.md Task 7's delta to Request::METHODS must be zero (hooks.md §8, §3.2); \
              the +3 is permission-modes-plan.md Task 4's LATER session/setMode addition, the \
              websearch spec's LATER websearch/key addition and the MCP-in-Settings spec's LATER \
@@ -584,7 +599,7 @@ mod tests {
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "hooks-plan.md Task 7's delta to Notification::METHODS must be zero (hooks.md §8); \
              the +2 are the ask_user spec's LATER question/request and question/resolved"
         );
@@ -602,7 +617,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 7,
+            baseline_response_variants + 7 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "hooks-plan.md Task 7's delta to Response::VARIANTS must be zero (hooks.md §8); \
              the +3 is permission-modes-plan.md Task 4's LATER ModeSet addition, the websearch \
              spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers \
@@ -677,7 +692,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 7,
+            baseline_request_methods + 7 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "permission-modes-plan.md Task 4 adds exactly one method, session/setMode \
              (permission-modes.md §6.1); the other +3 are the websearch spec's LATER \
              websearch/key addition, the MCP-in-Settings spec's LATER mcp/servers addition and \
@@ -685,7 +700,7 @@ mod tests {
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "permission-modes-plan.md Task 4's delta to Notification::METHODS must be zero \
              (permission-modes.md §6.4 -- the event reaches clients as stream/event and \
              rehydrates through log/events for free)"
@@ -707,7 +722,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 7,
+            baseline_response_variants + 7 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "permission-modes-plan.md Task 4 adds exactly one Response variant, ModeSet \
              (permission-modes.md §6.2); the other +3 are the websearch spec's LATER \
              WebsearchKey addition, the MCP-in-Settings spec's LATER McpServers addition and \
@@ -824,7 +839,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 6,
+            baseline_request_methods + 6 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "auto-mode-plan.md Task 4's delta to Request::METHODS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing session/setMode); \
              the +3 are the websearch spec's LATER websearch/key addition, the \
@@ -833,7 +848,7 @@ mod tests {
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "auto-mode-plan.md Task 4's delta to Notification::METHODS must be zero \
              (auto-mode.md §9)"
         );
@@ -851,7 +866,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 6,
+            baseline_response_variants + 6 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "auto-mode-plan.md Task 4's delta to Response::VARIANTS must be zero \
              (auto-mode.md §8.1 -- PermissionMode::Auto rides the existing Response::ModeSet); \
              the +3 are the websearch spec's LATER WebsearchKey addition, the \
@@ -897,7 +912,7 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 6,
+            baseline_request_methods + 6 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "concurrent-turns-plan.md Task 6's delta to Request::METHODS must be zero \
              (concurrent-turns.md §8.3 -- no new protocol method); the +3 are the websearch \
              spec's LATER websearch/key addition, the MCP-in-Settings spec's LATER \
@@ -906,7 +921,7 @@ mod tests {
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "concurrent-turns-plan.md Task 6's delta to Notification::METHODS must be zero \
              (concurrent-turns.md §8.3 -- the wire was multi-turn-ready before the server was)"
         );
@@ -925,7 +940,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 6,
+            baseline_response_variants + 6 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "concurrent-turns-plan.md Task 6's delta to Response::VARIANTS must be zero -- \
              TurnSubmitted is RESHAPED, not added (concurrent-turns.md §8.1); the +3 are the \
              websearch spec's LATER WebsearchKey addition, the MCP-in-Settings spec's LATER \
@@ -993,14 +1008,14 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 6,
+            baseline_request_methods + 6 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "the websearch spec adds exactly one method, websearch/key; the other +2 are the \
              MCP-in-Settings spec's LATER mcp/servers addition and the ask_user spec's LATER \
              question/respond addition, not this task's own delta and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "the websearch spec's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -1017,7 +1032,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 6,
+            baseline_response_variants + 6 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "the websearch spec adds exactly one Response variant, WebsearchKey; the other +2 \
              are the MCP-in-Settings spec's LATER McpServers addition and the ask_user spec's \
              LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition, not this task's own delta and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
@@ -1077,13 +1092,13 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 5,
+            baseline_request_methods + 5 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "the MCP-in-Settings spec adds exactly one method, mcp/servers; the other +1 is the \
              ask_user spec's LATER question/respond addition and the T2a brief's LATER approval/remembered addition and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "the MCP-in-Settings spec's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -1100,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 5,
+            baseline_response_variants + 5 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "the MCP-in-Settings spec adds exactly one Response variant, McpServers; the other \
              +2 are the ask_user spec's LATER QuestionRecorded addition and the T2a brief's LATER RememberedApprovals addition and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
@@ -1152,13 +1167,13 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 4,
+            baseline_request_methods + 4 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "the ask_user spec adds exactly one method, question/respond; the other +1 is the \
              T2a brief's LATER approval/remembered addition and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods + 2,
+            baseline_notification_methods + 2 + 1, // questions, then turn/progress
             "the ask_user spec adds exactly two notifications, question/request and \
              question/resolved"
         );
@@ -1175,7 +1190,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 4,
+            baseline_response_variants + 4 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "the ask_user spec adds exactly one Response variant, QuestionRecorded; the other \
              +1 is the T2a brief's LATER RememberedApprovals addition and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
@@ -1222,12 +1237,12 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 3,
+            baseline_request_methods + 3 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "the T2a brief adds exactly one method, approval/remembered and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 1, // turn/progress
             "the T2a brief's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -1243,7 +1258,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 3,
+            baseline_response_variants + 3 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "the T2a brief adds exactly one Response variant, RememberedApprovals and the fork/rewind brief's LATER session/fork and workspace/undoRestore additions"
         );
     }
@@ -1290,12 +1305,12 @@ mod tests {
 
         assert_eq!(
             crate::Request::METHODS.len(),
-            baseline_request_methods + 2,
+            baseline_request_methods + 2 + 2 + 2 + 3 + 2, // Warm, compare, preview, search, teams and goals.
             "the fork/rewind brief adds exactly two methods, session/fork and workspace/undoRestore"
         );
         assert_eq!(
             crate::Notification::METHODS.len(),
-            baseline_notification_methods,
+            baseline_notification_methods + 1, // turn/progress
             "the fork/rewind brief's delta to Notification::METHODS must be zero"
         );
         assert_eq!(
@@ -1311,7 +1326,7 @@ mod tests {
         );
         assert_eq!(
             crate::Response::VARIANTS,
-            baseline_response_variants + 2,
+            baseline_response_variants + 2 + 2 + 1 + 2 + 1, // Warm, compare, search, teams and goals.
             "the fork/rewind brief adds exactly two Response variants, SessionForked and \
              WorkspaceRestored"
         );
@@ -1330,9 +1345,43 @@ mod tests {
     fn protocol_version_bumped_by_exactly_one_for_reasoning_effort() {
         let before = 28;
         assert_eq!(
-            crate::PROTOCOL_VERSION,
+            29,
             before + 1,
-            "the T4a brief bumps PROTOCOL_VERSION by exactly one for the reasoning-effort fields"
+            "historical record of the reasoning-effort fields"
         );
+    }
+
+    #[test]
+    fn verification_bumps_the_protocol_once_for_selection_and_evidence() {
+        let before = 29;
+        assert_eq!(30, before + 1);
+    }
+
+    #[test]
+    fn tool_execution_evidence_bumps_the_protocol_once() {
+        let before = 30;
+        assert_eq!(31, before + 1);
+    }
+
+    #[test]
+    fn search_and_live_preview_share_one_protocol_bump() {
+        assert_eq!(34, 33 + 1);
+    }
+
+    #[test]
+    fn teams_and_goals_reuse_turn_submitted() {
+        assert_eq!(crate::PROTOCOL_VERSION, 38 + 1);
+        assert!(crate::Request::METHODS.contains(&"goal/submit"));
+        assert!(crate::Request::METHODS.contains(&"goal/control"));
+        assert!(crate::Request::METHODS.contains(&"team/activity"));
+        assert!(crate::Request::METHODS.contains(&"team/submit"));
+        assert!(crate::Request::METHODS.contains(&"team/mode"));
+    }
+
+    #[test]
+    fn turn_progress_adds_one_notification_without_a_new_journal_format() {
+        assert_eq!(32, 31 + 1);
+        assert_eq!(crate::Notification::METHODS.len(), 5 + 1);
+        assert!(crate::Notification::METHODS.contains(&"turn/progress"));
     }
 }

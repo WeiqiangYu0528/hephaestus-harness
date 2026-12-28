@@ -3,229 +3,129 @@
    `main.tsx`. No `tailwind.config.js`: v4's content detection is automatic (gui.md §2.5). */
 @import "tailwindcss";
 
-/* ===========================================================================================
-   SEMANTIC TOKEN LAYER — docs/plans/ui-mac-native-plan.md (the macOS-native restyle, T2: "web
-   token layer, system fonts, lucide icons — values only, no layout"). Supersedes the "iron at
-   night" / "workbench daylight" identity docs/plans/ui-product-pass.md (U1) installed: same
-   architecture (ONE semantic token layer, themed twice, `@theme` maps it to Tailwind utilities,
-   components use semantic utilities only — no raw hex in any `.tsx`), new palette, new default.
-
-   THE DEFAULT INVERTS HERE. Dark used to sit on `:root` with light as its twin; now **light is
-   the default, on `:root`**, and dark is the twin, applied TWICE verbatim so an explicit
-   `data-theme` pin wins in both directions:
-     - `@media (prefers-color-scheme: dark)` guarded as `:root:not([data-theme="light"])`
-       (OS-follows default, but an explicit light pin beats a dark OS), and
-     - `:root[data-theme="dark"]` (an explicit dark pin beats a light OS).
-   The two DARK blocks MUST stay identical — edit them together (KEEP IN STEP). A token that
-   does not vary by theme (the `--dur-*`/`--ease` motion tokens) is declared ONCE on `:root` and
-   never repeated in the dark blocks.
-
-   The prior identity's `--heat`/`--heat-core`/`--steel` ("heat means happening, steel means
-   structure") no longer exist: "happening" is `--live`, and structure is greyscale
-   (`--text-muted`). `--accent` is its own token, one macOS blue, identical in both themes.
-
-   Components use the semantic utilities the `@theme` block below derives from these tokens
-   (`bg-surface-card text-body border-rule` …) and never a raw hex — see `web/src/ui/README.md`.
-   =========================================================================================== */
-
-/* -- the macOS-native identity (the default, light) ------------------------------------------ */
+/* Hephaestus desktop. Neutral surfaces separate navigation, reading and input.
+   Use colour for links, activity and decisions. Theme values and contrast are checked in
+   ui/tokens.test.ts. The OS and explicit dark blocks must remain identical. */
 :root {
   color-scheme: light;
 
-  /* surfaces — page / sidebar / selected row / field (inputs) / card / inset well. Six
-     surfaces, not three: the macOS-native layout separates a sidebar list from the page body
-     and gives form fields their own fill, neither of which the prior identity's three-surface
-     table needed. */
   --surface-page: #ffffff;
   --surface-sidebar: #f6f6f6;
-  --surface-selected: #e0e0e0;
-  --surface-field: #eeeeee;
-  --surface-card: #f3f3f3;
-  --surface-well: #f5f5f7;
+  --surface-selected: #e7e7e7;
+  --surface-field: #ededed;
+  --surface-card: #f6f6f6;
+  --surface-well: #f8f8f8;
+  --surface-raised: #ffffff;
 
-  /* lines — elevation IS the rule, never a shadow (except the two new elevated surfaces below,
-     which are themselves new to this identity). */
-  --rule: #e8e8e8;
-  --rule-strong: #dedede;
+  --rule: #eaeaea;
+  --rule-strong: #dddddd;
 
-  /* ink — three strengths, plus a fourth, fainter than muted, for the least load-bearing copy.
-     `--text-muted` and `--text-faint` are DEEPENED slightly from the values sampled off the
-     reference screenshot (`#808080` and `#a8a8a8`) so the per-role contrast floors of
-     ui-mac-native-plan.md D11 (enforced in `tokens.test.ts`) hold in the light theme: muted
-     needs 4.5:1 on the page and 3.5:1 on the sidebar, card and selected-row fills, faint needs
-     2.0:1 on the page, sidebar and selected row. The dark twin cleared every floor as derived.
-     (Review A, 2026-10-01.) */
-  --text-strong: #000000;
-  --text-body: #252525;
-  --text-muted: #737373;
-  --text-faint: #9e9e9e;
+  --text-strong: #171717;
+  --text-body: #222222;
+  --text-muted: #646464;
+  --text-faint: #747474;
 
-  /* the one accent — macOS system blue, identical in both themes. */
-  --accent: #3b86f6;
-  /* liveness — the live tick, the context ring's `warm` arc, "Working": the one "something is
-     happening" colour, its own token rather than doubling as the accent. */
-  --live: #2e6a9e;
-  --link: #3c5c99;
-  --danger: #ec4856;
-  --stop: #f42b2d;
-  /* `--good` is used as TEXT (ok ticks, diff additions), which D11 holds to 3.5:1 on the page;
-     the sampled `#34c759` is only about 2.2:1 on white, so the light value is deepened to
-     `#1f7a34` (review A, 2026-10-01). The dark `#30d158` clears the floor as derived. */
-  --good: #1f7a34;
-  /* `--bad` stays a valid alias of `--danger` (not deprecated — kept permanently): every
-     pre-existing `bg-bad`/`text-bad`/`var(--bad)` use keeps resolving, unchanged. */
-  --bad: var(--danger);
-  /* the ink ON a filled accent / danger / stop surface — the user bubble, the agent-message card,
-     the send and stop glyphs: white in BOTH themes (the same value in all three blocks, so the
-     parity test holds), named as a token so no component spells `text-white`
-     (ui-mac-native-plan.md T3; D11 is the contrast trade this ink makes on those fills). */
+  --accent: #1b1b1b;
+  --live: #0064ce;
+  --link: #005ec7;
+  --danger: #c4293b;
+  --stop: #d02c39;
+  --good: #137343;
   --on-accent: #ffffff;
+  --bad: var(--danger);
 
-  /* derived, not a fourth hand-picked hex: a step from `--accent` toward black — the dark twin
-     below steps toward white instead. The hover state for anything solid-accent. */
-  --accent-hover: color-mix(in srgb, var(--accent) 88%, black);
-
-  /* selection — an accent tint, theme-independent formula (resolves differently per theme only
-     because `--accent` itself could; today it does not). */
+  --accent-hover: color-mix(in srgb, var(--accent) 80%, white);
   --selection: color-mix(in srgb, var(--accent) 28%, transparent);
-
-  /* the primary/Send button is solid accent with white text, always — not a per-theme surface
-     colour the way the prior identity's `--btn-primary-fg` was. */
   --btn-primary-bg: var(--accent);
-  --btn-primary-fg: #ffffff;
+  --btn-primary-fg: var(--on-accent);
   --btn-primary-border: var(--accent);
 
-  /* tinted fills — state colour mixed over the raised surface; same formula, same N values the
-     prior identity used, just a new input colour per role. All four tints have a user:
-     `traceLanes.test.ts` pins `var(--tint-steel)` (the "draws a settled compaction span as
-     structure" test) and a gradient string containing both it and `var(--surface-page)` (the
-     "builds the TTFT hard-stop gradient" test). `--tint-steel` is built on `--text-muted`:
-     structure is greyscale.
-
-     THE INK ON A TINT IS BODY INK (review B2, 2026-10-01; ui-mac-native-plan.md D11). A role
-     colour used as TEXT on its own tint is about 2.8:1 in the light theme (accent on
-     `--tint-accent`, danger on `--tint-bad`), and accent on `--surface-selected` is 2.7:1, so text
-     on a tint or on the selected fill is `--text-body` or `--text-strong`, and the role colour
-     moves to a leading dot, an icon or a border. `tokens.test.ts` holds `--text-body` to 4.5:1 on
-     `--tint-accent`, `--tint-bad`, `--tint-good` (mixed by the formulas below) and on
-     `--surface-selected`, in both themes. */
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
   --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
   --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
 
-  /* elevation — for the composer shell and for any floating popover, two surfaces neither
-     prior identity needed a shadow for (elevation used to be the 1px rule alone). Named
-     DIFFERENTLY from the `--shadow-*` Tailwind utility keys the `@theme` block below defines
-     (`--composer-shadow` here, `--shadow-composer` there) so the two never collide: a custom
-     property that `var()`-references ITSELF is invalid at computed-value time — the exact cycle
-     the `@theme` block's own comment already flags for why `--font-*`/`--radius-*` take no
-     indirection at all. */
-  --composer-shadow: 0 1px 2px rgb(0 0 0 / .06), 0 4px 16px rgb(0 0 0 / .06);
+  --composer-shadow: 0 1px 3px rgb(0 0 0 / .05), 0 5px 20px rgb(0 0 0 / .07);
   --popover-shadow: 0 8px 28px rgb(0 0 0 / .14);
-
-  /* prose stays start-aligned (unchanged — no theme here asks for justified body copy). */
   --prose-align: start;
 
-  /* motion — unchanged values: short, plain ease, no bounce. Theme-independent, so declared
-     ONCE, here, and deliberately NOT repeated in the dark blocks below. Repeating them there was
-     a defect: each dark block matches at specificity (0,2,0) — `:root` plus the attribute
-     selector inside `:not(...)`, or the `[data-theme="dark"]` one — and out-ranks the (0,1,0)
-     `:root` block inside the `prefers-reduced-motion` query below, so under reduced motion a
-     dark theme's `--dur-*` stayed at the full 150/200/300 ms (the global `!important` rule there
-     still collapsed the animations and transitions themselves, but nothing reading the variable
-     did; review A, 2026-10-01). `tokens.test.ts` pins that no dark block redeclares them. */
   --dur-fast: 150ms;
   --dur-base: 200ms;
   --dur-slow: 300ms;
   --ease: ease;
 }
 
-/* -- the dark twin — OS preference, unless pinned light -------------------------------------- */
-/* KEEP IN STEP with the `:root[data-theme="dark"]` block below: same values, verbatim. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-
-    --surface-page: #1c1c1e;
-    --surface-sidebar: #232325;
-    --surface-selected: #38383a;
-    --surface-field: #2c2c2e;
-    --surface-card: #2a2a2c;
-    --surface-well: #161618;
-
-    --rule: #323234;
-    --rule-strong: #3e3e40;
-
+    --surface-page: #08090b;
+    --surface-sidebar: #151515;
+    --surface-selected: #303030;
+    --surface-field: #272727;
+    --surface-card: #1c1c1c;
+    --surface-well: #131313;
+    --surface-raised: #1d1d1d;
+    --rule: #2a2a2a;
+    --rule-strong: #3a3a3a;
     --text-strong: #ffffff;
-    --text-body: #e6e6e6;
-    --text-muted: #98989d;
-    --text-faint: #6c6c70;
-
-    --accent: #3b86f6;
-    --live: #6aa8e6;
-    --link: #8ab4f0;
-    --danger: #e5484d;
-    --stop: #ff453a;
-    --good: #30d158;
+    --text-body: #f1f1f1;
+    --text-muted: #b4b4b4;
+    --text-faint: #999999;
+    --accent: #f4f4f4;
+    --live: #75b7ff;
+    --link: #79baff;
+    --danger: #ff7f88;
+    --stop: #ff777f;
+    --good: #57d193;
+    --on-accent: #171717;
     --bad: var(--danger);
-    --on-accent: #ffffff;
-
-    --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
-
+    --accent-hover: color-mix(in srgb, var(--accent) 85%, black);
     --selection: color-mix(in srgb, var(--accent) 28%, transparent);
-
     --btn-primary-bg: var(--accent);
-    --btn-primary-fg: #ffffff;
+    --btn-primary-fg: var(--on-accent);
     --btn-primary-border: var(--accent);
-
     --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
     --tint-good: color-mix(in srgb, var(--good) 14%, var(--surface-card));
     --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
     --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
-
-    --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
+    --composer-shadow: 0 2px 5px rgb(0 0 0 / .18), 0 8px 28px rgb(0 0 0 / .24);
     --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
-
     --prose-align: start;
   }
 }
 
-/* -- the dark twin, explicitly pinned — wins over a light OS ---------------------------------- */
-/* KEEP IN STEP with the media-query block above: same values, verbatim. */
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --surface-page: #1c1c1e;
-  --surface-sidebar: #232325;
-  --surface-selected: #38383a;
-  --surface-field: #2c2c2e;
-  --surface-card: #2a2a2c;
-  --surface-well: #161618;
+  --surface-page: #08090b;
+  --surface-sidebar: #151515;
+  --surface-selected: #303030;
+  --surface-field: #272727;
+  --surface-card: #1c1c1c;
+  --surface-well: #131313;
+  --surface-raised: #1d1d1d;
 
-  --rule: #323234;
-  --rule-strong: #3e3e40;
+  --rule: #2a2a2a;
+  --rule-strong: #3a3a3a;
 
   --text-strong: #ffffff;
-  --text-body: #e6e6e6;
-  --text-muted: #98989d;
-  --text-faint: #6c6c70;
+  --text-body: #f1f1f1;
+  --text-muted: #b4b4b4;
+  --text-faint: #999999;
 
-  --accent: #3b86f6;
-  --live: #6aa8e6;
-  --link: #8ab4f0;
-  --danger: #e5484d;
-  --stop: #ff453a;
-  --good: #30d158;
+  --accent: #f4f4f4;
+  --live: #75b7ff;
+  --link: #79baff;
+  --danger: #ff7f88;
+  --stop: #ff777f;
+  --good: #57d193;
+  --on-accent: #171717;
   --bad: var(--danger);
-  --on-accent: #ffffff;
 
-  --accent-hover: color-mix(in srgb, var(--accent) 88%, white);
-
+  --accent-hover: color-mix(in srgb, var(--accent) 85%, black);
   --selection: color-mix(in srgb, var(--accent) 28%, transparent);
-
   --btn-primary-bg: var(--accent);
-  --btn-primary-fg: #ffffff;
+  --btn-primary-fg: var(--on-accent);
   --btn-primary-border: var(--accent);
 
   --tint-accent: color-mix(in srgb, var(--accent) 12%, var(--surface-card));
@@ -233,9 +133,8 @@
   --tint-bad: color-mix(in srgb, var(--bad) 14%, var(--surface-card));
   --tint-steel: color-mix(in srgb, var(--text-muted) 14%, var(--surface-card));
 
-  --composer-shadow: 0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35);
+  --composer-shadow: 0 2px 5px rgb(0 0 0 / .18), 0 8px 28px rgb(0 0 0 / .24);
   --popover-shadow: 0 8px 28px rgb(0 0 0 / .5);
-
   --prose-align: start;
 }
 
@@ -270,12 +169,11 @@
   --radius-control: 10px;
   --radius-chip: 8px;
   --radius-bubble: 18px;
-  /* the composer shell, re-measured 2026-10-01 from the reference screenshot: 16px (the first
-     pass, from an earlier estimate, said 20px) — ui-mac-native-plan.md Type. */
-  --radius-composer: 16px;
+  --radius-composer: 27px;
 
   /* semantic colour utilities — every one a reference into the token layer above */
   --color-surface-page: var(--surface-page);
+  --color-surface-raised: var(--surface-raised);
   --color-surface-sidebar: var(--surface-sidebar);
   --color-surface-selected: var(--surface-selected);
   --color-surface-field: var(--surface-field);
@@ -363,6 +261,9 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
+  button:enabled, summary, [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
   ::selection {
     background: var(--selection);
   }
@@ -409,6 +310,23 @@
 }
 
 @layer components {
+  /* The only decorative colour comes from the brass band of the Mac icon. */
+  .forge-start { stop-color: #fc4309; }
+  .forge-middle { stop-color: #ff7612; }
+  .forge-end { stop-color: #ffb11f; }
+
+  .conversation { container: conversation / inline-size; }
+  /* In an empty session the flexible space above and below the same composer
+     keeps it near the centre. Shrink the decoration before hiding the input. */
+  .start-actions {
+    flex: 1.06 1 0;
+    min-height: min(64px, 16vh);
+    padding-inline: 12px;
+    overflow-y: auto;
+  }
+  form[aria-label="composer"] {
+    container-type: inline-size;
+  }
   /* The sanitizer's escape/warning notices (hard pin: "visible, distinct, never hidden" —
      `projection/sanitize.ts`'s `escapedNoticeFor`/`NON_ASCII_WARNING`, rendered via
      `[data-sanitize-flag]`). Failure grammar: `--tint-bad` fill, a `--bad` hairline all round and
@@ -513,5 +431,76 @@
     .seq-tick-live {
       animation: none;
     }
+  }
+}
+
+@layer utilities {
+  /* Permission and model menus must stay inside the conversation when Bench opens.
+     The header owns session settings. The input owns settings for this turn. */
+  [data-model-controls] { max-width: min(50%, 340px); }
+  header[data-model-first] [data-model-controls] { max-width: min(72%, 440px); }
+  [data-model-controls] > div:has([data-thinking-chip]) { flex-shrink: 0; max-width: 60%; }
+  [data-model-controls] :is([data-model-menu], [data-thinking-menu]) {
+    right: 0;
+    max-height: min(60vh, 420px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  header[data-model-first] :is([data-model-menu], [data-thinking-menu]) {
+    right: auto;
+    left: 0;
+  }
+  [data-composer-strip] [data-mode-menu] {
+    left: auto;
+    right: 0;
+  }
+  form[aria-label="composer"] :is([data-mode-menu], [role="listbox"]) {
+    max-height: min(34vh, 360px);
+    min-width: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  @container conversation (max-width: 680px) {
+    header.drag-region { padding-inline: 12px; gap: 4px; }
+    [data-model-controls] > div { position: static; }
+    header [data-model-controls] :is([data-model-menu], [data-thinking-menu]) {
+      inset-inline: auto 12px;
+      max-width: calc(100% - 24px);
+    }
+    header[data-model-first] [data-model-controls] :is([data-model-menu], [data-thinking-menu]) {
+      inset-inline: 12px auto;
+    }
+  }
+  @container conversation (max-width: 520px) {
+    header:not([data-model-first]):has([data-model-controls]) {
+      height: auto;
+      min-height: 56px;
+      flex-wrap: wrap;
+      row-gap: 0;
+      padding-block: 6px;
+    }
+    header:not([data-model-first]) [data-model-controls] {
+      order: 3;
+      min-width: 100%;
+    }
+    [data-model-controls] :is([data-model-chip], [data-thinking-chip]) { padding-inline: 4px; }
+  }
+  @container (max-width: 520px) {
+    [data-composer-strip] div:has(> [data-mode-chip]) { position: static; }
+    [data-composer-strip] [data-mode-menu] { right: 0; max-width: 100%; }
+    [data-composer-strip] { padding: 9px; }
+    [data-composer-strip] [data-mode-chip] { padding-inline: 4px; }
+  }
+  @container (max-width: 410px) {
+    [data-composer-strip] { flex-wrap: wrap; }
+    [data-composer-strip] > textarea {
+      flex-basis: 100%;
+      order: -1;
+    }
+    [data-composer-strip] > div { margin-left: auto; }
+  }
+  @media (max-height: 600px) {
+    .start-actions { flex: .65 1 0; }
   }
 }

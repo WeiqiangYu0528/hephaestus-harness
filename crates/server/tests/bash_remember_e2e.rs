@@ -385,6 +385,7 @@ fn run_turn(server: &mut Server, id: u64, session: &SessionId) -> Vec<Event> {
             session: session.clone(),
             content: vec![ContentBlock::text("go")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ));

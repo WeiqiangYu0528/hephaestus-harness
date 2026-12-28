@@ -1,8 +1,6 @@
-// The main pane's header strip (docs/plans/ui-mac-native-plan.md, T3): 44px, doubling as the
-// window's drag area. A bold session title over a grey subtitle on the left; on the right the
-// bench toggle and the round ⋯ button that opens `ui/Menu.tsx`. It replaces the retired
-// `ui/StatusBar.tsx`: there are no tabs and no Bench/Status/Help/Settings links any more --
-// Transcript/Trace, Status, Keyboard shortcuts and Settings live in the ⋯ menu.
+// The window toolbar doubles as the drag area. With the session list open,
+// leave the title in the sidebar and keep the model at the start of the
+// toolbar. A collapsed sidebar gives the toolbar the session title instead.
 //
 // Props in, callbacks out, the same discipline the status bar had: `ui/App.tsx` holds the layout
 // preference, the view and the open panel, and decides the copy (`menuModel.ts`'s
@@ -26,6 +24,9 @@ import { statusChipFor } from "./menuModel";
 import type { ActionState } from "./rewindModel";
 
 export interface HeaderProps {
+  readonly welcome?: boolean;
+  readonly timer?: ReactElement | null;
+  readonly modelControls?: ReactElement | null;
   /** `menuModel.ts`'s `headerCopyFor`, already decided by `ui/App.tsx` -- the active session's
    * title, or "Hephaestus" with no session. */
   readonly title: string;
@@ -76,14 +77,17 @@ const CHIP_TONE_LOOK: { readonly [K in StatusChipTone]: { readonly chip: string;
 /** The two round header buttons' shared look: 28px, a hairline ring, muted ink, filling on hover.
  * `pressed` is the open state of a toggle -- a fill one step stronger than hover's, so a bench
  * that is open reads differently from one the pointer is merely resting on. */
-function roundButtonClass(pressed: boolean): string {
+function toolbarButtonClass(pressed: boolean): string {
   return (
-    "flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full border border-rule transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
-    (pressed ? "bg-surface-selected text-strong" : "text-muted hover:bg-surface-field")
+    "flex size-8 shrink-0 items-center justify-center rounded-lg transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
+    (pressed ? "bg-surface-selected text-accent" : "text-muted hover:bg-surface-field hover:text-strong")
   );
 }
 
 export function Header({
+  welcome = false,
+  timer,
+  modelControls,
   title,
   subtitle,
   status,
@@ -98,6 +102,9 @@ export function Header({
   fork,
   onForkSession,
 }: HeaderProps): ReactElement {
+  // Preserve the model's position across the first send. Keep the same
+  // heading and live region in the accessibility tree in both layouts.
+  const modelFirst = welcome || (sidebarIsColumn && !!modelControls && view === "transcript");
   const [menuOpen, setMenuOpen] = useState(false);
   // The wrapper around ⋯ AND its popover: what `ui/Menu.tsx` treats as "inside" for its
   // click-outside rule (see `MenuProps.anchorRef`).
@@ -122,7 +129,7 @@ export function Header({
     // `drag-region`: the strip the user grabs to move the window; the buttons inside stay
     // clickable through the `no-drag` base rule in `index.css`. No bottom border -- the white
     // page runs straight into the transcript.
-    <header data-testid="header" className="drag-region flex h-[44px] shrink-0 items-center gap-3 bg-surface-page px-[26px]">
+    <header data-testid="header" data-model-first={modelFirst || undefined} className="drag-region relative flex h-[56px] shrink-0 items-center gap-3 bg-surface-page px-[26px]">
       {sidebarIsColumn ? null : (
         // One flex item, so the row's `gap` does not add a gap between the spacer and the toggle
         // (in a browser the spacer is 0px wide and a bare sibling would still cost 12px).
@@ -132,8 +139,9 @@ export function Header({
             type="button"
             data-shell-sessions-open
             aria-label="show sessions"
+            title="Show sessions"
             onClick={onShowSidebar}
-            className={roundButtonClass(false)}
+            className={toolbarButtonClass(false)}
           >
             <IconSidebar size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
@@ -143,10 +151,10 @@ export function Header({
           strip growing past the window. The chip rides the title's own row, never the buttons'. No
           `gap` here: the chip carries its own left margin, so the always-mounted live region
           below costs the row nothing while it is empty. */}
-      <div className="flex min-w-0 flex-1 items-center">
-        <div className="min-w-0">
-          <h1 className="truncate text-[13px] leading-[17px] font-semibold text-strong">{title}</h1>
-          <p className="truncate text-[11px] leading-[14px] text-muted">{subtitle}</p>
+      <div className={modelFirst ? "order-1 flex shrink-0 items-center" : "flex min-w-0 flex-1 items-center"}>
+        <div className={modelFirst ? "sr-only" : "min-w-0"}>
+          <h1 title={title} className="truncate text-[15px] leading-[20px] font-semibold tracking-[-0.015em] text-strong">{title}</h1>
+          <p className="truncate text-[12px] leading-[16px] text-muted">{subtitle}</p>
         </div>
         {/* THE LIVE REGION IS ALWAYS MOUNTED; only its text changes. `role="status"`: the retired
             status bar was the page's polite announcer for "Working" / "Needs approval", and the
@@ -170,8 +178,14 @@ export function Header({
             </>
           )}
         </span>
+        {timer}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      {modelControls && (
+        <div data-model-controls className="no-drag flex min-w-0 items-center gap-1">
+          {modelControls}
+        </div>
+      )}
+      <div className="order-2 ml-auto flex shrink-0 items-center gap-1">
         {/* THE BENCH TOGGLE. `data-bench-toggle` must be on exactly ONE element on the page:
             Electron's ⌘B menu item clicks `[data-bench-toggle]` (`electron/src/menu.js`), and
             `querySelector` takes the first. `aria-pressed` says this is a two-state control. */}
@@ -179,23 +193,25 @@ export function Header({
           type="button"
           data-bench-toggle={benchOpen ? "open" : "closed"}
           aria-label="bench"
+            title={benchOpen ? "Hide Bench" : "Show Bench"}
           aria-pressed={benchOpen}
           onClick={onToggleBench}
-          className={roundButtonClass(benchOpen)}
+          className={toolbarButtonClass(benchOpen)}
         >
-          <IconBench size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <IconBench size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
         </button>
         <div ref={anchorRef} className="relative shrink-0">
           <button
             ref={moreRef}
             type="button"
             aria-label="more"
+              title="More options"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((open) => !open)}
-            className={roundButtonClass(menuOpen)}
+            className={toolbarButtonClass(menuOpen)}
           >
-            <IconMore size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            <IconMore size={19} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
           {menuOpen ? (
             <Menu

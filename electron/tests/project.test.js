@@ -193,7 +193,12 @@ test("chooseProjectDirectory passes the raw chosen path through unchanged, even 
   const homeLikePath = resolve("/definitely/not/validated/by/this/function");
   /** @type {import("../src/project.js").DialogFn} */
   const dialogFn = async (options) => {
-    assert.deepEqual(options, { properties: ["openDirectory"] });
+    assert.deepEqual(options, {
+      title: "Choose a project for Hephaestus",
+      message: "Choose a project for Hephaestus",
+      buttonLabel: "Choose Project",
+      properties: ["openDirectory"],
+    });
     return { canceled: false, filePaths: [homeLikePath] };
   };
   const chosen = await chooseProjectDirectory(dialogFn);

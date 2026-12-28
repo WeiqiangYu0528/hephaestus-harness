@@ -162,6 +162,23 @@ pub fn gate(
     }
 }
 
+/// Pair a declared call which Stop prevented from starting.
+pub(crate) fn abort_call(
+    sink: &mut dyn EventSink,
+    clock: &dyn Clock,
+    step: StepId,
+    call: &ToolCallRef,
+) -> Result<(), SinkError> {
+    deny(
+        sink,
+        clock,
+        step,
+        call,
+        SyntheticReason::Aborted,
+        "turn stopped before the tool ran".to_owned(),
+    )
+}
+
 /// Appends the one `Synthetic` `ToolResult` every non-`Proceed` gate path produces, at `call`'s
 /// declared slot.
 fn deny(

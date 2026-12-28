@@ -7,6 +7,8 @@ import type { JsonRpcVersion } from "./JsonRpcVersion";
 import type { QuestionId } from "./QuestionId";
 import type { QuestionPrompt } from "./QuestionPrompt";
 import type { SessionId } from "./SessionId";
+import type { TurnId } from "./TurnId";
+import type { TurnProgress } from "./TurnProgress";
 
 /**
  * A server-pushed notification: no `id`, because nothing answers it.
@@ -23,7 +25,19 @@ session: SessionId,
 /**
  * The event itself.
  */
-event: Event, } } | { "method": "approval/request", "params": { 
+event: Event, } } | { "method": "turn/progress", "params": { 
+/**
+ * Session whose work was observed.
+ */
+session: SessionId, 
+/**
+ * Never apply a late observation to a newer turn.
+ */
+turn: TurnId, 
+/**
+ * Ephemeral state keyed to the event that prompted it.
+ */
+progress: TurnProgress, } } | { "method": "approval/request", "params": { 
 /**
  * The approval being requested.
  */

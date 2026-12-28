@@ -29,11 +29,10 @@ import { fileURLToPath } from "node:url";
 
 const WEB_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-function git(args) {
-  return execFileSync("git", args, { cwd: WEB_DIR, encoding: "utf8" });
-}
-
-export function computeBuildId() {
+export function computeBuildId(webDir = WEB_DIR) {
+  function git(args) {
+    return execFileSync("git", args, { cwd: webDir, encoding: "utf8" });
+  }
   let rev;
   try {
     rev = git(["rev-parse", "--short", "HEAD"]).trim();
@@ -51,16 +50,17 @@ export function computeBuildId() {
     const hash = createHash("sha1");
     hash.update(porcelain);
     hash.update(git(["diff", "HEAD", "--", "."]));
-    for (const line of porcelain.split("\n")) {
-      if (!line.startsWith("??")) {
-        continue;
-      }
-      const path = line.slice(3).trim();
+    // Porcelain paths start at the repo root. Resolving them from web/
+    // silently skipped web/web/src/... and reused stale inspector bundles.
+    // ls-files returns paths relative to web/ and preserves special names.
+    const untracked = git(["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
+    for (const path of untracked.split("\0")) {
+      if (!path) continue;
       try {
         hash.update(path);
-        hash.update(readFileSync(join(WEB_DIR, path)));
+        hash.update(readFileSync(join(webDir, path)));
       } catch {
-        // A file deleted between `status` and the read: its porcelain line already fed the
+        // A file deleted between `ls-files` and the read: its porcelain line already fed the
         // hash, which is change enough.
       }
     }

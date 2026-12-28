@@ -1,0 +1,56 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "test",
+              "name": "write",
+              "args": {
+                "path": "tests/count.rs",
+                "content": "#[test]\nfn counts_guests() {\n    assert_eq!(guest::count(), 2);\n}\n"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "impl",
+              "name": "write",
+              "args": {
+                "path": "src/lib.rs",
+                "content": "pub fn count() -> usize { 2 }\n"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "verify",
+              "name": "bash",
+              "args": {
+                "command": "cargo test"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [
+            "Done."
+          ],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

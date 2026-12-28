@@ -62,13 +62,13 @@ describe("ProjectButton -- what it draws", () => {
     expect(markup.match(/aria-hidden="true"/g)).toHaveLength(2);
   });
 
-  it("is a full-width 28px row in the search field's gutter, with the selected fill on hover", () => {
+  it("is a full-width 40px row in the search field's gutter, with the selected fill on hover", () => {
     const markup = buttonMarkup();
-    expect(markup).toContain("mx-[10px]");
-    expect(markup).toContain("h-[28px]");
+    expect(markup).toContain("mx-3");
+    expect(markup).toContain("h-10");
     expect(markup).toContain("w-full");
-    expect(markup).toContain("rounded-[7px]");
-    expect(markup).toContain("text-[13px]");
+    expect(markup).toContain("rounded-control");
+    expect(markup).toContain("text-[14px]");
     expect(markup).toContain("hover:bg-surface-selected");
   });
 
@@ -174,7 +174,7 @@ describe("Sidebar -- the project button's place", () => {
     expect(sidebarMarkup({ workspace: "" })).not.toContain("data-project-button");
   });
 
-  it("seats the button between the top strip and the search field", () => {
+  it("puts New session in the window toolbar, then the project and search field", () => {
     const markup = sidebarMarkup({ workspace: PATH });
     const newSession = markup.indexOf('aria-label="new session"');
     const project = markup.indexOf("data-project-button");

@@ -337,16 +337,16 @@ const CONTRAST_FLOORS: readonly ContrastRow[] = [
   },
   // muted: full AA on the page, a relaxed floor on the tinted surfaces
   { fgs: ["text-muted"], bgs: ["surface-page"], floor: 4.5 },
-  { fgs: ["text-muted"], bgs: ["surface-sidebar", "surface-card", "surface-selected"], floor: 3.5 },
+  { fgs: ["text-muted", "text-body"], bgs: ["surface-sidebar", "surface-card", "surface-selected", "surface-raised"], floor: 4.5 },
   // faint: timestamps and placeholders
   { fgs: ["text-faint"], bgs: ["surface-page", "surface-sidebar", "surface-selected"], floor: 2.0 },
   // live and link: full AA on the page, relaxed on the selected row
   { fgs: ["live", "link"], bgs: ["surface-page"], floor: 4.5 },
   { fgs: ["live", "link"], bgs: ["surface-selected"], floor: 3.5 },
   // good and danger when they are the TEXT colour (ok ticks, diff additions, failure copy)
-  { fgs: ["good", "danger"], bgs: ["surface-page"], floor: 3.5 },
+  { fgs: ["good", "danger", "accent"], bgs: ["surface-page", "surface-raised"], floor: 4.5 },
   // the ink ON a filled accent / danger / stop surface -- D11's documented trade
-  { fgs: ["on-accent"], bgs: ["accent", "danger", "stop"], floor: 3.0 },
+  { fgs: ["on-accent"], bgs: ["accent", "danger", "stop"], floor: 4.5 },
   // body ink ON the three tints: full AA. This is where status text sits (the header chips, the
   // offline banner, the sanitizer's notes); the role colour is carried by a dot, an icon or an
   // edge, never by the text. The fourth fill the rule names, the selected one (a card's "Needs
@@ -390,12 +390,12 @@ describe.each([
 describe("the tint resolver matches what a browser paints", () => {
   const THEME_BLOCK = { light: LIGHT_ROOT, dark: DARK_ATTR } as const;
   const MEASURED: ReadonlyArray<readonly [theme: keyof typeof THEME_BLOCK, token: string, hex: string]> = [
-    ["light", "tint-accent", "#dde6f3"],
-    ["light", "tint-good", "#d5e2d8"],
-    ["light", "tint-bad", "#f2dbdd"],
-    ["dark", "tint-accent", "#2c3544"],
-    ["dark", "tint-good", "#2b4132"],
-    ["dark", "tint-bad", "#442e31"],
+    ["light", "tint-accent", "#dcdcdc"],
+    ["light", "tint-good", "#d6e4dd"],
+    ["light", "tint-bad", "#efd9dc"],
+    ["dark", "tint-accent", "#363636"],
+    ["dark", "tint-good", "#24352d"],
+    ["dark", "tint-bad", "#3c2a2b"],
   ];
 
   it.each(MEASURED)("%s --%s mixes to %s", (theme, token, hex) => {
@@ -440,42 +440,36 @@ describe("the tint resolver matches what a browser paints", () => {
 
 type Pinned = readonly [token: string, light: string, dark: string];
 
-// docs/plans/ui-mac-native-plan.md, "Tokens: light (measured from the screenshot) / dark
-// (macOS-derived twin)" -- with the three light values deepened by review A (2026-10-01):
-// `--text-muted` #808080 -> #737373, `--text-faint` #A8A8A8 -> #9E9E9E, `--good` #34C759 -> #1F7A34.
-// `--rule` / `--rule-strong` share one row in the plan and are split here.
+// Desktop palette. The duplicated OS and pinned appearances are both checked.
 const PLAN_TOKEN_TABLE: readonly Pinned[] = [
-  ["--surface-page", "#FFFFFF", "#1C1C1E"],
-  ["--surface-sidebar", "#F6F6F6", "#232325"],
-  ["--surface-selected", "#E0E0E0", "#38383A"],
-  ["--surface-field", "#EEEEEE", "#2C2C2E"],
-  ["--surface-card", "#F3F3F3", "#2A2A2C"],
-  ["--surface-well", "#F5F5F7", "#161618"],
-  ["--rule", "#E8E8E8", "#323234"],
-  ["--rule-strong", "#DEDEDE", "#3E3E40"],
-  ["--text-strong", "#000000", "#FFFFFF"],
-  ["--text-body", "#252525", "#E6E6E6"],
-  ["--text-muted", "#737373", "#98989D"],
-  ["--text-faint", "#9E9E9E", "#6C6C70"],
-  ["--accent", "#3B86F6", "#3B86F6"],
-  ["--live", "#2E6A9E", "#6AA8E6"],
-  ["--link", "#3C5C99", "#8AB4F0"],
-  ["--danger", "#EC4856", "#E5484D"],
-  ["--stop", "#F42B2D", "#FF453A"],
-  ["--good", "#1F7A34", "#30D158"],
-  ["--on-accent", "#FFFFFF", "#FFFFFF"],
+  ["--surface-page", "#ffffff", "#08090b"],
+  ["--surface-sidebar", "#f6f6f6", "#151515"],
+  ["--surface-selected", "#e7e7e7", "#303030"],
+  ["--surface-field", "#ededed", "#272727"],
+  ["--surface-card", "#f6f6f6", "#1c1c1c"],
+  ["--surface-well", "#f8f8f8", "#131313"],
+  ["--surface-raised", "#ffffff", "#1d1d1d"],
+  ["--rule", "#eaeaea", "#2a2a2a"],
+  ["--rule-strong", "#dddddd", "#3a3a3a"],
+  ["--text-strong", "#171717", "#ffffff"],
+  ["--text-body", "#222222", "#f1f1f1"],
+  ["--text-muted", "#646464", "#b4b4b4"],
+  ["--text-faint", "#747474", "#999999"],
+  ["--accent", "#1b1b1b", "#f4f4f4"],
+  ["--live", "#0064ce", "#75b7ff"],
+  ["--link", "#005ec7", "#79baff"],
+  ["--danger", "#c4293b", "#ff7f88"],
+  ["--stop", "#d02c39", "#ff777f"],
+  ["--good", "#137343", "#57d193"],
+  ["--on-accent", "#ffffff", "#171717"],
 ];
 
-// Not in the plan's table. `--composer-shadow`'s light value is the plan's "Shape" value; the
-// popover shadow and both dark shadows are `index.css`'s own (heavier on dark). Every other row
-// is a formula over table tokens, written out in full so a changed percentage or a swapped input
-// fails here too.
 const DERIVED_TOKENS: readonly Pinned[] = [
   ["--bad", "var(--danger)", "var(--danger)"],
   [
     "--accent-hover",
-    "color-mix(in srgb, var(--accent) 88%, black)",
-    "color-mix(in srgb, var(--accent) 88%, white)",
+    "color-mix(in srgb, var(--accent) 80%, white)",
+    "color-mix(in srgb, var(--accent) 85%, black)",
   ],
   [
     "--selection",
@@ -483,7 +477,7 @@ const DERIVED_TOKENS: readonly Pinned[] = [
     "color-mix(in srgb, var(--accent) 28%, transparent)",
   ],
   ["--btn-primary-bg", "var(--accent)", "var(--accent)"],
-  ["--btn-primary-fg", "#ffffff", "#ffffff"],
+  ["--btn-primary-fg", "var(--on-accent)", "var(--on-accent)"],
   ["--btn-primary-border", "var(--accent)", "var(--accent)"],
   [
     "--tint-accent",
@@ -507,8 +501,8 @@ const DERIVED_TOKENS: readonly Pinned[] = [
   ],
   [
     "--composer-shadow",
-    "0 1px 2px rgb(0 0 0 / .06), 0 4px 16px rgb(0 0 0 / .06)",
-    "0 1px 2px rgb(0 0 0 / .35), 0 4px 16px rgb(0 0 0 / .35)",
+    "0 1px 3px rgb(0 0 0 / .05), 0 5px 20px rgb(0 0 0 / .07)",
+    "0 2px 5px rgb(0 0 0 / .18), 0 8px 28px rgb(0 0 0 / .24)",
   ],
   ["--popover-shadow", "0 8px 28px rgb(0 0 0 / .14)", "0 8px 28px rgb(0 0 0 / .5)"],
   ["--prose-align", "start", "start"],

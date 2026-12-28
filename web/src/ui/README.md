@@ -7,27 +7,67 @@ transports, retry loops, or RPC clients — they subscribe and dispatch intents.
 
 ## Theming
 
-The token table lives in `docs/plans/ui-mac-native-plan.md` (binding, value for value). Light is
-on `:root`; dark is its twin, repeated under `@media (prefers-color-scheme: dark)`
-`:root:not([data-theme="light"])` and again under `:root[data-theme="dark"]` — `theme.ts` sets or
-clears `data-theme` on `<html>` for the three settings states (system / light / dark). The one
-semantic token layer implementing it is `web/src/index.css`.
+The palette and shadow values live in [index.css](../index.css). The System setting
+uses the OS appearance. Explicit Light and Dark choices override it through the
+`data-theme` attribute on the document. The two dark selectors share the same
+values, checked alongside text contrast in [tokens.test.ts](tokens.test.ts).
 
-Components use the semantic utilities only — the existing `bg-surface-page`, `bg-surface-card`,
-`bg-surface-well`, `text-body`, `text-strong`, `text-muted`, `text-accent`, `border-rule`,
-`border-rule-strong`, `bg-tint-*`, `font-*`, `rounded-card`, `rounded-control`, `rounded-chip`,
-`tnum`, plus this pass's new `bg-surface-sidebar`, `bg-surface-selected`, `bg-surface-field`,
-`text-faint`, `text-live`, `text-link`, `bg-danger`/`text-danger`, `bg-stop`, `bg-accent`. **No
-raw hex in any TSX.**
+Use semantic utilities in components. Keep hex values in the stylesheet.
+Neutral surfaces separate the window, the full-height sidebar, selected sessions and
+the raised message field. `--accent` is dark ink on light surfaces and light ink
+on dark surfaces. Send, focus rings and primary actions use it. Reserve `--live`
+for activity, `--link` for navigation in prose, `--stop` for stopping a turn and
+`--danger` for warnings and errors. The small orange band belongs to the app mark.
 
-### Colour roles (binding)
+### Window layout
 
-> **Colour roles (binding).** `--accent` (blue) is the user's own voice and the primary action:
-> the user bubble, Send, the focus ring. `--live` is something happening right now: "Working
-> Nm", running spinners. `--link` is navigation inside prose. `--danger` is failure and
-> messages from other agents (the Agent-message card). `--stop` is the Stop control and nothing
-> else. Structure is greyscale (`--text-muted`, `--text-faint`, `--rule`, the surfaces) and is
-> never coloured. This replaces ui-product-pass.md's heat/steel rule.
+The toolbar groups the model and its optional thinking level. When the sidebar
+shows the current session, the model stays in place through the first send.
+When the sidebar is hidden the toolbar also names the session. The composer
+holds attachments, permissions, verification checks and send or stop. The
+first draft and follow-ups use the same input so a change of layout keeps
+the draft and focus. The empty session shows two shortcuts that only fill
+the draft. The footer explains the active permission mode. In narrow windows
+it also names the workspace when the sidebar is out of view.
+
+### Opening a long session
+
+The daemon still sends the ordered event stream. The client processes every
+event for the transcript, Trace, pending decisions and session state. The
+transcript initially mounts the latest 16 user turns. **Show earlier messages**
+reveals another 16 while keeping the reader anchored. The visible range can
+grow as the user reads back. Jumping to the latest reply resumes following.
+Trace builds its rows and timeline on first use, then stays mounted to preserve
+selection, search text and scroll position. The view resets on session changes.
+See [the browser scenarios](../../tests/e2e/reliability.spec.ts).
+
+### Reviewing a turn
+
+**View diff** keeps verification in sight. Use `[` and `]` for adjacent files,
+`i` for the first implementation file, `t` for the first test and `f` for an
+available failure location. Click a line number for a private note in this
+window. A recorded decision and the tool's result share one transcript card.
+
+**Trace → Context** opens the recorded input for a model step. Pick the
+request by turn, step and event. This reads the session log on demand.
+See [the desktop review design](../../../docs/design/desktop-review.md)
+for limits, including the desktop's **View → Check Local Page…** action.
+
+### Local Ollama warm start
+
+Open the current model menu and choose **Warm model**. This only appears for
+compatible profiles at a local Ollama origin on port 11434. Loading is optional.
+The daemon checks the installed model, residency and any weight budget before
+requesting a five-minute idle period. It skips models already loaded and refuses
+to add another model alongside an existing one. A warm request sends no prompt.
+The app does not keep renewing the timer.
+
+**Release warmed model** asks the daemon to release that session's preload. The
+daemon checks the expiry reported by Ollama again. If use has changed that
+expiry, the daemon leaves memory management to Ollama. Status reflects the last
+request. Closing the menu does not cancel a load. Electron caps the advertised
+weight size at 75% of physical memory, or less when `HEPH_PRELOAD_MAX_BYTES` is
+set lower. The cap cannot predict peak memory during inference.
 
 ### The tint formula
 

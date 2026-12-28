@@ -354,6 +354,7 @@ fn submit_turn(server: &mut Server, id: u64, session: &SessionId) -> Vec<ServerM
             session: session.clone(),
             content: vec![ContentBlock::text("go")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))
@@ -372,6 +373,7 @@ fn streamed_events(frames: &[ServerMessage]) -> Vec<Event> {
                 Notification::ApprovalRequest { .. }
                 | Notification::ApprovalResolved { .. }
                 | Notification::QuestionRequest { .. }
+                | Notification::TurnProgress { .. }
                 | Notification::QuestionResolved { .. } => None,
             },
         })

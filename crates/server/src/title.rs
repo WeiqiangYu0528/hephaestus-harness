@@ -54,7 +54,8 @@ pub(crate) const SESSION_TITLE_MAX_CHARS: usize = 50;
 ///    which collapses a `\r\n` pair to one boundary for free), trimmed.
 /// 3. Cap it at [`SESSION_TITLE_MAX_CHARS`] **characters**, via `.chars().take(n)` — cut on a
 ///    char boundary by construction, never mid multi-byte codepoint — with no ellipsis; the
-///    client truncates visually (the sidebar card already clips overflow with CSS).
+///    client clips overflow with CSS. Prefer the last whole word and drop trailing space.
+///    A long unbroken token still uses the scalar limit.
 /// 4. `None` if nothing remains after trimming (whitespace-only input, or no `Text` block at
 ///    all — an image-only prompt). `None` is not final for the session: `find_human_message`
 ///    moves on to the next human message, so the title is the first human message this
@@ -74,7 +75,17 @@ pub(crate) fn session_title(blocks: &[ContentBlock]) -> Option<String> {
         .map(str::trim)
         .find(|line| !line.is_empty())?;
 
-    let capped: String = first_line.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    let mut chars = first_line.chars();
+    let mut capped: String = chars.by_ref().take(SESSION_TITLE_MAX_CHARS).collect();
+    if let Some(next) = chars.next() {
+        if !next.is_whitespace()
+            && !capped.ends_with(char::is_whitespace)
+            && let Some(boundary) = capped.rfind(char::is_whitespace)
+        {
+            capped.truncate(boundary);
+        }
+        capped.truncate(capped.trim_end().len());
+    }
     if capped.is_empty() {
         None
     } else {
@@ -152,6 +163,15 @@ mod tests {
     /// complete Unicode scalar values, so this can never panic or split a codepoint's bytes the
     /// way a byte-indexed `&s[..n]` would — this test is the regression pin against reaching
     /// for that instead.
+    #[test]
+    fn avoids_cutting_a_word() {
+        let prefix = "a".repeat(47);
+        assert_eq!(
+            session_title(&[ContentBlock::text(format!("{prefix} word"))]),
+            Some(prefix)
+        );
+    }
+
     #[test]
     fn caps_on_a_char_boundary_through_a_multi_byte_character() {
         let long_line = "字".repeat(SESSION_TITLE_MAX_CHARS + 2);

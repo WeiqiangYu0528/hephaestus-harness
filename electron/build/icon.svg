@@ -1,16 +1,90 @@
-<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
-  <!-- Hephaestus app icon — mac-app.md §2.2. Hand-authored, no external references, no text. -->
-  <!-- Graphite squircle ground, ~10% inset padding (Apple HIG rounded-square convention). -->
-  <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="#1c2126"/>
-  <!-- Steel arc: the heat gauge's fill arc, abstracted to one stroke, behind the tick. A short
-       diagonal sweep (upper-right to lower-left) rather than a near-closed ring — an earlier
-       draft wrapped nearly all the way around and read as a literal power-button glyph, which
-       is exactly the borrowed, off-vocabulary iconography mac-app.md §2.2 rules out. -->
-  <path d="M806.4,342 A340,340 0 0 1 342,806.4"
-        fill="none" stroke="#6fa8dc" stroke-width="44" stroke-linecap="round" opacity="0.4"/>
-  <!-- The seq-rail's live tick, just left of center, in the heat color. Wide and short-armed
-       on purpose: one bold shape that still reads at 16px. -->
-  <rect x="425" y="292" width="110" height="440" rx="55" ry="55" fill="#ff7a1a"/>
-  <!-- The live tick's glowing head, in the heat-core color. -->
-  <circle cx="480" cy="292" r="72" fill="#ffd6a5"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Hephaestus</title>
+  <defs>
+    <path id="tile" d="M388 100H636
+      C727 100 773 100 819 124C853 142 882 171 900 205C924 251 924 297 924 388V636
+      C924 727 924 773 900 819C882 853 853 882 819 900C773 924 727 924 636 924H388
+      C297 924 251 924 205 900C171 882 142 853 124 819C100 773 100 727 100 636V388
+      C100 297 100 251 124 205C142 171 171 142 205 124C251 100 297 100 388 100Z"/>
+    <radialGradient id="graphite" cx="32%" cy="-15%" r="115%">
+      <stop stop-color="#545963"/>
+      <stop offset=".42" stop-color="#30343c"/>
+      <stop offset=".75" stop-color="#1c1f25"/>
+      <stop offset="1" stop-color="#101216"/>
+    </radialGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#9ca2ab"/>
+      <stop offset=".38" stop-color="#494e58"/>
+      <stop offset="1" stop-color="#0a0b0e"/>
+    </linearGradient>
+
+    <!-- The terminals of the H are related by a half-turn around (512, 512). -->
+    <path id="face" d="M266 652V352Q266 301 311 280L372 252Q416 232 416 278V492
+      C416 528 407 541 374 556L315 583C279 600 266 616 266 652Z"/>
+    <path id="return" d="M608 440V352Q608 301 653 280L714 252Q758 232 758 278V440Z"/>
+    <path id="band" d="M266 555L416 466L700 336C745 315 758 302 758 274V469
+      L608 558L324 688C279 709 266 722 266 750Z"/>
+    <g id="mark">
+      <use xlink:href="#face"/>
+      <use xlink:href="#face" transform="rotate(180 512 512)"/>
+      <use xlink:href="#return"/>
+      <use xlink:href="#return" transform="rotate(180 512 512)"/>
+      <use xlink:href="#band"/>
+    </g>
+    <linearGradient id="silver" gradientUnits="userSpaceOnUse" x1="252" y1="300" x2="393" y2="576">
+      <stop stop-color="#fff"/>
+      <stop offset=".47" stop-color="#f2f5fa"/>
+      <stop offset=".82" stop-color="#dae2ed"/>
+      <stop offset="1" stop-color="#bbc5d4"/>
+    </linearGradient>
+    <linearGradient id="steel" gradientUnits="userSpaceOnUse" x1="390" y1="593" x2="243" y2="271">
+      <stop stop-color="#fff"/>
+      <stop offset=".44" stop-color="#ecf1f8"/>
+      <stop offset=".89" stop-color="#c3ccda"/>
+      <stop offset="1" stop-color="#b3bece"/>
+    </linearGradient>
+    <linearGradient id="top" gradientUnits="userSpaceOnUse" x1="650" y1="261" x2="700" y2="371">
+      <stop stop-color="#fff"/>
+      <stop offset=".41" stop-color="#eceff4"/>
+      <stop offset=".6" stop-color="#ede0cb"/>
+      <stop offset=".78" stop-color="#de8d3c"/>
+    </linearGradient>
+    <linearGradient id="bottom" gradientUnits="userSpaceOnUse" x1="705" y1="342" x2="662" y2="248">
+      <stop stop-color="#75361e"/>
+      <stop offset=".18" stop-color="#b28c7d"/>
+      <stop offset=".45" stop-color="#b9bdc6"/>
+      <stop offset=".8" stop-color="#d6dce5"/>
+      <stop offset="1" stop-color="#bcc6d1"/>
+    </linearGradient>
+    <linearGradient id="heat" gradientUnits="userSpaceOnUse" x1="273" y1="621" x2="751" y2="403">
+      <stop stop-color="#ff6315"/>
+      <stop offset=".13" stop-color="#fc4309"/>
+      <stop offset=".46" stop-color="#ff7612"/>
+      <stop offset=".87" stop-color="#ffb11f"/>
+      <stop offset="1" stop-color="#ffe387"/>
+    </linearGradient>
+  </defs>
+
+  <use xlink:href="#tile" fill="url(#graphite)" stroke="url(#rim)" stroke-width="4"/>
+  <g transform="translate(54 0) skewX(-6)">
+    <!-- Graduated contact shadow using paths supported by AppKit’s SVG renderer. -->
+    <g fill="#000" stroke="#000" stroke-linejoin="round">
+      <use xlink:href="#mark" transform="translate(1 14)" stroke-width="44" opacity=".045"/>
+      <use xlink:href="#mark" transform="translate(1 14)" stroke-width="28" opacity=".06"/>
+      <use xlink:href="#mark" transform="translate(1 14)" stroke-width="16" opacity=".08"/>
+      <use xlink:href="#mark" transform="translate(1 12)" stroke-width="9" opacity=".1"/>
+      <use xlink:href="#mark" transform="translate(1 8)" stroke-width="6" opacity=".2"/>
+      <use xlink:href="#mark" transform="translate(0 5)" stroke="none" opacity=".36"/>
+    </g>
+    <!-- The orange band crosses the back of each fold and tucks under its face. -->
+    <use xlink:href="#return" fill="url(#top)"/>
+    <use xlink:href="#return" transform="rotate(180 512 512)" fill="url(#bottom)"/>
+    <use xlink:href="#band" fill="#ba3806" transform="translate(0 4)"/>
+    <use xlink:href="#band" fill="url(#heat)"/>
+    <path fill="#fff1b1" d="M414 467L700 336C745 315 758 302 758 274C758 305 745 319 700 340L414 471Z"/>
+    <use xlink:href="#face" fill="#8d2600" transform="translate(0 6)" opacity=".32"/>
+    <use xlink:href="#face" fill="url(#silver)"/>
+    <use xlink:href="#face" transform="rotate(180 512 512)" fill="url(#steel)"/>
+  </g>
 </svg>

@@ -7,6 +7,8 @@ import type { CompactionStrategy } from "./CompactionStrategy";
 import type { ContentBlock } from "./ContentBlock";
 import type { DrainMode } from "./DrainMode";
 import type { EventDraft } from "./EventDraft";
+import type { GoalAction } from "./GoalAction";
+import type { GoalRequest } from "./GoalRequest";
 import type { HiddenFilter } from "./HiddenFilter";
 import type { JsonRpcVersion } from "./JsonRpcVersion";
 import type { McpServersAction } from "./McpServersAction";
@@ -22,6 +24,10 @@ import type { SessionId } from "./SessionId";
 import type { SkillInvocation } from "./SkillInvocation";
 import type { SteerChannel } from "./SteerChannel";
 import type { SurfaceRange } from "./SurfaceRange";
+import type { TeamAccess } from "./TeamAccess";
+import type { TeamLimits } from "./TeamLimits";
+import type { TeamLink } from "./TeamLink";
+import type { TeamMode } from "./TeamMode";
 import type { TurnId } from "./TurnId";
 import type { WebsearchKeyAction } from "./WebsearchKeyAction";
 
@@ -172,7 +178,12 @@ skills: Array<SkillInvocation>,
  * compatibility promise, since `PROTOCOL_VERSION`'s bump in this same commit already
  * refuses such a client at `initialize`.
  */
-effort: string | null, } } | { "method": "turn/steer", "params": { 
+effort: string | null, 
+/**
+ * Exact shell commands the user requests as evidence for this turn only.
+ * No implicit execution or approval. Omitted for an ordinary turn.
+ */
+checks?: Array<string>, } } | { "method": "turn/steer", "params": { 
 /**
  * The session being steered.
  */
@@ -286,4 +297,108 @@ session: SessionId,
 /**
  * Which safety snapshot of that session to restore: `RestoreSummary::label`.
  */
-label: string, } });
+label: string, } } | { "method": "models/warm", "params": { 
+/**
+ * The server resolves both model tag and origin.
+ */
+session: SessionId, 
+/**
+ * Release a warmed model on explicit user request.
+ */
+unload: boolean, } } | { "method": "turn/compare", "params": { 
+/**
+ * Session owning the snapshots.
+ */
+session: SessionId, 
+/**
+ * Turn whose base and head to compare.
+ */
+turn: TurnId, 
+/**
+ * Exact previously passed command, confirmed by the user.
+ */
+command: string, 
+/**
+ * One changed test file to overlay on the base.
+ */
+path: string, 
+/**
+ * Named test whose assertion must fail before and pass after.
+ */
+test: string, } } | { "method": "turn/preview", "params": { 
+/**
+ * Session that owns the live turn.
+ */
+session: SessionId, 
+/**
+ * Never substitute a newer turn for the one on screen.
+ */
+turn: TurnId, } } | { "method": "session/search", "params": { 
+/**
+ * Literal text to find.
+ */
+query: string, 
+/**
+ * Visible roster, at most one page.
+ */
+sessions: Array<SessionId>, } } | { "method": "goal/submit", "params": { 
+/**
+ * Conversation that owns this objective.
+ */
+session: SessionId, 
+/**
+ * New objective or an exact reference to a paused attempt.
+ */
+request: GoalRequest, } } | { "method": "goal/control", "params": { 
+/**
+ * Conversation that owns the goal.
+ */
+session: SessionId, 
+/**
+ * Never stop a replacement goal because of a stale button.
+ */
+action: GoalAction, } } | { "method": "team/activity", "params": { 
+/**
+ * Cursor from the previous page, or null for the newest runs.
+ */
+before: number | null, 
+/**
+ * Include runs owned by hidden sessions when the sidebar shows them.
+ */
+include_hidden: boolean, } } | { "method": "team/mode", "params": { 
+/**
+ * Omit to read.
+ */
+mode: TeamMode | null, 
+/**
+ * Update the project limits independently of the routing preference.
+ */
+limits?: TeamLimits, } } | { "method": "team/submit", "params": { 
+/**
+ * Parent conversation for the goal and result.
+ */
+session: SessionId, 
+/**
+ * Frozen when the user sends the goal.
+ */
+mode: TeamMode, 
+/**
+ * The shared goal. Prior parent chat is excluded.
+ */
+goal: string, 
+/**
+ * Absent for a discussion. Workspace access applies to this turn only.
+ */
+access?: TeamAccess, 
+/**
+ * Explicitly reuse a team checkpoint belonging to this conversation.
+ */
+continuation?: TeamLink, 
+/**
+ * Exact user-selected verification commands, in edit mode only.
+ */
+checks?: Array<string>, 
+/**
+ * Optional reasoning effort for each participant.
+ */
+effort: string | null, } });

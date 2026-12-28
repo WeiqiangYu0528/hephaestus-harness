@@ -1,0 +1,172 @@
+{
+  "observed": "2026-12-26",
+  "model": "qwen4:35b-a3b-nvfp4",
+  "provider": "Ollama on loopback",
+  "routing": "round_robin",
+  "model_slots": 1,
+  "goal": "Consider a reservation from 10:00 to 11:00. The current conflict check is start <= booked_end and booked_start <= end. Adjacent bookings must be legal. Give the corrected Python condition and one boundary test. Answer concisely.",
+  "answer_check": {
+    "literal": "start < booked_end and booked_start < end",
+    "scope": "Matched the requested expression in the final text. No generated code was run or scored."
+  },
+  "runs": [
+    {
+      "mode": "centralized",
+      "sessions": [
+        "analyst",
+        "lead",
+        "reviewer"
+      ],
+      "turns": 4,
+      "explicit_peer_messages": 0,
+      "exact_predicate_in_final_text": {
+        "lead": true
+      },
+      "timeline": [
+        {
+          "member": "lead",
+          "phase": "plan",
+          "received_from": [],
+          "sent_to": [],
+          "report_utf8_bytes": 1692
+        },
+        {
+          "member": "analyst",
+          "phase": "work",
+          "received_from": [
+            "lead"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 2292
+        },
+        {
+          "member": "reviewer",
+          "phase": "work",
+          "received_from": [
+            "lead"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 2732
+        },
+        {
+          "member": "lead",
+          "phase": "synthesize",
+          "received_from": [
+            "analyst",
+            "reviewer"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 2244
+        }
+      ]
+    },
+    {
+      "mode": "swarm",
+      "sessions": [
+        "analyst",
+        "reviewer"
+      ],
+      "turns": 3,
+      "explicit_peer_messages": 2,
+      "exact_predicate_in_final_text": {
+        "analyst": true,
+        "reviewer": true
+      },
+      "timeline": [
+        {
+          "member": "analyst",
+          "phase": "work",
+          "received_from": [],
+          "sent_to": [
+            "reviewer"
+          ],
+          "report_utf8_bytes": 580
+        },
+        {
+          "member": "reviewer",
+          "phase": "work",
+          "received_from": [
+            "analyst"
+          ],
+          "sent_to": [
+            "analyst"
+          ],
+          "report_utf8_bytes": 1470
+        },
+        {
+          "member": "analyst",
+          "phase": "review",
+          "received_from": [
+            "reviewer"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 1577
+        }
+      ]
+    },
+    {
+      "mode": "hybrid",
+      "sessions": [
+        "analyst",
+        "lead",
+        "reviewer"
+      ],
+      "turns": 5,
+      "explicit_peer_messages": 2,
+      "exact_predicate_in_final_text": {
+        "lead": true
+      },
+      "timeline": [
+        {
+          "member": "lead",
+          "phase": "plan",
+          "received_from": [],
+          "sent_to": [],
+          "report_utf8_bytes": 1156
+        },
+        {
+          "member": "analyst",
+          "phase": "work",
+          "received_from": [
+            "lead"
+          ],
+          "sent_to": [
+            "reviewer"
+          ],
+          "report_utf8_bytes": 917
+        },
+        {
+          "member": "reviewer",
+          "phase": "work",
+          "received_from": [
+            "lead",
+            "analyst"
+          ],
+          "sent_to": [
+            "analyst"
+          ],
+          "report_utf8_bytes": 2450
+        },
+        {
+          "member": "analyst",
+          "phase": "review",
+          "received_from": [
+            "reviewer"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 2058
+        },
+        {
+          "member": "lead",
+          "phase": "synthesize",
+          "received_from": [
+            "analyst",
+            "reviewer"
+          ],
+          "sent_to": [],
+          "report_utf8_bytes": 2589
+        }
+      ]
+    }
+  ]
+}

@@ -24,6 +24,7 @@ import { type ChangeEvent, type ReactElement, useState } from "react";
 
 import type { TraceAxis, TraceLog } from "../projection/trace";
 import type { Seq } from "../wire/generated/Seq";
+import { RequestInspector, type InspectorControl } from "./RequestInspector";
 import { TraceSteps } from "./TraceSteps";
 import { TraceStats as TraceStatsPanel } from "./TraceStats";
 import type { TraceTokenTotals } from "./traceFormat";
@@ -156,6 +157,7 @@ function SessionLogButton({ state, onExport }: { readonly state: SessionLogState
 // ---------------------------------------------------------------------------------------
 
 export interface TracePaneProps {
+  readonly inspector?: InspectorControl;
   readonly traceLog: TraceLog;
   readonly tokens: TraceTokenTotals | null;
   readonly sessionLog?: SessionLogState;
@@ -170,18 +172,29 @@ export interface TracePaneProps {
   readonly hidden?: boolean;
 }
 
-export function TracePane({ traceLog, tokens, sessionLog = { status: "idle" }, onExportSessionLog, hidden }: TracePaneProps): ReactElement {
+export function TracePane({ traceLog, inspector, tokens, sessionLog = { status: "idle" }, onExportSessionLog, hidden }: TracePaneProps): ReactElement {
   const [axis, setAxis] = useState<TraceAxis>(() => loadTraceAxis());
   const [turnsCollapsed, setTurnsCollapsed] = useState(false);
   const [callsCollapsed, setCallsCollapsed] = useState(false);
   const [query, setQuery] = useState("");
   const [selectedSeq, setSelectedSeq] = useState<Seq | null>(null);
 
+  // The projection still consumes every event. Only build the timeline and
+  // rows on first use, then keep the mounted view and its scroll/selection.
+  const [visited, setVisited] = useState(!hidden);
+  if (!hidden && !visited) setVisited(true);
+  if (hidden && !visited) return <div data-trace-pane hidden />;
   const stats = traceLog.stats();
   const rows = traceLog.rows();
   const turns = traceLog.turns();
   const timeline = traceLog.spans(axis);
   const matchedSeqs = query.trim().length > 0 ? traceLog.search(query) : null;
+  const selectedRow = selectedSeq === null ? null : rows.find((row) => row.seq === selectedSeq);
+  // Inputs precede the request that sees them. Results follow the request
+  // that produced the call. Direct timeline selection retains the exact retry.
+  const requestSeq = selectedRow?.kind === "input"
+    ? traceLog.modelRequests().find((r) => r.seq > selectedRow.seq && r.step.turn === selectedRow.turn)?.seq ?? selectedSeq
+    : selectedSeq;
 
   function toggleAxis(): void {
     setAxis((prev) => {
@@ -217,7 +230,8 @@ export function TracePane({ traceLog, tokens, sessionLog = { status: "idle" }, o
             aria-label="search trace steps"
             className="h-[26px] min-w-[120px] flex-1 rounded-[7px] bg-surface-field px-2 text-[12px] text-body placeholder:text-faint"
           />
-          <div className="ml-auto">
+          <div className="ml-auto flex gap-2">
+            {inspector && <RequestInspector control={inspector} requests={traceLog.modelRequests()} selected={requestSeq} />}
             <SessionLogButton state={sessionLog} onExport={onExportSessionLog} />
           </div>
         </div>

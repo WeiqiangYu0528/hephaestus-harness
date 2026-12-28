@@ -601,7 +601,7 @@ mod tests {
                 | Inbound::Disconnected { .. } => {
                     panic!("expected Inbound::Store — the only thing this sink ever sends")
                 }
-                Inbound::TurnFinished { .. } => {
+                Inbound::Progress { .. } | Inbound::TurnFinished { .. } => {
                     panic!("expected Inbound::Store — the only thing this sink ever sends")
                 }
                 Inbound::Ask { .. } | Inbound::AskTimedOut { .. } => {

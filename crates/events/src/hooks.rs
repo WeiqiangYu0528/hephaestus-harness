@@ -415,12 +415,13 @@ mod tests {
         let baseline_journal_event_variants = 34;
         assert_eq!(
             crate::SCHEMA_VERSION,
-            baseline_schema_version + 1 + 1 + 1 + 1,
+            baseline_schema_version + 1 + 1 + 1 + 1 + 1 + 1,
             "hooks-plan.md Task 7 bumps SCHEMA_VERSION by one for HookInvoked/HookSettled, \
              permission-modes-plan.md Task 4 bumps it by one more for \
              PermissionModeChanged, concurrent-turns-plan.md Task 6 bumps it by one \
              more still for ChildDetached, and auto-mode-plan.md Task 4 bumps it by one more \
-             still for PermissionMode::Auto"
+             still for PermissionMode::Auto, plus one for snapshot verification \
+             and one for worker timing and process status"
         );
         assert_eq!(
             crate::journal::JournalEvent::VARIANTS,

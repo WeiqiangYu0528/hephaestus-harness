@@ -95,7 +95,7 @@ export const TRAFFIC_LIGHT_POSITION = Object.freeze({ x: 16, y: 16 });
  * construction, before any page exists, so it is what paints for the one frame between the window
  * appearing and the page's first paint (`chrome.js`'s `backgroundColor`).
  *
- * PROVENANCE: matches `--surface-page` in `web/src/index.css` (`#ffffff` light / `#1c1c1e` dark)
+ * PROVENANCE: matches `--surface-page` in `web/src/index.css` (`#ffffff` light / `#08090b` dark)
  * so that one frame never flashes a mismatched color while the page's own stylesheet loads. Not a
  * page concern and not read from `web/src/index.css` at runtime — electron/ ships no page assets
  * at all (electron-shell.md §1.3 item 1) — so the two values are kept in sync by this comment,
@@ -104,4 +104,4 @@ export const TRAFFIC_LIGHT_POSITION = Object.freeze({ x: 16, y: 16 });
 export const WINDOW_BACKGROUND_LIGHT = "#FFFFFF";
 
 /** The dark value of `--surface-page`; same provenance and citation as {@link WINDOW_BACKGROUND_LIGHT}. */
-export const WINDOW_BACKGROUND_DARK = "#1C1C1E";
+export const WINDOW_BACKGROUND_DARK = "#08090B";

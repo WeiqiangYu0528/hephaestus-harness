@@ -355,6 +355,7 @@ pub const CONCURRENCY_MAX_TURNS: u32 = 8;
 
 /// Session configuration `server` supplies. Everything `core` needs about a session that is
 /// not itself part of the log — merged config (design.md 4.1), not defaulted here.
+#[derive(Clone)]
 pub struct SessionConfig {
     /// The session's working directory: sandbox root and where relative tool arguments
     /// resolve against.

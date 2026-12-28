@@ -164,14 +164,18 @@ struct SubagentQueueIngredients {
     /// of popping `turns`, simulating "a detached child whose provider hangs" for the
     /// adversarial interrupt-cascade test. `None` for every other test in this file, which never
     /// reads `build_calls` either.
-    hang: Option<(u32, Arc<TurnGate>)>,
+    hang: Option<(u32, Arc<ProviderHang>)>,
     build_calls: AtomicU32,
 }
 
-/// The provider [`SubagentQueueIngredients::build`] returns on its configured `hang` call —
-/// blocks forever in `stream()` until the test releases the gate, then answers exactly like
-/// [`ScriptedProvider`]'s own single `end_turn_step("released")` would.
-struct HangingProvider(Arc<TurnGate>);
+// Distinguish a spawned child from one actually blocked inside the
+// provider. A stop between those moments can now prevent the call entirely.
+struct ProviderHang {
+    entered: Arc<TurnGate>,
+    resume: Arc<TurnGate>,
+}
+
+struct HangingProvider(Arc<ProviderHang>);
 
 impl Provider for HangingProvider {
     fn name(&self) -> &str {
@@ -198,19 +202,11 @@ impl Provider for HangingProvider {
         })
     }
 
-    /// Blocks in `TurnGate::wait` before answering — and, once released, answers with a TOOL
-    /// CALL rather than `EndTurn`, deliberately: `core::turn`'s loop polls `TurnControls` only
-    /// at the TOP of each step iteration (concurrent-turns.md §6.3's own correction, quoted
-    /// elsewhere in this file), which already PASSED for this step by the time a test sends
-    /// `turn/interrupt` against a thread parked here — an `Interrupt` sent while this call is
-    /// still blocked is durably queued (an ordinary `mpsc::Sender::send`, no receiver readiness
-    /// required) but genuinely unobserved until the loop reaches its NEXT poll point. Ending
-    /// this step with `EndTurn` instead of a tool call would let the turn complete WITHOUT ever
-    /// reaching that next poll — the interrupt would be sent into a turn that already finished.
-    /// A tool call forces a step 2, whose own top-of-loop poll is where the queued interrupt is
-    /// actually honored, aborting before `stream()` is ever called a second time.
+    /// This deliberately uncooperative provider returns a tool proposal
+    /// after Stop. The core must discard it before committing a message.
     fn stream<'a>(&'a self, _request: &ShapedRequest) -> Result<ProviderStream<'a>, ProviderError> {
-        self.0.wait();
+        self.0.entered.release();
+        self.0.resume.wait();
         let script: Vec<Result<ProviderEvent, ProviderError>> = vec![
             Ok(ProviderEvent::ToolCallParsed {
                 block: 0,
@@ -318,7 +314,7 @@ fn server_with_turns(turns: Vec<TurnScript>, subagents: SubagentConfig) -> Serve
 fn server_with_turns_and_hang(
     turns: Vec<TurnScript>,
     subagents: SubagentConfig,
-    hang: Option<(u32, Arc<TurnGate>)>,
+    hang: Option<(u32, Arc<ProviderHang>)>,
 ) -> Server {
     Server::with_ingredients(
         SessionStore::open(
@@ -392,6 +388,7 @@ fn submit_turn(
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))
@@ -831,6 +828,7 @@ impl Client {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -939,7 +937,7 @@ fn with_subagents_harness_full<F: FnOnce(&mut Client, &Path)>(
     turns: Vec<TurnScript>,
     subagents: SubagentConfig,
     max_turns: Option<u32>,
-    hang: Option<(u32, Arc<TurnGate>)>,
+    hang: Option<(u32, Arc<ProviderHang>)>,
     test: F,
 ) {
     let dir = unique_temp_dir("background");
@@ -1902,20 +1900,8 @@ fn session_close_against_a_parent_with_a_live_detached_child_is_refused_turn_in_
     );
 }
 
-/// **Named adversarial scenario: a child that never settles because its provider hangs — the
-/// interrupt cascade still ends it.** [`HangingProvider`] blocks the child's OWN turn thread
-/// forever in `stream()`, with nothing to poll `TurnControls` against while it is blocked
-/// (`Agent::run_turn`'s own loop only polls at a STEP boundary — [`HangingProvider::stream`]'s
-/// own doc has the full argument for why its post-release script is a tool call, not `EndTurn`,
-/// so a step 2 exists for that poll to land in). Two separate claims, proven in order: (1)
-/// `turn/interrupt` against the hung child returns `Response::Interrupted` PROMPTLY — dispatch's
-/// own control plane is never itself blocked waiting on the stuck thread (concurrent-turns.md
-/// §6.4's cascade is a dispatch-thread act) — and the child genuinely has NOT settled yet, still
-/// parked; (2) once the gate is released (simulating the provider eventually returning), the
-/// ALREADY-QUEUED interrupt is what the turn honors — it ends `Aborted`, never completing the
-/// scripted "released" tool call's own turn normally. Both halves matter: proving only (1)
-/// would not show the interrupt was ever actually remembered; proving only (2) would not show
-/// dispatch avoided blocking on the hang.
+/// Stop must be acknowledged while the child is blocked. Once released,
+/// the child must discard the proposed work and settle as aborted.
 #[test]
 fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() {
     let task_call_id = "task-bg-hang-1";
@@ -1932,7 +1918,10 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
         end_turn_step("parent done"),
     ];
     let begin_validation_turn: TurnScript = vec![end_turn_step("unused")];
-    let gate = TurnGate::new();
+    let gate = Arc::new(ProviderHang {
+        entered: TurnGate::new(),
+        resume: TurnGate::new(),
+    });
     // Call 1 is the parent's own turn, call 2 is `begin`'s validation, call 3 is the child's
     // OWN real turn — the one this test hangs (`SubagentQueueIngredients::hang`'s own doc).
     let hang = Some((3u32, std::sync::Arc::clone(&gate)));
@@ -1959,10 +1948,7 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
                 })
                 .expect("ChildSpawned");
 
-            // Interrupting the CHILD directly (concurrent-turns.md §6.4: "a detached child is
-            // an ordinary session with an ordinary running turn and an ordinary id") — this
-            // request must return promptly even though the child's own thread is parked deep
-            // inside `HangingProvider::stream`, never having reached a step boundary yet.
+            gate.entered.wait();
             client.send(
                 5,
                 Request::Interrupt {
@@ -1994,10 +1980,7 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
                  gate"
             );
 
-            // Claim (2): release the gate — the provider "returns" — and the ALREADY-QUEUED
-            // interrupt (sent above, while still hung) is what the turn honors once it reaches
-            // its next poll point (`HangingProvider::stream`'s own doc).
-            gate.release();
+            gate.resume.release();
 
             let parent_events = client.wait_for_journal_event(
                 100,
@@ -2013,6 +1996,14 @@ fn a_detached_child_whose_provider_hangs_still_ends_via_the_interrupt_cascade() 
                     _ => None,
                 })
                 .expect("ChildSettled");
+            let events = client.get_events(200, &child);
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event.kind(),
+                    "assistant_message" | "tool_call_dispatched" | "tool_result"
+                )),
+                "{events:?}"
+            );
             assert_eq!(
                 outcome,
                 ChildOutcome::Aborted,

@@ -24,6 +24,35 @@ Status: agreed design, pre-implementation. Decided 2026-08-30.
 
 ---
 
+## Desktop amendment · Live workspace preview
+
+Protocol 32 adds an optional, transient `turn/progress` notification. A completed
+`write` or `edit` can immediately show a path, even outside Git. Proposed and denied
+calls do not count as writes. With a Git baseline the server also compares the
+worktree to the tree captured at turn start. A background worker checks after a
+potentially mutating call and at two-second intervals while it runs. It pauses
+polling for calls waiting for approval. Git uses a private index and the same
+file selection as verification. The preview is limited to 64 paths, statuses,
+line counts and an omitted count. Concurrent edits in that workspace can appear.
+
+A comparison supersedes confirmed writes only through its event sequence. This
+allows reverted paths to disappear and preserves later edits. Each subscriber
+receives the latest observations after event replay, scoped to the active turn.
+Model residency for the current request uses the same channel. The server drops
+stale observations. They have no effect on the journal, model input, verification
+or the final diff. `workspace_snapshotted` replaces the preview and is the sole
+source of the reviewable turn diff and its historical record.
+
+### Reviewing a saved patch
+
+For a captured turn with changes, **View diff** opens a wide dialog from the
+transcript or Bench. Both use the same `turn/diff` result for that session and
+turn. Expanding the file summary alone needs no fetch. The dialog pairs the patch
+with the turn’s recorded verification result when available. **Show Git IDs**
+reveals Git index headers. Source lines, truncation notices and warnings remain
+visible either way. Escape closes the dialog, returns focus to its opener and
+leaves any underlying approval or question pending.
+
 ## 0. What this document decides, and what it does not
 
 gui.md §7.3 ruled the **shape** of the answer (a snapshot, not deltas) and named the three
@@ -257,6 +286,10 @@ alone:
 Baseline capture §2.5 already takes at every turn. So the trigger above has not fired: per-step capture
 is still not needed, and still deferred. A step-level rewind ("back to just after this tool call") would
 be the trigger now.*
+
+[Verified completion](verification.md) adds two tree observations around a shell command
+selected by the user. These use the same private index algorithm as §2.5. They create no
+commits, refs or step-level restore points. An ordinary turn keeps its two existing captures.
 
 ### 2.4 Why not codex's content tracker
 
@@ -729,8 +762,8 @@ Why this is better than codex's `turn/diff/updated`, on this architecture specif
   learn the turn had a diff, which is the exact failure claude-code's changelog records for
   approvals ("*not showing a pending permission prompt … to viewers that connected after it
   appeared*", quoted in gui.md §5.3).
-- **codex's cadence — "emitted after every FileChange item" — is not available to us anyway.**
-  §2.3 rules turn-boundary capture, so there is nothing to emit mid-turn.
+- **The final snapshot remains a turn-boundary event.** The desktop amendment above
+  adds a provisional file list while a turn is running.
 
 This is a **partial confirmation** of gui.md §7's pre-registered list and must be recorded as one
 (§7): the method was predicted; the notification was predicted as an alternative and turned out
@@ -948,7 +981,7 @@ something based on what they read.
 | **Word-level intra-line diff** | Pure presentation over data we do not have; `git`'s `--word-diff` is a different render, not a refinement of this one |
 | **Per-file lazy fetch** | The `paths` parameter exists (§5.2) and the UI does not use it. Building the UI before a diff is measured too large is scaffolding for a need that has not spoken (design.md 1.7) |
 | **Staging, reverting, editing from the panel** | A write path. §0 scopes this to review; revert is t3code's `checkpoint.revert` and is a different subsystem with a different risk profile |
-| **A live, mid-turn diff** | §2.3 captures at the boundary, so there is nothing to show mid-turn. codex's per-FileChange cadence is deliberately not copied |
+| **Live diff text** | The live workspace preview lists files and counts. Unified diff text uses the final snapshot. |
 | **Diffing binary/image files visually** | `Binary files … differ` is what git says and what we show |
 
 Each becomes a `NOT_PORTED`-style committed row with its reason string, in the same table

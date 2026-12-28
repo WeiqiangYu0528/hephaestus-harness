@@ -1,0 +1,12 @@
+{
+  "turns": [{
+    "steps": [
+      {
+        "tool_calls": [{ "id": "slow", "name": "bash", "args": { "command": "python3 -B -c 'import time, pathlib; pathlib.Path(\"during.txt\").write_text(\"first\\nsecond\\n\"); time.sleep(6)'" } }],
+        "stop_reason": "tool_use"
+      },
+      { "blocks": ["Done."], "stop_reason": "end_turn" }
+    ],
+    "when_exhausted": "panic"
+  }]
+}

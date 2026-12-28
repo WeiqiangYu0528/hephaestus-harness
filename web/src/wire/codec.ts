@@ -29,6 +29,8 @@ import type { QuestionPrompt } from "./generated/QuestionPrompt";
 import type { RequestId } from "./generated/RequestId";
 import type { Response } from "./generated/Response";
 import type { RpcError } from "./generated/RpcError";
+import type { TurnId } from "./generated/TurnId";
+import type { TurnProgress } from "./generated/TurnProgress";
 import type { SessionId } from "./generated/SessionId";
 import { JOURNAL_KINDS, NOTIFICATION_METHODS, SURFACE_KINDS } from "./generated/kinds";
 
@@ -61,6 +63,83 @@ function isSessionIdShaped(value: unknown): value is SessionId {
   return typeof value === "string" && value.length > 0;
 }
 
+function counter(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isTurnId(value: unknown): value is TurnId {
+  return counter(value) && value <= 0xffffffff;
+}
+
+export function isGoalView(value: unknown): value is import("./generated/GoalView").GoalView {
+  return isRecord(value) && typeof value.objective === "string" && typeof value.detail === "string" &&
+    (value.effort === null || typeof value.effort === "string") &&
+    isTurnId(value.start) && isTurnId(value.turn) && value.start <= value.turn &&
+    counter(value.attempt) && counter(value.max_attempts) && value.attempt > 0 &&
+    value.attempt <= value.max_attempts && value.max_attempts <= 20 &&
+    Array.isArray(value.checks) && value.checks.length <= 8 && value.checks.every((c) => typeof c === "string") &&
+    typeof value.status === "string" && ["running", "paused", "blocked", "exhausted", "complete"].includes(value.status);
+}
+
+export function isTeamLimits(value: unknown): value is import("./generated/TeamLimits").TeamLimits {
+  return isRecord(value) && counter(value.max_calls) && value.max_calls >= 4 && value.max_calls <= 48 &&
+    counter(value.slots) && value.slots >= 1 && value.slots <= 4 &&
+    (value.max_tokens === null || (counter(value.max_tokens) && value.max_tokens > 0)) &&
+    (value.max_seconds === null || (counter(value.max_seconds) && value.max_seconds > 0));
+}
+
+function isTeamStats(value: unknown): boolean {
+  return isRecord(value) && isTeamLimits(value.limits) && counter(value.calls) && counter(value.tools) &&
+    counter(value.active_ms) && typeof value.waiting === "boolean" &&
+    (value.tokens === null || counter(value.tokens)) &&
+    (value.blocked === null || typeof value.blocked === "string") &&
+    (value.continuation === null || (isRecord(value.continuation) &&
+      isTurnId(value.continuation.turn) && typeof value.continuation.resume === "boolean"));
+}
+
+function isTeamWork(value: unknown): boolean {
+  return isRecord(value) && (value.access === "inspect" || value.access === "edit") &&
+    (value.review === undefined || (typeof value.review === "string" &&
+      ["no_changes", "changes_requested", "check_failed", "incomplete", "untested", "reviewed"].includes(value.review))) &&
+    Array.isArray(value.tasks) && value.tasks.every((t: unknown) => isRecord(t) &&
+      counter(t.id) && typeof t.title === "string" && typeof t.done === "boolean" &&
+      (t.owner === null || t.owner === "analyst" || t.owner === "reviewer")) &&
+    Array.isArray(value.actions) && value.actions.every((a: unknown) => isRecord(a) &&
+      typeof a.tool === "string" && typeof a.subject === "string" &&
+      (a.result === null || typeof a.result === "string"));
+}
+
+function isTeamSnapshot(value: Record<string, unknown>): boolean {
+  return (value.mode === "centralized" || value.mode === "swarm" || value.mode === "hybrid") &&
+    Array.isArray(value.steps) && value.steps.length > 0 && value.steps.length <= 8 &&
+    value.steps.every((step: unknown) => isRecord(step) &&
+      typeof step.phase === "string" && ["plan", "work", "review", "synthesize"].includes(step.phase) &&
+      typeof step.member === "string" && ["lead", "analyst", "reviewer"].includes(step.member) &&
+      (step.stats === undefined || isTeamStats(step.stats)) &&
+      (step.work === undefined || isTeamWork(step.work)) &&
+      (step.report === null || typeof step.report === "string") &&
+      Array.isArray(step.sent) && step.sent.every((m: unknown) => Array.isArray(m) && m.length === 2 &&
+        typeof m[0] === "string" && typeof m[1] === "string"));
+}
+
+export function isTeamRun(value: unknown): value is import("./generated/TeamRunView").TeamRunView {
+  return isRecord(value) && isTeamSnapshot(value) && counter(value.id) && counter(value.turn) &&
+    typeof value.goal === "string" && typeof value.session === "string" && typeof value.status === "string" &&
+    ["running", "completed", "failed", "stopped"].includes(value.status);
+}
+
+function isProgress(value: unknown): value is TurnProgress {
+  if (!isRecord(value)) return false;
+  if (value.kind === "team") return isTeamSnapshot(value);
+  if (value.kind === "ollama") return counter(value.request) && typeof value.loaded === "boolean";
+  return value.kind === "files" && counter(value.through) && counter(value.omitted) &&
+    Array.isArray(value.files) && value.files.length <= 64 && value.files.every((file: unknown) =>
+      isRecord(file) && typeof file.path === "string" &&
+      (file.previous_path === null || typeof file.previous_path === "string") &&
+      typeof file.status === "string" && ["added", "modified", "deleted", "renamed", "copied", "type_changed"].includes(file.status) &&
+      (file.added === null || counter(file.added)) && (file.removed === null || counter(file.removed)));
+}
+
 function isApprovalIdShaped(value: unknown): value is ApprovalId {
   return typeof value === "number" && Number.isInteger(value);
 }
@@ -80,6 +159,10 @@ function isApprovalPromptShaped(value: unknown): value is ApprovalPrompt {
     typeof value.name === "string" &&
     "args" in value &&
     typeof value.summary === "string" &&
+    (value.check_mismatch === undefined ||
+      (isRecord(value.check_mismatch) && typeof value.check_mismatch.cwd === "string" &&
+        Array.isArray(value.check_mismatch.commands) && value.check_mismatch.commands.length > 0 &&
+        value.check_mismatch.commands.every((command) => typeof command === "string"))) &&
     typeof value.policy === "string"
   );
 }
@@ -223,6 +306,14 @@ function decodeNotification(raw: string, parsed: Record<string, unknown>): Decod
       params: { session: params.session, event: params.event },
     };
     return { type: "notification", value };
+  }
+
+  if (method === "turn/progress") {
+    const { session, turn, progress } = params;
+    if (!isSessionIdShaped(session) || !isTurnId(turn) || !isProgress(progress)) {
+      return badFrame(raw, "turn/progress params malformed");
+    }
+    return { type: "notification", value: { jsonrpc: "2.0", method, params: { session, turn, progress } } };
   }
 
   if (method === "approval/request") {

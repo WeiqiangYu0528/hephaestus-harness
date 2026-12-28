@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog, exitCodeOf } from "./chat";
+import { HIDDEN_JOURNAL_COUNT, SHOWN_JOURNAL_COUNT, ChatLog } from "./chat";
 import { sanitize } from "./sanitize";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { ChildOutcome } from "../wire/generated/ChildOutcome";
@@ -16,6 +16,7 @@ import type { McpStatus } from "../wire/generated/McpStatus";
 import type { McpToolDigest } from "../wire/generated/McpToolDigest";
 import type { ObjectId } from "../wire/generated/ObjectId";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
+import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
@@ -185,13 +186,13 @@ function requestStarted(s: StepId, seqNum = 0): Event {
   return evt({ journal: { type: "request_started", step: s, model: "m", prefix_digest: "d", params_digest: "d" } }, seqNum);
 }
 
-function requestFailed(s: StepId, message: string, seqNum = 0): Event {
+function requestFailed(s: StepId, message: string, seqNum = 0, recovery: "abort" | "retry" = "abort"): Event {
   return evt(
     {
       journal: {
         type: "request_failed",
         step: s,
-        error: { class: "timeout", recovery: "retry", message, retry_after_ms: null, source: { source: "harness" } },
+        error: { class: "timeout", recovery, message, retry_after_ms: null, source: { source: "harness" } },
       },
     },
     seqNum,
@@ -323,6 +324,7 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
         kind: "tool",
         card: {
           call: "c1",
+          step: step(0, 0), slot: 0,
           name: "bash",
           summary: "",
           state: { kind: "running" },
@@ -337,6 +339,7 @@ describe("ChatLog.pushEvent -- a canned turn burst", () => {
         kind: "tool",
         card: {
           call: "c2",
+          step: step(0, 0), slot: 0,
           name: "read",
           summary: "",
           state: { kind: "running" },
@@ -469,7 +472,7 @@ describe("tool-card exit code (honesty: absent unless the wire genuinely carries
     log.pushEvent(assistantMessage(step(0, 0), "", [call("c1", "bash")], "", 0));
     log.pushEvent(toolResult("c1", step(0, 0), { status: "ok", content: [{ type: "text", text: "o\n[exit 0]" }] }, 1));
     // Even though the tool's OWN text embeds "[exit 0]", exitCode stays null: this function does
-    // not text-mine the bash convention (see `exitCodeOf`'s own doc for why).
+    // not text-mine the bash convention.
     expect(log.items()[0]).toMatchObject({ card: { exitCode: null } });
   });
 
@@ -487,15 +490,18 @@ describe("tool-card exit code (honesty: absent unless the wire genuinely carries
     expect(log.items()[0]).toMatchObject({ card: { exitCode: null } });
   });
 
-  it("exitCodeOf itself never returns non-null for any current ToolOutcome variant -- the absence is asserted, not assumed", () => {
-    const outcomes: ToolOutcome[] = [
-      { status: "ok", content: [] },
-      { status: "failed", class: "tool_failure", message: "boom" },
-      { status: "synthetic", reason: "denied", message: "policy denied it" },
-    ];
-    for (const outcome of outcomes) {
-      expect(exitCodeOf(outcome)).toBeNull();
-    }
+  it.each([0, 1, 7])("uses recorded exit %i even when stdout lies and the result is delayed", (code) => {
+    const log = new ChatLog();
+    const id = "c1" as ToolCallId;
+    log.pushEvent(assistantMessage(step(0, 0), "", [call(id, "bash")], "", 0));
+    log.pushEvent(toolCallDispatched(id, step(0, 0), 1, 1));
+    log.pushEvent(evt({ journal: { type: "approval_requested", call: id, summary: "cmd", policy: "ask" } }, 2, 10));
+    expect(log.items()[0]).toMatchObject({ card: { waitingApproval: true, durationMs: null } });
+    log.pushEvent(evt({ journal: { type: "approval_decided", call: id, decision: "allow_once" } }, 3, 15010));
+    expect(log.items()[0]).toMatchObject({ card: { waitingApproval: false, durationMs: null } });
+    log.pushEvent(evt({ journal: { type: "tool_call_finished", call: id, started_at: 15011, duration_ms: 83, process: { kind: "exited", code } } }, 4, 20000));
+    log.pushEvent(toolResult(id, step(0, 0), { status: "ok", content: [{ type: "text", text: code === 0 ? "[exit 7]" : "[exit 0]" }] }, 5, 20000));
+    expect(log.items()[0]).toMatchObject({ card: { approvalMs: 15000, durationMs: 83, exitCode: code, state: { kind: code ? "failed" : "ok" } } });
   });
 });
 
@@ -556,6 +562,22 @@ describe("streaming", () => {
     log.pushEvent(requestFailed(step(0, 0), "timed out", 2));
 
     expect(bare(log)).toEqual([{ kind: "warning", text: "request failed: timed out" }]);
+  });
+
+  it("freezes only real partial output on Stop without a verification anchor", () => {
+    const log = new ChatLog();
+    log.pushEvent(requestStarted(step(0, 0), 1));
+    log.pushEvent(turnEnded(0, "aborted", 2));
+    log.pushEvent(requestStarted(step(1, 0), 3));
+    log.pushEvent(streamDeltaThinking(step(1, 0), "plan", 4));
+    log.pushEvent(streamDeltaText(step(1, 0), "unfinished", 5));
+    log.pushEvent(turnEnded(1, "aborted", 6));
+    expect(bare(log)).toEqual([
+      { kind: "turn_note", turn: 0, reason: "aborted" },
+      { kind: "assistant", partial: true, text: "unfinished", thinking: "plan", images: [] },
+      { kind: "turn_note", turn: 1, reason: "aborted" },
+    ]);
+    expect(seqs(log)).toEqual([2, 3, 6]);
   });
 
   it("accumulates text and thinking deltas in place, growing the same item", () => {
@@ -1298,11 +1320,11 @@ describe("test 8: the JournalEvent census", () => {
   // (`JournalEvent::VARIANTS` 36 -> 37) -- 22 hidden (unchanged), 15 shown.
   // concurrent-turns-plan.md Task 7 (concurrent-turns.md §8.2, §9.1 item 3) adds `child_detached`
   // as a SIXTEENTH non-hidden arm (`JournalEvent::VARIANTS` 37 -> 38) -- 22 hidden (unchanged),
-  // 16 shown.
-  it("JOURNAL_KINDS has 38 entries and this module's own table matches it exactly, 22 hidden", () => {
+  // 16 shown. Moving retry_scheduled into Trace leaves 23 hidden and 15 shown.
+  it("JOURNAL_KINDS has 38 entries and this module's own table matches it exactly, 23 hidden", () => {
     expect(JOURNAL_KINDS.length).toBe(38);
-    expect(HIDDEN_JOURNAL_COUNT).toBe(22);
-    expect(SHOWN_JOURNAL_COUNT).toBe(16);
+    expect(HIDDEN_JOURNAL_COUNT).toBe(23);
+    expect(SHOWN_JOURNAL_COUNT).toBe(15);
     expect(HIDDEN_JOURNAL_COUNT + SHOWN_JOURNAL_COUNT).toBe(JOURNAL_KINDS.length);
   });
 });
@@ -1706,4 +1728,131 @@ describe("a human message knows the turn it opened (T1c)", () => {
     }
     expect(twice.items()).toEqual(once.items());
   });
+});
+
+it("keeps Changes pending through TurnEnded until the matching snapshot arrives", () => {
+  const log = new ChatLog();
+  const turn = step(1, 0).turn;
+  expect(log.awaitingSnapshot()).toBe(false);
+  log.pushEvent(evt({ journal: { type: "turn_started", turn, trigger: "user_input" } }, 1));
+  log.pushEvent(workspaceSnapshotted(0, { status: "no_repository" }, [], 2));
+  expect(log.awaitingSnapshot()).toBe(true);
+  log.pushEvent(turnEnded(1, "completed", 3));
+  expect(log.awaitingSnapshot()).toBe(true);
+  log.pushEvent(workspaceSnapshotted(1, { status: "no_repository" }, [], 4));
+  expect(log.awaitingSnapshot()).toBe(false);
+});
+
+describe("routine request shaping", () => {
+  const signature = "1 thinking block(s) dropped: no signature";
+  const dialect = "2 thinking block(s) dropped: dialect does not support thinking";
+  const missing = "1 image block(s) dropped: blob source had no bytes for the hash";
+
+  it("keeps repeated thinking-only fallbacks out of the transcript", () => {
+    const log = new ChatLog();
+    [signature, dialect, signature + "; " + dialect, dialect].forEach((detail, seq) =>
+      log.pushEvent(evt({ journal: { type: "recovery_applied", recovery: "fall_back", detail } }, seq)));
+    expect(bare(log)).toEqual([]);
+  });
+
+  it("keeps automatic retries, rotation, fallback and compression out of the conversation", () => {
+    const log = new ChatLog();
+    log.pushEvent(requestFailed(step(0, 0), "temporary timeout", 0, "retry"));
+    log.pushEvent(evt({ journal: { type: "retry_scheduled", attempt: 1, delay_ms: 1000, error: {
+      class: "timeout", recovery: "retry", message: "temporary timeout", retry_after_ms: null, source: { source: "harness" },
+    } } }, 1));
+    (["rotate", "fall_back", "compress", "retry"] as const).forEach((recovery, i) =>
+      log.pushEvent(evt({ journal: { type: "recovery_applied", recovery, detail: "provider failed" } }, i + 2)));
+    expect(bare(log)).toEqual([]);
+  });
+
+  it("shows actionable information without mixing in provider diagnostics", () => {
+    const log = new ChatLog();
+    [missing, signature + "; " + missing, "eviction preview write to /tmp failed: error"].forEach((detail, seq) =>
+      log.pushEvent(evt({ journal: { type: "recovery_applied", recovery: "fall_back", detail } }, seq)));
+    log.pushEvent(evt({ journal: { type: "recovery_applied", recovery: "abort", detail: "Stop hook blocked" } }, 3));
+    expect(bare(log)).toEqual([
+      { kind: "warning", text: expect.stringContaining("images") },
+      { kind: "warning", text: expect.stringContaining("images") },
+      { kind: "warning", text: expect.stringContaining("preview") },
+      { kind: "warning", text: "Stop hook blocked" },
+    ]);
+    expect(JSON.stringify(bare(log))).not.toContain("thinking block");
+  });
+});
+
+describe("live workspace changes", () => {
+  const s = step(1, 0);
+  const start = evt({ journal: { type: "turn_started", turn: s.turn, trigger: "user_input" } }, 1);
+  const dispatch = evt({ journal: { type: "tool_call_dispatched", call: "a" as ToolCallId, step: s,
+    slot: 0, name: "edit", args: { path: "one.txt" } } }, 2);
+  const comparison = (through: number, files: FileChange[] = []) =>
+    ({ kind: "files" as const, through: through as Seq, files, omitted: 0 });
+
+  it("never advertises a proposal, a rejected tool or an unsuccessful write", () => {
+    for (const outcome of [
+      { status: "synthetic" as const, reason: "denied" as const, message: "no" },
+      { status: "failed" as const, class: "timeout" as const, message: "timeout" },
+    ]) {
+      const log = new ChatLog();
+      log.pushEvent(start);
+      log.pushEvent(dispatch);
+      expect(log.liveChanges.current()).toBeNull();
+      log.pushEvent(toolResult("a", s, outcome, 3));
+      expect(log.liveChanges.current()).toBeNull();
+    }
+  });
+
+  it("shows a confirmed edit immediately, protects it against stale comparisons, and allows reverts", () => {
+    const log = new ChatLog();
+    const live = log.liveChanges;
+    log.pushEvent(start);
+    log.pushEvent(dispatch);
+    log.pushEvent(toolResult("a", s, { status: "ok", content: [] }, 3));
+    expect(live.current()?.writes).toEqual(["one.txt"]);
+    expect(live.observe(step(0, 0).turn, comparison(2))).toBe(false);
+    expect(live.observe(s.turn, comparison(4))).toBe(false);
+    expect(live.observe(s.turn, comparison(2))).toBe(true);
+    expect(live.current()?.writes).toEqual(["one.txt"]);
+    const files = [fileChange("one.txt", 2, 1)];
+    expect(live.observe(s.turn, comparison(3, files))).toBe(true);
+    expect(live.current()).toEqual({ files, writes: [], omitted: 0 });
+    expect(live.observe(s.turn, comparison(2))).toBe(false);
+    expect(live.observe(s.turn, comparison(3))).toBe(true);
+    expect(live.current()).toEqual({ files: [], writes: [], omitted: 0 });
+    log.pushEvent(turnEnded(1, "completed", 4));
+    expect(live.observe(s.turn, comparison(3, files))).toBe(false);
+    log.pushEvent(workspaceSnapshotted(1, { status: "no_repository" }, [], 5));
+    expect(live.current()).toBeNull();
+    expect(live.observe(s.turn, comparison(3, files))).toBe(false);
+  });
+
+  it("does not carry file names into a new turn, even when the previous turn lacks a snapshot", () => {
+    const log = new ChatLog();
+    log.pushEvent(start);
+    log.pushEvent(dispatch);
+    log.pushEvent(toolResult("a", s, { status: "ok", content: [] }, 3));
+    expect(log.liveChanges.current()?.writes).toEqual(["one.txt"]);
+    log.pushEvent(evt({ journal: { type: "turn_started", turn: step(2, 0).turn, trigger: "user_input" } }, 4));
+    expect(log.liveChanges.current()).toBeNull();
+  });
+});
+
+it("keeps late decisions, replay and reused call IDs on one card per step", () => {
+  const log = new ChatLog();
+  const key = "repeat" as ToolCallId;
+  log.pushEvent(assistantMessage(step(0, 0), "", [call(key,"bash")], "", 0));
+  log.pushEvent(toolCallDispatched(key, step(0, 0), 1));
+  log.pushEvent(toolResult(key, step(0, 0), { status: "synthetic", reason: "denied", message: "no" }, 2));
+  const late = evt({ journal: { type: "approval_decided", call: key, decision: "deny" } }, 3);
+  log.pushEvent(late);
+  log.pushEvent(assistantMessage(step(1, 0), "", [call(key,"bash")], "", 4));
+  log.pushEvent(late);
+  log.pushEvent(toolCallDispatched(key, step(1, 0), 5));
+  log.pushEvent(evt({journal:{ type:"approval_decided", call:key, decision:"allow_once" }},6));
+  log.pushEvent(toolResult(key, step(1, 0), { status: "ok", content: [] }, 7));
+  expect(log.items()).toMatchObject([
+    {kind:"tool",card:{approval:"deny",state:{kind:"skipped",reason:"denied"}}},
+    {kind:"tool",card:{approval:"allow_once",state:{kind:"ok"}}},
+  ]);
 });

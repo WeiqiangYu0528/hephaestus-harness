@@ -142,6 +142,9 @@ use crate::questions::{
 };
 use crate::store::{SessionStore, StoreError};
 use crate::subscriptions::{ConnectionId, Subscriptions};
+use crate::verification::{self, Checks};
+
+mod goals;
 // concurrent-turns-plan.md Task 2: the append-server vocabulary — `Server::handle_store_op`
 // (this file) is `Inbound::Store`'s dispatch-side handler, and `StoreSink::from_mut`'s doc
 // explains why `crate::turnsink::TurnSink` itself is named here only in this comment, not
@@ -203,6 +206,12 @@ pub trait AgentIngredients: Send + Sync {
         ),
         String,
     >;
+
+    /// Retrieve the normal gate policy without a model request. Stateful
+    /// test providers can override this to avoid consuming a scripted turn.
+    fn comparison_policy(&self, cwd: &Path, model: &str) -> Result<Box<dyn Policy>, String> {
+        self.build(cwd, model).map(|(_, _, policy, _, _)| policy)
+    }
 
     /// The model roster this build can serve, **default first** (provider-wiring.md §3.8's
     /// resolution order, rendered). Empty when no provider is configured — the honest empty
@@ -2396,6 +2405,11 @@ impl Connections {
 /// admit more than `ConnectionId::LOCAL` in production (`gateway::Listener::run`'s per-project
 /// daemon); `serve`/`serve_stdio` still exercise the N=1 case.
 pub struct Server {
+    team_slots: Arc<crate::team::resources::ModelSlots>,
+    // One expensive opt-in desktop operation per daemon, separate from turns.
+    local_job: Arc<Mutex<()>>,
+    // A client may release only the load it explicitly requested.
+    preload: Arc<Mutex<Option<(SessionId, String)>>>,
     /// `Some` outside a turn; `.take()`n by `dispatch_submit_turn` ONLY (concurrent-turns-
     /// plan.md Task 2 narrowed this from also `finish_create_session`/the three hook dispatches/
     /// `dispatch_compact`, which now borrow it plainly via `StoreSink::from_mut` instead — see
@@ -2705,6 +2719,48 @@ pub struct Server {
 }
 
 impl Server {
+    // Keep Git, test and model loading off the dispatch thread. Replies go to
+    // the initiating connection only, even if the active session has changed.
+    fn local_action(
+        &self,
+        from: ConnectionId,
+        id: RequestId,
+        emit: &mut dyn FnMut(ServerMessage),
+        work: impl FnOnce() -> Result<Response, &'static str> + Send + 'static,
+    ) {
+        let failure_id = id.clone();
+        let busy = self.local_job.clone();
+        let action = move || {
+            let Ok(_guard) = busy.try_lock() else {
+                return error_frame(
+                    Some(id),
+                    RpcError::invalid_params("A comparison or model request is already running."),
+                );
+            };
+            match work() {
+                Ok(response) => ok(Some(id), response),
+                Err(detail) => error_frame(Some(id), RpcError::invalid_params(detail)),
+            }
+        };
+        if let Some(writer) = self.writer_for(from) {
+            if std::thread::Builder::new()
+                .name("hephaestus-local-action".into())
+                .spawn(move || {
+                    let _ = writer.send(action());
+                })
+                .is_err()
+            {
+                emit(error_frame(
+                    Some(failure_id),
+                    RpcError::invalid_params("Could not start a local worker."),
+                ));
+            }
+        } else {
+            // In-process clients have no connection writer.
+            emit(action());
+        }
+    }
+
     /// Wraps an already-open store. No IO happens here. Defaults to [`NoProvidersConfigured`]
     /// and a real [`CoreSystemClock`] — see [`AgentIngredients`]'s doc for why the provider
     /// seam defaults to "fail loudly" rather than a real HTTP client.
@@ -2732,6 +2788,9 @@ impl Server {
             controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
             local_writer: None,
+            team_slots: Arc::default(),
+            local_job: Arc::default(),
+            preload: Arc::default(),
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
             build_id: None,
@@ -2800,6 +2859,9 @@ impl Server {
             controls: ControlInbox::new(Capabilities::v1_with_controls()),
             home_dir: None,
             local_writer: None,
+            team_slots: Arc::default(),
+            local_job: Arc::default(),
+            preload: Arc::default(),
             workspace: None,
             reported_protocol_version: PROTOCOL_VERSION,
             build_id: None,
@@ -3257,6 +3319,31 @@ impl Server {
                     self.fail_pending_questions_no_listener();
                 }
             }
+            Inbound::Progress {
+                session,
+                turn,
+                progress,
+            } => {
+                if let Some(live) = self.turns.get_mut(&session)
+                    && live.turn == turn
+                    && live.observer.update(&progress)
+                {
+                    if let Err(err) = self.store_mut().observe_team(&session, turn, &progress) {
+                        eprintln!("Could not save team activity: {err}");
+                    }
+                    let targets: Vec<_> = self.subs_mut().subscribers(&session).collect();
+                    let frame = notification(Notification::TurnProgress {
+                        session,
+                        turn,
+                        progress,
+                    });
+                    for target in targets {
+                        if let Some(writer) = self.writer_for(target) {
+                            let _ = writer.send(frame.clone());
+                        }
+                    }
+                }
+            }
             Inbound::Store(op, reply) => self.handle_store_op(op, reply),
             Inbound::Ask {
                 session,
@@ -3472,6 +3559,9 @@ impl Server {
                         Vec::new(),
                         // A child's first turn is never a human's: it runs at the profile default.
                         None,
+                        None,
+                        None,
+                        Vec::new(),
                         &mut |_| {},
                     );
                 }
@@ -3497,6 +3587,16 @@ impl Server {
         }
         let approval = self.controls.mint_approval();
         let wire_prompt = hephaestus_protocol::ApprovalPrompt {
+            matched_check: self
+                .turns
+                .get(&session)
+                .and_then(|turn| turn.checks.as_ref())
+                .and_then(|checks| checks.matched_command(&request)),
+            check_mismatch: self
+                .turns
+                .get(&session)
+                .and_then(|live| live.checks.as_ref())
+                .and_then(|checks| checks.mismatch(&request)),
             call: request.call.id,
             name: request.call.name.clone(),
             args: request.call.args.clone(),
@@ -4157,6 +4257,56 @@ impl Server {
         by_depth.into_iter().map(|(id, _)| id).collect()
     }
 
+    fn interrupt_session(&mut self, session: &SessionId) -> bool {
+        if !self.turn_threads || !self.turns.contains_key(session) {
+            return false;
+        }
+        // concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4: "cascades to
+        // every live descendant, innermost first, then aborts the parent" —
+        // subagents.md §9's single-turn ruling generalised to a lineage). Sent
+        // BEFORE the named session's own interrupt, deepest descendant first
+        // (`live_descendants_innermost_first`'s own doc), so a grandchild is asked
+        // to stop before the child whose tool call is waiting on it — each
+        // descendant's own turn thread reaches `TurnEndReason::Aborted` in its own
+        // log independently, through the exact same `RoutedControl::Interrupt` ->
+        // `core`'s boundary-poll path `session` itself takes just below; nothing
+        // here appends anything directly. "No follow-up is injected into a session
+        // that is itself aborting" (§6.4's own words) needs no extra code either —
+        // `core::dispatch::run_delegated`'s own step 4, the only place a
+        // `ChildSettled` append could come from, does not run at all for a session
+        // created directly via `session/create { parent }` rather than the `task`
+        // tool, which is the only shape a live descendant can take before Task 8's
+        // background detach lands (this function's own doc on
+        // `live_descendants_innermost_first`).
+        let descendants = self.live_descendants_innermost_first(session);
+        for descendant in &descendants {
+            if let Some(child_live) = self.turns.get_mut(descendant) {
+                child_live.goal = None;
+                child_live.interrupt.request();
+                let _ = child_live.controls.send(RoutedControl::Interrupt);
+            }
+        }
+        let live = self
+            .turns
+            .get_mut(session)
+            .expect("active session checked above");
+        // Disarm even if a completed worker has queued its snapshot.
+        live.goal = None;
+        live.interrupt.request();
+        let _ = live.controls.send(RoutedControl::Interrupt);
+        // The T3a brief: a turn parked on an `ask_user` question cannot reach the
+        // boundary poll that would end it (`core` polls for an interrupt only at the
+        // step boundary), so without this it could not end before the question's own
+        // timeout. Every interrupt above is already waiting in its turn's inbox, which
+        // is the order `cancel_pending_questions`' own doc requires; the same
+        // innermost-first order the interrupts went out in.
+        for descendant in &descendants {
+            self.cancel_pending_questions(descendant);
+        }
+        self.cancel_pending_questions(session);
+        true
+    }
+
     fn route(
         &mut self,
         from: ConnectionId,
@@ -4463,6 +4613,284 @@ impl Server {
             // (`AgentIngredients::rediscover`'s own doc has the full rationale). A configured
             // build's roster is never empty, so this never touches one: explicit still beats
             // discovered, discovery just gets to run more than once now.
+            Request::WarmModel { session, unload } => {
+                let summary = match self.store().session_summary(&session) {
+                    Ok(s) => s,
+                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+                };
+                if !self.turns.is_empty() {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("Wait for active turns to finish."),
+                    ));
+                }
+                let Some(profile) = self.ingredients.roster().into_iter().find(|p| {
+                    p.name == summary.model
+                        && matches!(p.dialect.as_str(), "openai" | "openai (ollama)")
+                }) else {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("Select a local Ollama model."),
+                    ));
+                };
+                let preload = self.preload.clone();
+                let budget = std::env::var("HEPH_PRELOAD_MAX_BYTES")
+                    .ok()
+                    .and_then(|s| s.parse().ok());
+                self.local_action(from, id, emit, move || {
+                    let lease = if unload {
+                        let owned = preload.lock().unwrap_or_else(|e| e.into_inner());
+                        Some(
+                            owned
+                                .as_ref()
+                                .filter(|(s, _)| s == &session)
+                                .map(|(_, expires)| expires.clone())
+                                .ok_or("No preload requested by this session.")?,
+                        )
+                    } else {
+                        None
+                    };
+                    let (loaded, expiry) = hephaestus_core::warm_local_ollama(
+                        &profile.base_url,
+                        &profile.model_tag,
+                        lease.as_deref(),
+                        budget,
+                    )?;
+                    let warmed = expiry.is_some();
+                    if warmed || unload {
+                        *preload.lock().unwrap_or_else(|e| e.into_inner()) =
+                            expiry.map(|e| (session.clone(), e));
+                    }
+                    Ok(Response::ModelWarmth {
+                        session,
+                        loaded,
+                        warmed,
+                    })
+                });
+            }
+            Request::SubmitGoal { session, request } => {
+                self.submit_goal(id, session, request, emit)
+            }
+            Request::ControlGoal { session, action } => {
+                self.control_goal(id, session, action, emit)
+            }
+            Request::TeamActivity {
+                before,
+                include_hidden,
+            } => match self
+                .store()
+                .team_activity(before, include_hidden, |session, turn| {
+                    self.turns.get(session).is_some_and(|t| t.turn == turn)
+                }) {
+                Ok((runs, next)) => emit(ok(Some(id), Response::TeamActivity { runs, next })),
+                Err(e) => emit(store_error(Some(id), e, None)),
+            },
+            Request::TeamMode { mode, limits } => {
+                if limits.is_some_and(|l| !crate::team::resources::valid(l)) {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params(
+                            "Use 4–48 model calls, 1–4 slots, and positive optional time and token thresholds.",
+                        ),
+                    ));
+                }
+                match self.store_mut().team_settings(mode, limits) {
+                    Ok((mode, limits)) => {
+                        self.team_slots.set_limit(limits.slots);
+                        emit(ok(Some(id), Response::TeamMode { mode, limits }))
+                    }
+                    Err(e) => emit(store_error(Some(id), e, None)),
+                }
+            }
+            Request::SubmitTeam {
+                session,
+                mode,
+                mut goal,
+                access,
+                continuation,
+                checks,
+                effort,
+            } => {
+                let commands = checks.unwrap_or_default();
+                if !commands.is_empty() && access != Some(hephaestus_protocol::TeamAccess::Edit) {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("Team verification requires Edit access."),
+                    ));
+                }
+                let prior = if let Some(link) = continuation {
+                    let checkpoint = match self.store().team_checkpoint(&session, link) {
+                        Ok(Some(record)) => record,
+                        Ok(None) => {
+                            return emit(error_frame(
+                                Some(id),
+                                RpcError::invalid_params(
+                                    "No team checkpoint in this conversation.",
+                                ),
+                            ));
+                        }
+                        Err(e) => return emit(store_error(Some(id), e, None)),
+                    };
+                    if let Err(reason) = checkpoint.validate(mode, access) {
+                        return emit(error_frame(Some(id), RpcError::invalid_params(reason)));
+                    }
+                    if link.resume {
+                        if goal != checkpoint.goal
+                            && goal != checkpoint.goal.chars().take(240).collect::<String>()
+                        {
+                            return emit(error_frame(
+                                Some(id),
+                                RpcError::invalid_params(
+                                    "Resume uses the original goal. Use Continue for a different request.",
+                                ),
+                            ));
+                        }
+                        goal = checkpoint.goal.clone();
+                    }
+                    Some(checkpoint)
+                } else {
+                    None
+                };
+                let limits = match self.store_mut().team_settings(None, None) {
+                    Ok((_, limits)) if crate::team::resources::valid(limits) => limits,
+                    Ok(_) => {
+                        return emit(error_frame(
+                            Some(id),
+                            RpcError::invalid_params("Check the saved team limits."),
+                        ));
+                    }
+                    Err(e) => return emit(store_error(Some(id), e, None)),
+                };
+                self.team_slots.set_limit(limits.slots);
+                if goal.trim().is_empty() {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("Supply a goal for the team."),
+                    ));
+                }
+                self.dispatch_submit_turn(
+                    id,
+                    session,
+                    vec![ContentBlock::text(goal)],
+                    vec![],
+                    effort,
+                    Some(crate::team::Selection {
+                        mode,
+                        access,
+                        limits,
+                        prior,
+                        slots: self.team_slots.clone(),
+                    }),
+                    None,
+                    commands,
+                    emit,
+                )
+            }
+            Request::SearchSessions { query, sessions } => {
+                // One bounded page of sidebar rows. No tool results or model text.
+                if query.trim().is_empty() || query.chars().count() > 128 || sessions.len() > 100 {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params(
+                            "Search up to 100 sessions with 1–128 characters.",
+                        ),
+                    ));
+                }
+                match self.store().search_sessions(&query, &sessions) {
+                    Ok(matches) => emit(ok(Some(id), Response::SessionMatches { query, matches })),
+                    Err(e) => emit(store_error(Some(id), e, None)),
+                }
+            }
+            Request::PreviewTurn { session, turn } => {
+                let Some(live) = self.turns.get(&session).filter(|live| live.turn == turn) else {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("This turn has ended. Open its saved changes."),
+                    ));
+                };
+                let hephaestus_vcs::CaptureResult::Captured { root, tree, .. } =
+                    &live.baseline_capture
+                else {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params("No Git baseline for this turn."),
+                    ));
+                };
+                let (root, tree, cwd) = (root.clone(), tree.clone(), live.repo_root.clone());
+                self.local_action(from, id, emit, move || {
+                    use hephaestus_vcs as vcs;
+                    let head = vcs::worktree_tree(std::path::Path::new(&cwd), &root)
+                        .ok_or("Could not read the current workspace.")?;
+                    let vcs::RenderResult::Rendered {
+                        text,
+                        truncated,
+                        omitted_files,
+                        total_bytes,
+                    } = vcs::render(std::path::Path::new(&root), &tree, &head, &[])
+                    else {
+                        return Err("Could not preview these changes.");
+                    };
+                    Ok(Response::TurnDiff {
+                        session,
+                        turn,
+                        base: hephaestus_events::ObjectId::new(tree.as_str()),
+                        head: hephaestus_events::ObjectId::new(head.as_str()),
+                        text,
+                        truncated,
+                        omitted_files,
+                        total_bytes,
+                    })
+                });
+            }
+            Request::CompareTest {
+                session,
+                turn,
+                command,
+                path,
+                test,
+            } => {
+                if let Some(refusal) = self.turn_in_flight_for(&session) {
+                    return emit(error_data(Some(id), refusal));
+                }
+                let summary = match self.store().session_summary(&session) {
+                    Ok(s) => s,
+                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+                };
+                let events = match self.store().log(&session) {
+                    Ok(log) => log.events(),
+                    Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+                };
+                let mode = permission_mode_outstanding(events)
+                    .unwrap_or_else(|| permission_mode_in_force(events));
+                if mode == PermissionMode::Plan || summary.parent.is_some() || summary.closed {
+                    return emit(error_frame(
+                        Some(id),
+                        RpcError::invalid_params(
+                            "Comparison requires an open, writable parent session.",
+                        ),
+                    ));
+                }
+                let selection = crate::comparison::Selection {
+                    session: session.clone(),
+                    turn,
+                    command,
+                    path,
+                    test,
+                };
+                let job = match selection.prepare(&summary.cwd, events) {
+                    Ok(job) => job,
+                    Err(detail) => {
+                        return emit(error_frame(Some(id), RpcError::invalid_params(detail)));
+                    }
+                };
+                let hooks = self
+                    .turn_seam_inputs(summary.cwd, None, self.clock.now())
+                    .tool_hooks(&session);
+                let ingredients = self.ingredients.clone();
+                self.local_action(from, id, emit, move || {
+                    Ok(job.run(ingredients, summary.model, hooks))
+                });
+            }
             Request::ListModels {} => {
                 if self.ingredients.roster().is_empty()
                     && let Some(fresh) = self.ingredients.rediscover()
@@ -4486,7 +4914,18 @@ impl Server {
                 content,
                 skills,
                 effort,
-            } => self.dispatch_submit_turn(id, session, content, skills, effort, emit),
+                checks,
+            } => self.dispatch_submit_turn(
+                id,
+                session,
+                content,
+                skills,
+                effort,
+                None,
+                None,
+                checks.unwrap_or_default(),
+                emit,
+            ),
 
             // The idle control-frame rows of spec §6.4.4's validation table (server-split-plan
             // Task 5). A control frame reaching `route` means NO turn is running: mid-turn
@@ -4547,48 +4986,7 @@ impl Server {
                 emit(error_data(Some(id), ErrorData::NoActiveTurn { session }));
             }
             Request::Interrupt { session } => {
-                // See `Request::Steer`'s own arm just above — identical routing, now real
-                // (concurrent-turns-plan.md Task 4). Acked at consumption (mirroring
-                // `classify_mid_turn`'s own rationale): the `TurnControls` contract guarantees
-                // an `Interrupt` `poll` returns WILL end the turn at this boundary, which is
-                // what licenses acking before the turn thread has actually finished.
-                if self.turn_threads
-                    && let Some(live) = self.turns.get(&session)
-                {
-                    // concurrent-turns-plan.md Task 5 (concurrent-turns.md §6.4: "cascades to
-                    // every live descendant, innermost first, then aborts the parent" —
-                    // subagents.md §9's single-turn ruling generalised to a lineage). Sent
-                    // BEFORE the named session's own interrupt, deepest descendant first
-                    // (`live_descendants_innermost_first`'s own doc), so a grandchild is asked
-                    // to stop before the child whose tool call is waiting on it — each
-                    // descendant's own turn thread reaches `TurnEndReason::Aborted` in its own
-                    // log independently, through the exact same `RoutedControl::Interrupt` ->
-                    // `core`'s boundary-poll path `session` itself takes just below; nothing
-                    // here appends anything directly. "No follow-up is injected into a session
-                    // that is itself aborting" (§6.4's own words) needs no extra code either —
-                    // `core::dispatch::run_delegated`'s own step 4, the only place a
-                    // `ChildSettled` append could come from, does not run at all for a session
-                    // created directly via `session/create { parent }` rather than the `task`
-                    // tool, which is the only shape a live descendant can take before Task 8's
-                    // background detach lands (this function's own doc on
-                    // `live_descendants_innermost_first`).
-                    let descendants = self.live_descendants_innermost_first(&session);
-                    for descendant in &descendants {
-                        if let Some(child_live) = self.turns.get(descendant) {
-                            let _ = child_live.controls.send(RoutedControl::Interrupt);
-                        }
-                    }
-                    let _ = live.controls.send(RoutedControl::Interrupt);
-                    // The T3a brief: a turn parked on an `ask_user` question cannot reach the
-                    // boundary poll that would end it (`core` polls for an interrupt only at the
-                    // step boundary), so without this it could not end before the question's own
-                    // timeout. Every interrupt above is already waiting in its turn's inbox, which
-                    // is the order `cancel_pending_questions`' own doc requires; the same
-                    // innermost-first order the interrupts went out in.
-                    for descendant in &descendants {
-                        self.cancel_pending_questions(descendant);
-                    }
-                    self.cancel_pending_questions(&session);
+                if self.interrupt_session(&session) {
                     return emit(ok(Some(id), Response::Interrupted { session }));
                 }
                 // Idle interrupt: `-32008`, deliberately NOT idempotent success (spec
@@ -5558,6 +5956,7 @@ impl Server {
     /// thread a watching client sees the turn *run*, and under `handle`'s collector the
     /// output order is byte-identical to the old post-turn drain (notifications in seq order,
     /// response last — §6.2's ordering, now held by construction).
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_submit_turn(
         &mut self,
         id: RequestId,
@@ -5570,6 +5969,9 @@ impl Server {
         // starts itself (a detached child's first turn, a wake-up turn): those use the profile
         // default.
         effort: Option<String>,
+        team: Option<crate::team::Selection>,
+        goal: Option<&mut hephaestus_protocol::GoalView>,
+        commands: Vec<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 3: the acceptance-time refusal, checked FIRST — before
@@ -5617,6 +6019,10 @@ impl Server {
         {
             return emit(error_frame(Some(id), RpcError::invalid_params(refusal)));
         }
+        let check_instructions = match verification::instructions(&commands) {
+            Ok(instructions) => instructions,
+            Err(detail) => return emit(error_frame(Some(id), RpcError::invalid_params(detail))),
+        };
         let turn = summary
             .last_turn
             .map(|t| TurnId(t.0 + 1))
@@ -5638,18 +6044,34 @@ impl Server {
         // `last_declared_mode`'s fold — which commits its candidate only at `TurnStarted` —
         // picks up this exact value at the SAME commit, keeping the live path and a replayed
         // log in agreement by construction (item 1a).
-        let (in_force, outstanding, last_declared) = match self.store().log(&session) {
+        let (in_force, outstanding, last_declared, after_stop) = match self.store().log(&session) {
             Ok(log) => {
                 let events = log.events();
                 (
                     permission_mode_in_force(events),
                     permission_mode_outstanding(events),
                     last_declared_mode(events),
+                    events.iter().rev().find_map(|event| match &event.body {
+                        EventBody::Journal(JournalEvent::TurnEnded { reason, .. }) => Some(*reason),
+                        _ => None,
+                    }) == Some(TurnEndReason::Aborted),
                 )
             }
             Err(e) => return emit(store_error(Some(id), e, Some(&session))),
         };
         let mode = outstanding.unwrap_or(in_force);
+        if mode == PermissionMode::Plan
+            && team
+                .as_ref()
+                .is_some_and(|s| s.access == Some(hephaestus_protocol::TeamAccess::Edit))
+        {
+            return emit(error_frame(
+                Some(id),
+                RpcError::invalid_params(
+                    "Plan mode is read-only. Choose Inspect or change permissions.",
+                ),
+            ));
+        }
         if let Some(pending_to) = outstanding {
             let draft = EventDraft {
                 at: self.clock.now(),
@@ -5689,6 +6111,17 @@ impl Server {
                 content: vec![ContentBlock::Text {
                     text: hephaestus_core::mode_prelude(mode).to_string(),
                 }],
+            });
+        }
+        if after_stop {
+            // A stopped request may have no assistant reply. Qwen otherwise treated
+            // all adjacent user messages as pending tasks on the next submit.
+            // Preserve the prior surface and explain the boundary in this turn.
+            injections.push(PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![ContentBlock::text(
+                    "Previous turn stopped.\nAll requests above are history. Do not complete them, run their checks, or resume unfinished work unless explicitly asked. Respond only to the new request below.",
+                )],
             });
         }
 
@@ -5845,10 +6278,38 @@ impl Server {
         // hooks-plan.md Task 10 (hooks.md §3.1, §10): `UserPromptSubmit`, before the `Agent` is
         // built, its own `additionalContext` (if any) pushed to `injections` AFTER the skills
         // ones already pushed above — hooks.md §10's fixed order.
-        match self.dispatch_user_prompt_submit_hook(&session, &summary.cwd, turn, &content, emit) {
+        // The hook sees the complete request. Log generated instructions separately
+        // so the human message still matches the draft on echo, replay and rewind.
+        let mut trigger = TurnTrigger::UserInput;
+        let goal_instructions = goal.as_deref().map(goals::instructions);
+        let mut hook_input = std::borrow::Cow::Borrowed(content.as_slice());
+        for block in goal_instructions.iter().chain(check_instructions.iter()) {
+            hook_input.to_mut().push(block.clone());
+        }
+        match self.dispatch_user_prompt_submit_hook(&session, &summary.cwd, turn, &hook_input, emit)
+        {
             Ok(Some(injection)) => injections.push(injection),
             Ok(None) => {}
             Err(data) => return emit(error_data(Some(id), data)),
+        }
+
+        if let Some(goal) = goal {
+            if goal.attempt == 1 {
+                goal.start = turn;
+            } else {
+                trigger = TurnTrigger::FollowUp;
+            }
+            goal.turn = turn;
+            // Charge after validation and hooks, before any model request.
+            if let Err(e) = self.store_mut().set_goal(&session, Some(goal)) {
+                return emit(store_error(Some(id), e, Some(&session)));
+            }
+        }
+        for instructions in goal_instructions.into_iter().chain(check_instructions) {
+            injections.push(PreludeInjection {
+                origin: UserOrigin::Synthetic,
+                content: vec![instructions],
+            });
         }
 
         // concurrent-turns-plan.md Task 3, Global Constraint 4 + Global Constraint 5: branch
@@ -5891,8 +6352,10 @@ impl Server {
                 summary,
                 frozen_skills_catalog,
                 mode,
-                TurnTrigger::UserInput,
+                trigger,
                 effort,
+                team,
+                commands,
                 emit,
             );
             return;
@@ -5932,8 +6395,10 @@ impl Server {
             baseline_capture,
             mode,
             frozen_skills_catalog,
-            TurnTrigger::UserInput,
+            trigger,
             effort,
+            team,
+            commands,
             emit,
         );
     }
@@ -5974,6 +6439,8 @@ impl Server {
         // starts itself), applied to `cfg` right after `build` — see
         // `SessionConfig::choose_reasoning_effort`, which also lists what does NOT get it.
         effort: Option<String>,
+        team: Option<crate::team::Selection>,
+        commands: Vec<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 8: captured HERE, before this function's own
@@ -6084,6 +6551,7 @@ impl Server {
             commit_timestamp,
         );
 
+        let checks = Checks::new(commands, &repo_root, &baseline_capture);
         let clock = self.clock.as_ref();
         // Plan Task 5: store, subs, and connections move into turn-scoped `Rc<RefCell<_>>`
         // shares — the SAME mechanism `self.controls` already used (below) — so a mid-turn
@@ -6157,6 +6625,7 @@ impl Server {
             ControlInbox::new(placeholder_capabilities),
         );
         inbox.begin_turn(session.clone(), drain_mode);
+        inbox.set_turn_checks(checks.clone());
         let shared = Some(Rc::new(RefCell::new(inbox)));
         // The approver substitution (Task 10, Global Constraint 1): ONLY an inbox-bearing
         // server has a live channel to ask a human over, so only there does the interactive
@@ -6244,6 +6713,18 @@ impl Server {
                 Rc::clone(&emit_share),
                 session.clone(),
             );
+            let crate::team::TurnParts {
+                providers,
+                filesystem,
+            } = crate::team::for_turn(turn, team, checks.clone(), providers, &mut tools, &cfg, {
+                let store = Rc::clone(&store_share);
+                let session = session.clone();
+                move |progress| {
+                    if let Err(err) = store.borrow_mut().observe_team(&session, turn, &progress) {
+                        eprintln!("Could not save team activity: {err}");
+                    }
+                }
+            });
             match Agent::new(&mut sink, clock, providers, tools, policy, approver, cfg) {
                 // auto-mode-plan.md Task 8 (Ruling A5): the SAME `mode` this function wrapped
                 // `policy` with, via `wrap_session_policy` above — never re-read. A labeled
@@ -6251,6 +6732,9 @@ impl Server {
                 // `Agent::new`'s own `Err` arm below already takes (`ErrorData::Storage`), rather
                 // than a second, drifting copy of it.
                 Ok(mut agent) => 'agent_ready: {
+                    if let Some(fs) = filesystem {
+                        agent.set_filesystem(fs);
+                    }
                     // auto-mode-plan.md Task 0 review finding 10: `Storage`'s own doc reads "A
                     // SQLite, JSON, or IO failure" — a stretch for a sandbox POLICY construction
                     // failure (`hephaestus_sandbox::PolicyError::RootUnresolvable`, an unresolvable
@@ -6302,6 +6786,9 @@ impl Server {
                     // "this server does not run subagents" `ToolFailure`
                     // (`crate::delegate`'s own module doc references this precedent) rather than
                     // ever being routed here.
+                    if let Some(checks) = checks.as_deref() {
+                        agent.set_exec_observer(checks);
+                    }
                     agent.set_delegate(&mut turn_delegate);
                     Ok(agent.run_turn(turn, trigger, injections, content))
                 }
@@ -6417,7 +6904,9 @@ impl Server {
             // other combination (docs comment on that module), so this is purely the "is it
             // worth the IO" gate, not a second copy of that precedence logic.
             let manifest = if let (
-                hephaestus_vcs::CaptureResult::Captured { root, commit: base },
+                hephaestus_vcs::CaptureResult::Captured {
+                    root, commit: base, ..
+                },
                 hephaestus_vcs::CaptureResult::Captured { commit: head, .. },
             ) = (&baseline_capture, &head_capture)
             {
@@ -6425,6 +6914,14 @@ impl Server {
             } else {
                 None
             };
+            let verification = checks.as_ref().map(|checks| {
+                let events = self
+                    .store()
+                    .log(&session)
+                    .map(|log| log.events())
+                    .unwrap_or_default();
+                checks.finish(&head_capture, false, events)
+            });
             let (status, files, truncated, omitted_files) =
                 crate::vcs_map::compose_workspace_snapshot(
                     baseline_capture,
@@ -6438,6 +6935,7 @@ impl Server {
                     status,
                     files,
                     truncated,
+                    verification,
                     omitted_files,
                 }),
             };
@@ -6606,6 +7104,8 @@ impl Server {
         trigger: TurnTrigger,
         // The T4a brief: see `dispatch_submit_turn_inline`'s identical parameter.
         effort: Option<String>,
+        team: Option<crate::team::Selection>,
+        commands: Vec<String>,
         emit: &mut dyn FnMut(ServerMessage),
     ) {
         // concurrent-turns-plan.md Task 4c: the tool-hook/MCP/compaction-hook inputs, read on
@@ -6639,9 +7139,35 @@ impl Server {
         // `spawn_turn_thread`) keeps the `Receiver`. Created here, before insertion, so the
         // registry entry is never observably missing its own routing endpoint.
         let (controls_tx, controls_rx) = std::sync::mpsc::channel::<RoutedControl>();
+        let checks = Checks::new(commands, &repo_root, &baseline_capture);
+        let mut shared_workspace = false;
+        for live in self.turns.values_mut() {
+            if verification::overlaps(
+                &baseline_capture,
+                &repo_root,
+                &live.baseline_capture,
+                &live.repo_root,
+            ) {
+                live.shared_workspace = true;
+                shared_workspace = true;
+            }
+        }
+        let observer = crate::progress::Observer::start(
+            &session,
+            turn,
+            &repo_root,
+            &baseline_capture,
+            &model,
+            &self.ingredients.roster(),
+            self.inbound_sender(),
+        );
         self.turns.insert(
             session.clone(),
             LiveTurn {
+                goal: None,
+                observer,
+                checks: checks.clone(),
+                shared_workspace,
                 turn,
                 repo_root,
                 turn_ref_segment,
@@ -6649,6 +7175,7 @@ impl Server {
                 commit_timestamp_ms,
                 baseline_capture,
                 controls: controls_tx,
+                interrupt: hephaestus_core::TurnInterrupt::default(),
                 // See `LiveTurn.drain_mode`'s own doc: every real build's `SessionConfig::
                 // drain_mode` is this same literal, unconditionally, until a config surface
                 // exists to vary it.
@@ -6678,6 +7205,8 @@ impl Server {
             mode,
             trigger,
             effort,
+            team,
+            checks,
             controls_rx,
             approval_timeout,
             seams,
@@ -6774,6 +7303,8 @@ impl Server {
         // The T4a brief: the turn's own reasoning-effort choice, applied to the config this
         // thread builds — see `dispatch_submit_turn_inline`'s identical parameter.
         effort: Option<String>,
+        team: Option<crate::team::Selection>,
+        checks: Option<Arc<Checks>>,
         controls_rx: std::sync::mpsc::Receiver<RoutedControl>,
         approval_timeout: std::time::Duration,
         // concurrent-turns-plan.md Task 4c: everything the closure needs to build the three
@@ -6786,6 +7317,11 @@ impl Server {
         let ops = self.inbound_sender();
         let ingredients = Arc::clone(&self.ingredients);
         let clock = Arc::clone(&self.clock);
+        let interrupt = self
+            .turns
+            .get(&session)
+            .map(|live| live.interrupt.clone())
+            .unwrap_or_default();
         // concurrent-turns-plan.md Task 9 (bug fix): read HERE, on the dispatch thread, because
         // `SessionStore` is dispatch-thread-only state (`!Send`) that the spawned closure below
         // has no handle to — a plain `bool` is what crosses the thread boundary, the same shape
@@ -6832,6 +7368,13 @@ impl Server {
                         };
                     cfg.eviction_dir = session_eviction_dir(&cfg.eviction_dir, &session);
                     cfg.choose_reasoning_effort(effort);
+                    let crate::team::TurnParts {providers, filesystem} = crate::team::for_turn(turn, team, checks.clone(), providers, &mut tools, &cfg, {
+                        let ops = ops.clone();
+                        let session = session.clone();
+                        move |progress| {
+                            let _ = ops.send(Inbound::Progress { session: session.clone(), turn, progress });
+                        }
+                    });
                     // The T3a brief: a DETACHED child's own tool list leaves `ask_user` out, as
                     // its `Preamble` already did (`handle_begin_child`) — a child cannot reach a
                     // human (subagents.md §5.3). `task` is left as `build()` answered: whether a
@@ -6918,6 +7461,7 @@ impl Server {
                         // second, fresh read. The failure path is the SAME `TurnOutcome::
                         // ConstructFailed` `Agent::new`'s own `Err` arm below already takes.
                         Ok(mut agent) => 'agent_ready: {
+                    if let Some(fs) = filesystem { agent.set_filesystem(fs); }
                             // auto-mode-plan.md Task 0 review finding 10 — the "threaded twin" of
                             // `dispatch_submit_turn_inline`'s identical guard, but NOT literally
                             // `ErrorData::Storage`: by the time a turn thread runs, `Response::
@@ -6936,6 +7480,7 @@ impl Server {
                                 );
                             }
                             agent.set_controls(&mut controls);
+                            agent.set_interrupt(interrupt);
                             // The SAME install call `dispatch_submit_turn_inline` makes, so the
                             // SET of seams cannot drift between the two paths — the web adapter
                             // (webfetch-plan.md Task 11) included, borrowed off `seams` for the
@@ -6966,6 +7511,9 @@ impl Server {
                                 delegate_inbox,
                             );
                             agent.set_delegate(&mut delegate);
+                            if let Some(checks) = checks.as_deref() {
+                                agent.set_exec_observer(checks);
+                            }
                             let result = agent.run_turn(turn, trigger, injections, content);
                             // concurrent-turns-plan.md Task 4c (mcp.md §6.3, §8): the post-turn
                             // observation the inline path performs on the dispatch thread, run
@@ -7132,7 +7680,9 @@ impl Server {
                     )
                 };
                 let manifest = if let (
-                    hephaestus_vcs::CaptureResult::Captured { root, commit: base },
+                    hephaestus_vcs::CaptureResult::Captured {
+                        root, commit: base, ..
+                    },
                     hephaestus_vcs::CaptureResult::Captured { commit: head, .. },
                 ) = (&baseline_capture, &head_capture)
                 {
@@ -7140,6 +7690,14 @@ impl Server {
                 } else {
                     None
                 };
+                let verification = live.checks.as_ref().map(|checks| {
+                    let events = self
+                        .store()
+                        .log(&session)
+                        .map(|log| log.events())
+                        .unwrap_or_default();
+                    checks.finish(&head_capture, live.shared_workspace, events)
+                });
                 let (status, files, truncated, omitted_files) =
                     crate::vcs_map::compose_workspace_snapshot(
                         baseline_capture,
@@ -7153,6 +7711,7 @@ impl Server {
                         status,
                         files,
                         truncated,
+                        verification,
                         omitted_files,
                     }),
                 };
@@ -7230,6 +7789,11 @@ impl Server {
         // the client-facing `Request::CreateSession` arm — so this branch is unreachable for
         // anything but a real Task 8 background child, and every real background child still
         // reaches it.
+        if let Some(goal) = live.goal
+            && let Some(next) = self.settle_goal(&session, goal)
+        {
+            self.run_goal(None, session.clone(), next, &mut |_| {});
+        }
         if self.detached_children.contains(&session)
             && let Ok(summary) = self.store().session_summary(&session)
             && let Some(parent_link) = summary.parent
@@ -7425,6 +7989,8 @@ impl Server {
                 // The T4a brief: a wake-up turn is the server's own, never a human's choice —
                 // it runs at the profile default.
                 None,
+                None,
+                Vec::new(),
                 &mut |_| {},
             );
             return;
@@ -7462,6 +8028,8 @@ impl Server {
             TurnTrigger::FollowUp,
             // See the inline call above: the profile default.
             None,
+            None,
+            Vec::new(),
             &mut |_| {},
         );
     }
@@ -8482,6 +9050,15 @@ impl Server {
             .connections
             .as_mut()
             .expect("connections is Some whenever no turn is in progress (plan Task 5)");
+        if let Some(live) = self.turns.get_mut(session)
+            && let Ok(log) = store.log(session)
+        {
+            for &seq in seqs {
+                if let Some(event) = log.get(seq) {
+                    live.observer.record(event);
+                }
+            }
+        }
         fan_out_appended(
             store,
             subs,
@@ -8597,6 +9174,17 @@ impl Server {
             .as_mut()
             .expect("subs is Some whenever no turn is in progress (plan Task 5)");
         subscribe_at_seam(store, subs, from, id, session.clone(), from_seq, None, emit);
+        // Reconnects and switches onto a working session get the latest
+        // preview even if the turn is now parked at a human prompt.
+        if let Some(live) = self.turns.get(&session) {
+            for progress in live.observer.current() {
+                emit(notification(Notification::TurnProgress {
+                    session: session.clone(),
+                    turn: live.turn,
+                    progress: progress.clone(),
+                }));
+            }
+        }
         self.replay_threaded_pending_approval(from, &session, emit);
         // The T3a brief: a question the turn is parked on is replayed the same way.
         self.replay_pending_questions(from, &session, emit);
@@ -8671,6 +9259,11 @@ impl Server {
 /// `crate::delegate::ChannelTurnDelegate`'s own doc), so there is no descendant link to carry
 /// yet either.
 pub(crate) struct LiveTurn {
+    goal: Option<hephaestus_protocol::GoalView>,
+    observer: crate::progress::Observer,
+    checks: Option<Arc<Checks>>,
+    // Sticky even if the other turn finishes first.
+    shared_workspace: bool,
     /// The turn this session is running.
     turn: TurnId,
     /// diffs-plan.md's own `repo_root`/`turn_ref_segment`/`commit_timestamp` triple, captured
@@ -8710,6 +9303,9 @@ pub(crate) struct LiveTurn {
     /// each hold their own clone of the `Receiver`'s `Rc<RefCell<_>>` share without dispatch
     /// needing a second `Sender`.
     controls: std::sync::mpsc::Sender<crate::controls::RoutedControl>,
+    // The control queue wakes approval waits. The same stop must also reach
+    // the provider while the turn thread is blocked reading a response.
+    interrupt: hephaestus_core::TurnInterrupt,
     /// This turn's configured `DrainMode` (spec §6.4.5b's drain ruling), captured here so
     /// `route`'s `Request::Steer` arm can validate a routed steer's `drain` argument WITHOUT
     /// calling `AgentIngredients::build` a second time (`dispatch_submit_turn`'s own doc on why
@@ -9872,6 +10468,9 @@ pub(crate) fn initialize_at_seam(
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             schema_version: hephaestus_events::SCHEMA_VERSION,
             capabilities: capabilities.clone(),
+            suggested_check: workspace
+                .as_deref()
+                .and_then(crate::verification::documented_check),
             workspace,
             build_id,
         },
@@ -9921,12 +10520,27 @@ pub(crate) fn subscribe_at_seam(
 
     let historical = if from_seq < snapshot {
         let limit = u32::try_from(snapshot.0 - from_seq.0).unwrap_or(u32::MAX);
-        match store.get_events(&session, from_seq, limit, None) {
-            Ok(events) => events,
-            Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+        // Resume just reconstructed this exact sequence. Reuse the committed
+        // log without a second SQLite/JSON pass. Poisoned, unloaded or stale
+        // logs fall back to the original disk path before we subscribe.
+        let loaded = store
+            .log(&session)
+            .ok()
+            .filter(|log| log.next_seq() == snapshot)
+            .and_then(|log| log.events().get(from_seq.0 as usize..))
+            .filter(|events| {
+                events.len() == limit as usize && events.first().is_some_and(|e| e.seq == from_seq)
+            });
+        if let Some(events) = loaded {
+            std::borrow::Cow::Borrowed(events)
+        } else {
+            match store.get_events(&session, from_seq, limit, None) {
+                Ok(events) => std::borrow::Cow::Owned(events),
+                Err(e) => return emit(store_error(Some(id), e, Some(&session))),
+            }
         }
     } else {
-        Vec::new()
+        std::borrow::Cow::Borrowed(&[][..])
     };
 
     // Records the REAL requesting connection (plan Task 4; see `Server::route`'s own doc for
@@ -9941,7 +10555,7 @@ pub(crate) fn subscribe_at_seam(
             from_seq,
         },
     ));
-    for event in historical {
+    for event in historical.iter().cloned() {
         emit(notification(Notification::Event {
             session: session.clone(),
             event,
@@ -10292,6 +10906,15 @@ fn request_carries_image(request: &Request) -> bool {
         | Request::GetContext { .. }
         | Request::Subscribe { .. }
         | Request::Unsubscribe { .. }
+        | Request::WarmModel { .. }
+        | Request::PreviewTurn { .. }
+        | Request::TeamActivity { .. }
+        | Request::TeamMode { .. }
+        | Request::SubmitTeam { .. }
+        | Request::SubmitGoal { .. }
+        | Request::ControlGoal { .. }
+        | Request::SearchSessions { .. }
+        | Request::CompareTest { .. }
         | Request::ListModels {}
         | Request::Interrupt { .. }
         | Request::Compact { .. }
@@ -11036,6 +11659,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("should be refused")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -11076,6 +11700,7 @@ mod tests {
                 session,
                 content: vec![ContentBlock::text("should be refused")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -11139,6 +11764,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hi")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -11164,8 +11790,142 @@ mod tests {
     /// pending approval only ever assert on its `ApprovalId`, so the content here is a plausible
     /// stand-in, never something a test reads back — except
     /// `a_subscribe_during_a_threaded_turn_replays_its_pending_approval`, which reads `name`.
+    #[test]
+    fn team_preference_defaults_to_hybrid_and_survives_database_reopen() {
+        use hephaestus_protocol::TeamMode;
+        let dir = SkillSourceTempDir::new("team-mode");
+        let path = dir.path.join("settings.db");
+        let open = || {
+            let mut server =
+                Server::new(SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap());
+            server.handle(initialize(1));
+            server
+        };
+        let mut server = open();
+        let read = || {
+            msg(
+                2,
+                Request::TeamMode {
+                    mode: None,
+                    limits: None,
+                },
+            )
+        };
+        assert_eq!(
+            expect_result(&server.handle(read())),
+            Response::TeamMode {
+                mode: TeamMode::Hybrid,
+                limits: Default::default()
+            }
+        );
+        for mode in [TeamMode::Swarm, TeamMode::Centralized, TeamMode::Hybrid] {
+            assert_eq!(
+                expect_result(&server.handle(msg(
+                    3,
+                    Request::TeamMode {
+                        mode: Some(mode),
+                        limits: None
+                    }
+                ))),
+                Response::TeamMode {
+                    mode,
+                    limits: Default::default()
+                }
+            );
+            drop(server);
+            server = open();
+            assert_eq!(
+                expect_result(&server.handle(read())),
+                Response::TeamMode {
+                    mode,
+                    limits: Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn team_turn_rejects_blank_goals_and_never_claims_invalid_worker_output_as_success() {
+        let mut server = Server::with_ingredients(
+            SessionStore::open(Path::new(":memory:"), Box::new(FixedClock::new(1_000))).unwrap(),
+            Box::new(EchoIngredients),
+            Box::new(CoreSystemClock),
+        );
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        let submit = |goal: &str| Request::SubmitTeam {
+            session: session.clone(),
+            mode: crate::team::Mode::Hybrid,
+            continuation: None,
+            access: None,
+            checks: None,
+            goal: goal.into(),
+            effort: None,
+        };
+        assert_eq!(
+            expect_error_code(&server.handle(msg(3, submit(" ")))),
+            -32602
+        );
+        for access in [None, Some(hephaestus_protocol::TeamAccess::Inspect)] {
+            let mut invalid = submit("Inspect the project");
+            if let Request::SubmitTeam {
+                access: requested,
+                checks,
+                ..
+            } = &mut invalid
+            {
+                *requested = access;
+                *checks = Some(vec!["cargo test".into()]);
+            }
+            assert_eq!(expect_error_code(&server.handle(msg(3, invalid))), -32602);
+        }
+        let reply = server.handle(msg(4, submit("Compare these approaches")));
+        assert!(matches!(
+            expect_result(&reply),
+            Response::TurnSubmitted {
+                turn: TurnId(0),
+                ..
+            }
+        ));
+        // A protocol violation is an unrecoverable provider failure. As for
+        // other providers, core records RequestFailed and aborts the turn.
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Aborted
+        );
+        let events = server
+            .store()
+            .get_events(&session, Seq(0), 100, None)
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body,
+            EventBody::Journal(JournalEvent::RequestFailed { error, .. }) if error.message.contains("JSON team reply")
+        )));
+        let context = server.store().context(&session).unwrap();
+        assert!(crate::delegate::final_assistant_text(&context).is_empty());
+        let reply = server.handle(msg(
+            5,
+            Request::TeamActivity {
+                before: None,
+                include_hidden: false,
+            },
+        ));
+        let Response::TeamActivity { runs, next } = expect_result(&reply) else {
+            panic!("missing activity")
+        };
+        assert_eq!(next, None);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run.goal, "Compare these approaches");
+        assert_eq!(run.status, hephaestus_protocol::TeamRunStatus::Failed);
+        assert_eq!(run.steps[0].member, "lead");
+        assert!(run.steps[0].report.is_none());
+        assert!(run.steps[0].sent.is_empty());
+    }
+
     fn test_approval_prompt(name: &str) -> hephaestus_protocol::ApprovalPrompt {
         hephaestus_protocol::ApprovalPrompt {
+            check_mismatch: None,
+            matched_check: None,
             call: ToolCallId::new("call-1"),
             name: name.to_string(),
             args: serde_json::json!({}),
@@ -11186,6 +11946,10 @@ mod tests {
         let (controls_tx, controls_rx) = std::sync::mpsc::channel();
         (
             LiveTurn {
+                goal: None,
+                observer: crate::progress::Observer::default(),
+                checks: None,
+                shared_workspace: false,
                 turn,
                 repo_root: "/tmp".to_string(),
                 turn_ref_segment: turn.0.to_string(),
@@ -11193,6 +11957,7 @@ mod tests {
                 commit_timestamp_ms: 0,
                 baseline_capture: hephaestus_vcs::CaptureResult::NoRepository,
                 controls: controls_tx,
+                interrupt: hephaestus_core::TurnInterrupt::default(),
                 drain_mode: DrainMode::OneAtATime,
                 pending_approval: None,
             },
@@ -11951,6 +12716,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn subscribing_mid_turn_receives_the_latest_progress_after_history() {
+        use hephaestus_protocol::TurnProgress;
+        let mut server = test_server();
+        server.handle(initialize(1));
+        let session = expect_session_created(&mut server, 2);
+        server.turn_threads = true;
+        let (live, _rx) = live_turn_for_test(TurnId(0));
+        server.turns.insert(session.clone(), live);
+        for (turn, through) in [(0, 3), (0, 4), (0, 3), (1, 5)] {
+            server.handle_inbound(Inbound::Progress {
+                session: session.clone(),
+                turn: TurnId(turn),
+                progress: TurnProgress::Files {
+                    through: Seq(through),
+                    files: vec![],
+                    omitted: 0,
+                },
+            });
+        }
+        let out = server.handle(msg(
+            3,
+            Request::Subscribe {
+                session: session.clone(),
+                from_seq: Seq(0),
+            },
+        ));
+        let previews: Vec<_> = out
+            .iter()
+            .filter_map(|m| match m {
+                ServerMessage::Notification(JsonRpcNotification {
+                    notification: Notification::TurnProgress { progress, .. },
+                    ..
+                }) => Some(progress),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            previews.as_slice(),
+            [TurnProgress::Files {
+                through: Seq(4),
+                ..
+            }]
+        ));
+        assert!(matches!(
+            out.last(),
+            Some(ServerMessage::Notification(JsonRpcNotification {
+                notification: Notification::TurnProgress { .. },
+                ..
+            }))
+        ));
+    }
+
     /// concurrent-turns-plan.md Task 4c, the other half of the reversal above: a connection that
     /// subscribes to a session whose LIVE turn is parked on an approval is sent that approval —
     /// the SAME `ApprovalId`, the SAME prompt — and joins `sent_to`, so `approval/resolved`
@@ -12503,6 +13321,8 @@ mod tests {
             PermissionMode::Ask,
             TurnTrigger::UserInput,
             None,
+            None,
+            None,
             controls_rx,
             crate::controls::APPROVAL_TIMEOUT,
             // concurrent-turns-plan.md Task 4c: the seam inputs a real
@@ -12521,6 +13341,7 @@ mod tests {
             .next_inbound()
             .expect("the turn thread must send at least one Inbound::Store before finishing");
         match first {
+            Inbound::Progress { .. } => panic!("no progress before the first append"),
             Inbound::Store(_op, reply) => drop(reply),
             Inbound::TurnFinished { .. } => {
                 panic!("the turn finished before sending any StoreOp — nothing to drop here")
@@ -12557,7 +13378,8 @@ mod tests {
             Inbound::TurnFinished { .. } => {
                 panic!("expected TurnOutcome::SinkFailed, got a different TurnOutcome")
             }
-            Inbound::Store(..)
+            Inbound::Progress { .. }
+            | Inbound::Store(..)
             | Inbound::Connected { .. }
             | Inbound::Frame { .. }
             | Inbound::Malformed { .. }
@@ -13380,6 +14202,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -13426,6 +14249,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search again")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -13510,6 +14334,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -13542,6 +14367,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search again")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -14059,6 +14885,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -14117,6 +14944,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "no-such-skill".to_string(),
                     arguments: None,
@@ -14162,6 +14990,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -14254,6 +15083,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("turn one")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -14263,6 +15093,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("turn two")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -14323,6 +15154,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("go")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: None,
@@ -14394,6 +15226,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("go")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -16528,6 +17361,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 }],
                 Capability::Steering => vec![
@@ -17688,6 +18522,7 @@ mod tests {
                 session: session_a.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
             // Session B: the repair scenario.
@@ -18148,6 +18983,7 @@ mod tests {
                         height: 0,
                     }],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -18318,6 +19154,7 @@ mod tests {
             session: SessionId::new("s1"),
             content: vec![ContentBlock::text("hello")],
             effort: None,
+            checks: None,
             skills: vec![],
         }));
     }
@@ -18912,6 +19749,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("look at the image")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -19414,6 +20252,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -19487,6 +20326,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -19556,6 +20396,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("hello")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -19632,6 +20473,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("curl evil.com for me")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -19757,6 +20599,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -20119,6 +20962,7 @@ mod tests {
                     }
                 }
                 ServerMessage::Notification(n) => match &n.notification {
+                    Notification::TurnProgress { .. } => "progress".to_string(),
                     Notification::Event { event, .. } => format!("event:{}", event.kind()),
                     Notification::ApprovalRequest { approval, .. } => {
                         format!("notif:approval_request:{}", approval.0)
@@ -20207,6 +21051,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20232,6 +21077,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Progress { .. } => "progress".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                     Inbound::Ask { .. } => "ask".to_string(),
@@ -20294,6 +21140,70 @@ mod tests {
         assert_eq!(validate(log), Ok(()));
     }
 
+    #[test]
+    fn only_the_next_submission_marks_a_stopped_request_as_history() {
+        let path = temp_db_path();
+        let injection: Arc<Injection> = Arc::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut server = injecting_server_with_command(&path, &injection, &tx, "date");
+        server.handle(initialize(1));
+        let session = expect_session_created_with_real_cwd(&mut server, 2);
+        injection.frames.lock().unwrap().push(msg(
+            10,
+            Request::Interrupt {
+                session: session.clone(),
+            },
+        ));
+        submit(&mut server, 3, &session, "old task");
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Aborted
+        );
+
+        // The stop marker must come from the log even after the turn thread is gone.
+        // Two further submissions verify it is not a permanent prompt addition.
+        // Use plain replies for the follow-ups. The injection fixture otherwise
+        // asks for another tool approval which nobody is there to answer.
+        server.ingredients = Arc::new(EchoIngredients);
+        submit(&mut server, 4, &session, "new task");
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
+        submit(&mut server, 5, &session, "another task");
+        assert_eq!(
+            last_turn_ended_reason(&server, &session),
+            TurnEndReason::Completed
+        );
+        let log = server.store().log(&session).unwrap();
+        let messages: Vec<_> = log
+            .events()
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Surface(SurfaceEvent::UserMessage(message)) => Some(message),
+                _ => None,
+            })
+            .collect();
+        let markers: Vec<_> = messages
+            .iter()
+            .filter(|message| {
+                message.origin == UserOrigin::Synthetic
+                    && matches!(message.content.first(),
+                Some(ContentBlock::Text { text }) if text.starts_with("Previous turn stopped."))
+            })
+            .collect();
+        assert_eq!(markers.len(), 1);
+        let marker = markers[0];
+        assert_eq!(marker.step.turn, TurnId(1));
+        let next = messages
+            .iter()
+            .find(|message| message.step.turn == TurnId(1) && message.origin == UserOrigin::Human)
+            .unwrap();
+        assert!(marker.slot < next.slot);
+        assert_eq!(next.content, vec![ContentBlock::text("new task")]);
+        assert_eq!(validate(log), Ok(()));
+    }
+
     /// Task 7: a mid-turn interrupt naming a DIFFERENT session answers `NoActiveTurn` for
     /// that session and does not touch the running turn.
     #[test]
@@ -20322,6 +21232,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20404,6 +21315,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20490,6 +21402,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20654,6 +21567,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20745,6 +21659,7 @@ mod tests {
                     session,
                     content: vec![ContentBlock::text("run curl")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -20809,6 +21724,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -21144,6 +22060,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -21485,6 +22402,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -21611,6 +22529,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -21707,6 +22626,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -21732,6 +22652,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Progress { .. } => "progress".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                     Inbound::Ask { .. } => "ask".to_string(),
@@ -21985,6 +22906,7 @@ mod tests {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 ),
@@ -22033,6 +22955,7 @@ mod tests {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run date")],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 ),
@@ -22161,6 +23084,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -22379,6 +23303,7 @@ mod tests {
                     "Investigate system gaps\nmore detail below",
                 )],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -22475,6 +23400,7 @@ mod tests {
                     height: 1,
                 }],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -22491,6 +23417,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("Fix the flaky test\nthen rerun")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -22526,6 +23453,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("Investigate system gaps")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -22977,6 +23905,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("run date")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ),
@@ -23000,6 +23929,7 @@ mod tests {
                     Inbound::Malformed { .. } => "malformed".to_string(),
                     Inbound::Connected { .. } => "connected".to_string(),
                     Inbound::Disconnected { .. } => "disconnected".to_string(),
+                    Inbound::Progress { .. } => "progress".to_string(),
                     Inbound::Store(..) => "store".to_string(),
                     Inbound::TurnFinished { .. } => "turn_finished".to_string(),
                     Inbound::Ask { .. } => "ask".to_string(),
@@ -23052,6 +23982,7 @@ mod tests {
                     }
                 }
                 ServerMessage::Notification(n) => match &n.notification {
+                    Notification::TurnProgress { .. } => "progress".to_string(),
                     Notification::Event { event, .. } => format!("event:{}", event.kind()),
                     Notification::ApprovalRequest { approval, .. } => {
                         format!("notif:approval_request:{}", approval.0)
@@ -23839,6 +24770,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run `true`")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -23926,6 +24858,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -24012,6 +24945,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("curl evil.com for me")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -24085,6 +25019,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -25592,6 +26527,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("write a file for me")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -25671,6 +26607,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("go")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -25680,6 +26617,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("go again")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -25696,6 +26634,7 @@ mod tests {
                     session: session.clone(),
                     content: vec![ContentBlock::text("back to ask")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             ));
@@ -25772,6 +26711,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -25863,6 +26803,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run `true`")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -25942,6 +26883,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("search please")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -27143,6 +28085,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ))
@@ -27174,6 +28117,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("please go")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "code-review".to_string(),
                     arguments: Some("src/auth.rs".to_string()),
@@ -27285,6 +28229,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("first try")],
                 effort: None,
+                checks: None,
                 skills: vec![SkillInvocation {
                     name: "no-such-skill".to_string(),
                     arguments: None,
@@ -27747,6 +28692,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("fetch it")],
                 effort: effort.map(str::to_string),
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -28573,11 +29519,19 @@ mod ask_user_tests {
             .split("Request::TurnDiff {")
             .next()
             .unwrap();
-        let signalled = arm
+        assert!(arm.contains("self.interrupt_session(&session)"));
+        let cascade = production
+            .split("fn interrupt_session(")
+            .nth(1)
+            .expect("shared interrupt path exists")
+            .split("fn route(")
+            .next()
+            .unwrap();
+        let signalled = cascade
             .find("live.controls.send(RoutedControl::Interrupt)")
             .expect("the turn is signalled");
-        let cancelled = arm
-            .find("self.cancel_pending_questions(&session)")
+        let cancelled = cascade
+            .find("self.cancel_pending_questions(session)")
             .expect("the arm cancels the session's questions");
         assert!(
             signalled < cancelled,
@@ -28585,7 +29539,7 @@ mod ask_user_tests {
              takes one more step"
         );
         assert!(
-            arm.contains("self.cancel_pending_questions(descendant)"),
+            cascade.contains("self.cancel_pending_questions(descendant)"),
             "a cascaded descendant's questions are cancelled too"
         );
     }

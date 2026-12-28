@@ -90,6 +90,8 @@ pub enum CaptureResult {
         /// `commit_timestamp` and an unchanged worktree (diffs.md §2.7) — that is what
         /// `two_captures_of_an_unchanged_worktree_produce_the_same_object_id` below proves.
         commit: ObjectId,
+        /// Content identity independent of commit message and timestamp.
+        tree: ObjectId,
     },
     /// `root` is not inside a git repository.
     NoRepository,
@@ -242,7 +244,8 @@ pub fn capture(
         RefUpdate::Overwrite,
         commit_timestamp,
     ) {
-        Committed::Commit(commit) => CaptureResult::Captured {
+        Committed::Commit { commit, tree } => CaptureResult::Captured {
+            tree: ObjectId::new(tree),
             root: resolved_root,
             commit: ObjectId::new(commit),
         },
@@ -293,9 +296,65 @@ impl Stopped {
 /// What [`commit_worktree`] ended with.
 pub(crate) enum Committed {
     /// The commit object id `commit-tree` printed; the ref now points at it.
-    Commit(String),
+    Commit { commit: String, tree: String },
     /// A step did not finish and nothing after it ran.
     Stopped(Stopped),
+}
+
+/// Fingerprint only the repository that the turn's baseline already resolved. The
+/// private index is unique per observation. No commit, ref or real index is updated.
+#[must_use]
+pub fn worktree_tree(cwd: &Path, expected_root: &str) -> Option<ObjectId> {
+    let git = Git::new(cwd);
+    match probe_root(&git) {
+        ProbeResult::Found { root } if root == expected_root => {
+            let index = TempIndexGuard::new("verification", "tree", "check");
+            match write_worktree(&git, &index, 0) {
+                WrittenTree::Tree(id) => Some(ObjectId::new(id)),
+                WrittenTree::Stopped(_) => None,
+            }
+        }
+        ProbeResult::Found { .. }
+        | ProbeResult::Failed { .. }
+        | ProbeResult::GitUnavailable { .. }
+        | ProbeResult::NoRepository
+        | ProbeResult::Timeout => None,
+    }
+}
+
+enum WrittenTree {
+    Tree(String),
+    Stopped(Stopped),
+}
+
+// Both checks and turn snapshots must use exactly the same file selection.
+fn write_worktree(git: &Git, index: &TempIndexGuard, commit_timestamp: i64) -> WrittenTree {
+    let index_env = index.env();
+
+    // Step 2a: `GIT_INDEX_FILE=<tmp> git add -A --` — stage the whole worktree into the private
+    // index. `--` terminates option parsing before any path (diffs.md §2.9); there are no paths
+    // here at all, only the fixed `-A`.
+    let add_outcome = git.run_with_env(
+        &[OsStr::new("add"), OsStr::new("-A"), OsStr::new("--")],
+        commit_timestamp,
+        &index_env,
+    );
+    if let StepOutput::Stopped(stopped) = step_output(add_outcome) {
+        return WrittenTree::Stopped(stopped);
+    }
+
+    // Step 2b: `GIT_INDEX_FILE=<tmp> git write-tree` -> tree ObjectId.
+    let write_tree_outcome =
+        git.run_with_env(&[OsStr::new("write-tree")], commit_timestamp, &index_env);
+    match step_output(write_tree_outcome) {
+        StepOutput::Stdout(stdout) => match parse_object_id(&stdout) {
+            Some(id) => WrittenTree::Tree(id),
+            None => WrittenTree::Stopped(Stopped::Failed {
+                detail: "git write-tree produced no object id".to_string(),
+            }),
+        },
+        StepOutput::Stopped(stopped) => WrittenTree::Stopped(stopped),
+    }
 }
 
 /// diffs.md §2.5 step 2, shared by [`capture`] and `restore.rs` (this module's "Shared with
@@ -312,33 +371,9 @@ pub(crate) fn commit_worktree(
     ref_update: RefUpdate,
     commit_timestamp: i64,
 ) -> Committed {
-    let index_env = index.env();
-
-    // Step 2a: `GIT_INDEX_FILE=<tmp> git add -A --` — stage the whole worktree into the private
-    // index. `--` terminates option parsing before any path (diffs.md §2.9); there are no paths
-    // here at all, only the fixed `-A`.
-    let add_outcome = git.run_with_env(
-        &[OsStr::new("add"), OsStr::new("-A"), OsStr::new("--")],
-        commit_timestamp,
-        &index_env,
-    );
-    if let StepOutput::Stopped(stopped) = step_output(add_outcome) {
-        return Committed::Stopped(stopped);
-    }
-
-    // Step 2b: `GIT_INDEX_FILE=<tmp> git write-tree` -> tree ObjectId.
-    let write_tree_outcome =
-        git.run_with_env(&[OsStr::new("write-tree")], commit_timestamp, &index_env);
-    let tree_id = match step_output(write_tree_outcome) {
-        StepOutput::Stdout(stdout) => match parse_object_id(&stdout) {
-            Some(id) => id,
-            None => {
-                return Committed::Stopped(Stopped::Failed {
-                    detail: "git write-tree produced no object id".to_string(),
-                });
-            }
-        },
-        StepOutput::Stopped(stopped) => return Committed::Stopped(stopped),
+    let tree_id = match write_worktree(git, index, commit_timestamp) {
+        WrittenTree::Tree(id) => id,
+        WrittenTree::Stopped(stopped) => return Committed::Stopped(stopped),
     };
 
     // Step 2c: `git commit-tree <tree> -m <message>` -> commit ObjectId, NO parent. Does not
@@ -383,7 +418,10 @@ pub(crate) fn commit_worktree(
         return Committed::Stopped(stopped);
     }
 
-    Committed::Commit(commit_id)
+    Committed::Commit {
+        commit: commit_id,
+        tree: tree_id,
+    }
 }
 
 /// The outcome of one `git` step: either its stdout, or the [`Stopped`] reason the caller turns
@@ -662,6 +700,30 @@ mod tests {
             }
             other => panic!("expected Captured, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verification_uses_the_snapshot_tree_and_never_updates_the_real_index_or_refs() {
+        let dir = TempDir::new("verification");
+        init_repo(dir.path());
+        let file = dir.path().join("tracked.txt");
+        std::fs::write(&file, b"staged").unwrap();
+        let _ = stdout_text(run_git(dir.path(), &["add", "tracked.txt"]));
+        std::fs::write(&file, b"unstaged").unwrap();
+        let CaptureResult::Captured { root, tree, .. } =
+            capture(dir.path(), "session", "1", Stage::Baseline, TEST_TIMESTAMP)
+        else {
+            panic!("no baseline")
+        };
+        let index = dir.path().join(".git").join("index");
+        let before = std::fs::read(&index).unwrap();
+        let refs = stdout_text(run_git(dir.path(), &["show-ref"]));
+        assert_eq!(worktree_tree(dir.path(), &root), Some(tree.clone()));
+        assert!(worktree_tree(dir.path(), "/wrong-root").is_none());
+        std::fs::write(dir.path().join("new.txt"), b"later edit").unwrap();
+        assert_ne!(worktree_tree(dir.path(), &root).unwrap(), tree);
+        assert_eq!(std::fs::read(index).unwrap(), before);
+        assert_eq!(stdout_text(run_git(dir.path(), &["show-ref"])), refs);
     }
 
     // ---- test 2: the user's real .git/index is byte-identical before and after capture ----
@@ -987,7 +1049,7 @@ mod tests {
             TEST_TIMESTAMP,
         );
         match result {
-            CaptureResult::Captured { root, commit } => {
+            CaptureResult::Captured { root, commit, .. } => {
                 let expected_root =
                     std::fs::canonicalize(&worktree_path).expect("canonicalize worktree path");
                 assert_eq!(
@@ -1036,7 +1098,7 @@ mod tests {
         let result = capture(&sub, "session-sub", "1", Stage::Baseline, TEST_TIMESTAMP);
 
         match result {
-            CaptureResult::Captured { root, commit } => {
+            CaptureResult::Captured { root, commit, .. } => {
                 let expected_root =
                     std::fs::canonicalize(dir.path()).expect("canonicalize fixture");
                 assert_eq!(

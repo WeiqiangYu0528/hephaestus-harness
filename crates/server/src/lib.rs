@@ -15,6 +15,7 @@ pub mod credentials;
 // needs to name it, the same visibility `compaction_map` above already has.
 mod delegate;
 pub mod dispatch;
+mod progress;
 // The fork/rewind brief (2026-10-06): where a fork may cut, plus the small pure helpers
 // `session/fork` and `workspace/undoRestore` share — crate-private, the visibility `delegate`/
 // `hooks` above have, since `dispatch.rs` is its only caller.
@@ -45,6 +46,7 @@ pub mod recovery;
 pub mod schema;
 pub mod store;
 pub mod subscriptions;
+pub mod team;
 // ui-mac-native-plan.md T1: crate-private, the same visibility `delegate`/`hooks`/`turnsink`
 // above have — `dispatch.rs`'s `title_for` is this module's only caller, and nothing outside
 // this crate needs to name `crate::title::session_title` or `SESSION_TITLE_MAX_CHARS`
@@ -64,8 +66,10 @@ pub mod transport;
 // private and `ChildSpec`'s own fields stay `pub(crate)` — nothing outside `server` can name
 // `crate::turnsink::StoreOp` or construct one, exactly as before this comment's last revision;
 // only clippy's bookkeeping about the field's *declared* visibility changed.
+mod comparison;
 mod turnsink;
 mod vcs_map;
+mod verification;
 // webfetch-plan.md Task 11 (webfetch.md §7.5): `pub`, like `mcp_ops` above — `WebAdapter` is how
 // a daemon's `LiveIngredients` reaches the network, and Task 14's end-to-end proof builds the
 // production adapter itself, so it has to be nameable from `crates/server/tests/`.

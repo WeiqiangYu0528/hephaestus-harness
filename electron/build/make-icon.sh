@@ -1,24 +1,6 @@
 #!/bin/sh
-# Rasterizes electron/build/icon.svg to electron/build/icon.icns for electron-builder.yml's
-# `mac.icon` (mac-app.md §2.2). macOS-only (Global Constraint 7a): `.icns` itself is a
-# macOS-only format, and this script calls only `sips`/`qlmanage`/`iconutil`, all preinstalled.
-#
-# Q9 (mac-app.md §12): rasterizer path actually exercised. `sips` cannot rasterize SVG directly
-# on this machine (macOS 26.6.2 / Tahoe — `sips -z <n> <n> icon.svg -o out.png` fails with
-# "Error: Can't write format: public.svg-image"), so this script auto-detects that at run time
-# and falls back to the path mac-app.md §2.2 names: `qlmanage -t -s 1024 -o . icon.svg` renders
-# ONE 1024x1024 PNG from the SVG (QuickLook's thumbnailer, also preinstalled), then `sips -z`
-# resizes PNG-to-PNG (which `sips` handles natively) for the rest of the iconset's size ladder.
-# On a macOS version where `sips` CAN rasterize SVG directly, the script uses that path instead
-# and skips `qlmanage` entirely — it tries `sips` first, every run, rather than hard-coding the
-# fallback.
-#
-# Idempotent: re-running clears and rebuilds build/icon.iconset/ and build/icon.icns from
-# scratch. Exits non-zero if any of the required sizes is missing before writing the .icns —
-# via `set -e` for a hard failure partway through, and via an explicit completeness check right
-# before the `iconutil` call, because `iconutil -c icns` was measured (not assumed) to accept a
-# partial iconset and exit 0 rather than failing loudly on a missing size.
-
+# Build the macOS icon with AppKit (Swift from Apple's command line tools),
+# sips and iconutil. See docs/design/mac-app.md §2.2.
 set -eu
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -36,27 +18,46 @@ fi
 rm -rf "$iconset" "$icns"
 mkdir "$iconset"
 
-master_png="$iconset/.master-1024.png"
+master_png="$iconset/icon_512x512@2x.png"
 
-# Detect whether `sips` can rasterize SVG directly on this machine, without letting a probe
-# failure trip `set -e`.
-sips_can_svg=0
-if sips -z 64 64 "$svg" --out "$iconset/.sips-probe.png" >/dev/null 2>&1; then
-  sips_can_svg=1
-fi
-rm -f "$iconset/.sips-probe.png"
+# Quick Look flattens the transparent margins onto white. Render the vector
+# into a transparent AppKit bitmap at an explicit size, independent of the display.
+xcrun swift - "$svg" "$master_png" <<'SWIFT'
+import AppKit
 
-if [ "$sips_can_svg" = "1" ]; then
-  rasterizer="sips"
-  sips -z 1024 1024 "$svg" --out "$master_png" >/dev/null
-else
-  rasterizer="qlmanage"
-  # qlmanage names its output "<basename-of-input>.png" in the -o directory; move it into place.
-  qlmanage -t -s 1024 -o "$iconset" "$svg" >/dev/null
-  mv "$iconset/$svg.png" "$master_png"
-fi
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("make-icon.sh: \(message)\n".utf8))
+    exit(1)
+}
 
-echo "make-icon.sh: rasterizer path used this run: $rasterizer" >&2
+let size = 1024
+guard let source = NSImage(contentsOfFile: CommandLine.arguments[1]),
+      let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
+          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+          colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+      let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+    fail("cannot load the SVG or allocate the icon bitmap")
+}
+let frame = NSRect(x: 0, y: 0, width: size, height: size)
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = context
+context.cgContext.clear(frame)
+source.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1)
+NSGraphicsContext.restoreGraphicsState()
+
+for x in [0, size - 1] {
+    for y in [0, size - 1] {
+        guard bitmap.colorAt(x: x, y: y)?.alphaComponent == 0 else {
+            fail("icon corners must be transparent")
+        }
+    }
+}
+guard bitmap.colorAt(x: size / 2, y: size / 2)?.alphaComponent == 1,
+      let png = bitmap.representation(using: .png, properties: [:]) else {
+    fail("missing artwork or PNG conversion failed")
+}
+try png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+SWIFT
 
 # iconset naming convention (Apple's `iconutil`): each base size plus its @2x, built by
 # resizing the 1024px master PNG (sips resizes PNG->PNG on every macOS version).
@@ -75,9 +76,6 @@ make_size icon_128x128@2x.png 256
 make_size icon_256x256.png 256
 make_size icon_256x256@2x.png 512
 make_size icon_512x512.png 512
-make_size icon_512x512@2x.png 1024
-
-rm -f "$master_png"
 
 # Explicit completeness check: `iconutil -c icns` was measured (not assumed) to accept a
 # partial iconset silently and exit 0 with whatever sizes are present — it does NOT fail loudly

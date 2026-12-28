@@ -417,6 +417,7 @@ fn submit_turn(
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))
@@ -1194,6 +1195,7 @@ fn detached_child_of_auto_parent_denies_off_allowlist_bash() {
             session: parent.clone(),
             content: vec![ContentBlock::text("background it")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1321,6 +1323,7 @@ fn threaded_auto_bash_cannot_reach_host_loopback() {
             session: session.clone(),
             content: vec![ContentBlock::text("probe")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1410,6 +1413,7 @@ fn threaded_auto_bash_cannot_reach_host_loopback() {
             session: control_session.clone(),
             content: vec![ContentBlock::text("probe")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1535,6 +1539,7 @@ fn threaded_blocking_child_inherits_auto_sandbox() {
             session: parent.clone(),
             content: vec![ContentBlock::text("delegate")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1644,6 +1649,7 @@ fn threaded_blocking_child_inherits_auto_sandbox() {
             session: control_session.clone(),
             content: vec![ContentBlock::text("probe")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );

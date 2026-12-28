@@ -7,6 +7,23 @@ use hephaestus_events::{BlobSource, ErrorClass, ModelContext};
 /// `Vec<Box<dyn Provider>>` for `Recovery::Rotate` / `FallBack` (design.md 4.3).
 pub type ProviderStream<'a> = Box<dyn Iterator<Item = Result<ProviderEvent, ProviderError>> + 'a>;
 
+/// One-way cancellation scoped to a single live turn. A clone can wake a blocking
+/// provider without consuming the queued steers or approval decisions.
+#[derive(Clone, Debug, Default)]
+pub struct TurnInterrupt(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl TurnInterrupt {
+    /// Signal a stop. Repeated requests have no additional effect.
+    pub fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the owner requested this turn to stop.
+    pub fn requested(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// The interface designed for N (design.md 1.6).
 ///
 /// Two phases on purpose (spec §2.3): `shape` is pure and needs no transport, `stream` is the
@@ -16,6 +33,10 @@ pub type ProviderStream<'a> = Box<dyn Iterator<Item = Result<ProviderEvent, Prov
 /// Blocking and pull-based (spec §2.2): no async runtime, no callback inversion, no channel,
 /// no thread. Cancellation is `drop` — dropping the stream closes the connection.
 pub trait Provider {
+    /// Blocking implementations can also observe Stop between reads, including
+    /// while waiting for the first token. Core checks between normalized events.
+    fn set_interrupt(&mut self, _interrupt: crate::TurnInterrupt) {}
+
     /// The configured provider name, for `ErrorSource::Provider { name }`.
     fn name(&self) -> &str;
 

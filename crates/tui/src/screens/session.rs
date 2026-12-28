@@ -2234,6 +2234,8 @@ mod tests {
             approval: ApprovalId(0),
             session: SessionId::new("s1"),
             prompt: ApprovalPrompt {
+                check_mismatch: None,
+                matched_check: None,
                 call: ToolCallId::new("toolu_1"),
                 name: "bash".to_string(),
                 args: json!({"command": "date"}),

@@ -1,19 +1,14 @@
 // The tool-call card: its header and status, its code blocks, its honesty labels, and the compact
 // shape a `task` (subagent) call takes (subagents-plan.md Task 10, subagents.md §10.1 items 1-3) --
 // tested the way `Markdown.test.ts` already established for this codebase (that file's own header
-// doc): `ToolCard` is a hook-free function component (no `useState`/`useEffect` anywhere in
-// `ToolCard.tsx`), so it can be called directly as `ToolCard({ card, onWatch })` and its returned
-// element tree walked BY HAND -- no jsdom, no renderer (Global Constraint 13, `vitest.config.ts`'s
-// own `environment: "node"` ruling). `ToolCard.tsx` invokes no nested FUNCTION components of its
-// own (every row is inlined, and the lucide icons are leaves), so a plain recursive search over
-// `props.children` is a complete walk.
+// doc). `ToolCard` itself is hook-free. These tests walk its immediate React tree by hand.
+// The nested output disclosure is exercised with a real command in the Playwright suite.
 import type { ReactNode } from "react";
 import { isValidElement } from "react";
 import { describe, expect, it } from "vitest";
 
 import { IconAgents, IconCheck, IconSpinner, IconWarning } from "./icons";
 import { ToolCard } from "./ToolCard";
-import { NON_ASCII_WARNING } from "../runtime/store";
 import type { ToolCard as ToolCardModel } from "../runtime/store";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { ToolCallId } from "../wire/generated/ToolCallId";
@@ -178,8 +173,9 @@ describe("the ordinary tool card", () => {
   });
 
   it("a skipped call says it was skipped, why, and what the harness said", () => {
-    const el = ToolCard({ card: bashCard({ state: { kind: "skipped", reason: "denied", message: "the person said no" } }) });
-    expect(textOf(el)).toContain("skipped (denied): the person said no");
+    const el = ToolCard({ card: bashCard({ approval: "deny", state: { kind: "skipped", reason: "denied", message: "the person said no" } }) });
+    expect(textOf(el)).toContain("Declined");
+    expect(textOf(el)).toContain("the person said no");
   });
 });
 
@@ -192,7 +188,7 @@ describe("the status in the header: icon, then duration", () => {
   });
 
   it("ok shows a check and the duration", () => {
-    const el = ToolCard({ card: bashCard({ state: { kind: "ok", preview: [] }, durationMs: 141_000 }) });
+    const el = ToolCard({ card: bashCard({ state: { kind: "ok", preview: [] }, exitCode: 0, durationMs: 141_000 }) });
     expect(hasType(el, IconCheck)).toBe(true);
     expect(hasType(el, IconSpinner)).toBe(false);
     expect(textOf(el)).toContain("2m21s");
@@ -213,11 +209,33 @@ describe("the status in the header: icon, then duration", () => {
   it("never invents a figure: a null duration and a null exit code render nothing", () => {
     const el = ToolCard({ card: bashCard({ state: { kind: "ok", preview: [] }, durationMs: null, exitCode: null }) });
     expect(textOf(el)).not.toMatch(/\dms|\ds\b|exit/);
+    expect(hasType(el, IconCheck)).toBe(false);
+    expect(textOf(el)).toContain("Status unavailable");
   });
 
-  it("shows `exit N` when the wire does carry a structured exit code", () => {
-    const el = ToolCard({ card: bashCard({ state: { kind: "ok", preview: [] }, durationMs: 40, exitCode: 2 }) });
-    expect(textOf(el)).toContain("exit 2 · 40ms");
+  it.each([1, 7])("never shows a green check for exit %i", (exitCode) => {
+    const el = ToolCard({ card: bashCard({ state: { kind: "failed", message: "details" },
+      exitCode, process: { kind: "exited", code: exitCode }, durationMs: 83, approvalMs: 15000 }) });
+    expect(textOf(el)).toContain(`Exit ${exitCode} · 83ms run · 15s approval`);
+    expect(hasType(el, IconCheck)).toBe(false);
+    expect(hasType(el, IconWarning)).toBe(true);
+  });
+
+  it("shows the approval state with no spinner or running duration", () => {
+    const el = ToolCard({ card: bashCard({ waitingApproval: true }) });
+    expect(textOf(el)).toContain("Waiting for approval");
+    expect(hasType(el, IconSpinner)).toBe(false);
+    expect(textOf(el)).not.toContain("running");
+  });
+
+  it("names the outcome directly when a tool did not run", () => {
+    for (const [reason, label] of [
+      ["denied", "Blocked"], ["aborted", "Interrupted"], ["steered_away", "Interrupted"],
+      ["approval_timeout", "Approval timed out"], ["truncated_batch", "Unavailable"],
+    ] as const) {
+      const card = bashCard({ state: { kind: "skipped", reason, message: "detail" } });
+      expect(textOf(ToolCard({ card }))).toContain(label);
+    }
   });
 
   it("the state is also a word for a screen reader, since an icon has no name", () => {
@@ -225,9 +243,9 @@ describe("the status in the header: icon, then duration", () => {
       [{ kind: "running" }, "running"],
       [{ kind: "ok", preview: [] }, "ok"],
       [{ kind: "failed", message: "m" }, "failed"],
-      [{ kind: "skipped", reason: "denied", message: "m" }, "skipped"],
+
     ] as const) {
-      const srOnly = collect(ToolCard({ card: bashCard({ state }) }), (e) => typeof e.props.className === "string" && (e.props.className as string).includes("sr-only"));
+      const srOnly = collect(ToolCard({ card: bashCard({ state, exitCode: state.kind === "ok" ? 0 : null }) }), (e) => typeof e.props.className === "string" && (e.props.className as string).includes("sr-only"));
       expect(textOf(srOnly[0]?.children as ReactNode), state.kind).toBe(word);
     }
   });
@@ -252,12 +270,10 @@ describe("the honesty labels survive the restyle (spec §7.3)", () => {
     expect(textOf(notes[0]?.children as ReactNode)).toContain("zero-width characters");
   });
 
-  it("non-ASCII text is kept as written and flagged with the fixed 'not plain ASCII' sentence, once", () => {
-    const el = ToolCard({ card: baseCard({ name: "read", summary: "docs/résumé.md" }) });
-    expect(textOf(el)).toContain("docs/résumé.md");
-    const warnings = collect(el, (e) => e.props["data-sanitize-flag"] === "non-ascii");
-    expect(warnings).toHaveLength(1);
-    expect(textOf(warnings[0]?.children as ReactNode)).toBe(NON_ASCII_WARNING);
+  it.each(["docs/résumé.md", "Room — noon", "预约時間"])("displays completed text %s without an approval warning", (summary) => {
+    const el = ToolCard({ card: baseCard({ name: "read", summary }) });
+    expect(textOf(el)).toContain(summary);
+    expect(findByAttr(el, "data-sanitize-flag")).toBeUndefined();
   });
 
   it("plain ASCII carries no notice at all", () => {

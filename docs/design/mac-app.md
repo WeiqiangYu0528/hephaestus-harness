@@ -161,54 +161,22 @@ not choose one**, because it is namespaced under a domain or account the maintai
 therefore theirs to pick (ASSUMPTIONS.md records the placeholder used below,
 `dev.hephaestus.app`, as exactly that — a placeholder, not a claim on a real domain).
 
-### 2.2 Icon — described as a spec, not pixels
+### 2.2 App icon
 
-> **Ruling: a single 1024×1024 SVG source, hand-authored (no image-generation dependency, no
-> stock asset), rasterized to a `.icns` by a shell script using macOS's own `sips`/`iconutil` —
-> both already on the machine, neither an npm package.**
+[`electron/build/icon.svg`](../../electron/build/icon.svg) is the single hand-drawn 1024 × 1024
+source. A folded silver **H** sits on a rounded graphite tile. Its orange crossbar passes over
+the back of each fold and under the front. The two light strokes and the orange band keep the
+initial legible at small sizes. The outer margin is transparent.
 
-**The mark, described precisely enough to draw without seeing it:** a rounded-square glyph (the
-macOS Big Sur+ "squircle" convention, ~10% inset padding on all sides per Apple's Human Interface
-Guidelines) on a graphite ground (`--surface-page` dark, `#1c2126` — ui-product-pass.md's palette
-table, reused verbatim so the icon and the app it opens read as one system rather than two). Inside
-it, the product's own signature element (ui-product-pass.md §"Signature (the one memorable
-thing)") reduced to its simplest legible form at icon scale: **a single vertical tick — the
-seq-rail's live tick, `data-live="true"`'s glow — rendered as a short, slightly luminous vertical
-bar in `--heat` (`#ff7a1a`) just left of center, with a small solid dot in `--heat-core`
-(`#ffd6a5`) at its top**, echoing the transcript's own "current/in-flight tick… glows" language.
-A thin arc in `--steel` (`#6fa8dc`) sweeps behind it at roughly 40% opacity — the heat gauge's fill
-arc, abstracted to a single stroke — so the two accents ("heat means happening/do, steel means
-where/what," ui-product-pass.md's own rule) both appear, at the ratio the product itself uses:
-heat as the small, bright, singular thing; steel as the larger, quieter structure behind it. No
-literal anvil, hammer, or forge-fire iconography — those are the deity's own attributes, not this
-product's vocabulary, and ui-product-pass.md's whole self-critique is against decoration that
-isn't "data the client already has."
+Run `npm --prefix electron run predist` from the repository root to regenerate the icon on
+macOS. The packaging command runs this step automatically. [`make-icon.sh`](../../electron/build/make-icon.sh)
+uses Swift from Apple’s command line tools to draw the SVG into a transparent AppKit bitmap.
+It checks the corners and center, then uses `sips` to produce the smaller sizes. The script
+checks all ten entries before `iconutil` assembles `electron/build/icon.icns` for the
+`mac.icon` entry in `electron-builder.yml`.
 
-**Pipeline (zero new dependency, Global Constraint 9):**
-
-```
-electron/build/icon.svg                          ← source, committed (a few KB of markup)
-electron/build/make-icon.sh                       ← new, ~15 lines of shell
-  sips -z 16 16   icon.svg -o icon_16x16.png       (repeated at 16/32/64/128/256/512/1024,
-  sips -z 32 32   icon.svg -o icon_16x16@2x.png     @1x and @2x per Apple's iconset convention)
-  iconutil -c icns icon.iconset -o icon.icns
-electron/build/icon.icns                          ← generated, gitignored, produced by `predist`
-```
-
-`sips` cannot rasterize SVG directly on every macOS version; **if the implementing task finds it
-cannot**, the fallback (still zero new *npm* dependency) is `qlmanage -t -s 1024 -o . icon.svg`
-(QuickLook's own thumbnailer, also preinstalled) to get one PNG, then `sips` for the rest of the
-size ladder from that PNG. Either way the script is macOS-only shell calling macOS-only tools,
-consistent with Constraint 7 ("Unix-only… where Electron behaves differently on macOS and Linux,
-the code says which and why") — this script is named `make-icon.sh` and documented as
-**macOS-only**, because `.icns` itself is a macOS-only format; a Linux packaging target (not in
-scope, §9) would need its own `.png`/`.desktop` icon story.
-
-`icon.icns` is **not committed** — it is a build artifact of `icon.svg`, the same "generated,
-never source" discipline `web/dist` already follows (gateway-crate.md §7.1's own "a missing
-`web/dist` is not a build failure" — here, a missing `icon.icns` is a `predist`-script failure to
-fix, not a repo-tree state to track). `electron/.gitignore` gains `build/*.icns` and
-`build/*.iconset/`.
+Both `icon.icns` and `icon.iconset/` are ignored build outputs. Commit changes to the SVG and
+build script only.
 
 ---
 
@@ -572,6 +540,15 @@ at all is not an accident to catch but a real gap to fill.
 > and can still refuse (e.g. the user picks their home directory) — the picker does not bypass
 > §2.5's protection, it only supplies the cwd `electron .`'s own terminal invocation used to
 > supply implicitly.**
+
+**First use on desktop (December 2026).** The native panel asks “Choose a
+project for Hephaestus” and labels the action “Choose Project”. A blank
+session explains the active permission mode above the composer. Ask allows
+edits before some commands request approval. Plan blocks edits. Auto allows
+sandboxed commands to change files or local Git history without a prompt.
+The two starters fill an empty draft and return focus for editing. The test
+starter suggests investigation in Plan mode. The user still sends the message.
+New session returns to the transcript and focuses the composer.
 
 **Recents.** A small JSON file at `app.getPath("userData")/recent-projects.json` (Electron's own
 per-app writable directory — no new dependency, no filesystem path this document invents) holds
@@ -1055,16 +1032,11 @@ keeps it stateless beyond the recents list itself) — `electron-shell.md` §4.1
 per-window persisted state for the *unpackaged* shell (opencode's `window-state.ts` cited as the
 cost), and nothing about packaging changes that argument.
 
-**Q9 — Is `sips`/`iconutil`'s SVG rasterization reliable enough across the macOS versions the
-maintainer might build on, or does §2.2's pipeline need the `qlmanage` fallback on day one rather
-than as a contingency?** **Resolved (Task 4, 2026-09-03): `sips` cannot read SVG at all on this
-build machine's macOS 26** — the fallback is not a contingency, it is day one's own path.
-`make-icon.sh` rasterizes via `qlmanage -t -s 1024 -o . icon.svg` first, then `sips` for the rest
-of the size ladder from that one PNG, exactly the fallback sequence §2.2 sketched. One more finding
-from the same task, not anticipated by §2.2: `iconutil` does **not** fail on an incomplete
-iconset (a missing size silently produces a `.icns` short a resolution rather than erroring), so
-`make-icon.sh` checks the iconset directory is complete itself before calling `iconutil`, rather
-than trusting `iconutil`'s own exit code the way §2.2's sketch implicitly did.
+**Q9 — How should the Mac build rasterize the SVG?** The original build used Quick Look
+because `sips` could not rasterize the SVG on the build machine. A check of the packaged icon
+found opaque white pixels in the outer corners even though the PNG had an alpha channel.
+The AppKit renderer in §2.2 preserves transparency. The explicit size checks remain necessary
+because `iconutil` can accept a partial iconset.
 
 ---
 

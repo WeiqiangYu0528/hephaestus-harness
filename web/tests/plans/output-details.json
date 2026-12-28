@@ -1,0 +1,39 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "tool_calls": [
+            {
+              "id": "output0",
+              "name": "bash",
+              "args": {
+                "command": "python3 -B -c 'print(\"passing case\\n\"*40 + \"FINAL TEST SUMMARY\"); raise SystemExit(1)'"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "tool_calls": [
+            {
+              "id": "output1",
+              "name": "bash",
+              "args": {
+                "command": "python3 -B -c 'print(\"one\\ntwo\\nthree\\n\\u202efile\")'"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [
+            "Finished the two commands."
+          ],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

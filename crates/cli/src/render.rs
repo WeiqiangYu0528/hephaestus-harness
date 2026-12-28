@@ -607,6 +607,7 @@ pub fn render_notification(n: &Notification) -> String {
             }
             out
         }
+        Notification::TurnProgress { .. } => String::new(),
         Notification::QuestionResolved {
             question,
             session: _,
@@ -1173,6 +1174,8 @@ mod tests {
             approval: ApprovalId(1),
             session: SessionId::new("s1"),
             request: ApprovalPrompt {
+                check_mismatch: None,
+                matched_check: None,
                 call: ToolCallId::new("t1"),
                 name: "bash".to_string(),
                 args: serde_json::json!({ "command": "echo hi" }),

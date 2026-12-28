@@ -28,8 +28,8 @@ impl Tool for Bash {
 
     fn description(&self) -> &'static str {
         "Run a shell command in the working directory. Runs to completion, or until the \
-         harness's timeout fires and kills it. A non-zero exit code is not an error — the \
-         output tells you what happened, and you decide what to do about it. There is no way \
+         harness's timeout fires and kills it. A non-zero exit or signal is reported in the output. \
+         Only exit 0 passes a check. There is no way \
          to change the working directory per call (use `cd x && y` inside the command) and no \
          background mode: one command, one call."
     }

@@ -124,4 +124,8 @@ pub use validate::*;
 /// Task 4). A new value inside an existing variant's payload — no new variant. An older binary
 /// cannot decode a log containing `"auto"`; every local session becomes unresumable, the known
 /// cost.
-pub const SCHEMA_VERSION: u32 = 10;
+///
+/// 10 -> 11: optional verification evidence on WorkspaceSnapshotted.
+///
+/// 11 -> 12: ToolCallFinished carries the worker start time and process status.
+pub const SCHEMA_VERSION: u32 = 12;

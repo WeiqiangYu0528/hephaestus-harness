@@ -152,6 +152,7 @@ export function slashSequence(verb) {
 
 /**
  * @typedef {{
+ *   onCheckPage?: () => void,
  *   onAbout?: () => void,
  *   onOpenProject?: () => void,
  *   onOpenRecent?: (path: string) => void,
@@ -381,6 +382,7 @@ export function menuTemplate(state, actions = {}) {
         // this item stays enabled regardless of `state`.
         { label: "Toggle Bench", accelerator: "CmdOrCtrl+B", click: () => onClickHookRaw("[data-bench-toggle]") },
         { type: "separator" },
+        { label: "Check Local Page…", click: orNoop(actions.onCheckPage) },
         { role: "reload" },
         { type: "separator" },
         { role: "zoomIn" },

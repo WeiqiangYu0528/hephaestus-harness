@@ -40,17 +40,45 @@
 // `wire/assertNever` (Global Constraint 14's `ui/` row), so a value-level fallback is what
 // actually enforces "render something honest" here, mirroring `Transcript.tsx`'s own
 // `causeText`/`workspaceSnapshotSummary` precedent.
-import { useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 
 import type { ChatItem, DiffFetchState, TurnDiffResult } from "../runtime/store";
-import { NON_ASCII_WARNING, escapedNoticeFor, sanitize } from "../runtime/store";
+import { escapedNoticeFor, sanitize } from "../runtime/store";
 import type { ChangeStatus } from "../wire/generated/ChangeStatus";
 import type { NoSnapshotReason } from "../wire/generated/NoSnapshotReason";
 import type { VcsStatus } from "../wire/generated/VcsStatus";
-import { ICON_STROKE, IconChevronDown, IconChevronRight, IconSpinner } from "./icons";
+import type { ComparisonControl } from "./TestComparison";
+import { findFailure, indexReview, lineKey, loadNotes, reviewKey } from "./reviewLines";
+import { VerificationCard } from "./VerificationCard";
+import { ICON_STROKE, IconChevronDown, IconChevronRight, IconClose, IconSpinner } from "./icons";
 
 export type WorkspaceSnapshottedItem = Extract<ChatItem, { kind: "workspace_snapshotted" }>;
+
+export function fileList(files: WorkspaceSnapshottedItem["files"], onReview?: (path: string) => void): ReactElement {
+  return (
+    <ul className="flex flex-col gap-1 font-mono text-[12px] text-body">
+      {files.map((file, i) => {
+        const delta = deltaFigureOf(file.added, file.removed);
+        return (
+          // Files have no other stable identity than their position within one manifest.
+          <li key={i} className="flex items-baseline justify-between gap-3">
+            {onReview ? (
+              <button type="button" className="min-w-0 text-left [overflow-wrap:anywhere] hover:underline"
+                onClick={() => onReview(file.path)}>{sanitize(file.path, "strict").text}</button>
+            ) : <span className="min-w-0 [overflow-wrap:anywhere]">{sanitize(file.path, "strict").text}</span>}
+            <span className="tnum flex shrink-0 items-baseline gap-1.5">
+              <span className="text-muted">{STATUS_LETTER[file.status]}</span>
+              {delta.binary ? <span className="text-muted">binary</span> : null}
+              {delta.added !== null ? <span className="text-good">{delta.added}</span> : null}
+              {delta.removed !== null ? <span className="text-danger">{delta.removed}</span> : null}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 /** One classified diff line's kind (diffs.md §6.1 item 3: "per-line classes for `+`/`-`/`@@`/
  * header"), plus the two this codebase's own render needs beyond that literal list: `context`
@@ -270,22 +298,40 @@ const SECONDARY_PILL =
  * `<pre>` carries no horizontal padding; each line does, so a tinted line runs edge to edge of
  * the rounded well. There is exactly ONE `<pre>` per panel (`tests/e2e/diff.spec.ts` locates the
  * diff text by it). */
-function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
-  const { text: safe, flags } = sanitize(diff.text, "strict");
+function DiffText({ diff, showIds, lines, flags, index, notes, edit, target }: {
+  diff: TurnDiffResult; showIds: boolean; lines: readonly ClassifiedDiffLine[];
+  flags: ReturnType<typeof sanitize>["flags"]; index: ReturnType<typeof indexReview>;
+  notes: ReadonlyMap<string, string>; edit: (row: number) => void; target: number | null;
+}): ReactElement {
   const notice = escapedNoticeFor(flags);
-  const lines = classifyDiffLines(safe);
   return (
     <div className="flex flex-col gap-1.5">
       <pre
         className="slim-scroll overflow-x-auto rounded-[8px] bg-surface-well py-2 font-mono text-[12px] leading-[1.5]"
         style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
       >
-        {lines.map((line, i) => (
-          // Lines have no other stable identity than their position.
-          <div key={i} className={`px-3 ${DIFF_LINE_CLASS[line.kind]}`}>
-            {line.text.length === 0 ? " " : line.text}
-          </div>
-        ))}
+        {lines.map((line, i) => {
+          if (!showIds && line.kind === "header" && /^index [0-9a-f]+[.][.][0-9a-f]+(?: [0-7]+)?$/.test(line.text)) return null;
+          const point = index.locations.get(i);
+          const file = point && index.files[point.file];
+          const note = point && file && notes.get(lineKey(file, point));
+          return (
+            <div key={i} data-review-row={i} data-review-target={target === i || undefined}
+              className={`flex scroll-mt-3 items-start px-3 ${DIFF_LINE_CLASS[line.kind]} ${target === i ? "ring-1 ring-inset ring-body" : ""}`}>
+              {point && file && (
+                <button type="button" onClick={() => edit(i)}
+                  className="mr-3 w-10 shrink-0 text-right text-muted hover:text-body hover:underline"
+                  title={note ? "Edit note" : "Add note"}
+                  aria-label={`${note ? "Edit" : "Add"} note · ${sanitize(file.path, "strict").text} · ${point.side === "base" ? "old" : "new"} line ${point.line}`}>
+                  {note ? "• " : ""}{point.line}
+                </button>
+              )}
+              <span className="min-w-0 flex-1">{line.text || " "}
+                {note && <span className="my-1 block border-l-2 border-body pl-2 font-sans text-body">{sanitize(note, "strict").text}</span>}
+              </span>
+            </div>
+          );
+        })}
       </pre>
       {diff.truncated ? (
         <p className="text-[11px] text-muted">
@@ -295,11 +341,6 @@ function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
       {/* The sanitizer's notes sit on `--tint-bad` (`index.css`'s `[data-sanitize-flag]` rule), and
           text on a tint is body ink: muted on that tint is only 3.6:1 in the light theme (review
           B2, ui-mac-native-plan.md D11). The rule's own edge carries the role colour. */}
-      {flags.nonAscii ? (
-        <p role="note" data-sanitize-flag="non-ascii" className="text-[11px] text-body">
-          {NON_ASCII_WARNING}
-        </p>
-      ) : null}
       {notice !== null ? (
         <p role="note" data-sanitize-flag="escaped" className="text-[11px] text-body">
           {notice}
@@ -309,46 +350,173 @@ function DiffText({ diff }: { readonly diff: TurnDiffResult }): ReactElement {
   );
 }
 
-/** The "View diff" control and everything it can resolve to (diffs.md §6.1 item 3):
- * unrequested -> the button itself; `loading` -> a quiet status line (the request is already on
- * the ordinary slot, `runtime/reducer.ts`'s own dedup keeps a second click from re-issuing it);
- * `loaded` -> {@link DiffText}; `no_snapshot` -> its own honest, PERMANENT sentence and no
- * control (§4.1: the refs a capture named do not come back once gone, so there is nothing a
- * retry could do). */
-function DiffFetchArea({
-  diffState,
-  onViewDiff,
-}: {
-  readonly diffState: DiffFetchState | undefined;
-  readonly onViewDiff: () => void;
+/** A native dialog escapes both the Bench and transcript widths. The
+ * browser owns focus containment. Both entry points reuse one cached diff. */
+function DiffReview({ item, diff, onDismiss, comparison }: {
+  readonly comparison?: ComparisonControl | undefined;
+  readonly item: WorkspaceSnapshottedItem;
+  readonly diff: TurnDiffResult;
+  readonly onDismiss: () => void;
 }): ReactElement {
-  if (diffState === undefined) {
-    return (
-      <button type="button" data-diff-action="view" onClick={onViewDiff} className={SECONDARY_PILL}>
-        View diff
-      </button>
-    );
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [showIds, setShowIds] = useState(false);
+  const [target, setTarget] = useState<number | null>(null);
+  const [selected, setSelected] = useState(0);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saveError, setSaveError] = useState(false);
+  const key = reviewKey(item);
+  const [notes, setNotes] = useState(() => loadNotes(key));
+  const { lines, flags, index } = useMemo(() => {
+    const safe = sanitize(diff.text, "strict");
+    const lines = classifyDiffLines(safe.text);
+    return { lines, flags: safe.flags, index: indexReview(lines) };
+  }, [diff.text]);
+  const { files, locations } = index;
+  const result = comparison?.result;
+  const reproduced = result?.caught && result.params.turn === item.turn ? result : null;
+  const failure = useMemo(() => findFailure(index, [
+    ...(item.failures ?? []), ...(reproduced ? [reproduced.before] : []),
+  ]), [index, item.failures, reproduced]);
+  function jump(row: number) {
+    const el = dialog.current?.querySelector<HTMLElement>(`[data-review-row="${row}"]`);
+    if (!el) return;
+    el.scrollIntoView({ block: "start" });
+    setTarget(row);
+    setSelected(files.findLastIndex((file) => file.start <= row));
   }
-  switch (diffState.kind) {
-    case "loading":
-      return (
-        // The spinner is `--live`: a diff being fetched is something happening right now.
-        <p role="status" className="flex items-center gap-1.5 text-[12px] text-muted">
+  function move(file: number) {
+    const row = files[file]?.start;
+    if (row !== undefined) jump(row);
+  }
+  function edit(row: number) {
+    const point = locations.get(row);
+    const file = point && files[point.file];
+    if (!key || !point || !file) return;
+    setSaveError(false);
+    setDraft(notes.get(lineKey(file, point)) ?? "");
+    setEditing(row);
+    setTarget(row);
+  }
+  const point = editing === null ? undefined : locations.get(editing);
+  const file = point && files[point.file];
+  function save(text: string) {
+    if (!key || !point || !file) return;
+    const next = new Map(notes);
+    const address = lineKey(file, point);
+    if (text.trim()) next.set(address, text.trim());
+    else next.delete(address);
+    try {
+      if (next.size) sessionStorage.setItem(key, JSON.stringify([...next]));
+      else sessionStorage.removeItem(key);
+      setNotes(next);
+      setEditing(null);
+    } catch { setSaveError(true); }
+  }
+  // Close before unmount, while the opener can still reclaim focus.
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  const title = item.files.length === 1 ? item.files[0]?.path : undefined;
+  return (
+    <dialog ref={dialog} aria-label="Review changes" data-diff-review=""
+      onCancel={(event) => {
+        if (editing !== null) { event.preventDefault(); setEditing(null); }
+        else onDismiss();
+      }}
+      onKeyDown={(e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey || e.target instanceof HTMLTextAreaElement) return;
+        if (e.target instanceof HTMLSelectElement && e.key !== "[" && e.key !== "]") return;
+        if (e.key === "]") move(selected + 1);
+        else if (e.key === "[") move(selected - 1);
+        else if (e.key === "f" && failure !== null) jump(failure);
+        else if (e.key === "t" || e.key === "i") move(files.findIndex((file) => file.test === (e.key === "t")));
+        else return;
+        e.preventDefault();
+      }}
+      className="m-auto h-[90dvh] max-h-[900px] w-[94vw] max-w-[1440px] overflow-hidden rounded-2xl border border-rule bg-surface-page p-0 text-body shadow-xl backdrop:bg-black/25">
+      <div className="flex h-full min-w-0 flex-col">
+        <header className="flex items-center gap-3 border-b border-rule px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-[15px] font-medium">{title ? sanitize(title, "strict").text : "Review changes"}</h2>
+            <p className="tnum text-[12px] text-muted">{diffCollapsedLine(item)}</p>
+          </div>
+          <button type="button" className={SECONDARY_PILL} aria-pressed={showIds} onClick={() => setShowIds(!showIds)}>
+            {showIds ? "Hide Git IDs" : "Show Git IDs"}
+          </button>
+          <button type="button" aria-label="Close diff" title="Close (Esc)" onClick={onDismiss}
+            className="rounded-full p-1.5 text-muted hover:bg-surface-field hover:text-body">
+            <IconClose size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          </button>
+        </header>
+        {item.verification && <div className="slim-scroll max-h-[23vh] shrink-0 overflow-auto px-4 pt-3">
+          <VerificationCard evidence={item.verification} onReuse={undefined} />
+        </div>}
+        <div className="flex min-w-0 flex-wrap items-center gap-3 border-b border-rule px-4 py-2 text-[12px]">
+          {files.length > 0 && <>
+            <select aria-label="Changed file" value={selected} onChange={(e) => move(Number(e.target.value))}
+              className="min-w-0 flex-1 truncate rounded-md bg-surface-field px-2 py-1 font-mono">
+              {files.map((file, i) => <option key={i} value={i}>{sanitize(file.path,"strict").text}</option>)}
+            </select>
+            <button type="button" disabled={selected <= 0} className="disabled:opacity-35" onClick={() => move(selected-1)} title="Previous file ([)">Previous</button>
+            <button type="button" disabled={selected >= files.length-1} className="disabled:opacity-35" onClick={() => move(selected+1)} title="Next file (])">Next</button>
+            {files.some((f) => f.test) && files.some((f) => !f.test) && <>
+              <button type="button" title="First implementation file (i)" onClick={() => move(files.findIndex((f) => !f.test))}>Implementation</button>
+              <button type="button" title="First test file (t)" onClick={() => move(files.findIndex((f) => f.test))}>Test</button>
+            </>}
+          </>}
+          {failure !== null ? <button type="button" title="Go to failing line (f)" className="font-medium underline underline-offset-2" onClick={() => jump(failure)}>
+            {reproduced ? "Original failure" : "Failing line"}
+          </button> : (reproduced || item.failures?.length) ? <span className="text-muted">Failure location unavailable in this diff</span> : null}
+        </div>
+        <div className="slim-scroll min-h-0 min-w-0 flex-1 overflow-auto p-4" tabIndex={0} aria-label="Changed lines">
+          {item.truncated && <p className="text-[12px] text-muted">{item.omitted_files} more files omitted from the file list</p>}
+          <DiffText {...{diff,showIds,lines,flags,index,notes,edit,target}} />
+        </div>
+        {point && file && <form onSubmit={(e) => { e.preventDefault(); save(draft); }}
+          className="space-y-2 border-t border-rule px-4 py-3 text-[12px]">
+          <label className="block truncate" htmlFor="review-note">Note · {sanitize(file.path, "strict").text} · {point.side === "base" ? "old" : "new"} line {point.line}</label>
+          <textarea id="review-note" autoFocus rows={2} maxLength={3000} value={draft} onChange={(e) => setDraft(e.target.value)}
+            className="block w-full resize-none rounded-md bg-surface-field px-2 py-1.5" />
+          <div className="flex items-center gap-3">
+            <span className="mr-auto text-muted">{saveError ? "Storage unavailable. Copy your note before closing." : "Private to this window and revision"}</span>
+            {notes.has(lineKey(file, point)) && <button type="button" className="text-danger" onClick={() => save("")}>Delete note</button>}
+            <button type="button" onClick={() => setEditing(null)}>Cancel</button>
+            <button type="submit" className={SECONDARY_PILL} disabled={!draft.trim()}>Save note</button>
+          </div>
+        </form>}
+      </div>
+    </dialog>
+  );
+}
+
+function DiffAction({ diffState, onViewDiff }: Pick<DiffPanelProps, "diffState" | "onViewDiff">): ReactElement {
+  if (diffState?.kind === "no_snapshot") {
+    return <p className="text-[12px] text-muted">{sanitize(honestyLineForNoSnapshot(diffState.reason), "strict").text}</p>;
+  }
+  // Keep the same launcher mounted during a fetch so closing the modal
+  // returns keyboard focus to the button that opened it.
+  const loading = diffState?.kind === "loading";
+  return (
+    <button type="button" data-diff-action="view" aria-haspopup="dialog" aria-disabled={loading}
+      onClick={loading ? undefined : onViewDiff} className={SECONDARY_PILL}>
+      {loading ? (
+        <span role="status" className="flex items-center gap-1.5 text-[12px] text-muted">
           <IconSpinner size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="animate-spin text-live motion-reduce:animate-none" />
           loading diff…
-        </p>
-      );
-    case "loaded":
-      return <DiffText diff={diffState.diff} />;
-    case "no_snapshot":
-      // Sanitized (Constraint 20): the `not_captured` sentence embeds git's own stderr.
-      return <p className="text-[12px] text-muted">{sanitize(honestyLineForNoSnapshot(diffState.reason), "strict").text}</p>;
-    default:
-      return <p className="text-[12px] text-muted">unknown diff fetch state</p>;
-  }
+        </span>
+      ) : "View diff"}
+    </button>
+  );
 }
 
 export interface DiffPanelProps {
+  readonly comparison?: ComparisonControl | undefined;
+  readonly showVerification?: boolean;
+  readonly onReuseChecks?: ((commands: string[]) => void) | undefined;
   readonly item: WorkspaceSnapshottedItem;
   /** `undefined` means idle -- `fetch_turn_diff` has never been dispatched for this
    * `(session, turn)` (`runtime/diffs.ts`'s own map: absence, not a fourth enum member, is
@@ -362,86 +530,68 @@ export interface DiffPanelProps {
 }
 
 export interface DiffPanelViewProps extends DiffPanelProps {
-  /** Whether the file list and the "View diff" area are open. */
+  /** Whether the inline file list is open. */
   readonly expanded: boolean;
   readonly onToggle: () => void;
+  readonly onDismissReview?: (() => void) | undefined;
 }
 
-/** The panel's whole markup as a pure function of its props -- every `data-*` hook the e2e suite
- * reads (`data-chat-kind`, `data-vcs-status`, `data-diff-toggle`, `data-diff-action`) lives here.
- * Split out of {@link DiffPanel} so a test can render it in BOTH states with no DOM
- * (`react-dom/server`, `DiffPanel.test.ts`): the one piece of state `DiffPanel` owns is the
- * `expanded` boolean, and the stateful wrapper is the only part a static render cannot reach. */
-export function DiffPanelView({ item, diffState, onViewDiff, expanded, onToggle }: DiffPanelViewProps): ReactElement {
+/** Both the inline list and review content can be rendered in static tests. */
+export function DiffPanelView({ item, comparison, diffState, onViewDiff, expanded, onToggle, onDismissReview, onReuseChecks, showVerification = true }: DiffPanelViewProps): ReactElement {
   const collapsedLine = sanitize(diffCollapsedLine(item), "strict").text;
   const collapsible = item.status.status === "captured" && item.files.length > 0;
 
   return (
     <div data-chat-kind="workspace_snapshotted" data-vcs-status={item.status.status} className="flex flex-col gap-1.5">
+      {showVerification && item.verification !== undefined ? <VerificationCard evidence={item.verification} onReuse={onReuseChecks} /> : null}
       {collapsible ? (
-        <button
-          type="button"
-          data-diff-toggle={expanded ? "expanded" : "collapsed"}
-          aria-expanded={expanded}
-          onClick={onToggle}
-          className="tnum flex items-center gap-1 self-start text-[12px] text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:text-body"
-        >
-          {expanded ? (
-            <IconChevronDown size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
-          ) : (
-            <IconChevronRight size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
-          )}
-          {collapsedLine}
-        </button>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <button
+            type="button"
+            data-diff-toggle={expanded ? "expanded" : "collapsed"}
+            aria-expanded={expanded}
+            onClick={onToggle}
+            className="tnum flex items-center gap-1 text-[12px] text-muted transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:text-body"
+          >
+            {expanded ? (
+              <IconChevronDown size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
+            ) : (
+              <IconChevronRight size={12} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0" />
+            )}
+            {collapsedLine}
+          </button>
+          <DiffAction diffState={diffState} onViewDiff={onViewDiff} />
+        </div>
       ) : (
         <p className="tnum text-[12px] text-muted">{collapsedLine}</p>
       )}
       {item.truncated ? (
         <p className="text-[11px] text-muted">manifest truncated — {item.omitted_files} more file(s) not shown</p>
       ) : null}
-      {collapsible && expanded ? (
-        <div className="flex flex-col gap-2">
-          <ul className="flex flex-col gap-1 font-mono text-[12px] text-body">
-            {item.files.map((file, i) => {
-              const delta = deltaFigureOf(file.added, file.removed);
-              return (
-                // Files have no other stable identity than their position within one manifest.
-                <li key={i} className="flex items-baseline justify-between gap-3">
-                  <span className="min-w-0" style={{ overflowWrap: "anywhere" }}>
-                    {sanitize(file.path, "strict").text}
-                  </span>
-                  <span className="tnum flex shrink-0 items-baseline gap-1.5">
-                    <span className="text-muted">{STATUS_LETTER[file.status]}</span>
-                    {delta.binary ? <span className="text-muted">binary</span> : null}
-                    {delta.added !== null ? <span className="text-good">{delta.added}</span> : null}
-                    {delta.removed !== null ? <span className="text-danger">{delta.removed}</span> : null}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          <DiffFetchArea diffState={diffState} onViewDiff={onViewDiff} />
-        </div>
+      {collapsible && expanded ? fileList(item.files) : null}
+      {onDismissReview && diffState?.kind === "loaded" ? (
+        <DiffReview item={item} comparison={comparison} diff={diffState.diff} onDismiss={onDismissReview} />
       ) : null}
     </div>
   );
 }
 
-/** One `workspace_snapshotted` row (diffs.md §6.1 items 1-4): a collapsed one-line summary,
- * expandable (only when `Captured` with a non-empty manifest) into the file list plus the "View
- * diff" area above. Every other status renders its own honest sentence with no expand affordance
- * and no control at all (§3.4's table: "No control" for every non-`Captured` row). Local
- * `expanded` state is the one piece of UI-only state this component owns -- not a pure-function
- * state machine like `ModelChip.tsx`'s menu, because there is nothing here worth testing
- * independently of a render: a plain boolean toggle with no derived facts. Everything else is
- * {@link DiffPanelView}. */
-export function DiffPanel({ item, diffState, onViewDiff }: DiffPanelProps): ReactElement {
+/** Opening the file list is independent of requesting the full diff. */
+export function DiffPanel({ item, comparison, diffState, onViewDiff, onReuseChecks, showVerification = true }: DiffPanelProps): ReactElement {
   const [expanded, setExpanded] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   return (
     <DiffPanelView
+      comparison={comparison}
       item={item}
+      onReuseChecks={onReuseChecks}
+      showVerification={showVerification}
       diffState={diffState}
-      onViewDiff={onViewDiff}
+      onViewDiff={() => {
+        setReviewing(true);
+        if (!diffState) onViewDiff();
+      }}
+      onDismissReview={reviewing ? () => setReviewing(false) : undefined}
       expanded={expanded}
       onToggle={() => setExpanded((was) => !was)}
     />

@@ -149,10 +149,9 @@ no live connection), dispatch answers `NobodyToAsk` at once, mints no id and sen
 | The last listener leaves | dispatch, on `Inbound::Disconnected`, when `nobody_can_hear()` is then true | the nobody-to-ask text | `question/resolved`, best effort |
 | The turn ends with the question pending | dispatch, `handle_turn_finished` | nothing: no thread is left to read | `question/resolved` |
 
-The interrupt row exists because `core` polls for an interrupt only at a step boundary (between
-two model requests), so a turn parked on a question could not otherwise end before the timeout.
-The cancel runs after the interrupt is queued: the reply wakes the turn thread, and the interrupt
-must already be waiting, or the turn would take one more step.
+The [live stop signal](stop-and-drafts.md) can interrupt a provider read. A turn parked
+on a question also needs a reply to wake its thread. Dispatch signals the turn and queues
+the interrupt before cancelling the question so that the thread cannot take another step.
 
 ## 7. The web card
 

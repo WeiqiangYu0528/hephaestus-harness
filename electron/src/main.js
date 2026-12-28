@@ -54,11 +54,12 @@
 // failure keeps the launch `PATH` and logs one line. Only a packaged app does this: the dev shell is
 // started from a terminal and keeps the `PATH` it has.
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { basename, resolve as resolvePath } from "node:path";
 
 import { app, dialog, Menu, Notification } from "electron";
 
+import { openCheckWindow } from "./localCheck.js";
 import { applyBadgeState, BADGE_POLL_INTERVAL_MS, pollLoop } from "./badge.js";
 import { failureDocument } from "./failure.js";
 import { spawnGui } from "./gui.js";
@@ -261,6 +262,9 @@ function openFailureWindow(failure) {
 function installMenu(win) {
   /** @type {import("./menu.js").MenuActions} */
   const actions = {
+    onCheckPage: () => {
+      if (!win.isDestroyed()) openCheckWindow(win).catch(() => dialog.showErrorBox("Page check", "Could not open the check window."));
+    },
     onAbout: () => {
       createWindow(
         failureDocument({
@@ -446,7 +450,13 @@ async function spawnProject(cwd) {
   // passed down the same way `env` already is.
   const packaging = { isPackaged: app.isPackaged, resourcesPath: process.resourcesPath };
   // Before the `try`, which turns a throw into a `GuiSpawnFailure`: `daemonEnv` never rejects.
-  const env = await daemonEnv();
+  const inherited = await daemonEnv();
+  // This bounds the advertised weights of a voluntary preload. Leave at
+  // least a quarter of physical RAM for macOS, the context and other apps.
+  const maximum = Math.floor(totalmem() * 0.75);
+  const requested = Number(inherited.HEPH_PRELOAD_MAX_BYTES);
+  const budget = Number.isSafeInteger(requested) && requested >= 0 ? Math.min(requested, maximum) : maximum;
+  const env = { ...inherited, HEPH_PRELOAD_MAX_BYTES: String(budget) };
 
   try {
     return { ok: true, url: await spawnGui({ cwd, env, packaging }) };

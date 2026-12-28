@@ -63,16 +63,24 @@ describe("requestApproval (the inbound gate, request side)", () => {
 describe("resolveApproval (the inbound gate, resolved side)", () => {
   it("refuses loudly and changes NO dialog state when Approvals is unserved", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9")];
-    const outcome = resolveApproval(queue, approvalId(0), false);
+    const outcome = resolveApproval(queue, approvalId(0), sessionId("s1"), false);
     expect(outcome.banner).not.toBeNull();
     expect(outcome.banner).toContain("Approvals");
     expect(outcome.queue).toEqual(queue);
     expect(outcome.wasOpen).toBe(false);
   });
 
+  it("keeps a different session's prompt even if an id or call is reused", () => {
+    const a = pending(0, "read");
+    const b = { ...pending(0, "read"), session: sessionId("s2") };
+    const queue = [a, b];
+    expect(resolveApproval(queue, b.approval, b.session, true)).toMatchObject({queue: [a], wasOpen: true});
+    expect(dismissDecided(queue, b.prompt.call, b.session)).toEqual({queue: [a], wasOpen: true});
+  });
+
   it("dismisses exactly the matching id when Approvals is served, and reports it was open", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
-    const outcome = resolveApproval(queue, approvalId(0), true);
+    const outcome = resolveApproval(queue, approvalId(0), sessionId("s1"), true);
     expect(outcome.queue).toEqual([pending(1, "toolu_10")]);
     expect(outcome.wasOpen).toBe(true);
     expect(outcome.banner).toBeNull();
@@ -80,14 +88,14 @@ describe("resolveApproval (the inbound gate, resolved side)", () => {
 
   it("dismissing a QUEUED (not-yet-open) id is silent -- wasOpen is false", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
-    const outcome = resolveApproval(queue, approvalId(1), true);
+    const outcome = resolveApproval(queue, approvalId(1), sessionId("s1"), true);
     expect(outcome.queue).toEqual([pending(0, "toolu_9")]);
     expect(outcome.wasOpen).toBe(false);
   });
 
   it("an unknown id is a silent no-op, never a banner or a throw", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9")];
-    const outcome = resolveApproval(queue, approvalId(99), true);
+    const outcome = resolveApproval(queue, approvalId(99), sessionId("s1"), true);
     expect(outcome.queue).toEqual(queue);
     expect(outcome.wasOpen).toBe(false);
     expect(outcome.banner).toBeNull();
@@ -97,18 +105,18 @@ describe("resolveApproval (the inbound gate, resolved side)", () => {
 describe("dismissDecided (an ApprovalDecided journal event, case (b) of spec §7.5)", () => {
   it("removes the matching call and reports whether it was the open (front) one", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
-    const front = dismissDecided(queue, "toolu_9" as ToolCallId);
+    const front = dismissDecided(queue, "toolu_9" as ToolCallId, sessionId("s1"));
     expect(front.queue).toEqual([pending(1, "toolu_10")]);
     expect(front.wasOpen).toBe(true);
 
-    const queued = dismissDecided(queue, "toolu_10" as ToolCallId);
+    const queued = dismissDecided(queue, "toolu_10" as ToolCallId, sessionId("s1"));
     expect(queued.queue).toEqual([pending(0, "toolu_9")]);
     expect(queued.wasOpen).toBe(false);
   });
 
   it("an unknown call is a silent no-op", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9")];
-    const outcome = dismissDecided(queue, "toolu_unknown" as ToolCallId);
+    const outcome = dismissDecided(queue, "toolu_unknown" as ToolCallId, sessionId("s1"));
     expect(outcome.queue).toEqual(queue);
     expect(outcome.wasOpen).toBe(false);
   });
@@ -116,12 +124,12 @@ describe("dismissDecided (an ApprovalDecided journal event, case (b) of spec §7
 
 describe("answerFront", () => {
   it("null on an empty queue", () => {
-    expect(answerFront(initialApprovalQueue())).toBeNull();
+    expect(answerFront(initialApprovalQueue(), undefined)).toBeNull();
   });
 
   it("pops the front and opens the next merely by index 0 changing", () => {
     const queue: ApprovalQueue = [pending(0, "toolu_9"), pending(1, "toolu_10")];
-    const outcome = answerFront(queue);
+    const outcome = answerFront(queue, queue[0]);
     expect(outcome).not.toBeNull();
     expect(outcome?.approval).toEqual(approvalId(0));
     expect(outcome?.queue).toEqual([pending(1, "toolu_10")]);

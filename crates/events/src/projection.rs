@@ -580,6 +580,8 @@ mod tests {
         }));
         append(EventBody::Journal(JournalEvent::ToolCallFinished {
             call: ToolCallId::new("t1"),
+            started_at: crate::Timestamp(1),
+            process: Some(crate::CheckProcess::Exited { code: 7 }),
             duration_ms: 12,
         }));
         append(EventBody::Journal(JournalEvent::Metric {

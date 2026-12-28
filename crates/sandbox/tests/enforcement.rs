@@ -799,8 +799,10 @@ fn defaults_read_still_works_in_auto_on_macos() {
         .unwrap()
         .with_network(Network::Denied);
 
+    // AppleInterfaceStyle can be absent in Light mode. Read a preference
+    // available in both appearances to exercise the same global-domain access.
     let output = spawn_confined(
-        &["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
+        &["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
         &policy,
     );
     assert!(
@@ -808,6 +810,7 @@ fn defaults_read_still_works_in_auto_on_macos() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!output.stdout.is_empty(), "expected a preference value");
 }
 
 /// Task 2 test. A `Subpath` carve-out (`.git/hooks` in miniature): a write of a new file inside

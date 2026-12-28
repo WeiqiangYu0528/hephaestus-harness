@@ -42,13 +42,46 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use hephaestus_events::PermissionMode;
+use hephaestus_events::{PermissionMode, StepId};
 use hephaestus_sandbox::{
     Backend, ConfinedCommand, Enforcement, Network, PolicyError, ReadOnlyKind, SandboxPolicy,
     confine, ensure_dir, is_directory,
 };
 use hephaestus_tools::ExecOperations;
 use hephaestus_tools::ops::{ExecOutcome, ExecRequest, ExecStatus, local::LocalExecOperations};
+
+/// Observe one authorized shell invocation without granting, changing or repeating it.
+/// The returned callback sees the actual process status, or None on an executor error,
+/// before the tool can render, truncate or evict its output.
+pub trait ExecObserver: Send + Sync {
+    /// Return no callback for commands outside the user's selection.
+    fn start(
+        &self,
+        step: StepId,
+        cwd: &Path,
+        command: &str,
+    ) -> Option<Box<dyn FnOnce(Option<ExecStatus>) + '_>>;
+}
+
+/// Binds the current step to a read-only observer. The sandbox is still the only executor.
+pub(crate) struct ObservedExec<'a> {
+    pub(crate) sandbox: &'a SandboxedExec,
+    pub(crate) step: StepId,
+    pub(crate) observer: Option<&'a dyn ExecObserver>,
+}
+
+impl ExecOperations for ObservedExec<'_> {
+    fn run(&self, req: ExecRequest<'_>) -> io::Result<ExecOutcome> {
+        let finish = self
+            .observer
+            .and_then(|o| o.start(self.step, req.cwd, req.command));
+        let result = self.sandbox.run(req);
+        if let Some(finish) = finish {
+            finish(result.as_ref().ok().map(|out| out.status));
+        }
+        result
+    }
+}
 
 /// The shell `LocalExecOperations::new()` hard-codes (`ops/local.rs`). Duplicated here,
 /// deliberately, rather than read back from `inner` (which exposes no accessor for it):
@@ -274,6 +307,12 @@ impl SandboxedExec {
 
 impl ExecOperations for SandboxedExec {
     fn run(&self, req: ExecRequest<'_>) -> io::Result<ExecOutcome> {
+        self.execute(req, false)
+    }
+}
+
+impl SandboxedExec {
+    fn execute(&self, req: ExecRequest<'_>, require_enforcement: bool) -> io::Result<ExecOutcome> {
         let ExecRequest {
             command,
             cwd,
@@ -292,6 +331,9 @@ impl ExecOperations for SandboxedExec {
         let (argv, enforcement) = confined.into_parts();
         self.record(enforcement);
 
+        if require_enforcement && !enforcement.is_enforced() {
+            return Err(io::Error::other("comparison needs an enforcing sandbox"));
+        }
         if !enforcement.is_enforced() {
             // Nothing was confined: `argv` is `script_argv` unchanged. Run the ORIGINAL
             // request as-is rather than routing it through a pointless extra shell layer that
@@ -320,6 +362,104 @@ impl ExecOperations for SandboxedExec {
             timeout,
         })
     }
+}
+
+/// Replay an explicitly confirmed check in a temporary snapshot. The
+/// caller selects the directory and exact previously verified command.
+/// Gate decisions are local to this diagnostic and never enter a model turn.
+pub fn compare_check(
+    cwd: &Path,
+    command: &str,
+    policy: &dyn crate::Policy,
+    hooks: &mut dyn crate::ToolHooks,
+    session: hephaestus_events::SessionId,
+    step: StepId,
+) -> Result<(ExecStatus, String), &'static str> {
+    use hephaestus_events::{ContentBlock, ToolCallId, ToolCallRef, ToolOutcome};
+    use hephaestus_tools::ops::EnvSpec;
+    struct Confirmed<'a>(&'a ToolCallRef);
+    impl crate::Approver for Confirmed<'_> {
+        fn request(&mut self, prompt: crate::ApprovalPrompt) -> crate::ApprovalDecision {
+            if prompt.call == *self.0 {
+                crate::ApprovalDecision::AllowOnce
+            } else {
+                crate::ApprovalDecision::Deny
+            }
+        }
+    }
+    let call = ToolCallRef {
+        id: ToolCallId::new(format!("comparison-{}", step.step)),
+        slot: 0,
+        name: crate::BASH_TOOL_NAME.into(),
+        args: serde_json::json!({"command":command}),
+    };
+    let mut sink = crate::MemorySink::new(session);
+    let clock = crate::SystemClock;
+    let denied = "The comparison was blocked by the tool policy or a hook.";
+    if crate::gate(
+        &mut sink,
+        &clock,
+        policy,
+        &mut Confirmed(&call),
+        hooks,
+        cwd,
+        &call,
+        step,
+    )
+    .map_err(|_| denied)?
+        != crate::GateOutcome::Proceed
+    {
+        return Err(denied);
+    }
+    if crate::auto_mode_unavailable_reason().is_some() {
+        return Err("An enforcing sandbox is required for comparison.");
+    }
+    // No shared temp or worktree write access, and no inherited API keys.
+    let sandbox = SandboxPolicy::new([cwd.to_owned()])
+        .map_err(|_| "Could not isolate the test directory.")?
+        .with_network(Network::Denied);
+    let mut env = std::collections::BTreeMap::new();
+    for name in [
+        "HOME",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_owned(), value);
+        }
+    }
+    env.insert("TMPDIR".into(), cwd.to_string_lossy().into_owned());
+    env.insert("CARGO_NET_OFFLINE".into(), "true".into());
+    // The global sccache wrapper connects to a shared daemon and fails
+    // under network isolation. Keep compiler output in each copy instead.
+    env.insert("RUSTC_WRAPPER".into(), String::new());
+    env.insert("RUSTC_WORKSPACE_WRAPPER".into(), String::new());
+    env.insert(
+        "CARGO_TARGET_DIR".into(),
+        cwd.join("target").to_string_lossy().into_owned(),
+    );
+    let result = SandboxedExec::with_policy(sandbox)
+        .execute(
+            ExecRequest {
+                command,
+                cwd,
+                env: EnvSpec::Exact(&env),
+                timeout: crate::config::EXEC_TIMEOUT,
+            },
+            true,
+        )
+        .map_err(|_| "Could not execute the comparison in a sandbox.")?;
+    let body = format!("{}\n{}", result.stdout, result.stderr);
+    let outcome = ToolOutcome::Ok {
+        content: vec![ContentBlock::text(body.clone())],
+    };
+    hooks
+        .post_tool_use(&mut sink, &clock, &call, &outcome, step)
+        .map_err(|_| denied)?;
+    Ok((result.status, body))
 }
 
 /// POSIX single-quote escaping: wrap `s` in `'…'`, and replace every embedded `'` with

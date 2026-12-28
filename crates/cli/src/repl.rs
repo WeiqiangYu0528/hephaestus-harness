@@ -49,6 +49,7 @@ pub fn handshake<R: BufRead, W: Write>(
             capabilities,
             workspace,
             build_id,
+            suggested_check: _,
         }) => {
             let _ = writeln!(
                 output,
@@ -546,6 +547,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                         session: session.clone(),
                         content: vec![ContentBlock::text(text)],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 )?;
@@ -955,6 +957,7 @@ fn dispatch<W: Write, CR: BufRead, CW: Write>(
                         session: session.clone(),
                         content: vec![],
                         effort: None,
+                        checks: None,
                         skills: vec![hephaestus_protocol::SkillInvocation { name, arguments }],
                     },
                 )?;

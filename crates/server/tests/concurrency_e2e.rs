@@ -243,6 +243,7 @@ impl Client {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -400,6 +401,7 @@ fn a_threaded_turn_completes_and_appends_workspace_snapshotted() {
                 session: session.clone(),
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -457,6 +459,7 @@ fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
                     session: session.clone(),
                     content: vec![ContentBlock::text("first")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             );
@@ -476,6 +479,7 @@ fn a_second_submit_on_a_busy_session_is_refused_with_no_new_events() {
                     session: session.clone(),
                     content: vec![ContentBlock::text("second, while busy")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             );
@@ -524,6 +528,7 @@ fn submitting_with_max_turns_already_at_zero_is_refused_immediately() {
                 session: session.clone(),
                 content: vec![ContentBlock::text("never runs")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -573,6 +578,7 @@ fn submit_turn_msg(id: u64, session: hephaestus_events::SessionId) -> ClientMess
             session,
             content: vec![ContentBlock::text("hello")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     }
@@ -1045,6 +1051,7 @@ fn a_second_sessions_submit_past_max_turns_is_refused_globally_and_appends_nothi
                     session: session_b.clone(),
                     content: vec![ContentBlock::text("second session, never runs")],
                     effort: None,
+                    checks: None,
                     skills: vec![],
                 },
             );
@@ -1361,4 +1368,300 @@ fn two_concurrent_turns_beat_a_generous_throughput_bound() {
          short of the ~2x a serial fallback would cost): two concurrent turns took \
          {median_two:.1}ms (median) vs one turn's {median_one:.1}ms (median) — ratio {ratio:.3}"
     );
+}
+
+#[test]
+fn verification_cannot_credit_a_pass_while_a_peer_shares_the_repository() {
+    use hephaestus_events::{CheckProcess, CheckUnavailable, CheckVerdict};
+    let root = unique_session_dir("shared-verification");
+    let subdir = root.join("src");
+    std::fs::create_dir(&subdir).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Hold the first session on an approval. No timing assumptions or outside writer needed.
+    let mut check = TimedQueueIngredients::asking_turn("check");
+    let Ok(hephaestus_core::ProviderEvent::ToolCallParsed { call, .. }) = &mut check[0][0] else {
+        panic!()
+    };
+    call.args = serde_json::json!({"command": "true"});
+    let ingredients = TimedQueueIngredients::new(
+        std::time::Duration::ZERO,
+        vec![
+            (
+                root.clone(),
+                vec![TimedQueueIngredients::asking_turn("peer")],
+            ),
+            (subdir.clone(), vec![check]),
+        ],
+    );
+    with_harness_ingredients(None, Box::new(ingredients), |client, _| {
+        client.initialize(1);
+        let peer = client.create_session(2, &root.to_string_lossy());
+        let session = client.create_session(3, &subdir.to_string_lossy());
+        client.submit_turn_and_expect_accepted(4, &peer, "hold");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.wait_for_journal_event(100, &peer, |j| {
+                matches!(j, JournalEvent::ApprovalRequested { .. })
+            });
+            client.send(
+                5,
+                Request::SubmitTurn {
+                    session: session.clone(),
+                    content: vec![ContentBlock::text("verify")],
+                    skills: vec![],
+                    effort: None,
+                    checks: Some(vec!["true".into()]),
+                },
+            );
+            assert!(matches!(
+                client.read_response(5),
+                Response::TurnSubmitted { .. }
+            ));
+            let events = client.wait_for_workspace_snapshotted(1000, &session);
+            let v = events
+                .iter()
+                .find_map(|e| match &e.body {
+                    EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+                        verification, ..
+                    }) => verification.as_deref(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(v.checks[0].process, CheckProcess::Exited { code: 0 });
+            assert_eq!(
+                v.checks[0].verdict,
+                CheckVerdict::Unavailable {
+                    reason: CheckUnavailable::ConcurrentWork
+                }
+            );
+        }));
+        client.send(
+            2000,
+            Request::Interrupt {
+                session: peer.clone(),
+            },
+        );
+        assert!(matches!(
+            client.read_response(2000),
+            Response::Interrupted { .. }
+        ));
+        client.wait_for_workspace_snapshotted(3000, &peer);
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+mod goals {
+    use super::*;
+    use hephaestus_events::{SessionId, SurfaceEvent, TurnId, UserOrigin};
+    use hephaestus_protocol::{GoalAction, GoalRequest, GoalStatus, GoalView};
+    use std::time::Duration;
+
+    fn scripted(replies: &[&str], test: impl FnOnce(&mut Client, SessionId)) {
+        let dir = unique_session_dir("goal");
+        let turns = replies
+            .iter()
+            .map(|s| TimedQueueIngredients::plain_turn(s))
+            .collect();
+        let scripts = TimedQueueIngredients::new(Duration::ZERO, vec![(dir.clone(), turns)]);
+        with_harness_ingredients(None, Box::new(scripts), |client, _| {
+            client.initialize(1);
+            let session = client.create_session(2, &dir.to_string_lossy());
+            test(client, session);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn start(session: &SessionId, max_attempts: u8, checks: &[&str]) -> Request {
+        Request::SubmitGoal {
+            session: session.clone(),
+            request: GoalRequest::Start {
+                objective: "Repair the parser".into(),
+                checks: checks.iter().map(|s| s.to_string()).collect(),
+                effort: None,
+                max_attempts,
+            },
+        }
+    }
+
+    fn control(client: &mut Client, session: &SessionId, action: GoalAction) -> Option<GoalView> {
+        client.send(
+            800,
+            Request::ControlGoal {
+                session: session.clone(),
+                action,
+            },
+        );
+        let Response::Goal { goal, .. } = client.read_response(800) else {
+            panic!("missing goal")
+        };
+        goal
+    }
+
+    fn finished(client: &mut Client, session: &SessionId, turn: u32) -> GoalView {
+        client.wait_for_journal_event(
+            100,
+            session,
+            |e| matches!(e, JournalEvent::WorkspaceSnapshotted { turn: t, .. } if t.0 == turn),
+        );
+        control(client, session, GoalAction::Get).unwrap()
+    }
+
+    #[test]
+    fn continues_without_a_client_prompt_and_releases_the_session() {
+        scripted(
+            &[
+                "Fixed one case.",
+                "All cases work.\nGoal complete.",
+                "Unrelated answer.",
+            ],
+            |client, session| {
+                client.send(3, start(&session, 5, &[]));
+                assert!(matches!(
+                    client.read_response(3),
+                    Response::TurnSubmitted { .. }
+                ));
+                let goal = finished(client, &session, 1);
+                assert_eq!(goal.attempt, 2);
+                assert_eq!(goal.status, GoalStatus::Complete);
+                assert!(goal.detail.contains("No checks"));
+                client.submit_turn_and_expect_accepted(4, &session, "Another question");
+                let events = client.wait_for_journal_event(400, &session, |e| {
+                    matches!(
+                        e,
+                        JournalEvent::WorkspaceSnapshotted {
+                            turn: TurnId(2),
+                            ..
+                        }
+                    )
+                });
+                assert!(events.iter().any(|e| matches!(&e.body, EventBody::Surface(
+                SurfaceEvent::UserMessage(m)) if m.step.turn == TurnId(1) && m.origin == UserOrigin::FollowUp)));
+                assert_eq!(control(client, &session, GoalAction::Get), Some(goal));
+                assert_seq_gap_free(&events);
+            },
+        );
+    }
+
+    #[test]
+    fn an_unrun_check_overrides_a_completion_claim_and_stops_at_the_limit() {
+        scripted(&["Goal complete.", "Goal complete."], |client, session| {
+            for limit in [0, 21] {
+                client.send(3, start(&session, limit, &[]));
+                client.read_error(3);
+            }
+            client.send(4, start(&session, 2, &["cargo test"]));
+            client.read_response(4);
+            let goal = finished(client, &session, 1);
+            assert_eq!(goal.status, GoalStatus::Exhausted);
+            assert_eq!(goal.attempt, 2);
+            assert!(goal.detail.contains("did not run"));
+            client.send(
+                5,
+                Request::SubmitGoal {
+                    session: session.clone(),
+                    request: GoalRequest::Resume { turn: goal.turn },
+                },
+            );
+            client.read_error(5);
+            assert!(control(client, &session, GoalAction::Clear { start: goal.start }).is_none());
+        });
+    }
+
+    #[test]
+    fn ordinary_stop_and_clear_disarm_a_goal_while_the_provider_is_pending() {
+        for clear in [false, true] {
+            let gate = TurnGate::new();
+            with_harness_ingredients(
+                None,
+                Box::new(GatedIngredients(gate.clone())),
+                |client, cwd| {
+                    client.initialize(1);
+                    let session = client.create_session(2, &cwd.to_string_lossy());
+                    client.send(3, start(&session, 3, &[]));
+                    client.read_response(3);
+                    let goal = control(client, &session, GoalAction::Get).unwrap();
+                    client.send(
+                        4,
+                        Request::ControlGoal {
+                            session: session.clone(),
+                            action: GoalAction::Clear { start: TurnId(10) },
+                        },
+                    );
+                    client.read_error(4);
+                    if clear {
+                        assert!(
+                            control(client, &session, GoalAction::Clear { start: goal.start })
+                                .is_none()
+                        );
+                    } else {
+                        client.send(
+                            5,
+                            Request::Interrupt {
+                                session: session.clone(),
+                            },
+                        );
+                        assert!(matches!(
+                            client.read_response(5),
+                            Response::Interrupted { .. }
+                        ));
+                    }
+                    gate.release();
+                    client.wait_for_workspace_snapshotted(100, &session);
+                    let saved = control(client, &session, GoalAction::Get);
+                    if clear {
+                        assert!(saved.is_none());
+                    } else {
+                        let paused = saved.unwrap();
+                        assert_eq!((paused.status, paused.attempt), (GoalStatus::Paused, 1));
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_goal_requires_explicit_resume_and_preserves_the_budget() {
+        scripted(
+            &[
+                "Missing fixture.\nGoal blocked.",
+                "Restored.\nGoal complete.",
+            ],
+            |client, session| {
+                client.send(3, start(&session, 2, &[]));
+                client.read_response(3);
+                let goal = finished(client, &session, 0);
+                assert_eq!(goal.status, GoalStatus::Blocked);
+                client.send(4, start(&session, 5, &[]));
+                client.read_error(4);
+                client.send(
+                    5,
+                    Request::SubmitGoal {
+                        session: session.clone(),
+                        request: GoalRequest::Resume { turn: goal.turn },
+                    },
+                );
+                client.read_response(5);
+                let final_goal = finished(client, &session, 1);
+                assert_eq!(final_goal.status, GoalStatus::Complete);
+                assert_eq!(
+                    (
+                        final_goal.start,
+                        final_goal.attempt,
+                        final_goal.max_attempts
+                    ),
+                    (goal.start, 2, 2)
+                );
+            },
+        );
+    }
 }

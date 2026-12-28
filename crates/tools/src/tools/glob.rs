@@ -132,6 +132,9 @@ impl Tool for Glob {
 
     fn render_result(&self, _args: &serde_json::Value, result: ResultView<'_>) -> String {
         match result {
+            ResultView::Ok { body } if crate::walk::partial_scan(body) => {
+                "Partial search · some paths were unreadable".to_string()
+            }
             ResultView::Ok { body } => first_bracket_note(body)
                 .unwrap_or_else(|| format!("{} lines", body.lines().count())),
             ResultView::Failed { message, .. } => message.to_string(),

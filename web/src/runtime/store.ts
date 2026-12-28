@@ -18,7 +18,24 @@ import type { AppEvent, AppState, Effect } from "./reducer";
 // per `UI_RUNTIME_ALLOWED_MODULES`).
 export type { Connected } from "./connection";
 
-export type { AppEvent, AppState, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SessionTurnState, SkillsCatalog, TurnState } from "./reducer";
+export { elapsedRequestSeconds, subscribeToSeconds } from "./requestClock";
+
+// Only the open session has an event subscription. While watching another
+// active team in the sidebar, recheck its status every two seconds.
+export function scheduleAgentRefresh(refresh: () => void): () => void {
+  const timer = setTimeout(refresh, 2000);
+  return () => clearTimeout(timer);
+}
+
+/** Give a burst of typing 180 ms to settle before looking through saved sessions.
+ * Clearing the field invalidates the previous lookup on the next task. */
+export function scheduleSessionSearch(query: string, send: (query: string) => void): () => void {
+  const timer = setTimeout(() => send(query), query ? 180 : 0);
+  return () => clearTimeout(timer);
+}
+export type { ModelActivity } from "../projection/trace";
+
+export type { AppEvent, AppState, TeamHistory, EditPreview, SessionSearch, BannerContent, ConnectionStatus, EntryNotice, EntryState, PendingAttachment, SessionStatus, SessionTurnState, SkillsCatalog, TurnState } from "./reducer";
 export {
   approvalsForActiveSession,
   attemptsOf,
@@ -36,6 +53,7 @@ export {
   questionsForActiveSession,
   rememberedApprovalsBusy,
   restoreBusy,
+  sessionCaughtUpToReady,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
@@ -72,6 +90,8 @@ export { CURSOR_CONTROL_NOTICE, renderAnsi } from "../projection/ansi";
 // are the types the approval panel's props are branded with (Task 13's own ruling) -- neither
 // task's own file list names `runtime/store.ts`, but Constraint 14's `ui/` row leaves no other
 // legal path for a `projection/` VALUE to reach `ui/` at all.
+export { processText } from "../projection/toolExecution";
+export { truncateSummary } from "../projection/tools";
 export type { SanitizeFlags, SanitizeProfile, Sanitized } from "../projection/sanitize";
 export { NON_ASCII_WARNING, escapedNoticeFor, mergeSanitizeFlags, sanitize } from "../projection/sanitize";
 // Task 13's own approval-queue domain: `ui/ApprovalTakeover.tsx` needs the queue's own type and

@@ -62,6 +62,15 @@ pub(crate) const POLICY_LABEL: &str = "tool-policy";
 /// One unit of work from a reader thread (spec §6.4.3), now carrying its origin
 /// (docs/design/protocol-amendments-gui.md §1.3, plan Task 3).
 pub enum Inbound {
+    /// Non-durable UI observation, delivered only while the originating turn is live.
+    Progress {
+        /// Subscriber scope.
+        session: SessionId,
+        /// Prevent an old worker from reporting into the next turn.
+        turn: hephaestus_events::TurnId,
+        /// The observation, keyed to a durable request or result.
+        progress: hephaestus_protocol::TurnProgress,
+    },
     /// A connection arrived. Its reader thread sends this first, exactly once, before any
     /// frame — and hands over the `Sender` its own writer thread drains: connection
     /// lifecycle is an inbound frame, not a shared registry (Ruling A1). **Rejected
@@ -210,6 +219,7 @@ impl InboundChannel {
 /// `turn` happens to be `None` at the moment `transport::dispatch_loop` is spawned onto its
 /// own thread — breaking Global Constraint 8.
 struct TurnContext {
+    checks: Option<std::sync::Arc<crate::verification::Checks>>,
     /// The session the running turn belongs to — a control frame naming any other session is
     /// refused with `NoActiveTurn` (spec §6.4.5b's same-session rule).
     session: SessionId,
@@ -524,10 +534,21 @@ impl ControlInbox {
     /// this as one of the two changes required.
     pub(crate) fn begin_turn(&mut self, session: SessionId, drain_mode: DrainMode) {
         self.turn = Some(TurnContext {
+            checks: None,
             session,
             drain_mode,
             pending_steers: VecDeque::new(),
         });
+    }
+
+    pub(crate) fn set_turn_checks(
+        &mut self,
+        checks: Option<std::sync::Arc<crate::verification::Checks>>,
+    ) {
+        self.turn
+            .as_mut()
+            .expect("begin_turn installs the context")
+            .checks = checks;
     }
 
     /// Clears the turn context after `run_turn` returns. A leftover pending steer here means
@@ -660,8 +681,8 @@ impl ControlInbox {
     ) {
         let (connection, msg) = match inbound {
             Inbound::Frame { connection, msg } => (connection, msg),
-            malformed @ Inbound::Malformed { .. } => {
-                self.deferred.push_back(malformed);
+            deferred @ (Inbound::Malformed { .. } | Inbound::Progress { .. }) => {
+                self.deferred.push_back(deferred);
                 return;
             }
             // Fix 2 (adversarial review 2026-08-25), extended by plan Task 4: this used to be
@@ -1164,6 +1185,16 @@ impl ControlInbox {
         let approval = ApprovalId(self.next_approval);
         self.next_approval += 1;
         let wire_prompt = WireApprovalPrompt {
+            matched_check: self
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.checks.as_ref())
+                .and_then(|checks| checks.matched_command(&prompt)),
+            check_mismatch: self
+                .turn
+                .as_ref()
+                .and_then(|t| t.checks.as_ref())
+                .and_then(|checks| checks.mismatch(&prompt)),
             call: prompt.call.id,
             // The WHAT, carried through unnarrowed (spec §6.4.5a, amended 2026-08-22).
             // This used to stop at `call`, dropping the `name`/`args` `core`'s
@@ -2708,6 +2739,8 @@ mod tests {
             approval: ApprovalId(1),
             session: session.clone(),
             prompt: WireApprovalPrompt {
+                check_mismatch: None,
+                matched_check: None,
                 call: ToolCallId::new("t1"),
                 name: "bash".to_string(),
                 args: serde_json::json!({}),

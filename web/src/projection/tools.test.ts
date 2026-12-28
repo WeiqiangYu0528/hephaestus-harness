@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ContentBlock } from "../wire/generated/ContentBlock";
-import { PREVIEW_LINES, SUMMARY_MAX_CHARS, argsSummary, previewOf, textOf, truncateSummary } from "./tools";
+import { PREVIEW_LINES, SUMMARY_MAX_CHARS, argsSummary, cardSummary, partialSearch, splitOutput, previewOf, textOf, truncateSummary } from "./tools";
 
 function text(t: string): ContentBlock {
   return { type: "text", text: t };
@@ -172,4 +172,34 @@ describe("textOf", () => {
     ];
     expect(textOf(blocks)).toBe("kept");
   });
+});
+
+describe("tool card source text", () => {
+  it("keeps generated marks out of strict checks and counts a final newline once", () => {
+    const ascii = "printf " + "x".repeat(90);
+    const command = cardSummary("bash", { command: "first\n" + ascii });
+    expect(command.summary).toMatch(/⏎ .*…$/);
+    expect(command.summaryFlags?.nonAscii).toBe(false);
+    const { preview, moreOutput } = splitOutput("a\nb\nc\nd\ne\n");
+    expect(preview).toEqual(["a", "b", "c"]);
+    expect(moreOutput).toMatchObject({ total: 5, text: "d\ne", flags: { nonAscii: false } });
+    expect(splitOutput("a\nb\nc\n").moreOutput).toBeUndefined();
+  });
+
+  it("still flags a literal ellipsis or controls beyond either truncation boundary", () => {
+    const command = cardSummary("bash", { command: "x".repeat(90) + "…\u200b" });
+    expect(command.summaryFlags).toMatchObject({ zeroWidth: true, nonAscii: true });
+    const { moreOutput } = splitOutput("x\ny\nz\n… (+8 more lines)\n\u202Efile");
+    expect(moreOutput?.flags).toMatchObject({ nonAscii: true, bidi: true });
+    expect(moreOutput?.text).toContain("⟨U+202E⟩file");
+    expect(moreOutput?.text).not.toContain("\u202E");
+  });
+});
+
+it("warns about partial searches even when the warning is below the preview", () => {
+  const result = "a\nb\nc\nd\n[skipped 2 unreadable directories]";
+  expect(partialSearch("glob", result)).toBe(true);
+  expect(partialSearch("grep", "a\n[skipped 1 unreadable files]\n")).toBe(true);
+  expect(partialSearch("grep", "[skipped 3 binary files]")).toBe(false);
+  expect(partialSearch("bash", result)).toBe(false);
 });

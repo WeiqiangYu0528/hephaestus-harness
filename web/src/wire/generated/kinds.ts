@@ -87,11 +87,21 @@ export const REQUEST_METHODS = [
   "approval/remembered",
   "session/fork",
   "workspace/undoRestore",
+  "models/warm",
+  "turn/compare",
+  "turn/preview",
+  "team/activity",
+  "team/mode",
+  "team/submit",
+  "goal/submit",
+  "goal/control",
+  "session/search",
 ] as const;
 
 /** Mirrors `Notification::METHODS` (`crates/protocol/src/rpc.rs`). */
 export const NOTIFICATION_METHODS = [
   "stream/event",
+  "turn/progress",
   "approval/request",
   "approval/resolved",
   "question/request",
@@ -178,9 +188,15 @@ export const RESPONSE_KINDS = [
   "remembered_approvals",
   "session_forked",
   "workspace_restored",
+  "model_warmth",
+  "test_comparison",
+  "goal",
+  "team_activity",
+  "team_mode",
+  "session_matches",
 ] as const;
 
 /** Mirrors `PROTOCOL_VERSION` (`crates/protocol/src/lib.rs`) -- the client pins the
  * protocol version it speaks and never writes this number down a second time by hand
  * (Global Constraint 6). */
-export const PROTOCOL_VERSION = 29;
+export const PROTOCOL_VERSION = 39;

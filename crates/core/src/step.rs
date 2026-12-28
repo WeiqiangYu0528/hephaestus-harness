@@ -130,11 +130,14 @@ pub enum StepError {
     /// The provider's terminal `Err` (from `stream`, or from a pre-stream `shape` failure),
     /// carrying the `ErrorClass` the ladder classifies on.
     Provider(ProviderError),
+    /// The live turn was stopped before the assistant message was committed.
+    Stopped,
 }
 
 impl std::fmt::Display for StepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StepError::Stopped => write!(f, "turn stopped"),
             StepError::Sink(err) => write!(f, "{err}"),
             StepError::Provider(err) => write!(f, "provider error: {}", err.message),
         }
@@ -207,7 +210,41 @@ fn tool_outcome_for(ctx: &ModelContext, step: StepId, slot: u16) -> ToolOutcome 
 #[allow(clippy::too_many_arguments)]
 pub fn run_step<'a>(
     sink: &mut dyn EventSink,
-    clock: &dyn Clock,
+    clock: &'a dyn Clock,
+    provider: &dyn Provider,
+    tools: &'a [Box<dyn Tool>],
+    tool_ctx: &'a ToolContext<'a>,
+    policy: &dyn Policy,
+    approver: &mut dyn Approver,
+    hooks: &mut dyn ToolHooks,
+    witness: &mut Option<PrefixWitness>,
+    after_transport_retry: bool,
+    step: StepId,
+    cfg: &SessionConfig,
+    delegate: &mut Option<&mut dyn Delegate>,
+) -> Result<StepOutcome, StepError> {
+    run_step_interruptible(
+        sink,
+        clock,
+        provider,
+        tools,
+        tool_ctx,
+        policy,
+        approver,
+        hooks,
+        witness,
+        after_transport_retry,
+        step,
+        cfg,
+        delegate,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_step_interruptible<'a>(
+    sink: &mut dyn EventSink,
+    clock: &'a dyn Clock,
     provider: &dyn Provider,
     tools: &'a [Box<dyn Tool>],
     tool_ctx: &'a ToolContext<'a>,
@@ -235,7 +272,12 @@ pub fn run_step<'a>(
     // reborrow-at-the-call-site each time (`dispatch::run_delegated`'s own doc has the full
     // argument).
     delegate: &mut Option<&mut dyn Delegate>,
+    interrupt: Option<&hephaestus_providers::TurnInterrupt>,
 ) -> Result<StepOutcome, StepError> {
+    let stopped = || interrupt.is_some_and(hephaestus_providers::TurnInterrupt::requested);
+    if stopped() {
+        return Err(StepError::Stopped);
+    }
     let ctx = sink.context().map_err(StepError::Sink)?;
     let shaped = provider
         .shape(&ctx, &cfg.params, sink.blobs())
@@ -270,6 +312,9 @@ pub fn run_step<'a>(
         .map_err(StepError::Sink)?;
     }
 
+    if stopped() {
+        return Err(StepError::Stopped);
+    }
     let stream = into_terminal_stream(provider.stream(&shaped));
     // `shaped.body` is never needed again; `shaped.diagnostics` already was (it's `Copy`).
     // Only the witness survives past this point, for cache-break attribution below.
@@ -286,6 +331,11 @@ pub fn run_step<'a>(
         let mut finished: Option<(StopReason, Option<Usage>, CacheObservation)> = None;
 
         for event in stream {
+            // Includes an I/O error raised to wake a stalled read. Never retry it.
+            // Dropping the stream closes it. The scope joins speculative reads.
+            if stopped() {
+                return Err(StepError::Stopped);
+            }
             match event.map_err(StepError::Provider)? {
                 // Live notifications only (providers spec §3.2) — nothing durable, nothing
                 // this loop needs to act on.
@@ -331,6 +381,7 @@ pub fn run_step<'a>(
                             scope,
                             tool,
                             tool_ctx,
+                            clock,
                             call.clone(),
                         )));
                     }
@@ -371,6 +422,9 @@ pub fn run_step<'a>(
             }
         }
 
+        if stopped() {
+            return Err(StepError::Stopped);
+        }
         let (stop_reason, usage, cache) = finished.ok_or_else(|| {
             StepError::Provider(ProviderError {
                 class: hephaestus_events::ErrorClass::Internal,
@@ -410,6 +464,9 @@ pub fn run_step<'a>(
         // its declared calls; only the calls' dispatch and execution are skipped. Task 7's
         // `void_batch` (not this task) is what pairs every declared call with a
         // `Synthetic { TruncatedBatch }` result once this returns.
+        if stopped() {
+            return Err(StepError::Stopped);
+        }
         sink.append(
             clock.now(),
             EventBody::Surface(SurfaceEvent::AssistantMessage(AssistantMessage {
@@ -458,6 +515,12 @@ pub fn run_step<'a>(
                     // speculation never starts on `Ask`/`Deny`) above, so re-gating it here
                     // would be redundant at best and, for a call that could never have been an
                     // `Ask` in the first place, a bug if it silently were.
+                    if stopped() {
+                        orchestrator::abort_call(sink, clock, step, call)
+                            .map_err(StepError::Sink)?;
+                        denied.insert(call.id.clone());
+                        continue;
+                    }
                     match orchestrator::gate(
                         sink,
                         clock,
@@ -473,6 +536,11 @@ pub fn run_step<'a>(
                         GateOutcome::Denied => {
                             // `orchestrator::gate` already appended the paired
                             // `Synthetic` `ToolResult` for this call; nothing more to do.
+                            denied.insert(call.id.clone());
+                        }
+                        GateOutcome::Proceed if stopped() => {
+                            orchestrator::abort_call(sink, clock, step, call)
+                                .map_err(StepError::Sink)?;
                             denied.insert(call.id.clone());
                         }
                         GateOutcome::Proceed => {
@@ -494,6 +562,7 @@ pub fn run_step<'a>(
                                             scope,
                                             tool,
                                             tool_ctx,
+                                            clock,
                                             call.clone(),
                                         )));
                                     }
@@ -518,6 +587,11 @@ pub fn run_step<'a>(
                     Pending::Spawned(r) => {
                         dispatch::join_and_record(r, sink, clock, tool_ctx.fs, cfg, step)
                             .map_err(StepError::Sink)?;
+                    }
+                    Pending::Inline(call) if stopped() => {
+                        orchestrator::abort_call(sink, clock, step, &call)
+                            .map_err(StepError::Sink)?;
+                        denied.insert(call.id.clone());
                     }
                     Pending::Inline(call) => {
                         dispatch::run_delegated(

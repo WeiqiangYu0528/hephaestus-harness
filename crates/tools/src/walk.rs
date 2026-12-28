@@ -165,12 +165,36 @@ impl GlobMatcher {
                     at_segment_start = true;
                 }
                 '*' => {
-                    re_src.push_str(if at_segment_start {
-                        "[^/.][^/]*"
-                    } else {
-                        "[^/]*"
-                    });
                     i += 1;
+                    if at_segment_start {
+                        // Rust regex has no lookahead. Split on whether the first
+                        // star consumes a character. For the empty case the next
+                        // atom itself must exclude a dot (including ? and ranges).
+                        while chars.get(i) == Some(&'*') {
+                            i += 1;
+                        }
+                        match chars.get(i) {
+                            None | Some('/' | '.') => re_src.push_str("[^/.][^/]*"),
+                            Some('?') => {
+                                re_src.push_str("[^/.][^/]*");
+                                i += 1;
+                            }
+                            Some('[') => {
+                                let end =
+                                    chars[i..].iter().position(|c| *c == ']').ok_or_else(|| {
+                                        format!("invalid glob pattern {pattern:?}: unclosed class")
+                                    })? + i
+                                        + 1;
+                                let class: String = chars[i..end].iter().collect();
+                                re_src.push_str(&format!("(?:[^/.][^/]*{class}|[{class}&&[^/.]])"));
+                                i = end;
+                            }
+                            // A non-dot literal can safely start the segment.
+                            Some(_) => re_src.push_str("(?:[^/.][^/]*)?"),
+                        }
+                    } else {
+                        re_src.push_str("[^/]*");
+                    }
                     at_segment_start = false;
                 }
                 '?' => {
@@ -213,6 +237,14 @@ impl GlobMatcher {
     }
 }
 
+/// Keep an incomplete scan distinguishable from a clean miss in collapsed output.
+pub(crate) fn partial_scan(body: &str) -> bool {
+    body.lines().next_back().is_some_and(|line| {
+        line.starts_with("[skipped ")
+            && (line.ends_with(" unreadable files]") || line.ends_with(" unreadable directories]"))
+    })
+}
+
 /// A NUL byte in the first `BINARY_SNIFF_BYTES` bytes of a file means "binary". Shared with
 /// `read`/`grep`.
 pub fn looks_binary(prefix: &[u8]) -> bool {
@@ -223,6 +255,81 @@ pub fn looks_binary(prefix: &[u8]) -> bool {
 mod tests {
     use super::*;
     use crate::testutil::{FailOn, FailingFs, TempDir};
+
+    #[test]
+    fn leading_star_can_be_empty_without_exposing_dotfiles() {
+        for pattern in [
+            "**/*test*.py",
+            "**/*?est*.py",
+            "**/*[.t]est*.py",
+            "**/*[a-z]est*.py",
+        ] {
+            let m = GlobMatcher::compile(pattern).unwrap();
+            for name in [
+                "test_guests.py",
+                "nested/test_guests.py",
+                "my_test_guests.py",
+            ] {
+                assert!(m.is_match(name), "{pattern} should find {name}");
+            }
+            for name in [".est.py", ".test.py", "nested/.test_guests.py"] {
+                assert!(!m.is_match(name), "{pattern} should skip {name}");
+            }
+        }
+        assert!(!GlobMatcher::compile("*.py").unwrap().is_match(".py"));
+        assert!(
+            GlobMatcher::compile("**/.test*.py")
+                .unwrap()
+                .is_match(".test.py")
+        );
+    }
+
+    #[test]
+    fn both_search_tools_find_the_guest_tests() {
+        use crate::{
+            testutil::ctx,
+            tool::Tool,
+            tools::{glob::Glob, grep::Grep},
+        };
+        let dir = TempDir::new("guest-search");
+        for file in [
+            "test_guests.py",
+            "my_test_guests.py",
+            "lib/test_guests.py",
+            ".test_guests.py",
+        ] {
+            dir.write(file, "needle");
+        }
+        let local = crate::ops::local::LocalFsOperations;
+        let context = ctx(dir.path(), &local);
+        let pattern = "**/*test*.py";
+        let glob = Glob
+            .execute(&context, serde_json::json!({"pattern":pattern}))
+            .unwrap();
+        let grep = Grep
+            .execute(
+                &context,
+                serde_json::json!({"mode":"files","glob":pattern,"pattern":"needle"}),
+            )
+            .unwrap();
+        for result in [glob, grep] {
+            assert_eq!(
+                result.body.lines().take(3).collect::<Vec<_>>(),
+                ["lib/test_guests.py", "my_test_guests.py", "test_guests.py"]
+            );
+            assert!(!result.body.contains(".test_guests.py"));
+        }
+    }
+
+    #[test]
+    fn partial_scan_distinguishes_misses_from_inaccessible_paths() {
+        assert!(partial_scan(
+            "[no matches]\n[skipped 1 unreadable directories]"
+        ));
+        assert!(partial_scan("[skipped 2 unreadable files]"));
+        assert!(!partial_scan("[no matches]"));
+        assert!(!partial_scan("[skipped 1 binary files]"));
+    }
 
     // ---- GlobMatcher (pure, no filesystem) ----
 

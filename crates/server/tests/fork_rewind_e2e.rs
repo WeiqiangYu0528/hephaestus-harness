@@ -342,6 +342,7 @@ impl Bare {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         });
         assert!(
@@ -1766,6 +1767,7 @@ impl Client {
                 session: session.clone(),
                 content: vec![ContentBlock::text("go")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ) {

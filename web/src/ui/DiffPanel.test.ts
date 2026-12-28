@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import { DIFF_LINE_CLASS, DiffPanel, DiffPanelView, classifyDiffLines, deltaFigureOf, diffCollapsedLine, honestyLineForNoSnapshot } from "./DiffPanel";
 import type { DiffLineKind, WorkspaceSnapshottedItem } from "./DiffPanel";
+import { findFailure, indexReview, lineKey, reviewKey } from "./reviewLines";
 import { sanitize } from "../runtime/store";
 import type { DiffFetchState } from "../runtime/store";
 import type { FileChange } from "../wire/generated/FileChange";
@@ -100,6 +101,45 @@ describe("classifyDiffLines -- position-tracked, not prefix-only (diffs-plan.md 
 
   it("an empty string classifies to no lines at all", () => {
     expect(classifyDiffLines("")).toEqual([]);
+  });
+});
+
+describe("review locations", () => {
+  const lines = classifyDiffLines([
+    'diff --git a/test.py b/test.py', '--- a/test.py', '+++ b/test.py',
+    '@@ -2 +2 @@', '-old', '+new',
+    'diff --git a/tests/test.py b/tests/test.py', '--- a/tests/test.py', '+++ b/tests/test.py',
+    '@@ -2 +2 @@', '-old', '+new',
+    '@@ -25,2 +26,3 @@', ' context', '+extra', '-before', '+after',
+  ].join("\n"));
+  const index = indexReview(lines);
+
+  it("keeps both hunk counters and chooses the most specific path", () => {
+    expect(index.locations.get(15)).toEqual({ file: 1, line: 26, side: "base" });
+    expect(index.locations.get(16)).toEqual({ file: 1, line: 28, side: "head" });
+    expect(findFailure(index, ['  File "/work/tests/test.py", line 2, in test_math'])).toBe(11);
+    expect(findFailure(index, ['  File "tests/test.py", line 28'])).toBe(16);
+    expect(findFailure(index, ['  File "tests/test.py", line 21'])).toBeNull();
+    expect(findFailure(index, ['  File "mytest.py", line 2'])).toBeNull();
+  });
+
+  it("decodes quoted Git headers and accepts Cargo panic locations", () => {
+    const quoted = indexReview(classifyDiffLines([
+      'diff --git a/demo.rs b/demo.rs', '--- /dev/null', '+++ "b/tests/caf\\303\\251.rs"',
+      '@@ -0,0 +1 @@', '+assert!(false);',
+    ].join("\n")));
+    expect(quoted.files[0]?.path).toBe("tests/café.rs");
+    expect(findFailure(quoted, ["thread 'demo' (42) panicked at tests/café.rs:1:5:"])).toBe(4);
+  });
+
+  it("keeps the two sides of a line and different revisions separate", () => {
+    const file = { path: "test.py", start: 0, test: true };
+    const line = { file: 0, line: 2 };
+    expect(lineKey(file, {...line, side:"base"})).not.toBe(lineKey(file, {...line, side:"head"}));
+    const snapshot = (head: string) => snapshotItem({
+      status: "captured", root: "/proj", base: "a".repeat(40) as never, head: head.repeat(40) as never,
+    });
+    expect(reviewKey(snapshot("b"))).not.toBe(reviewKey(snapshot("c")));
   });
 });
 
@@ -256,6 +296,7 @@ function renderView(item: WorkspaceSnapshottedItem, over: { expanded?: boolean; 
       diffState: over.diffState,
       onViewDiff: () => undefined,
       expanded: over.expanded ?? false,
+      onDismissReview: over.diffState?.kind === "loaded" ? () => undefined : undefined,
       onToggle: () => undefined,
     }),
   );
@@ -276,7 +317,7 @@ describe("DiffPanelView -- the hooks `tests/e2e/diff.spec.ts` reads survive the 
     expect(markup).toContain("1 file changed, +3 -1");
     expect(markup).not.toContain("<ul");
     expect(markup).not.toContain("<pre");
-    expect(markup).not.toContain("data-diff-action");
+    expect(markup).toContain('data-diff-action="view"');
   });
 
   it("the stateful DiffPanel starts collapsed", () => {
@@ -352,9 +393,9 @@ describe("DiffPanelView -- the resolved diff text: ONE font-mono <pre> on the we
 
   it("added lines are bg-tint-good, removed lines bg-tint-bad, and the @@ hunk line is not the accent", () => {
     const markup = withDiff(loaded(DIFF_TEXT));
-    expect(markup).toMatch(/<div class="[^"]*bg-tint-good[^"]*">\+new line<\/div>/);
-    expect(markup).toMatch(/<div class="[^"]*bg-tint-bad[^"]*">-old line<\/div>/);
-    expect(markup).toMatch(/<div class="[^"]*">@@ -1 \+1 @@<\/div>/);
+    expect(markup).toMatch(/<div [^>]*bg-tint-good[^>]*>(?:(?!<\/div>).)*\+new line<\/span>/);
+    expect(markup).toMatch(/<div [^>]*bg-tint-bad[^>]*>(?:(?!<\/div>).)*-old line<\/span>/);
+    expect(markup).toMatch(/<div [^>]*bg-surface-field[^>]*><span [^>]*>@@ -1 \+1 @@<\/span>/);
     expect(markup).not.toContain("accent");
   });
 
@@ -367,7 +408,7 @@ describe("DiffPanelView -- the resolved diff text: ONE font-mono <pre> on the we
 
   it("loading: a polite status line with the spinner (--live), not an accent-coloured word", () => {
     const markup = withDiff({ kind: "loading" });
-    expect(markup).toMatch(/<p role="status"[^>]*>/);
+    expect(markup).toMatch(/<span role="status"[^>]*>/);
     expect(markup).toContain("loading diff…");
     expect(markup).toContain("text-live");
     expect(markup).not.toContain("text-accent");
@@ -404,5 +445,49 @@ describe("DiffPanelView -- the look carries no retired class names and no upperc
       expect(markup).not.toContain("tracking-");
       expect(markup).not.toContain("font-label");
     }
+  });
+});
+
+describe("verification beside the turn diff", () => {
+  type Evidence = NonNullable<WorkspaceSnapshottedItem["verification"]>;
+  const tree = "a".repeat(40) as never;
+  const evidence: Evidence = {
+    end: "completed", historical: false, cwd: "/repo", head_tree: tree,
+    checks: [{
+      command: "cargo test", step: { turn: 1 as never, step: 2 },
+      process: { kind: "exited", code: 0 }, before: tree, after: tree, verdict: { status: "passed" },
+    }],
+  };
+  function render(change: Partial<Evidence> = {}): string {
+    return renderView({ ...capturedItem([]), verification: { ...evidence, ...change } });
+  }
+
+  it("shows the command, cwd, process status and content identity for a verified patch", () => {
+    const html = render();
+    for (const fact of ['data-verification="passed"', "cargo test", "/repo", "Exit 0", "tree aaaaaaaa", "At turn end"]) {
+      expect(html).toContain(fact);
+    }
+  });
+
+  it("separates budget, interruption and historical results from current completion", () => {
+    for (const end of ["aborted", "max_steps", "error", "interrupted", null] as const) {
+      expect(render({ end })).not.toContain('data-verification="passed"');
+    }
+    expect(render({ end: "max_steps" })).toContain("Step budget exhausted");
+    expect(render({ historical: true })).toContain('data-verification="historical"');
+    expect(render({ historical: true })).not.toContain("text-good");
+  });
+
+  it("shows why a zero exit was inconclusive and never gives partial success a green mark", () => {
+    const check = evidence.checks[0]!;
+    const html = render({ checks: [check, {
+      ...check, command: "cargo fmt --check", verdict: { status: "unavailable", reason: "concurrent_work" },
+    }] });
+    expect(html).toContain("Another turn or tool");
+    expect(html).toContain("1/2 passed");
+    expect(html).not.toContain("text-good");
+    const failed = render({ checks: [{ ...check, process: { kind: "timed_out" }, verdict: { status: "failed" } }] });
+    expect(failed).toContain("Timed out");
+    expect(failed).toContain("Blocked by failed checks");
   });
 });

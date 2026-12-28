@@ -35,6 +35,10 @@ impl<T: Transport> AnthropicProvider<T> {
 }
 
 impl<T: Transport> Provider for AnthropicProvider<T> {
+    fn set_interrupt(&mut self, interrupt: crate::TurnInterrupt) {
+        self.transport.set_interrupt(interrupt);
+    }
+
     fn name(&self) -> &str {
         &self.config.name
     }

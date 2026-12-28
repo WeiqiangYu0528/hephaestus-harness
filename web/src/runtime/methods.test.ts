@@ -157,10 +157,7 @@ describe("checkPartition (generic, tested against synthetic fixtures before trus
 });
 
 // ---------------------------------------------------------------------------------------
-// The real production partition, and the arithmetic Task 18's own text says is "checkable by
-// hand and should be, once": `Request::METHODS` holds 21 entries today (unchanged since
-// diffs-plan.md Task 8 added `turn/diff` -- compaction-plan.md Task 12 RE-buckets `turn/compact`
-// from `NEVER` to `SLOT_BOUND` without adding a method); the buckets are 13 + 3 + 5 = 21.
+// The protocol is partitioned exactly once across these three sets.
 // ---------------------------------------------------------------------------------------
 
 describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS, pairwise disjoint", () => {
@@ -168,12 +165,12 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect(partitionInvariants()).toEqual({ overlaps: [], unbucketed: [], phantom: [] });
   });
 
-  it("the arithmetic: 22 + 4 + 3 = 29 = REQUEST_METHODS.length (the MCP-in-Settings spec's mcp/servers entered NEVER as a brand-new method and the Settings sheet's MCP servers group RE-BUCKETED it to SLOT_BOUND in the same commit as its sender; the ask_user spec's question/respond then arrived with its sender, the question card, and went straight into CONTROL; the T2a brief's approval/remembered entered NEVER, pending its own web task, and the T2b brief's Remembered approvals section RE-BUCKETED it to SLOT_BOUND in the same commit as its sender: 19 + 4 + 4 = 27 becomes 20 + 4 + 3 = 27; the T1b brief's session/fork and workspace/undoRestore then arrived with their senders, the message actions and the restore banner, and went straight into SLOT_BOUND: 20 + 4 + 3 = 27 becomes 22 + 4 + 3 = 29)", () => {
-    expect(SLOT_BOUND.length).toBe(22);
-    expect(CONTROL.length).toBe(4);
+  it("accounts for 24 ordinary methods, eleven controls and three excluded methods", () => {
+    expect(SLOT_BOUND.length).toBe(24);
+    expect(CONTROL.length).toBe(11);
     expect(NEVER.length).toBe(3);
-    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(29);
-    expect(REQUEST_METHODS.length).toBe(29);
+    expect(SLOT_BOUND.length + CONTROL.length + NEVER.length).toBe(38);
+    expect(REQUEST_METHODS.length).toBe(38);
   });
 
   it("SLOT_BOUND names session/fork and workspace/undoRestore, and CONTROL/NEVER do not -- the T1c brief's bucketing, in the same commit as their senders (ordinary requests: the daemon answers each before it returns, nothing on the server blocks waiting for a client, so CONTROL is the wrong bucket), recorded here rather than a default", () => {
@@ -272,9 +269,9 @@ describe("the real partition: SLOT_BOUND ∪ CONTROL ∪ NEVER = REQUEST_METHODS
     expect([...NEVER]).toEqual(["log/append", "log/eventsBySeq", "log/context"]);
   });
 
-  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, twenty-six methods, disjoint from NEVER", () => {
+  it("reachableOnTheWire() is exactly SLOT_BOUND ∪ CONTROL, thirty-five methods, disjoint from NEVER", () => {
     const wire = reachableOnTheWire();
-    expect(wire.size).toBe(26);
+    expect(wire.size).toBe(35);
     for (const method of [...SLOT_BOUND, ...CONTROL]) {
       expect(wire.has(method)).toBe(true);
     }
@@ -346,6 +343,16 @@ describe("the layer-1 walk reaches all SLOT_BOUND methods except blob/get, turn/
       outcome: { ok: true, value: { type: "subscribed", session: sessionId("s1"), from_seq: 0 as never } },
     });
     expect(state.entry.kind).toBe("ready");
+
+    // A separate branch from the same ready state exercises team submission
+    // without disturbing the rest of the single-agent session walk.
+    const goal = step(state, { type: "submit_goal", objective: "Fix the tests", maxAttempts: 3, checks: [] });
+    expect(goal.awaitingTurnStart).toBe(created.id);
+    expect(sentRequestMethods.at(-1)).toBe("goal/submit");
+
+    const team = step({ ...state, teamMode: "hybrid" }, { type: "submit_turn", text: "Compare approaches", team: "hybrid" });
+    expect(team.awaitingTurnStart).toBe(created.id);
+    expect(sentRequestMethods.at(-1)).toBe("team/submit");
 
     // paste-to-attach (gui.md §8 item 7, batch G2): `blob/put` on the ordinary slot, then an
     // ordinary submit that carries the resolved attachment -- this is the ONE code path that

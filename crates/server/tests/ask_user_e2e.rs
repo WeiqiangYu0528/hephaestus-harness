@@ -538,6 +538,7 @@ impl Client {
                 session: session.clone(),
                 content: vec![ContentBlock::text(text)],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -1501,6 +1502,7 @@ fn the_inline_path_answers_nobody_to_ask_instead_of_deadlocking() {
             session: session.clone(),
             content: vec![ContentBlock::text("pick a database")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ));

@@ -8,17 +8,19 @@
 //! the scoped-thread bookkeeping — and the one `unsafe`-adjacent lifetime dance scoped threads
 //! always need — out of `run_step`'s own control flow.
 
+use std::sync::OnceLock;
 use std::thread;
 
 use hephaestus_events::{
-    ChildOutcome, ContentBlock, EventBody, JournalEvent, Seq, SessionId, StepId, SurfaceEvent,
-    ToolCallRef, ToolOutcome, ToolResult,
+    CheckProcess, ChildOutcome, ContentBlock, EventBody, JournalEvent, Seq, SessionId, StepId,
+    SurfaceEvent, ToolCallRef, ToolOutcome, ToolResult,
 };
+use hephaestus_tools::ops::{ExecOperations, ExecOutcome, ExecRequest};
 use hephaestus_tools::{FsOperations, ResultView, Tool, ToolContext, ToolFailure, ToolOutput};
 
 use crate::config::SessionConfig;
 use crate::delegate::{Delegate, DelegateRequest};
-use crate::eviction::record_result;
+use crate::eviction::{record_execution, record_result};
 use crate::hooks::ToolHooks;
 use crate::sink::{Clock, EventSink, SinkError};
 use crate::task_tool::{INJECTION_FRAMING, TaskTool};
@@ -29,7 +31,31 @@ use crate::task_tool::{INJECTION_FRAMING, TaskTool};
 pub struct RunningCall<'scope, 'env> {
     call: ToolCallRef,
     tool: &'env dyn Tool,
-    handle: thread::ScopedJoinHandle<'scope, Result<ToolOutput, ToolFailure>>,
+    handle: thread::ScopedJoinHandle<'scope, CompletedCall>,
+}
+
+struct CompletedCall {
+    result: Result<ToolOutput, ToolFailure>,
+    finished: JournalEvent,
+}
+
+/// Per worker, so concurrent commands and repeated command strings never share
+/// an outcome. Forward the exact request through the existing observer and sandbox.
+struct CallExec<'a> {
+    inner: &'a dyn ExecOperations,
+    process: OnceLock<CheckProcess>,
+}
+
+impl ExecOperations for CallExec<'_> {
+    fn run(&self, request: ExecRequest<'_>) -> std::io::Result<ExecOutcome> {
+        let result = self.inner.run(request);
+        let process = result
+            .as_ref()
+            .map(|out| out.status.into())
+            .unwrap_or(CheckProcess::ExecutionError);
+        let _ = self.process.set(process);
+        result
+    }
 }
 
 impl RunningCall<'_, '_> {
@@ -78,10 +104,33 @@ pub fn start_call<'scope, 'env>(
     scope: &'scope thread::Scope<'scope, 'env>,
     tool: &'env dyn Tool,
     ctx: &'env ToolContext<'env>,
+    clock: &'scope dyn Clock,
     call: ToolCallRef,
 ) -> RunningCall<'scope, 'env> {
     let args = call.args.clone();
-    let handle = scope.spawn(move || tool.execute(ctx, args));
+    let id = call.id.clone();
+    let handle = scope.spawn(move || {
+        let exec = CallExec {
+            inner: ctx.exec,
+            process: OnceLock::new(),
+        };
+        let context = ToolContext {
+            exec: &exec,
+            ..*ctx
+        };
+        let started_at = clock.now();
+        let result = tool.execute(&context, args);
+        let duration_ms = clock.now().0.saturating_sub(started_at.0);
+        CompletedCall {
+            result,
+            finished: JournalEvent::ToolCallFinished {
+                call: id,
+                started_at,
+                duration_ms,
+                process: exec.process.into_inner(),
+            },
+        }
+    });
     RunningCall { call, tool, handle }
 }
 
@@ -100,10 +149,14 @@ pub fn join_and_record(
     step: StepId,
 ) -> Result<Seq, SinkError> {
     let RunningCall { call, tool, handle } = running;
-    let result = handle
-        .join()
-        .unwrap_or_else(|_| Err(ToolFailure::failed("tool execution thread panicked")));
-    record_result(sink, clock, fs, cfg, tool, &call, step, result)
+    let (result, finished) = match handle.join() {
+        Ok(completed) => (completed.result, Some(completed.finished)),
+        Err(_) => (
+            Err(ToolFailure::failed("tool execution thread panicked")),
+            None,
+        ),
+    };
+    record_execution(sink, clock, fs, cfg, tool, &call, step, result, finished)
 }
 
 /// Joins one running call and discards its result. Used only when

@@ -2,6 +2,7 @@
 // `crates/tui/src/chat.rs`'s `truncate_summary`/`args_summary`/`preview_of` (chat.rs:553-620).
 // Pure, no React, no IO (Global Constraint 14's `projection/` row).
 import type { ContentBlock } from "../wire/generated/ContentBlock";
+import { sanitize, type SanitizeFlags, type SanitizeResult } from "./sanitize";
 
 /** How many preview lines an `Ok` tool result shows on its card. PROVENANCE: ported verbatim
  * from `crates/tui/src/chat.rs`'s `PREVIEW_LINES` -- same constant, same value, kept equal on
@@ -52,9 +53,7 @@ export function truncateSummary(text: string): string {
 /** What an `ask_user` card says: the first question's text, or `N questions: ` and then that text
  * when the call asks several (the port of `ask_user_summary` in `crates/tui/src/chat.rs`). The
  * question is the model's prose and may hold line breaks; every run of whitespace becomes one
- * space, so the line is one line without `truncateSummary`'s `⏎` -- a character this card's
- * sanitizer flags as non-ASCII, as it does the `…` that cutting the generic JSON arm always
- * appended to this tool's calls. `undefined` -- so `argsSummary` falls to the JSON arm -- when
+ * space to keep the question on a single line. Falls back to compact JSON when
  * `questions` is not a list, is empty, or its first entry has no question text. */
 function askUserSummary(args: unknown): string | undefined {
   if (!isRecord(args) || !Array.isArray(args.questions)) {
@@ -92,7 +91,7 @@ function askUserSummary(args: unknown): string | undefined {
  *
  * The `ask_user` arm is the port of `ask_user_summary`, the arm `args_summary` gains in the same
  * file (docs/design/ask-user.md): see {@link askUserSummary}. */
-export function argsSummary(name: string, args: unknown): string {
+function argumentText(name: string, args: unknown): string {
   let picked: string | undefined;
   if (name === "bash" && isRecord(args) && typeof args.command === "string") {
     picked = args.command;
@@ -110,14 +109,26 @@ export function argsSummary(name: string, args: unknown): string {
     picked = args.query;
   }
   if (picked !== undefined) {
-    return truncateSummary(picked);
+    return picked;
   }
   // `{}` / `null` args carry no information worth a summary slot (chat.rs:640-646).
   const json = JSON.stringify(args) ?? "null"; // `JSON.stringify(undefined)` returns `undefined`.
   if (json === "{}" || json === "null") {
     return "";
   }
-  return truncateSummary(json);
+  return json;
+}
+
+export function argsSummary(name: string, args: unknown): string {
+  return truncateSummary(argumentText(name, args));
+}
+
+/** Warning flags belong to the source. The UI may add a line-break glyph
+ * or an ellipsis, and truncation may hide suspicious input further along. */
+export function cardSummary(name: string, args: unknown): { summary: string; summaryFlags?: SanitizeFlags } {
+  const raw = argumentText(name, args);
+  const summary = truncateSummary(raw);
+  return summary === raw ? { summary } : { summary, summaryFlags: sanitize(raw, "strict").flags };
 }
 
 /** Joined `ContentBlock::Text` text; thinking and image blocks are excluded (`chat.rs`'s
@@ -129,13 +140,48 @@ export function textOf(blocks: readonly ContentBlock[]): string {
     .join(" ");
 }
 
+/** Keep the omitted text out of the preview. Only actual tool bytes go to
+ * the sanitizer. The line count is rendered separately as a disclosure. */
+export interface OutputRemainder extends SanitizeResult {
+  readonly total: number;
+}
+
+/** A skipped subtree can fall below the first three visible lines. */
+export function partialSearch(name: string, text: string): boolean {
+  return (name === "glob" || name === "grep") &&
+    /(?:^|\n)\[skipped \d+ unreadable (?:files|directories)\]\n?$/.test(text);
+}
+
+export function splitOutput(text: string): { preview: string[]; moreOutput?: OutputRemainder } {
+  const lines = rustLines(text);
+  const preview = lines.slice(0, PREVIEW_LINES);
+  if (lines.length <= PREVIEW_LINES) return { preview };
+  // History outside the mounted page needs no sanitized copy. The first
+  // access (including warning flags before expansion) computes it once.
+  const tail = lines.slice(PREVIEW_LINES).join("\n");
+  const total = lines.length;
+  let safe: SanitizeResult | undefined;
+  const resolve = () => safe ??= sanitize(tail, "strict");
+  return {
+    preview,
+    moreOutput: {
+      total,
+      get flags() { return resolve().flags; },
+      get text() { return resolve().text; },
+    },
+  };
+}
+
 /** The `Ok` outcome's preview lines (`chat.rs:649-665`'s `preview_of`): `read` digests to
  * `"N lines"`; every other tool shows the first [`PREVIEW_LINES`] output lines plus a
  * `"… (+N more lines)"` marker when the output is longer. */
 export function previewOf(name: string, content: readonly ContentBlock[]): string[] {
   const text = textOf(content);
   if (name === "read") {
-    return [`${rustLines(text).length} lines`];
+    // Count without allocating every line, including on Trace replay.
+    let count = text && !text.endsWith("\n") ? 1 : 0;
+    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) count++;
+    return [`${count} lines`];
   }
   const all = rustLines(text);
   const preview = all.slice(0, PREVIEW_LINES);

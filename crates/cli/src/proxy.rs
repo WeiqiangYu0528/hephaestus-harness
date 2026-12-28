@@ -502,15 +502,27 @@ fn run_bounded(program: &Path, args: &[&str], deadline: Instant) -> Result<Strin
     });
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        // Its output is closed, so it is exiting. Reap it without ever waiting past the
-        // deadline for one that lingers: that one is killed like a late child, and what it
-        // printed is complete either way.
-        Ok(Ok(bytes)) => match child.try_wait() {
-            Ok(Some(status)) if !status.success() => Err(format!("{shown} failed ({status})")),
-            Ok(Some(_status)) => Ok(text(bytes)),
-            Ok(None) | Err(_) => {
-                reap(&mut child);
-                Ok(text(bytes))
+        // On macOS even /usr/bin/false can close stdout before its exit
+        // status is ready. Poll only after EOF, leaving the original call
+        // deadline intact. A 1 ms sleep avoids spinning on an early close.
+        Ok(Ok(bytes)) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break Ok(text(bytes)),
+                Ok(Some(status)) => break Err(format!("{shown} failed ({status})")),
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        reap(&mut child);
+                        break Err(format!("{shown} did not finish before the call's deadline"));
+                    }
+                    thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+                }
+                Err(error) => {
+                    reap(&mut child);
+                    break Err(format!(
+                        "could not determine the status of {shown}: {error}"
+                    ));
+                }
             }
         },
         Ok(Err(error)) => {
@@ -1267,6 +1279,24 @@ mod tests {
             "must return near the deadline, not after the child: {:?}",
             started.elapsed()
         );
+        assert!(error.contains("deadline"), "{error}");
+    }
+
+    #[test]
+    fn early_stdout_close_never_proves_process_success() {
+        let error = run_bounded(
+            Path::new("/bin/sh"),
+            &["-c", "printf output; exec 1>&-; sleep 0.03; exit 7"],
+            far(),
+        )
+        .expect_err("the process closes stdout before it reports failure");
+        assert!(error.contains("failed"), "{error}");
+        let error = run_bounded(
+            Path::new("/bin/sh"),
+            &["-c", "exec 1>&-; exec sleep 30"],
+            Instant::now() + Duration::from_millis(200),
+        )
+        .expect_err("the deadline applies after EOF too");
         assert!(error.contains("deadline"), "{error}");
     }
 

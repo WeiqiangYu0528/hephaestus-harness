@@ -913,6 +913,7 @@ fn idle_shutdown_through_the_public_surface() {
             session: SessionId::new("gateway-e2e-nonexistent-session"),
             content: vec![],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );

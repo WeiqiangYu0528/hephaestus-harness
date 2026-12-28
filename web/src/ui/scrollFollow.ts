@@ -163,3 +163,18 @@ export function isNearBottom(distanceFromBottomPx: number): boolean {
 export function shouldShowJumpToLatest({ atBottom, userScrolledUp }: FollowStatus): boolean {
   return userScrolledUp && !atBottom;
 }
+
+/** A page covers several desktop viewports. Keep the first turn's
+ * preamble with it. A pending echo doesn't start a new page. */
+export function historyStart(items: readonly ChatItem[], pages: number): number {
+  let remaining = pages * 16;
+  let start = 0;
+  for (let index = items.length - 1; index >= 0; index--) {
+    const item = items[index];
+    if (item?.kind !== "user" || item.turn === undefined) continue;
+    if (remaining === 0) return start;
+    start = index;
+    remaining--;
+  }
+  return 0;
+}

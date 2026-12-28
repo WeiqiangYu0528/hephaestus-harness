@@ -41,6 +41,10 @@ pub enum Response {
         /// predating this field, scattered across this workspace's own tests) still decodes.
         #[serde(default)]
         workspace: Option<String>,
+        /// An editable suggestion from the workspace README. Never auto-execute it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        suggested_check: Option<String>,
         /// The build-id of the web bundle this daemon would serve (maintainer ruling
         /// 2026-08-30, after peer research: openclaw's `hello.server.buildId` is the lone
         /// live-handshake precedent). A protocol ADDITION beyond gui.md §7's pre-registered
@@ -162,7 +166,7 @@ pub enum Response {
     /// `Response::TurnSubmitted` has dropped `reason` (concurrent-turns.md §2.2, §8.1); the
     /// stream event is the only place the reason lives.
     Interrupted {
-        /// The session whose running turn will abort at the next step boundary.
+        /// The session that received Stop. TurnEnded reports the actual outcome.
         session: SessionId,
     },
     /// Answers `approval/respond` (docs/design/server-crate.md §6.4.7). Thin: the decision
@@ -353,6 +357,59 @@ pub enum Response {
         /// What this restore changed. Its `label` names the safety snapshot THIS restore took of
         /// the files as they were, so a client can undo the undo.
         restored: RestoreSummary,
+    },
+    /// Snapshot of residency when the explicit request finished.
+    ModelWarmth {
+        /// Session that requested the operation.
+        session: SessionId,
+        /// True only if Ollama confirmed residency after the request.
+        loaded: bool,
+        /// True only if this client initiated a successful load.
+        warmed: bool,
+    },
+    /// Read-only report. Never changes the historical verification verdict.
+    TestComparison {
+        /// Session selected in the request.
+        session: SessionId,
+        /// Source turn.
+        turn: TurnId,
+        /// A named assertion failed before and the same test passed after.
+        caught: bool,
+        /// Explanation, including inconclusive results.
+        detail: String,
+        /// Bounded before output, empty if no command ran.
+        before: String,
+        /// Bounded after output, empty if no command ran.
+        after: String,
+    },
+    /// Current objective and progress for the requested conversation.
+    Goal {
+        /// Owning conversation.
+        session: SessionId,
+        /// Absent after clearing or when no goal has been set.
+        goal: Option<GoalView>,
+    },
+    /// Newest first, scoped to the user's current project.
+    TeamActivity {
+        /// One bounded page of team history.
+        runs: Vec<crate::TeamRunView>,
+        /// Supply to team/activity to see older runs.
+        next: Option<u32>,
+    },
+    /// Saved preference for future team turns.
+    TeamMode {
+        /// Hybrid until a user chooses otherwise.
+        mode: crate::TeamMode,
+        /// Saved model limits for team runs.
+        #[serde(default)]
+        limits: crate::TeamLimits,
+    },
+    /// At most one excerpt per session. Excludes assistant and tool output.
+    SessionMatches {
+        /// Literal query for correlating responses.
+        query: String,
+        /// Session ID, matched source (prompt or path), and excerpt.
+        matches: Vec<(SessionId, String, String)>,
     },
 }
 
@@ -553,6 +610,45 @@ pub struct ScannedRootView {
     pub truncated: bool,
 }
 
+/// Persisted control state. Only normal turn messages enter model context.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct GoalView {
+    /// Exact original objective.
+    pub objective: String,
+    /// Frozen verification commands.
+    pub checks: Vec<String>,
+    /// Reasoning effort selected at submission.
+    pub effort: Option<String>,
+    /// First attempt, stable across pause and resume.
+    pub start: TurnId,
+    /// Last charged turn.
+    pub turn: TurnId,
+    /// Number of attempts started.
+    pub attempt: u8,
+    /// Inclusive attempt limit.
+    pub max_attempts: u8,
+    /// Current state of the controller.
+    pub status: GoalStatus,
+    /// Human-readable reason for continuing or stopping.
+    pub detail: String,
+}
+
+/// A completion is an agent report, with separate evidence for selected checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    /// A live turn owns the next transition.
+    Running,
+    /// User or restart interrupted work.
+    Paused,
+    /// Needs input or permission.
+    Blocked,
+    /// Out of attempts.
+    Exhausted,
+    /// Agent reported completion and all selected checks passed.
+    Complete,
+}
+
 impl Response {
     /// The number of members in the closed set (web-client-plan.md Task 10/11 coordinator
     /// addendum item 5's kinds.ts census mandate). current+1 over the pre-Task-11 value of 20
@@ -580,7 +676,7 @@ impl Response {
     /// 26 -> 28 (the fork/rewind brief, 2026-10-06 — a delta, never a literal): `SessionForked`
     /// and `WorkspaceRestored` are the two additions, answering `session/fork` and
     /// `workspace/undoRestore`.
-    pub const VARIANTS: usize = 28;
+    pub const VARIANTS: usize = 34;
 
     /// The wire discriminant of every member, in declaration order — the `#[serde(tag =
     /// "type")]` value each variant serializes as. Matches `response_tag_values_are_pinned`'s
@@ -614,6 +710,12 @@ impl Response {
         "remembered_approvals",
         "session_forked",
         "workspace_restored",
+        "model_warmth",
+        "test_comparison",
+        "goal",
+        "team_activity",
+        "team_mode",
+        "session_matches",
     ];
 
     /// The wire discriminant of this value. Exhaustive match, no `_` arm.
@@ -647,6 +749,12 @@ impl Response {
             Response::RememberedApprovals { .. } => "remembered_approvals",
             Response::SessionForked { .. } => "session_forked",
             Response::WorkspaceRestored { .. } => "workspace_restored",
+            Response::ModelWarmth { .. } => "model_warmth",
+            Response::TestComparison { .. } => "test_comparison",
+            Response::Goal { .. } => "goal",
+            Response::TeamActivity { .. } => "team_activity",
+            Response::TeamMode { .. } => "team_mode",
+            Response::SessionMatches { .. } => "session_matches",
         }
     }
 }
@@ -916,6 +1024,7 @@ mod tests {
                 schema_version: 0,
                 capabilities: Capabilities::v1_without_loop(),
                 workspace: None,
+                suggested_check: None,
                 build_id: None,
             },
             Response::SessionCreated {
@@ -1075,6 +1184,35 @@ mod tests {
             Response::WorkspaceRestored {
                 restored: sample_restore_summary(),
             },
+            Response::ModelWarmth {
+                session: SessionId::new("s1"),
+                loaded: true,
+                warmed: false,
+            },
+            Response::TestComparison {
+                session: SessionId::new("s1"),
+                turn: TurnId(1),
+                caught: false,
+                detail: "Inconclusive".into(),
+                before: String::new(),
+                after: String::new(),
+            },
+            Response::Goal {
+                session: SessionId::new("s1"),
+                goal: None,
+            },
+            Response::TeamActivity {
+                runs: vec![],
+                next: None,
+            },
+            Response::TeamMode {
+                mode: crate::TeamMode::Hybrid,
+                limits: Default::default(),
+            },
+            Response::SessionMatches {
+                query: "noon".into(),
+                matches: vec![(SessionId::new("s1"), "prompt".into(), "at noon".into())],
+            },
         ]
     }
 
@@ -1182,8 +1320,8 @@ mod tests {
         let variants = all_variants();
         assert_eq!(
             variants.len(),
-            27,
-            "Response has 27 variants (Models is exercised separately)"
+            Response::VARIANTS - 1,
+            "Response has 33 variants (Models is exercised separately)"
         );
         let json = serde_json::to_string(&variants).unwrap();
         let round_tripped: Vec<Response> = serde_json::from_str(&json).unwrap();
@@ -1254,6 +1392,12 @@ mod tests {
             "remembered_approvals",
             "session_forked",
             "workspace_restored",
+            "model_warmth",
+            "test_comparison",
+            "goal",
+            "team_activity",
+            "team_mode",
+            "session_matches",
         ];
         let variants = all_variants();
         assert_eq!(variants.len(), expected_tags.len());
@@ -2113,6 +2257,7 @@ mod tests {
             content: vec![],
             skills: vec![],
             effort: Some("low".to_string()),
+            checks: None,
         };
         let json = serde_json::to_value(&chosen).unwrap();
         assert_eq!(json["params"]["effort"], "low");
@@ -2132,6 +2277,7 @@ mod tests {
             content: vec![],
             skills: vec![],
             effort: None,
+            checks: None,
         })
         .unwrap();
         assert!(null_effort["params"]["effort"].is_null());

@@ -60,6 +60,7 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { selectView } from "./helpers";
 import { daemonUrl, expect, readMethodLog, spawnDaemon, test } from "../harness";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -138,6 +139,15 @@ test.describe("compaction: the automatic pass (Task 14)", () => {
       await expect(summarized.first()).toContainText("summarized by");
       await expect(summarized.first()).toContainText("→");
       await expect(summarized.first()).toContainText("tokens");
+      await selectView(page,"trace");
+      await page.getByRole("button",{name:"Context",exact:true}).click();
+      const inspector = page.getByRole("dialog",{name:"Model input"});
+      await expect(inspector.getByText("Context changes")).toBeVisible();
+      await expect(inspector.locator("summary").filter({hasText:"Compaction summary"}).first()).toBeVisible();
+      await inspector.getByRole("combobox",{name:"Model request"}).selectOption({index:0});
+      await expect(inspector.getByText("Input in model order")).toBeVisible();
+      await expect(inspector.getByText("Context changes")).toHaveCount(0);
+      await inspector.getByRole("button",{name:"Done"}).click();
 
       // THE WIRE-SIDE ASSERTION: no `turn/compact` was ever sent -- this pass was the
       // server's own decision, not a request the client made. Proven the same way
@@ -154,7 +164,7 @@ test.describe("compaction: the automatic pass (Task 14)", () => {
 });
 
 test.describe("compaction: the heat gauge lights up once a window and usage both arrive (ctx-window-plan.md Task 5)", () => {
-  test("unknown until the first token sample, then never unknown again", async ({ page }) => {
+  test("empty session omits the gauge, then shows measured usage", async ({ page }) => {
     // Same daemon shape as the automatic-pass flow above (`--compaction-window 200`,
     // `COMPACTION_FIRES_PLAN`) -- this test does not need the pass to fire, only that a real
     // `context_window` rides `SessionSummary` (ctx-window-plan.md Tasks 1-3) and that the plan's
@@ -166,13 +176,11 @@ test.describe("compaction: the heat gauge lights up once a window and usage both
       const root = page.locator("[data-conn]");
       await expect(root).toHaveAttribute("data-conn", "connected");
 
-      // Right after connect and session ready: the window IS known (`context_window: 200` rode
-      // `SessionCreated`), but no turn has run yet, so `AppState.latestTokens` is still `null`
-      // -- `heat.ts`'s `usable()` gate needs BOTH facts, so the honest reading is still
-      // `unknown`, not a fabricated 0%. This is the assertion `heat.ts`'s own header doc and
-      // ctx-window-plan.md §(d) item 5 call out: a known budget alone does not light the gauge.
+      // An unknown gauge looks like a spinner. On the welcome screen a
+      // known budget without any usage should leave it out altogether.
+      await expect(page.locator("#permission-guide")).toBeVisible();
       const gauge = page.locator("[data-heat-gauge]");
-      await expect(gauge).toHaveAttribute("data-heat-state", "unknown");
+      await expect(gauge).toHaveCount(0);
 
       await submit(page, "read the files");
 
@@ -181,7 +189,7 @@ test.describe("compaction: the heat gauge lights up once a window and usage both
       // leaves `unknown` for good. Which of the four fillable states it lands on is not the
       // point here (the automatic-pass test above already pins the compaction outcome); only
       // that it is one of them.
-      await expect(gauge).not.toHaveAttribute("data-heat-state", "unknown", { timeout: 15_000 });
+      await expect(gauge).toHaveAttribute("data-heat-state", /^(cold|warm|hot|quenched)$/, { timeout: 15_000 });
       const state = await gauge.getAttribute("data-heat-state");
       expect(["cold", "warm", "hot", "quenched"]).toContain(state);
 

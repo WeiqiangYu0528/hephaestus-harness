@@ -18,6 +18,7 @@ import type { ChatImage, ChatItem, EchoState } from "../projection/chat";
 // `pushEvent`, in-place mutation, `AppState.appliedCount` is what tells `useSyncExternalStore` a
 // fresh snapshot exists) -- so it is imported as a VALUE here exactly the way `ChatLog` is,
 // not merely a type.
+import { reconstruct, type RequestContext } from "../projection/requestContext";
 import { TraceLog } from "../projection/trace";
 import { sessionTitle } from "../projection/title";
 import { LOG_EXPORT_PAGE_SIZE } from "../constants";
@@ -76,6 +77,7 @@ import type { RememberedApprovalsState } from "./rememberedApprovals";
 import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
 import type { ApprovalId } from "../wire/generated/ApprovalId";
 import type { ApprovalPrompt } from "../wire/generated/ApprovalPrompt";
+import type { ClientMessage } from "../wire/generated/ClientMessage";
 import type { BlobHash } from "../wire/generated/BlobHash";
 import type { CompactionOutcome } from "../wire/generated/CompactionOutcome";
 import type { CompactionUnavailable } from "../wire/generated/CompactionUnavailable";
@@ -99,6 +101,17 @@ import type { SkillSkippedView } from "../wire/generated/SkillSkippedView";
 import type { SkillView } from "../wire/generated/SkillView";
 import type { TodoItem } from "../wire/generated/TodoItem";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
+import type { TeamLimits } from "../wire/generated/TeamLimits";
+import type { TeamLink } from "../wire/generated/TeamLink";
+import { setupLabel } from "../projection/setup";
+import type { GoalAction } from "../wire/generated/GoalAction";
+import type { GoalView } from "../wire/generated/GoalView";
+import { isGoalView, isTeamLimits, isTeamRun } from "../wire/codec";
+import type { TeamRunView } from "../wire/generated/TeamRunView";
+import type { TeamAccess } from "../wire/generated/TeamAccess";
+import type { TeamMode } from "../wire/generated/TeamMode";
+import type { TurnProgress } from "../wire/generated/TurnProgress";
+import type { Response } from "../wire/generated/Response";
 import type { TurnId } from "../wire/generated/TurnId";
 import type { WebsearchKeyAction } from "../wire/generated/WebsearchKeyAction";
 
@@ -338,7 +351,9 @@ export type PendingIntent =
       readonly count: number;
       readonly page: number;
       readonly pageLimit: number;
-    };
+    }
+  | { readonly kind: "reading_context"; readonly session: SessionId; readonly seq: Seq;
+      readonly fromSeq: Seq; readonly events: readonly Event[] };
 
 /** The composer's own `/` menu's data (skills.md §7.2, §10.2, skills-plan.md Task 16): the last
  * `skill/list` reply for the ACTIVE session, verbatim -- `null` before the menu has ever been
@@ -379,7 +394,69 @@ export interface SkillsCatalog {
  * where it is actually rendered. */
 export type SessionStatus = "approval" | "input" | "working" | "failed" | "monitoring" | "ready";
 
+type LocalBody<M extends "turn/compare" | "models/warm"> = Omit<Extract<ClientMessage, { method: M }>, "jsonrpc" | "id">;
+export type SearchMatch = [SessionId, string, string];
+export interface SessionSearch {
+  readonly query: string;
+  readonly pending: RequestBody | null;
+  readonly remaining: readonly SessionId[];
+  readonly matches: readonly SearchMatch[];
+  readonly failed: boolean;
+}
+export interface EditPreview {
+  readonly pending: RequestBody | null;
+  readonly path: string | null;
+  readonly diff: Extract<Response, {type: "turn_diff"}> | null;
+  readonly error: string | null;
+}
+
+function searchPage(query: string, sessions: readonly SessionId[], matches: readonly SearchMatch[]): SessionSearch {
+  // Page at the server limit so a long history cannot monopolize dispatch.
+  return {
+    query, matches, failed: false, remaining: sessions.slice(100),
+    pending: sessions.length ? { method: "session/search", params: { query, sessions: sessions.slice(0, 100) } } : null,
+  };
+}
+
+export type LocalRequest = LocalBody<"turn/compare"> | LocalBody<"models/warm">;
+type LocalOperation<T extends LocalRequest> = {
+  readonly params: T["params"];
+  readonly pending: boolean;
+  readonly message: string;
+};
+
+export interface TeamHistory {
+  readonly revision: number;
+  readonly pending: RequestBody | null;
+  readonly runs: readonly TeamRunView[];
+  readonly next: number | null;
+  readonly before: number | null;
+  readonly error: string | null;
+}
+
 export interface AppState {
+  readonly goal: {
+    session: SessionId;
+    view: GoalView | null;
+    pending: { method: "goal/control"; params: { session: SessionId; action: GoalAction } } | null;
+    error: string | null;
+  } | null;
+  readonly goalSignal: { session: SessionId; turn: TurnId; seq: Seq } | null;
+  readonly teamHistory: TeamHistory | null;
+  readonly inspected: { seq: Seq; view: RequestContext | null; error?: string } | null;
+  readonly sessionSearch: SessionSearch | null;
+  readonly teamMode: TeamMode | null;
+  readonly teamLimits: TeamLimits | null;
+  readonly teamModePending: RequestBody | null;
+  readonly teamModeError: string | null;
+  readonly teamActivity: (Extract<TurnProgress, { kind: "team" }> & { session: SessionId; turn: TurnId }) | null;
+  readonly editPreview: EditPreview | null;
+  readonly warmth: (LocalOperation<Extract<LocalRequest, {method:"models/warm"}>> & { readonly warmed: boolean }) | null;
+  readonly comparison: (LocalOperation<Extract<LocalRequest, {method:"turn/compare"}>> & {
+    readonly caught: boolean;
+    readonly before: string;
+    readonly after: string;
+  }) | null;
   readonly connection: ConnectionStatus;
   readonly appliedCount: number;
   /** The handshake's own payload -- capabilities and the workspace root -- set once, on the
@@ -420,14 +497,14 @@ export interface AppState {
    * yet" default every other static placeholder in `ui/App.tsx` uses). */
   readonly seqHigh: number | null;
   /** Task 13's own queue (`crates/tui/src/screens/session.rs:67`'s `Vec<PendingApproval>`,
-   * front-first): index `0` is the takeover currently on screen; the rest are "+N queued". */
+   * front-first) filtered by the active session before rendering or answering. */
   readonly approvals: ApprovalQueue;
   /** `crates/tui/src/app.rs`'s `answered_approvals`: the decision sent for each approval this
-   * client has already answered, kept until the matching `ApprovalRecorded` reply names it in a
-   * chat notice (`record_approval_answer`'s own doc: the reply "carries only the id"). A plain
+   * client has already answered, retired when the matching acknowledgement arrives.
+   * Only the journal decision is displayed on the tool card. A plain
    * array (Global Constraint 9), scanned linearly -- it holds at most a couple of entries at
    * once, the same shape `client.rs`'s own control list keeps for the same reason. */
-  readonly answeredApprovals: readonly (readonly [ApprovalId, ApprovalDecision])[];
+  readonly answeredApprovals: readonly (readonly [ApprovalId, ApprovalDecision, SessionId])[];
   /** The `ask_user` questions the server is waiting on, oldest first (the ask_user spec,
    * 2026-10-06; `runtime/questions.ts`). The approval queue's sibling, and kept whole across a
    * session switch for the same reason: a question for a session the human is not looking at is
@@ -469,6 +546,8 @@ export interface AppState {
    * (`fail_pending_echo_matching`, matched by text, never "oldest") rather than the running
    * turn's own, older submit. */
   readonly steersInFlight: readonly string[];
+  /** Transient until the subscribed session's terminal event, never a transcript line. */
+  readonly stopping: SessionId | null;
   /** F9 fix (design, adversarial review 2026-08-29), SPLIT BY SESSION by concurrent-turns-
    * plan.md Task 10 (concurrent-turns.md §9.1 item 1): whether a turn is ACTUALLY running on
    * EACH session this client has data for, per the event stream's own `TurnStarted`/`TurnEnded`
@@ -525,18 +604,9 @@ export interface AppState {
    * by the `SessionCreated` arm"). `null` for a plain `/new`/sidebar-new chain, which carries no
    * such notice. */
   readonly modelSwitch: string | null;
-  /** How the ACTIVE session's most recent turn ended, or `null` before any turn on it has ever
-   * ended -- part of the five-state vocabulary's `failed` bucket (spec §6.2: "the last turn
-   * ended non-Completed"). Reset to `null` whenever a different session is installed (switch/
-   * new/model) -- a stale failure from a session no longer on screen must not paint the new
-   * one's row red. NOT reset merely because a fresh turn STARTS on the same session (the
-   * ordering `approval > input > working > failed > ready` already lets `working` outrank a
-   * stale `failed` while one is running; see {@link sessionStatus}). */
+  /** The active session's last terminal event, reset on session changes. */
   readonly lastTurnEndReason: TurnEndReason | null;
-  /** Whether the most recent ordinary/control reply (on the ACTIVE session) was an RPC error --
-   * the other half of the `failed` bucket (spec §6.2: "or the last request errored"). Reset to
-   * `false` on the next successful reply and whenever a different session is installed, for the
-   * same reason {@link lastTurnEndReason} is. */
+  /** Submission error or unrecoverable provider failure, cleared on the next turn. */
   readonly lastRequestFailed: boolean;
   /** Task 15's own token accumulation (`app.rs:1002-1003`, ported): `input += input + cache_read
    * + cache_write`, `output += output`, folded from every `metric { metric: "tokens" }` journal
@@ -784,17 +854,27 @@ export type AppEvent =
   /** One event arrived over the `stream/subscribe` subscription -- folded into `chat`
    * immediately (spec §5.1: the reducer applies every event immediately; only the React
    * notification is coalesced) and tracked for `data-seq-high`. */
+  | { readonly type: "turn_progress"; readonly session: SessionId; readonly turn: TurnId; readonly progress: TurnProgress }
   | { readonly type: "stream_event"; readonly event: Event }
   /** The composer's Enter (Task 10 coordinator addendum item 7, REPLACED by Task 14's own
    * three-way branch, `App::submit_line` ported: mid-turn-and-`Steering`-served steers on the
    * CONTROL path; slot-occupied queues visibly (or refuses a second queued line); otherwise an
    * ordinary local-echo-then-`turn/submit`). */
-  | { readonly type: "submit_turn"; readonly text: string }
+  | { readonly type: "team_history"; readonly before: number | null }
+  | { readonly type: "close_team_history" }
+  | { readonly type: "goal_control"; readonly action: GoalAction }
+  | { readonly type: "submit_goal"; readonly objective: string; readonly maxAttempts: number; readonly checks: readonly string[] }
+  | { readonly type: "resume_goal"; readonly turn: TurnId }
+  | { readonly type: "team_mode"; readonly mode: TeamMode | null; readonly limits?: TeamLimits }
+  | { readonly type: "submit_turn"; readonly text: string; readonly checks?: readonly string[]; readonly team?: TeamMode; readonly access?: TeamAccess; readonly continuation?: TeamLink & { session: SessionId } }
   /** `Esc` while a turn is running (`ui/Composer.tsx`'s own `escapeIntent` dispatches this --
    * the served/unserved branch is decided HERE, not in `ui/`, so a layer-1 test can dispatch it
    * directly with no composer involved at all, mirroring `App::interrupt_turn`,
    * `app.rs:1001-1021`). */
   | { readonly type: "interrupt_turn" }
+  | { readonly type: "search_sessions"; readonly query: string }
+  | { readonly type: "preview_turn"; readonly path: string | null }
+  | { readonly type: "close_preview" }
   /** An `approval/request` notification arrived (Global Constraint 2's inbound half): refused
    * with a banner and never queued when `Approvals` is unserved; queued at the tail otherwise. */
   | { readonly type: "approval_request"; readonly approval: ApprovalId; readonly session: SessionId; readonly request: ApprovalPrompt }
@@ -804,7 +884,7 @@ export type AppEvent =
   | { readonly type: "approval_resolved_notification"; readonly approval: ApprovalId; readonly session: SessionId }
   /** The takeover's own `a`/`A`/`d`/`Esc` (or an equivalent button click) answering the FRONT
    * prompt (`approval.rs:73-85`'s `answer`, ported). */
-  | { readonly type: "approval_decide"; readonly decision: ApprovalDecision }
+  | { readonly type: "approval_decide"; readonly card: PendingApproval | undefined; readonly decision: ApprovalDecision }
   /** A `question/request` notification arrived (the ask_user spec, 2026-10-06): queued at the
    * tail. The same id again -- the server re-sends a pending question to a client that reconnects
    * or subscribes late -- is harmless. */
@@ -821,7 +901,8 @@ export type AppEvent =
   /** One CONTROL reply landed (`approval/respond` | `question/respond` | `turn/steer` |
    * `turn/interrupt` -- Global Constraint 7's control methods, which bypass the ordinary slot
    * entirely and therefore never reach `rpc_reply`). */
-  | { readonly type: "control_reply"; readonly method: string; readonly outcome: Outcome }
+  | { readonly type: "local_action"; readonly body: LocalRequest }
+  | { readonly type: "control_reply"; readonly lookup?: RequestBody; readonly method: string; readonly interruptSession?: SessionId; readonly outcome: Outcome }
   /** The Retry-now button's intent (spec §8.4's `cannot_connect` sentence). */
   | { readonly type: "retry_now" }
   /** Fix 2b: the no-provider banner's "Check again" button (`ui/EmptyState.tsx`) -- pairs with
@@ -1013,6 +1094,8 @@ export type AppEvent =
    * nothing for a human to type, mirroring `compact`'s own shape ("the harness decides"; here,
    * "the whole log, from the start" is the only export this affordance offers). */
   | { readonly type: "export_session_log" }
+  | { readonly type: "inspect_request"; readonly seq: Seq }
+  | { readonly type: "dismiss_context" }
   /** One request about the search provider's API key (docs/design/websearch.md): the Settings sheet
    * dispatches `{ action: "status" }` when it opens, `{ action: "set", key }` from its Save button
    * and `{ action: "clear" }` from its Remove button -- the wire's own `WebsearchKeyAction`,
@@ -1193,23 +1276,14 @@ export function echoAttribute(chat: ChatLog): "none" | EchoState {
   return chat.mostRecentEchoState() ?? "none";
 }
 
-/** Task 14, test 7 (spec §8.3): the one-line human sentence `ui/Transcript.tsx`'s `turn_note`
- * item renders for a `TurnEndReason` -- centralized here (the same reason `bannerFor` lives in
- * this file rather than being composed in `ui/`) so `Aborted` and `Interrupted` can never drift
- * into sharing wording by accident: `Aborted` is the human's OWN `turn/interrupt` taking effect
- * ("you stopped it"), `Interrupted` is a harness-side stop with no human action behind it (a
- * process-level halt between steps) -- conflating the two would tell a human they did something
- * they did not. `"completed"` is unreachable through the normal render path (`chat.ts`'s
- * `applyJournal` only pushes a `turn_note` when `reason !== "completed"`) but the function stays
- * total regardless (Global Constraint 16's own reasoning, extended past the four named closed
- * sets: a switch with no `default` arm is a stronger guarantee than a `TurnEndReason` gaining a
- * sixth variant this file silently ignores). */
+/** Shared by the transcript and Trace. An orderly stop is distinct from
+ * crash recovery. Provider failures carry their own explicit warning. */
 export function turnNoteText(reason: TurnEndReason): string {
   switch (reason) {
     case "completed":
       return "turn completed";
     case "aborted":
-      return "you stopped it";
+      return "Stopped";
     case "interrupted":
       return "the harness stopped between steps";
     case "error":
@@ -1278,10 +1352,23 @@ export function initialState(): AppState {
     connection: { type: "connecting" },
     appliedCount: 0,
     connected: null,
+    sessionSearch: null,
+    goal: null,
+    goalSignal: null,
+    teamMode: null,
+    teamLimits: null,
+    teamModePending: null,
+    teamModeError: null,
+    teamActivity: null,
+    teamHistory: null,
+    editPreview: null,
+    warmth: null,
+    comparison: null,
     entry: initialEntryState(),
     turn: "idle",
     awaitingTurnStart: null,
     chat: new ChatLog(),
+    inspected: null,
     trace: new TraceLog(),
     seqHigh: null,
     approvals: initialApprovalQueue(),
@@ -1290,6 +1377,7 @@ export function initialState(): AppState {
     turnBySession: new Map(),
     queuedSubmit: null,
     queuedBeforeReady: null,
+    stopping: null,
     steersInFlight: [],
     sessions: [],
     sessionListFilter: "exclude",
@@ -1404,11 +1492,17 @@ function turnSubmitRequest(
   session: SessionId,
   content: ContentBlock[],
   skills?: readonly { readonly name: string; readonly arguments: string | null }[],
+  checks?: readonly string[],
 ): RequestBody {
   const effort = effortForSubmit(state);
-  return skills === undefined
-    ? { method: "turn/submit", params: { session, content, effort } }
-    : { method: "turn/submit", params: { session, content, skills: [...skills], effort } };
+  return {
+    method: "turn/submit",
+    params: {
+      session, content, effort,
+      ...(skills === undefined ? {} : { skills: [...skills] }),
+      ...(checks?.length ? { checks: [...checks] } : {}),
+    },
+  };
 }
 
 /** Replaces `summary` in `sessions` (matched by id) or appends it -- the sidebar's own upsert
@@ -1501,6 +1595,12 @@ function sortedSessions(sessions: readonly SessionSummary[]): SessionSummary[] {
   });
 }
 
+function hideTeams(state: AppState, session: SessionId): TeamHistory | null {
+  const page = state.teamHistory;
+  if (!page || state.sessionListFilter !== "exclude") return page;
+  return { ...page, revision: page.revision + 1, pending: null, runs: page.runs.filter((run) => run.session !== session) };
+}
+
 /** gui.md §8 item 8's shared delete-projection: what `session/delete`'s effect on
  * {@link AppState.sessions} is, independent of HOW this client learned about it -- its own
  * `session_deleted` reply ({@link advanceIntent}'s `awaiting_delete` arm) and a fan-out
@@ -1550,8 +1650,13 @@ function installSessionForSwitch(state: AppState, summary: SessionSummary, model
     // already in `auto` must tag its first bash card correctly even before any
     // `permission_mode_changed` event of its own streams back.
     chat: new ChatLog(summary.mode),
+    goal: null,
+    goalSignal: null,
+    editPreview: null,
+    inspected: null,
     trace: new TraceLog(),
     seqHigh: null,
+    stopping: null,
     steersInFlight: [],
     // `turnBySession` is deliberately ABSENT from this literal (spread from `...state` above
     // keeps it as is) -- concurrent-turns-plan.md Task 10's whole point: a session switch must
@@ -1927,7 +2032,7 @@ const NEXT_MODE: { readonly [K in PermissionMode]: PermissionMode } = {
  * what keeps a fresh local echo from ever landing ahead of it (item 1's own defect). Monotonic
  * once true (`seqHigh` only ever grows), so there is nothing to cache: reading `next_seq` fresh
  * off `entry.summary` each call is exactly as correct as capturing a target once. */
-function sessionCaughtUpToReady(state: Pick<AppState, "entry" | "seqHigh">): boolean {
+export function sessionCaughtUpToReady(state: Pick<AppState, "entry" | "seqHigh">): boolean {
   return state.entry.kind === "ready" && (state.seqHigh ?? -1) >= state.entry.summary.next_seq - 1;
 }
 
@@ -2083,6 +2188,33 @@ function defaultModel(models: readonly ModelProfileView[]): string {
  * chain here -- `entry.ts`'s own failure path is a different, terminal `EntryState`, which would
  * be the wrong shape for a chain that starts only once a session already exists. */
 function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome): [AppState, Effect[]] {
+  if (intent.kind === "reading_context") {
+    const { session, seq, fromSeq } = intent;
+    const released = { ...state, pendingIntent: null };
+    if (state.inspected?.seq !== seq || state.entry.kind !== "ready" || state.entry.summary.id !== session) {
+      return [{ ...released, inspected: null }, []];
+    }
+    const unavailable = (error: string): [AppState, Effect[]] =>
+      [{ ...released, inspected: {seq, view: null, error} }, []];
+    if (!outcome.ok) return unavailable(outcome.error.message);
+    const response = outcome.value;
+    if (response.type !== "events") return unavailable("The session log is unavailable.");
+    const page = response.events;
+    const last = page.at(-1);
+    if (!last || last.seq > seq || page.some((e, i) => e.session !== session || e.seq !== fromSeq + i)) {
+      return unavailable("Incomplete history. The request cannot be reconstructed.");
+    }
+    const events = intent.events.concat(page.filter(({body}) => "surface" in body ||
+      body.journal.type === "skill_expanded" || body.journal.type === "request_started"));
+    if (last.seq === seq) {
+      const view = reconstruct(events, seq);
+      return view ? [{ ...released, inspected: {seq, view} }, []] : unavailable("The request marker is missing.");
+    }
+    const next = (last.seq + 1) as Seq;
+    return [{ ...state, pendingIntent: { ...intent, events, fromSeq: next } },
+      requestEffects([{method: "log/events", params: {session, from_seq: next,
+        limit: Math.min(LOG_EXPORT_PAGE_SIZE, seq - last.seq), kinds: null}}])];
+  }
   // `awaiting_turn_diff` is handled entirely separately (see {@link advanceTurnDiff}'s own doc
   // for why): its failure path is not the generic "push an error notice and abandon" every other
   // chain step below uses. This `if` narrows `intent` for the rest of the function, so the
@@ -2288,16 +2420,17 @@ function advanceIntent(state: AppState, intent: PendingIntent, outcome: Outcome)
       }
       const target = intent.target;
       const sessions = applySessionHidden(state.sessions, target, state.sessionListFilter);
+      const teamHistory = hideTeams(state, target);
       const wasActive = state.entry.kind === "ready" && state.entry.summary.id === target;
       if (!wasActive) {
-        return [{ ...state, sessions, pendingIntent: null }, []];
+        return [{ ...state, sessions, teamHistory, pendingIntent: null }, []];
       }
       // The deleted row was the one on screen: no dangling subscription (spec, this task's own
       // brief) -- hand off to the SAME switch/new chains the sidebar's own row click and "+ New
       // session" button already drive. Both start with `stream/unsubscribe` (`startChain`), so
       // clearing `pendingIntent` here and letting either run is what actually closes the
       // subscription, not a separate unsubscribe call of this arm's own.
-      const cleared = { ...state, sessions, pendingIntent: null };
+      const cleared = { ...state, sessions, teamHistory, pendingIntent: null };
       const next = sortedSessions(sessions.filter((s) => s.id !== target))[0] ?? null;
       if (next !== null) {
         return switchSession(cleared, next.id);
@@ -2695,7 +2828,8 @@ export function sessionStatus(
   if (running) {
     return "working";
   }
-  if ((state.lastTurnEndReason !== null && state.lastTurnEndReason !== "completed") || state.lastRequestFailed) {
+  if (state.lastRequestFailed || (state.lastTurnEndReason !== null &&
+      state.lastTurnEndReason !== "completed" && state.lastTurnEndReason !== "aborted")) {
     return "failed";
   }
   if (state.entry.kind === "ready" && sessionTurnState(state.turnBySession, state.entry.summary.id).liveDetachedChildren > 0) {
@@ -2865,7 +2999,7 @@ function applyTransportLoss(state: AppState): AppState {
  * reply, by a session switch and by transport loss -- every place the old optimistic `turn` flag
  * is already cleared, and for the same reason. */
 function awaitingTurnStartAfter(after: AppState, effects: readonly Effect[]): SessionId | null {
-  const submitted = effects.some((effect) => effect.type === "send_request" && effect.body.method === "turn/submit");
+  const submitted = effects.some((effect) => effect.type === "send_request" && (effect.body.method === "turn/submit" || effect.body.method === "team/submit" || effect.body.method === "goal/submit"));
   if (submitted) {
     // WHICH session, read off the state rather than off the effect's own `params`: `RequestBody`
     // is `Omit<ClientMessage, ...>` over a ts-rs-INLINED union (`runtime/slot.ts`'s own doc), so
@@ -2928,7 +3062,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       const stillConnected = event.status.type === "connected";
       const applied = { ...state, connection: event.status, appliedCount: state.appliedCount + 1 };
       if (wasConnected && !stillConnected) {
-        return [applyTransportLoss(applied), []];
+        return [applyTransportLoss({ ...applied, stopping: null, inspected: null, answeredApprovals: [], comparison: null, warmth: null, editPreview: null, sessionSearch: null, goal: null, teamModePending: null, teamMode: null, teamLimits: null, teamActivity: null, teamHistory: null }), []];
       }
       return [applied, []];
     }
@@ -3029,6 +3163,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
           ...applied,
           turn: "idle" as const,
           lastRequestFailed,
+          stopping: lastRequestFailed ? null : applied.stopping,
           awaitingTurnStart: lastRequestFailed ? null : applied.awaitingTurnStart,
         };
         const queued = state.queuedSubmit;
@@ -3118,6 +3253,19 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       return [{ ...afterEntry, ...flushed }, [...requestEffects(requests), ...flushEffects]];
     }
 
+    case "turn_progress": {
+      // Do not advance seqHigh, acknowledge a request, or replay ephemeral observations.
+      if (state.entry.kind !== "ready" || state.entry.summary.id !== event.session) return [state, []];
+      if (event.progress.kind === "team") {
+        if (state.chat.liveChanges.currentTurn() !== event.turn) return [state, []];
+        const teamActivity = { ...event.progress, session: event.session, turn: event.turn };
+        return [{ ...state, teamActivity, appliedCount: state.appliedCount + 1 }, []];
+      }
+      const changed = event.progress.kind === "ollama"
+        ? state.trace.observeResidency(event.turn, event.progress.request, event.progress.loaded)
+        : state.chat.liveChanges.observe(event.turn, event.progress);
+      return changed ? [{ ...state, appliedCount: state.appliedCount + 1 }, []] : [state, []];
+    }
     case "stream_event": {
       state.chat.pushEvent(event.event);
       // observability-plan.md Task 5: the trace projection is folded from the SAME event, in
@@ -3130,9 +3278,11 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       let approvals = state.approvals;
       const body = event.event.body;
       let turnBySession = state.turnBySession;
+      let stopping = state.stopping;
       let turn = state.turn;
       let queuedSubmit = state.queuedSubmit;
       let lastTurnEndReason = state.lastTurnEndReason;
+      let lastRequestFailed = state.lastRequestFailed;
       let tokens = state.tokens;
       let latestTokens = state.latestTokens;
       let todos = state.todos;
@@ -3213,17 +3363,25 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
             awaitingTurnStart = null;
           }
         }
+        // An unrecoverable provider error also ends as Aborted. Preserve its
+        // failure signal without painting an ordinary user stop red.
+        if (body.journal.type === "request_failed" && body.journal.error.recovery === "abort") {
+          lastRequestFailed = true;
+        }
         if (body.journal.type === "turn_started") {
+          lastRequestFailed = false;
           const prev = sessionTurnState(turnBySession, event.event.session);
           turnBySession = new Map(turnBySession).set(event.event.session, { ...prev, running: true, since: event.event.at });
         } else if (body.journal.type === "turn_ended") {
           const prev = sessionTurnState(turnBySession, event.event.session);
           turnBySession = new Map(turnBySession).set(event.event.session, { ...prev, running: false, since: null });
-          // spec §6.2's `failed` bucket, half one: "the last turn ended non-Completed." Stays a
-          // single ACTIVE-session-only field (unchanged by Task 10) -- see `sessionStatus`'s own
-          // doc for why `failed` is not one of the two states {@link sessionStatusFor} can
-          // honestly derive for another session's row.
           lastTurnEndReason = body.journal.reason;
+          if (stopping === event.event.session) {
+            stopping = null;
+            if (body.journal.reason === "completed") {
+              state.chat.push({ kind: "notice", text: "The response finished before Stop took effect." });
+            }
+          }
           // THE NEW DRAIN (F9): a submit that queued because ANOTHER client's turn was
           // running (branch 3 of `submit_turn`, below, now keys on `turnIsRunning`) never put
           // anything on the wire, so THIS client's own slot (`turn`) may still be "idle" --
@@ -3305,9 +3463,9 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
             text: `server sent an ApprovalDecided journal event for ${String(body.journal.call)} without advertising the Approvals capability — refusing to dismiss`,
           });
         } else {
-          const outcome = dismissDecided(approvals, body.journal.call);
+          const outcome = dismissDecided(approvals, body.journal.call, event.event.session);
           approvals = outcome.queue;
-          if (outcome.wasOpen) {
+          if (outcome.wasOpen && !state.chat.markDecidedElsewhere(body.journal.call)) {
             state.chat.push({
               kind: "notice",
               text: `this approval was decided elsewhere: ${decisionLabel(body.journal.decision)}`,
@@ -3386,16 +3544,44 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       // THIS event to the log first, so a flush firing here always lands the echo AFTER it --
       // never in the same tick as, let alone ahead of, the row that made it safe.
       const [flushed, flushEffects] = flushQueuedBeforeReady({ ...state, seqHigh, turn, queuedBeforeReady: state.queuedBeforeReady });
+      // A fast team can start and finish between two React paints. Trigger a
+      // history read on settlement even if the live indicator never rendered.
+      const settledTeam = "journal" in body && body.journal.type === "turn_ended" &&
+        state.teamActivity?.session === event.event.session && state.teamActivity.turn === body.journal.turn;
+      // Only a goal prelude and that attempt's settlement need a control
+      // read. Ordinary turns (including echo-only sessions) incur no RPCs.
+      let goalSignal = state.goalSignal;
+      if ("surface" in body && body.surface.type === "user_message" && body.surface.origin === "synthetic") {
+        const block = body.surface.content[0];
+        if (block?.type === "text" && setupLabel(body.surface.origin, block.text) === "Goal instructions") {
+          goalSignal = { session: event.event.session, turn: body.surface.step.turn, seq };
+        }
+      } else if (goalSignal?.session === event.event.session && "journal" in body &&
+          (body.journal.type === "workspace_snapshotted" ||
+           (body.journal.type === "turn_ended" && body.journal.reason !== "completed")) &&
+          body.journal.turn === goalSignal.turn) {
+        goalSignal = { ...goalSignal, seq };
+      }
       const withEvent: AppState = {
         ...state,
+        goalSignal,
+        teamHistory: "journal" in body && body.journal.type === "session_hidden"
+          ? hideTeams(state, event.event.session)
+          : settledTeam && state.teamHistory
+          ? { ...state.teamHistory, revision: state.teamHistory.revision + 1 } : state.teamHistory,
         approvals,
         seqHigh,
+        editPreview: state.chat.liveChanges.currentTurn() === null ? null : state.editPreview,
+        teamActivity: state.teamActivity?.session === event.event.session &&
+          state.teamActivity.turn === state.chat.liveChanges.currentTurn() ? state.teamActivity : null,
         turn: flushed.turn,
         awaitingTurnStart,
         turnBySession,
+        stopping,
         queuedSubmit,
         queuedBeforeReady: flushed.queuedBeforeReady,
         lastTurnEndReason,
+        lastRequestFailed,
         tokens,
         latestTokens,
         todos,
@@ -3426,6 +3612,13 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
               : ([cleared, []] as [AppState, Effect[]]);
         return [afterSwitch, [...baseEffects, ...switchEffects]];
       }
+      // Keep the open Agents panel current for newly spawned tasks. A
+      // closed panel costs no extra session reads.
+      if (state.teamHistory && "journal" in body && body.journal.type === "child_spawned" &&
+          !isOrdinarySlotBusy(withEvent) && sessionCaughtUpToReady(withEvent)) {
+        return [{ ...withEvent, pendingIntent: { kind: "awaiting_refresh_sessions" } },
+          [...baseEffects, ...requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: state.sessionListFilter } }])]];
+      }
       return [withEvent, baseEffects];
     }
 
@@ -3439,8 +3632,63 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // while `connection.type` is still `"connecting"` (a `readyState()` fixture that never
     // overrides it), which a `connection.type`-based gate would have broken. Flagged here as a
     // real gap for T16 to close, not silently invented around.
+    case "submit_goal":
+    case "resume_goal": {
+      if (state.entry.kind !== "ready" || state.connection.type !== "connected" ||
+          !sessionCaughtUpToReady(state) || isOrdinarySlotBusy(state) || turnIsRunning(state) ||
+          state.pendingAttachments.length > 0) {
+        state.chat.push({ kind: "notice", text: "Goals need an idle, connected session and a text request." });
+        return [{ ...state, appliedCount: state.appliedCount + 1 }, []];
+      }
+      const session = state.entry.summary.id;
+      const current = state.goal?.session === session ? state.goal.view : null;
+      if (event.type === "submit_goal") {
+        if (current && (current.status === "running" ||
+            ((current.status === "paused" || current.status === "blocked") && current.attempt < current.max_attempts))) {
+          state.chat.push({ kind: "notice", text: "Resume or clear your current goal first." });
+          return [{ ...state, appliedCount: state.appliedCount + 1 }, []];
+        }
+        state.chat.pushPendingEcho(event.objective);
+      } else if (!current || current.turn !== event.turn || current.attempt >= current.max_attempts ||
+                 (current.status !== "paused" && current.status !== "blocked")) {
+        return [state, []];
+      }
+      return [{ ...state, appliedCount: state.appliedCount + 1, turn: "running", teamActivity: null }, requestEffects([{
+        method: "goal/submit", params: { session, request: event.type === "submit_goal"
+          ? { kind: "start", objective: event.objective, checks: [...event.checks], max_attempts: event.maxAttempts, effort: effortForSubmit(state) }
+          : { kind: "resume", turn: event.turn } },
+      }])];
+    }
     case "submit_turn": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      // The check list belongs to this new turn. A steer or a text-only queue
+      // would silently discard it if the session changed while composing.
+      // Team messages must never degrade to a queued solo prompt or a steer.
+      if (event.team !== undefined) {
+        if (state.entry.kind !== "ready" || !sessionCaughtUpToReady(state) || state.connection.type !== "connected" ||
+            isOrdinarySlotBusy(state) || turnIsRunning(state) || state.teamModePending ||
+            (event.continuation ? event.continuation.session !== state.entry.summary.id : state.teamMode !== event.team)) {
+          state.chat.push({ kind: "notice", text: "Wait for the session and team setting to be ready. Your draft is still here." });
+          return [applied, []];
+        }
+        if ((event.checks?.length && event.access !== "edit") || state.pendingAttachments.length || !event.text.trim()) {
+          state.chat.push({ kind: "notice", text: "Enter a team goal without attachments. Checks require Edit access." });
+          return [applied, []];
+        }
+        state.chat.pushPendingEcho(event.text);
+        return [{ ...applied, turn: "running", teamActivity: null }, requestEffects([{
+          method: "team/submit",
+          params: { session: state.entry.summary.id, mode: event.team, goal: event.text, effort: effortForSubmit(state),
+            ...(event.access && { access: event.access }),
+            ...(event.continuation && { continuation: { turn: event.continuation.turn, resume: event.continuation.resume } }),
+            ...(event.checks?.length && { checks: [...event.checks] }),
+          },
+        }])];
+      }
+      if (event.checks?.length && (!sessionCaughtUpToReady(state) || turnIsRunning(state))) {
+        state.chat.push({ kind: "notice", text: "Wait for the session to be ready before sending verification checks." });
+        return [applied, []];
+      }
       // Task 16 (spec §4.5 item 3): "a submit attempted while disconnected is refused visibly.
       // It is not queued for delivery on reconnect." Checked FIRST, ahead of every other branch
       // below -- a disconnected client has no slot to occupy, no turn to steer, and nothing to
@@ -3563,7 +3811,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       state.chat.pushPendingEcho(event.text, stagedImages);
       return [
         { ...applied, turn: "running", pendingAttachments: [] },
-        requestEffects([turnSubmitRequest(state, session, contentBlocksFor(event.text, attachments))]),
+        requestEffects([turnSubmitRequest(state, session, contentBlocksFor(event.text, attachments), undefined, event.checks)]),
       ];
     }
 
@@ -3712,8 +3960,9 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
       if (state.entry.kind !== "ready") {
         return [applied, []]; // unreachable in practice: a running turn implies a session.
       }
-      state.chat.push({ kind: "notice", text: "interrupting…" });
-      return [applied, controlEffect({ method: "turn/interrupt", params: { session: state.entry.summary.id } })];
+      const session = state.entry.summary.id;
+      if (state.stopping === session) return [applied, []];
+      return [{ ...applied, stopping: session }, controlEffect({ method: "turn/interrupt", params: { session } })];
     }
 
     // The inbound half of Global Constraint 2, request side (`app.rs:970-976`, ported
@@ -3725,6 +3974,9 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         state.chat.push({ kind: "warning", text: outcome.banner });
         return [applied, []];
       }
+      if (state.entry.kind === "ready" && event.session === state.entry.summary.id) {
+        state.trace.observeApproval(event.request.call, event.approval);
+      }
       return [{ ...applied, approvals: outcome.queue }, []];
     }
 
@@ -3732,12 +3984,14 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // changes NO dialog state when unserved; dismisses the matching id otherwise.
     case "approval_resolved_notification": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
-      const outcome = resolveApproval(state.approvals, event.approval, approvalsServed(state.connected));
+      const outcome = resolveApproval(state.approvals, event.approval, event.session, approvalsServed(state.connected));
       if (outcome.banner !== null) {
         state.chat.push({ kind: "warning", text: outcome.banner });
         return [applied, []];
       }
-      if (outcome.wasOpen) {
+      const shown = approvalsForActiveSession(state)[0];
+      if (shown?.approval === event.approval && shown.session === event.session &&
+          !state.chat.markDecidedElsewhere(shown.prompt.call)) {
         state.chat.push({ kind: "notice", text: "this approval was decided elsewhere" });
       }
       return [{ ...applied, approvals: outcome.queue }, []];
@@ -3761,7 +4015,10 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         });
         return [applied, []];
       }
-      const outcome = answerFront(state.approvals);
+      // The global queue may start with a background session. Never substitute
+      // that prompt (or the next one) for the exact card the person saw.
+      if (!event.card || state.entry.kind !== "ready" || event.card.session !== state.entry.summary.id) return [applied, []];
+      const outcome = answerFront(state.approvals, event.card);
       if (outcome === null) {
         return [applied, []]; // nothing open to answer -- unreachable through the UI.
       }
@@ -3769,7 +4026,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         {
           ...applied,
           approvals: outcome.queue,
-          answeredApprovals: [...state.answeredApprovals, [outcome.approval, event.decision]],
+          answeredApprovals: [...state.answeredApprovals, [outcome.approval, event.decision, event.card.session]],
         },
         controlEffect({ method: "approval/respond", params: { approval: outcome.approval, decision: event.decision } }),
       ];
@@ -3803,9 +4060,141 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     case "question_dismiss":
       return respondToQuestion(state, event.question, null);
 
+    case "close_team_history":
+      return [{ ...state, teamHistory: null }, []];
+    case "team_history": {
+      if (state.connection.type !== "connected") return [state, []];
+      const before = event.before;
+      const pending: RequestBody = { method: "team/activity", params: { before, include_hidden: state.sessionListFilter !== "exclude" } };
+      const previous = state.teamHistory?.before === before ? state.teamHistory : null;
+      const teamHistory = { pending, before, revision: state.teamHistory?.revision ?? 0, runs: previous?.runs ?? [], next: previous?.next ?? null, error: null };
+      return [{ ...state, teamHistory }, controlEffect(pending)];
+    }
+    case "goal_control": {
+      if (state.entry.kind !== "ready" || state.connection.type !== "connected") return [state, []];
+      const session = state.entry.summary.id;
+      const previous = state.goal?.session === session ? state.goal : null;
+      if (previous?.pending && previous.pending.params.action.kind !== "get") return [state, []];
+      const pending = { method: "goal/control" as const, params: { session, action: event.action } };
+      return [{ ...state, goal: { session, view: previous?.view ?? null, pending, error: null } }, controlEffect(pending)];
+    }
+    case "team_mode": {
+      if (state.connection.type !== "connected" || state.teamModePending !== null) return [state, []];
+      const pending: RequestBody = { method: "team/mode", params: { mode: event.mode, ...(event.limits && { limits: event.limits }) } };
+      return [{ ...state, teamModePending: pending, teamModeError: null }, controlEffect(pending)];
+    }
+    case "search_sessions": {
+      const query = event.query.trim();
+      if (!query || state.connection.type !== "connected") return [{ ...state, sessionSearch: null }, []];
+      const sessionSearch = searchPage(query, state.sessions.map((s) => s.id), []);
+      return [{ ...state, sessionSearch }, sessionSearch.pending ? controlEffect(sessionSearch.pending) : []];
+    }
+    case "close_preview":
+      return [{ ...state, editPreview: null }, []];
+    case "preview_turn": {
+      const turn = state.chat.liveChanges.currentTurn();
+      if (state.entry.kind !== "ready" || state.connection.type !== "connected" || turn === null) return [state, []];
+      const pending: RequestBody = { method: "turn/preview", params: { session: state.entry.summary.id, turn } };
+      return [{ ...state, editPreview: { pending, path: event.path, diff: null, error: null } }, controlEffect(pending)];
+    }
+    case "local_action": {
+      const { body } = event;
+      if (state.connected === null || state.connection.type !== "connected" ||
+          state.entry.kind !== "ready" || state.entry.summary.id !== body.params.session ||
+          state.warmth?.pending || state.comparison?.pending ||
+          !sessionCaughtUpToReady(state) || turnIsRunning(state)) return [state, []];
+      const applied = { ...state, appliedCount: state.appliedCount + 1 };
+      if (body.method === "models/warm") {
+        if (body.params.unload && (!state.warmth?.warmed || state.warmth.params.session !== body.params.session)) return [state, []];
+        const message = body.params.unload ? "Releasing model…" : "Loading into memory…";
+        return [{ ...applied, warmth: { params: body.params, pending: true, message, warmed: false } }, controlEffect(body)];
+      }
+      return [{ ...applied, comparison: {
+        params: body.params, pending: true, message: "Testing both snapshots…", before: "", after: "", caught: false,
+      } }, controlEffect(body)];
+    }
     case "control_reply": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       switch (event.method) {
+        case "goal/control": {
+          const goal = state.goal;
+          if (!goal?.pending || goal.pending !== event.lookup ||
+              state.entry.kind !== "ready" || state.entry.summary.id !== goal.session) return [applied, []];
+          const reply = event.outcome.ok ? event.outcome.value : null;
+          if (reply?.type !== "goal" || reply.session !== goal.session ||
+              (reply.goal !== null && !isGoalView(reply.goal))) {
+            const error = event.outcome.ok ? "Could not read the goal." : event.outcome.error.message;
+            return [{ ...applied, goal: { ...goal, error, pending: null } }, []];
+          }
+          return [{ ...applied, goal: { ...goal, view: reply.goal, pending: null, error: null } }, []];
+        }
+        case "team/activity": {
+          const page = state.teamHistory;
+          if (!page?.pending || page.pending !== event.lookup) return [applied, []];
+          const reply = event.outcome.ok ? event.outcome.value : null;
+          if (reply?.type !== "team_activity" || !Array.isArray(reply.runs) || !reply.runs.every(isTeamRun) ||
+              !(reply.next === null || Number.isSafeInteger(reply.next))) {
+            const error = event.outcome.ok ? "Could not load agent activity." : event.outcome.error.message;
+            return [{ ...applied, teamHistory: { ...page, pending: null, error } }, []];
+          }
+          const teamHistory = { ...page, pending: null, runs: reply.runs, next: reply.next };
+          return [{ ...applied, teamHistory }, []];
+        }
+        case "team/mode": {
+          if (!state.teamModePending || event.lookup !== state.teamModePending) return [applied, []];
+          const reply = event.outcome.ok ? event.outcome.value : null;
+          if (reply?.type === "team_mode" && isTeamLimits(reply.limits) && ["centralized", "swarm", "hybrid"].includes(reply.mode)) {
+            return [{ ...applied, teamMode: reply.mode, teamLimits: reply.limits, teamModePending: null, teamModeError: null }, []];
+          }
+          const teamModeError = event.outcome.ok ? "Could not read the team setting." : event.outcome.error.message;
+          return [{ ...applied, teamModePending: null, teamModeError }, []];
+        }
+        case "session/search": {
+          const search = state.sessionSearch;
+          // Slot keeps the original read request by identity, including on errors.
+          if (!search?.pending || search.pending !== event.lookup) return [applied, []];
+          const reply = event.outcome.ok ? event.outcome.value : null;
+          if (reply?.type !== "session_matches" || reply.query !== search.query ||
+              !Array.isArray(reply.matches) || !reply.matches.every((m) => Array.isArray(m) &&
+                m.length === 3 && m.every((v) => typeof v === "string"))) {
+            return [{ ...applied, sessionSearch: { ...search, pending: null, failed: true } }, []];
+          }
+          const sessionSearch = searchPage(search.query, search.remaining, [...search.matches, ...reply.matches]);
+          return [{ ...applied, sessionSearch }, sessionSearch.pending ? controlEffect(sessionSearch.pending) : []];
+        }
+        case "turn/preview": {
+          const preview = state.editPreview;
+          if (!preview?.pending || preview.pending !== event.lookup) return [applied, []];
+          const value = event.outcome.ok ? event.outcome.value : null;
+          const diff = value?.type === "turn_diff" && state.entry.kind === "ready" &&
+            value.session === state.entry.summary.id && value.turn === state.chat.liveChanges.currentTurn() &&
+            typeof value.text === "string" ? value : null;
+          const error = event.outcome.ok ? "Could not load live edits." : event.outcome.error.message;
+          return [{ ...applied, editPreview: { ...preview, pending: null, diff, error: diff ? null : error } }, []];
+        }
+        case "models/warm": {
+          const pending = state.warmth;
+          if (!pending?.pending) return [applied, []];
+          const value = event.outcome.ok ? event.outcome.value : null;
+          const reply = value?.type === "model_warmth" && value.session === pending.params.session &&
+            typeof value.warmed === "boolean" && typeof value.loaded === "boolean" &&
+            (!value.warmed || value.loaded) && (pending.params.unload ? !value.loaded : value.loaded) ? value : null;
+          const message = !event.outcome.ok ? event.outcome.error.message : !reply ? "Could not confirm model state."
+            : reply.warmed ? "Loaded · five-minute idle limit requested" : reply.loaded ? "Already loaded in Ollama" : "Released from memory";
+          return [{ ...applied, warmth: { ...pending, pending: false, message, warmed: reply?.warmed === true } }, []];
+        }
+        case "turn/compare": {
+          const pending = state.comparison;
+          if (!pending?.pending) return [applied, []];
+          const value = event.outcome.ok ? event.outcome.value : null;
+          const reply = value?.type === "test_comparison" && value.session === pending.params.session &&
+            value.turn === pending.params.turn && typeof value.caught === "boolean" &&
+            typeof value.detail === "string" && typeof value.before === "string" && typeof value.after === "string"
+            ? value : null;
+          const message = event.outcome.ok ? reply?.detail ?? "Unrecognized comparison reply." : event.outcome.error.message;
+          return [{ ...applied, comparison: { ...pending, pending: false, message, caught: reply?.caught === true,
+            before: reply?.before ?? "", after: reply?.after ?? "" } }, []];
+        }
         case "question/respond": {
           if (event.outcome.ok) {
             // `question_recorded`: the answer was heard. The entry is NOT removed here -- it
@@ -3833,8 +4222,9 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
             const index = state.answeredApprovals.findIndex(([id]) => id === approvalId);
             const entry = state.answeredApprovals[index];
             if (entry !== undefined) {
-              const [, decision] = entry;
-              state.chat.push({ kind: "notice", text: `approval ${String(approvalId)} ${decisionLabel(decision)}` });
+              // The acknowledgement only retires this client request. The
+              // durable approval_decided event updates the original card,
+              // identically on replay and when another window answers.
               return [
                 { ...applied, answeredApprovals: state.answeredApprovals.filter((_, i) => i !== index) },
                 [],
@@ -3848,12 +4238,20 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
           return [applied, []];
         }
         case "turn/interrupt": {
-          if (event.outcome.ok) {
-            state.chat.push({ kind: "notice", text: "interrupt will take effect at the next step boundary" });
+          // Only TurnEnded decides the outcome. An acknowledgment can even arrive
+          // after that event, or while we're subscribed to a different session.
+          if (event.outcome.ok || state.stopping === null ||
+              (event.interruptSession !== undefined && event.interruptSession !== state.stopping)) {
+            return [applied, []];
+          }
+          if (event.outcome.error.data?.kind === "no_active_turn") {
+            if (state.lastTurnEndReason === "completed") {
+              state.chat.push({ kind: "notice", text: "The response finished before Stop took effect." });
+            }
           } else {
             state.chat.push({ kind: "error", error: event.outcome.error });
           }
-          return [applied, []];
+          return [{ ...applied, stopping: null }, []];
         }
         case "turn/steer": {
           const [text, ...rest] = state.steersInFlight;
@@ -3976,7 +4374,7 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
         return [applied, []];
       }
       const effects = requestEffects([{ method: "session/list", params: { limit: 50, cwd: null, hidden: nextFilter } }]);
-      return [{ ...applied, sessionListFilter: nextFilter, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
+      return [{ ...applied, teamHistory: null, sessionListFilter: nextFilter, pendingIntent: { kind: "awaiting_refresh_sessions" } }, effects];
     }
 
     // The sidebar's "show children" toggle, turning ON ({@link AppEvent}'s own
@@ -4200,6 +4598,19 @@ function updateInner(state: AppState, event: AppEvent): [AppState, Effect[]] {
     // `open_skill_menu` above already take, since `log/events` is bucketed `SLOT_BOUND` too
     // (`runtime/methods.ts`), not `CONTROL` (no deadlock shape for a bypass to solve). A silent
     // no-op with no session yet: there is no log to export.
+    case "dismiss_context":
+      return [{ ...state, inspected: null }, []];
+    case "inspect_request": {
+      if (state.entry.kind !== "ready" || state.connection.type !== "connected" ||
+          isOrdinarySlotBusy(state) || !state.trace.modelRequests().some((r) => r.seq === event.seq)) return [state, []];
+      const session = state.entry.summary.id;
+      const {seq} = event;
+      return [{ ...state, inspected: {seq, view: null}, pendingIntent: {
+        kind: "reading_context", session, seq, fromSeq: 0 as Seq, events: [],
+      } }, requestEffects([{ method: "log/events", params: {
+        session, from_seq: 0 as Seq, limit: Math.min(LOG_EXPORT_PAGE_SIZE, seq + 1), kinds: null,
+      } }])];
+    }
     case "export_session_log": {
       const applied = { ...state, appliedCount: state.appliedCount + 1 };
       if (state.entry.kind !== "ready") {

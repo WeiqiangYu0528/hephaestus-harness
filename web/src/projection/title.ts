@@ -86,7 +86,7 @@ function rustTrim(text: string): string {
  *    skips). Those two characters are the only boundaries: `U+2028`, `U+2029` and the other
  *    Unicode line separators stay inside their line.
  * 3. Cap it at {@link SESSION_TITLE_MAX_CHARS} code points, no ellipsis (the sidebar clips
- *    overflow in CSS) and no second trim: a line whose 50th character is a space keeps it.
+ *    overflow in CSS). Trim trailing whitespace and prefer the last complete word when possible.
  *    Counted with `Array.from`, which walks code points the way Rust's `.chars()` does, so an
  *    astral character (an emoji) is one unit of the cap, not two. A combining mark or a ZWJ
  *    sequence is NOT kept whole -- Rust counts scalar values, not grapheme clusters, and so
@@ -102,7 +102,16 @@ export function sessionTitle(blocks: readonly ContentBlock[]): string | null {
     }
     // `title.rs` ends `if capped.is_empty() { None }`, which cannot fire (`trimmed` is
     // non-empty, so its first code point is taken); not ported, so the function has no dead arm.
-    return Array.from(trimmed).slice(0, SESSION_TITLE_MAX_CHARS).join("");
+    const chars = Array.from(trimmed);
+    const next = chars[SESSION_TITLE_MAX_CHARS];
+    if (next === undefined) return trimmed;
+    const space = (c: string) => isRustWhitespace(c.charCodeAt(0));
+    const capped = chars.slice(0, SESSION_TITLE_MAX_CHARS);
+    if (!space(next)) {
+      const boundary = capped.map(space).lastIndexOf(true);
+      if (boundary > 0) capped.length = boundary;
+    }
+    return rustTrim(capped.join(""));
   }
   return null;
 }

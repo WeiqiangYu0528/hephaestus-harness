@@ -126,6 +126,9 @@ function marker(cp: number): string {
  * `projection/tools.ts`'s `truncateSummary`) rather than by UTF-16 code unit, so an astral
  * character (an emoji, in the `prose` family-emoji test) is never split across two markers. */
 export function sanitize(text: string, profile: SanitizeProfile): SanitizeResult {
+  // Long ASCII logs need no character array. Exclude CR, ESC and DEL here
+  // so the regular control-character checks still apply.
+  if (!/[^\t\n -~]/.test(text)) return { text: text as Sanitized, flags: NO_FLAGS };
   let bidi = false;
   let zeroWidth = false;
   let control = false;

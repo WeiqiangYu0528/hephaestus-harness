@@ -595,6 +595,7 @@ pub fn dispatch_loop(server: &mut Server, pending: &AtomicUsize) -> Result<(), S
             // report — the same story as `Store`, naming no connection at all.
             Inbound::Frame { .. }
             | Inbound::Malformed { .. }
+            | Inbound::Progress { .. }
             | Inbound::Store(..)
             | Inbound::TurnFinished { .. }
             | Inbound::Ask { .. }
@@ -814,15 +815,16 @@ pub fn serve_stdio(server: &mut Server) -> Result<(), ServeError> {
 pub fn write_message<W: Write>(w: &mut W, msg: &ServerMessage) -> std::io::Result<()> {
     let json = serde_json::to_string(msg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut escaped = String::with_capacity(json.len());
-    for ch in json.chars() {
-        match ch {
-            '\u{2028}' => escaped.push_str("\\u2028"),
-            '\u{2029}' => escaped.push_str("\\u2029"),
-            other => escaped.push(other),
-        }
+    // Nearly all frames already satisfy the NDJSON rule. In particular,
+    // don't allocate and re-encode every byte of a large file result.
+    if json.contains('\u{2028}') || json.contains('\u{2029}') {
+        let escaped = json
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        w.write_all(escaped.as_bytes())?;
+    } else {
+        w.write_all(json.as_bytes())?;
     }
-    w.write_all(escaped.as_bytes())?;
     w.write_all(b"\n")?;
     w.flush()
 }
@@ -2162,6 +2164,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("stream please")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -2676,35 +2679,10 @@ mod tests {
         }
     }
 
-    /// Task 7, end to end over pipes: a subscribed client sends `turn/interrupt` while the
-    /// turn runs (the provider holds the turn open until the WHOLE pipe — interrupt
-    /// included — is provably in the inbox). The declared `bash` call has its (denied,
-    /// synthetic) `ToolResult` — batch integrity survives the interrupt.
-    ///
-    /// **concurrent-turns-plan.md Task 4 (the selector flip) reorders and reshapes what this
-    /// test originally pinned, in two independent ways, both amended here rather than left
-    /// stale:**
-    ///
-    /// 1. `TurnSubmitted` answers at ACCEPTANCE now (concurrent-turns.md §4.3, shipped by
-    ///    Task 3, reachable here for the first time now that `serve` threads) — it is the
-    ///    FIRST frame in this round, not the last, and it carries no `reason` at all any more
-    ///    (concurrent-turns-plan.md Task 6's reshape, concurrent-turns.md §2.2, §8.1 — Phase
-    ///    A's own `TurnEndReason::Completed` stand-in, Constraint 20, is gone with the field):
-    ///    the REAL reason (`Aborted`) is only ever knowable from the durable `TurnEnded` stream
-    ///    event, which this test still checks directly.
-    /// 2. The deferred `VecDeque` this test's own `list_sessions` line USED to wait behind is
-    ///    gone for a threaded turn (nothing blocks dispatch, so there is nothing left TO defer
-    ///    — concurrent-turns.md §4.4, and the ordinary "every other method — served
-    ///    immediately, in arrival order" row of §4.2's table): `session/list` now answers in
-    ///    PIPE order, immediately after the interrupt's own ack, both well before the turn
-    ///    thread's own boundary poll has even processed the interrupt.
-    ///
-    /// So the wire now shows, in order: `TurnSubmitted` (acceptance, no `reason`), the
-    /// `Response::Interrupted` ack (consumed at dispatch, `route`'s own `Request::Interrupt`
-    /// arm — licensed by the SAME "an `Interrupt` `poll` returns WILL end the turn" contract
-    /// the old seam relied on), the `Sessions` answer (ordinary, arrival-order), and only then
-    /// — once the turn thread's OWN boundary poll actually drains the routed interrupt — the
-    /// durable `TurnEnded { Aborted }` stream event.
+    /// A stop arrives inside step 0, before the provider can deliver a tool
+    /// call. No call has been declared on the surface, so nothing may be
+    /// dispatched or paired. The already-committed case is covered separately
+    /// by the approval cancellation tests.
     #[test]
     fn mid_turn_interrupt_end_to_end_over_pipes() {
         let path = crate::store::temp_db_path();
@@ -2754,6 +2732,7 @@ mod tests {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run curl")],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 )
@@ -2798,10 +2777,10 @@ mod tests {
                     .into_bytes(),
                 )
                 .unwrap();
-            // All 5 lines parsed and in the inbox (initialize + subscribe + submit + interrupt
-            // + list_sessions — Fix 6 adds the first); release step 0 so the next boundary
-            // poll consumes them.
+            // A queued frame alone doesn't prove dispatch has seen the stop.
+            // Hold the provider until the server has acknowledged that exact request.
             state.wait_quiescent(5);
+            sink.wait_for_substring("\"type\":\"interrupted\"");
             resume.open();
             // Routing debug fix (2026-09-20): waiting for `turn_submitted` here — which now
             // answers at ACCEPTANCE (concurrent-turns.md §4.3), essentially immediately, well
@@ -2849,25 +2828,8 @@ mod tests {
             other => panic!("expected the Sessions answer, got {other:?}"),
         }
 
-        // concurrent-turns-plan.md Task 4: `submitted_at` is now FIRST (acceptance), and
-        // `interrupted_at`/`sessions_at` both answer in ordinary pipe order right after it —
-        // neither waits on the other, and neither waits on the turn thread's own boundary poll
-        // (nothing defers for a threaded turn any more, this test's own doc above). Only
-        // `turn_ended_at` — the durable stream event — depends on the turn thread actually
-        // having drained the routed interrupt, so it is the one position still guaranteed to
-        // come LAST.
-        //
-        // Review fix M2 (review-t4.md, MED): this used to also assert `sessions_at <
-        // turn_ended_at` — i.e. dispatch answers BOTH quick pipe requests before the turn
-        // thread's own boundary poll drains the routed interrupt. Nothing orders those two:
-        // `sessions_at` is a same-thread pipe-order fact, `turn_ended_at` is a DIFFERENT
-        // thread's own scheduling, and the two are not comparable in general. Dropped, per the
-        // review's own instruction — `submitted_at < interrupted_at` and `interrupted_at <
-        // turn_ended_at` are both genuinely ordered (the first is pipe order on one thread; the
-        // second holds because `interrupted_at` is itself the ack for the very frame that
-        // ROUTES the interrupt the turn thread's boundary poll then drains) and no claim is
-        // lost by keeping only those two plus `interrupted_at < sessions_at` (also pipe order,
-        // unaffected).
+        // Submission is acknowledged before the control. The list request
+        // and the durable close are produced by separate threads.
         assert!(
             submitted_at < interrupted_at,
             "acceptance precedes the interrupt's own ack: {frames:?}"
@@ -2878,22 +2840,36 @@ mod tests {
         );
         assert!(
             interrupted_at < turn_ended_at,
-            "the durable close is the one thing that still waits on the turn thread's own \
-             boundary poll: {frames:?}"
+            "the provider was released only after the stop ack: {frames:?}"
         );
 
-        // Batch integrity: the declared bash call got exactly one (synthetic denied) result.
-        let tool_results = frames
+        let events: Vec<_> = frames
             .iter()
-            .filter(|m| match m {
+            .filter_map(|frame| match frame {
                 ServerMessage::Notification(n) => match &n.notification {
-                    Notification::Event { event, .. } => event.kind() == "tool_result",
-                    _ => false,
+                    Notification::Event { event, .. } => Some(event.kind()),
+                    _ => None,
                 },
-                _ => false,
+                _ => None,
             })
-            .count();
-        assert_eq!(tool_results, 1, "every declared call answered: {frames:?}");
+            .collect();
+        assert_eq!(
+            events.iter().filter(|&&kind| kind == "turn_ended").count(),
+            1
+        );
+        assert!(events.contains(&"step_ended"));
+        assert!(
+            events.iter().all(|&kind| !matches!(
+                kind,
+                "assistant_message"
+                    | "tool_call_dispatched"
+                    | "tool_result"
+                    | "request_failed"
+                    | "retry_scheduled"
+                    | "approval_requested"
+            )),
+            "{events:?}"
+        );
     }
     // concurrent-turns-plan.md Task 4 (concurrent-turns.md §4.2.1's own repair): this
     // file used to carry `disconnect_mid_turn_closes_the_turn_durably` here, pinning the
@@ -2975,6 +2951,7 @@ mod tests {
                 session: session.clone(),
                 content: vec![ContentBlock::text("run curl")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -3132,6 +3109,7 @@ mod tests {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run curl")],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 )
@@ -3359,6 +3337,7 @@ mod tests {
                         session: session.clone(),
                         content: vec![ContentBlock::text("run curl")],
                         effort: None,
+                        checks: None,
                         skills: vec![],
                     },
                 )
@@ -3732,6 +3711,7 @@ mod tests {
                 session,
                 content: vec![ContentBlock::text("hello")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -3879,6 +3859,7 @@ mod tests {
                 session,
                 content: vec![ContentBlock::text("hi")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         ));
@@ -5038,6 +5019,7 @@ mod tests {
                                 session,
                                 content: vec![ContentBlock::text("run date")],
                                 effort: None,
+                                checks: None,
                                 skills: vec![],
                             },
                         )

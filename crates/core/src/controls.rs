@@ -2,9 +2,9 @@
 //! docs/plans/server-split-plan.md Task 6): how mid-turn `turn/steer` / `turn/interrupt`
 //! input reaches the loop without `core` knowing anything about transports.
 //!
-//! This module is exactly the minimal change spec §6.4.5c names — `ControlEvent`,
-//! [`TurnControls`], [`NoControls`] — plus `Agent::set_controls` and one poll at the top of
-//! `run_turn`'s step loop (both in `turn.rs`). Nothing else in `core` changes: steers flow
+//! This ordered queue is polled at the top of the step loop. The threaded
+//! server also wires `Agent::set_interrupt` so an idle model read can end
+//! before the next step (docs/design/stop-and-drafts.md). Steers flow
 //! into the [`crate::steering::SteeringQueues`] the loop already drains, and an interrupt
 //! ends the turn through the ordinary `TurnEnded` append. **A live interrupt ends a turn as
 //! `TurnEndReason::Aborted`, never `Interrupted`** — that variant is crash-recovery-only

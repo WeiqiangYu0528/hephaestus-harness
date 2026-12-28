@@ -7,8 +7,202 @@ use crate::{ProviderError, TransportConfig};
 use hephaestus_events::ErrorClass;
 use std::time::Duration;
 
+mod interruptible;
+
+// Only literal loopback destinations. Never resolve an arbitrary profile origin.
+fn ollama_host(origin: &str) -> Option<&'static str> {
+    match origin.trim_end_matches('/') {
+        "http://127.0.0.1:11434" | "http://localhost:11434" => Some("http://127.0.0.1:11434"),
+        "http://[::1]:11434" => Some("http://[::1]:11434"),
+        _ => None,
+    }
+}
+
+/// User-triggered, single-load warm start. A fresh load returns the expiry
+/// reported by Ollama. A release requires that exact, still-current lease.
+/// No prompts, credentials, downloads, redirects, proxies or background renewals.
+pub fn warm_local_ollama(
+    origin: &str,
+    model: &str,
+    release: Option<&str>,
+    budget: Option<u64>,
+) -> Result<(bool, Option<String>), &'static str> {
+    let unload = release.is_some();
+    let host = ollama_host(origin).ok_or("Warm start requires local Ollama on port 11434.")?;
+    if model.is_empty() || model.ends_with(":cloud") || model.ends_with("-cloud") {
+        return Err("Choose an installed local model.");
+    }
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        // Qwen took 17.7 s to load in the desktop trial. A cold disk and
+        // concurrent inference can extend this, but a hung load must end.
+        .timeout_global(Some(Duration::from_secs(90)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let get = |api: &str| -> Result<serde_json::Value, &'static str> {
+        let failed = "Could not confirm the local Ollama model list.";
+        let mut response = agent
+            .get(format!("{host}/api/{api}"))
+            .call()
+            .map_err(|_| failed)?;
+        if !response.status().is_success() {
+            return Err(failed);
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_to_string()
+            .map_err(|_| failed)?;
+        serde_json::from_str(&body).map_err(|_| failed)
+    };
+    let status = get("ps")?;
+    let resident = matching_model(&status, model).ok_or("Invalid model residency response.")?;
+    if !unload && resident.is_some() {
+        return Ok((true, None));
+    }
+    if let Some(lease) = release {
+        let Some(current) = resident else {
+            return Ok((false, None));
+        };
+        if current["expires_at"].as_str() != Some(lease) {
+            return Err("The model was used again. Leaving it loaded for Ollama to manage.");
+        }
+    } else {
+        if status["models"].as_array().is_none_or(|m| !m.is_empty()) {
+            return Err("Another model is loaded. Release it in Ollama before warming this one.");
+        }
+        if let Some(limit) = budget {
+            check_budget(&get("tags")?, model, limit)?;
+        }
+    }
+    let post = |api: &str, body: serde_json::Value| -> Result<serde_json::Value, &'static str> {
+        let failed = "Ollama could not complete the request. Check that the model is installed.";
+        let mut response = agent
+            .post(format!("{host}/api/{api}"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .map_err(|_| failed)?;
+        if !response.status().is_success() {
+            return Err(failed);
+        }
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|_| failed)?;
+        serde_json::from_str(&body).map_err(|_| failed)
+    };
+    let info = post("show", serde_json::json!({"model":model}))?;
+    if !info["remote_model"].is_null()
+        || !info["remote_host"].is_null()
+        || !info["details"].is_object()
+    {
+        return Err("Only installed local models can be warmed.");
+    }
+    let seconds = if unload { 0 } else { 300 };
+    let result = post(
+        "generate",
+        serde_json::json!({"model":model, "stream":false, "keep_alive":seconds}),
+    )?;
+    let state = get("ps")?;
+    let confirmed = matching_model(&state, model).ok_or("Invalid model residency response.")?;
+    if result["done"] != true || confirmed.is_some() == unload {
+        return Err("Ollama did not confirm the requested model state.");
+    }
+    let lease = confirmed
+        .and_then(|m| m["expires_at"].as_str())
+        .map(str::to_owned);
+    Ok((!unload, lease))
+}
+
+/// Best-effort UI telemetry. Never send credentials, follow redirects, consult
+/// a proxy, or probe an arbitrary URL obtained from the model or a workspace.
+pub fn local_ollama_loaded(origin: &str, model: &str) -> Option<bool> {
+    let url = format!("{}/api/ps", ollama_host(origin)?);
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        // The desktop cold-start review saw 18s of silence. A status sample
+        // older than the UI's one-second tick is no longer useful.
+        .timeout_global(Some(Duration::from_secs(1)))
+        .build();
+    let mut response = ureq::Agent::new_with_config(config).get(url).call().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024)
+        .read_to_string()
+        .ok()?;
+    loaded_from_ps(&body, model)
+}
+
+fn matching_model<'a>(
+    value: &'a serde_json::Value,
+    model: &str,
+) -> Option<Option<&'a serde_json::Value>> {
+    fn canonical(name: &str) -> &str {
+        name.strip_suffix(":latest").unwrap_or(name)
+    }
+    for row in value.get("models")?.as_array()? {
+        let name = row.get("model").or_else(|| row.get("name"))?.as_str()?;
+        if canonical(name) == canonical(model) {
+            return Some(Some(row));
+        }
+    }
+    Some(None)
+}
+
+fn loaded_from_ps(body: &str, model: &str) -> Option<bool> {
+    let value = serde_json::from_str(body).ok()?;
+    Some(matching_model(&value, model)?.is_some())
+}
+
+fn check_budget(tags: &serde_json::Value, model: &str, limit: u64) -> Result<(), &'static str> {
+    let bytes = matching_model(tags, model)
+        .flatten()
+        .and_then(|row| row["size"].as_u64())
+        .filter(|n| *n > 0)
+        .ok_or("Could not confirm the size of the installed model.")?;
+    if bytes > limit {
+        return Err("The installed weights exceed the desktop preload budget.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn residency_is_exact_and_an_unavailable_sample_is_unknown() {
+    assert!(warm_local_ollama("http://localhost:11434.example.org", "qwen", None, None).is_err());
+    assert!(warm_local_ollama("http://127.0.0.1:11434", "qwen:cloud", None, None).is_err());
+    let tags = serde_json::json!({"models":[{"model":"qwen:latest","size":100}]});
+    assert!(check_budget(&tags, "qwen", 100).is_ok());
+    assert!(check_budget(&tags, "qwen", 99).is_err());
+    assert!(check_budget(&tags, "qwen:35b", 1000).is_err());
+    let body = r#"{"models":[{"name":"qwen:latest"},{"model":"qwen:35b"}]}"#;
+    assert_eq!(loaded_from_ps(body, "qwen"), Some(true));
+    assert_eq!(loaded_from_ps(body, "qwen:35b"), Some(true));
+    assert_eq!(loaded_from_ps(body, "qwen:7b"), Some(false));
+    assert_eq!(loaded_from_ps(r#"{"models":[]}"#, "qwen"), Some(false));
+    assert_eq!(loaded_from_ps(r#"{"models":[{}]}"#, "qwen"), None);
+    assert_eq!(loaded_from_ps("bad", "qwen"), None);
+    assert_eq!(
+        local_ollama_loaded("http://localhost:11434.example.com", "qwen"),
+        None
+    );
+}
+
 /// The crate's one IO boundary. Everything above it is pure.
 pub trait Transport {
+    /// Blocking implementations can also observe Stop between reads, including
+    /// while waiting for the first token. Core checks between normalized events.
+    fn set_interrupt(&mut self, _interrupt: crate::TurnInterrupt) {}
+
     /// POST a JSON body and return the response stream. A non-2xx status is returned as
     /// `Err(ProviderError)` with the body already read and classified — which is why the agent
     /// is built with `http_status_as_error(false)`.
@@ -112,6 +306,10 @@ impl UreqTransport {
 }
 
 impl Transport for UreqTransport {
+    fn set_interrupt(&mut self, interrupt: crate::TurnInterrupt) {
+        self.agent = interruptible::agent(self.agent.config().clone(), interrupt);
+    }
+
     fn post_sse(
         &self,
         url: &str,
@@ -339,6 +537,45 @@ mod tests {
     }
 
     #[test]
+    fn stop_closes_silent_socket_before_headers_and_during_sse() {
+        for headers in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut transport = test_transport();
+            let interrupt = crate::TurnInterrupt::default();
+            transport.set_interrupt(interrupt.clone());
+            let peer = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                drain_request(&mut stream);
+                if headers {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n").unwrap();
+                    write_chunk(&mut stream, b"data: partial\n\n");
+                }
+                // Leave enough silence to cross multiple read slices. An actual
+                // timeout or a detached reader would close too early or too late.
+                std::thread::sleep(Duration::from_millis(160));
+                let stop = Instant::now();
+                interrupt.request();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).expect("cancelled socket closed"), 0);
+                assert!(stop.elapsed() < Duration::from_secs(1));
+            });
+            let result =
+                transport.post_sse(&format!("http://{addr}/v1/messages"), &[], b"{}", "test");
+            if headers {
+                let mut sse = SseReader::new(result.expect("headers"));
+                assert_eq!(sse.next().unwrap().unwrap().data, "partial");
+                assert!(sse.next().unwrap().is_err());
+            } else {
+                assert!(result.is_err());
+            }
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
     fn loopback_200_streams_body() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().unwrap();
@@ -364,7 +601,8 @@ mod tests {
             write_chunk(&mut stream, b""); // terminating zero-length chunk
         });
 
-        let transport = test_transport();
+        let mut transport = test_transport();
+        transport.set_interrupt(crate::TurnInterrupt::default());
         let url = format!("http://{addr}/v1/messages");
         let headers = [("content-type", "application/json".to_string())];
         let reader = transport

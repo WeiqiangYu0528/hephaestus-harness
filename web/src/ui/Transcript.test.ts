@@ -831,7 +831,7 @@ describe("work groups in the transcript (D6)", () => {
     expect(group?.props.id).toBe("c-a");
     expect(group?.props.label).toBe("Read files, Ran a command");
     expect(group?.props.state).toEqual({ running: false, failed: 0, skipped: 0 } satisfies WorkState);
-    expect(group?.key).toBe("work-c-a");
+    expect(group?.key).toBe("work-2-c-a");
     const innerRows = collectByAttr(group?.props.children as ReactNode, "data-seq");
     expect(innerRows.map((row) => row["data-seq"])).toEqual([2, 3, 4]);
     // every tool row is mounted inside the group, each as a ToolCard keyed by its own call id
@@ -866,7 +866,7 @@ describe("work groups in the transcript (D6)", () => {
   it("a message between tool calls splits them into two groups, with distinct keys", () => {
     const tree = listTree([toolRow("c-a", "read", ok, 2), assistantItem("middle", 3), toolRow("c-b", "bash", ok, 4)]);
     const groups = workGroups(tree);
-    expect(groups.map((group) => group.key)).toEqual(["work-c-a", "work-c-b"]);
+    expect(groups.map((group) => group.key)).toEqual(["work-2-c-a", "work-4-c-b"]);
     expect(groups.map((group) => group.props.label)).toEqual(["Read a file", "Ran a command"]);
   });
 
@@ -874,7 +874,7 @@ describe("work groups in the transcript (D6)", () => {
     const task = toolRow("c-task", "task", { kind: "running" }, 5, { child: { session: "s-c" as SessionId, description: "d", status: "running" } });
     const tree = listTree([toolRow("c-a", "bash", ok, 5), task, toolRow("c-b", "bash", ok, 5)]);
     const keys = workGroups(tree).map((group) => group.key);
-    expect(keys).toEqual(["work-c-a", "work-c-b"]);
+    expect(keys).toEqual(["work-5-c-a", "work-5-c-b"]);
   });
 
   it("a task (subagent) card is never grouped: it is its own row, outside every group", () => {
@@ -1053,6 +1053,37 @@ describe("ThinkingRowView -- a thinking block as a work-row-style line", () => {
   });
 });
 
+describe("live model feedback", () => {
+  const request = { model: "qwen", startedAt: 10, firstDeltaAt: null, phase: "waiting" } as const;
+  const activity = { request, provider: "Ollama" };
+  const stream: ChatItem = { kind: "streaming", step: { turn: 0 as TurnId, step: 0 }, thinking: "", text: "" };
+
+  it("shows one request clock instead of generic thinking, only while visible and running", () => {
+    const items = [user(), stream];
+    const tree = listTree(items, { running: true, activity });
+    expect(collectElements(tree, named("ModelActivityLine"))).toHaveLength(1);
+    expect(collectByAttr(tree, "data-thinking-indicator")).toHaveLength(0);
+    for (const extra of [{ running: false }, { running: true, hidden: true }]) {
+      expect(collectElements(listTree(items, { activity, ...extra }), named("ModelActivityLine"))).toHaveLength(0);
+    }
+  });
+
+  it("places the clock next to streaming thoughts, then moves it to the tool argument phase", () => {
+    const items = [user(), { ...stream, thinking: "considering" }];
+    const during = (phase: "thinking" | "tool_args") => listTree(items, {
+      running: true,
+      activity: { ...activity, request: { ...request, firstDeltaAt: 12010, phase } },
+    });
+    const thinking = during("thinking");
+    const [thought] = collectElements(thinking, named("ThinkingRow"));
+    expect(isValidElement(thought?.props.timing)).toBe(true);
+    expect(collectElements(thinking, named("ModelActivityLine"))).toHaveLength(0);
+    const tool = during("tool_args");
+    expect(collectElements(tool, named("ThinkingRow"))[0]?.props.streaming).toBe(false);
+    expect(collectElements(tool, named("ModelActivityLine"))).toHaveLength(1);
+  });
+});
+
 describe("the muted 'Thinking…' line closing the transcript", () => {
   const indicator = (tree: ReactNode): ReactElement<Record<string, unknown>>[] => collectElements(tree, (element) => "data-thinking-indicator" in element.props);
 
@@ -1088,19 +1119,19 @@ describe("the muted 'Thinking…' line closing the transcript", () => {
   });
 });
 
-describe("the user's message: a blue pill (D11)", () => {
+describe("the user's message: a tinted bubble", () => {
   const bubbleOf = (row: ReactElement<Record<string, unknown>>): ReactElement<Record<string, unknown>> => {
-    const [bubble] = collectElements(row, (element) => classesOf(element).includes("bg-accent"));
+    const [bubble] = collectElements(row, (element) => classesOf(element).includes("bg-surface-selected"));
     if (bubble === undefined) {
       throw new Error("no bubble");
     }
     return bubble;
   };
 
-  it("is a right-aligned pill: accent fill, white ink, bubble radius, wrapping as typed", () => {
+  it("is a right-aligned pill: blue tint, strong ink, bubble radius, wrapping as typed", () => {
     const row = rowOf(listTree([user("hello there")]), "user");
     const classes = classesOf(bubbleOf(row));
-    for (const wanted of ["ml-auto", "max-w-[75%]", "rounded-bubble", "bg-accent", "text-on-accent", "whitespace-pre-wrap", "px-[14px]", "py-[5px]"]) {
+    for (const wanted of ["ml-auto", "max-w-[80%]", "rounded-bubble", "bg-surface-selected", "text-strong", "whitespace-pre-wrap", "px-4", "py-2.5"]) {
       expect(classes, wanted).toContain(wanted);
     }
     const [prose] = collectElements(bubbleOf(row), named("ProseText"));
@@ -1147,8 +1178,8 @@ describe("the user's message: a blue pill (D11)", () => {
     const row = rowOf(listTree([steer]), "origin_note");
     expect(row.props["data-origin"]).toBe("steer");
     const classes = classesOf(bubbleOf(row));
-    expect(classes).toContain("bg-accent");
-    expect(classes).toContain("text-on-accent");
+    expect(classes).toContain("bg-surface-selected");
+    expect(classes).toContain("text-strong");
     const [caption] = collectElements(row, (element) => element.type === "span" && textOf(element) === "steered");
     expect(caption).toBeDefined();
     for (const wanted of ["text-[11px]", "text-faint"]) {
@@ -1377,12 +1408,12 @@ describe("meta rows are one muted 12px line each, with their data-* kept", () =>
 });
 
 describe("assistant text is plain prose, with no card", () => {
-  it("an assistant row is a column with the 13px/18px prose, and no card chrome", () => {
+  it("an assistant row is a column with the 15px prose, and no card chrome", () => {
     const row = rowOf(listTree([assistantItem("hello **world**")]), "assistant");
     expect(row.props.role).toBe("listitem");
     expect(classesOf(row)).not.toContain("bg-surface-card");
     expect(classesOf(row)).not.toContain("border");
-    const [prose] = collectElements(row, (element) => classesOf(element).includes("text-[13px]"));
+    const [prose] = collectElements(row, (element) => classesOf(element).includes("text-[15px]"));
     expect(prose === undefined ? [] : classesOf(prose)).toContain("text-body");
     const [text] = collectElements(prose, named("AssistantProseText"));
     expect(text?.props.text).toBe("hello **world**");
@@ -1421,11 +1452,11 @@ describe("assistant text is plain prose, with no card", () => {
 });
 
 describe("the column", () => {
-  it("is an 800px column with 26px sides and 14px between rows", () => {
+  it("is an 800px column with 26px sides and 18px between rows", () => {
     const tree = listTree([user()]);
     const [column] = collectElements(tree, (element) => classesOf(element).includes("max-w-[800px]"));
     expect(column).toBeDefined();
-    for (const wanted of ["mx-auto", "w-full", "flex", "flex-col", "px-[26px]", "pt-[8px]", "pb-[24px]", "gap-[14px]"]) {
+    for (const wanted of ["mx-auto", "w-full", "flex", "flex-col", "px-[26px]", "pt-5", "pb-6", "gap-[18px]"]) {
       expect(column === undefined ? [] : classesOf(column), wanted).toContain(wanted);
     }
   });
@@ -1515,13 +1546,13 @@ describe("the fork and rewind actions on a human message (T1c)", () => {
     expect(wrapper).toBeDefined();
     expect(classesOf(wrapper as ReactElement<Record<string, unknown>>)).toEqual(expect.arrayContaining(["flex", "w-full", "justify-end"]));
     // the pill is still there, with its text, in the same wrapper
-    const [bubble] = collectElements(wrapper, (element) => classesOf(element).includes("bg-accent"));
+    const [bubble] = collectElements(wrapper, (element) => classesOf(element).includes("bg-surface-selected"));
     expect(bubble).toBeDefined();
     const [prose] = collectElements(bubble, named("ProseText"));
     expect(prose?.props.text).toBe("hello");
   });
 
-  it("the pill keeps its `max-w-[75%]` of the FULL column: the wrapper is full width, not shrink-to-fit", () => {
+  it("the pill keeps its `max-w-[80%]` of the FULL column: the wrapper is full width, not shrink-to-fit", () => {
     const [wrapper] = collectElements(listTree([humanAt(0)], { messageActions: actions() }), (element) => classesOf(element).includes("group"));
     expect(classesOf(wrapper as ReactElement<Record<string, unknown>>)).toContain("w-full");
   });

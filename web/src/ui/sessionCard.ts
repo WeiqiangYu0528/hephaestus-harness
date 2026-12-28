@@ -335,12 +335,13 @@ export function groupSessions(
   statusFor: (id: SessionId) => SessionStatus | null,
   query: string,
   showChildren = false,
+  contentMatches?: ReadonlySet<SessionId>,
 ): SessionGroups {
   const live: { readonly summary: SessionSummary; readonly rank: number }[] = [];
   const idle: SessionSummary[] = [];
   const settled: SessionSummary[] = [];
   for (const summary of visibleSessions(sessions, showChildren)) {
-    if (!searchMatches(summary, query)) {
+    if (!searchMatches(summary, query) && !contentMatches?.has(summary.id)) {
       continue;
     }
     if (summary.closed) {

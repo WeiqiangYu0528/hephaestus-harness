@@ -12,7 +12,7 @@
 import type { ReactElement } from "react";
 
 import type { TraceRow, TraceTurn } from "../projection/trace";
-import { sanitize, turnNoteText } from "../runtime/store";
+import { decisionLabel, sanitize, turnNoteText } from "../runtime/store";
 import type { Seq } from "../wire/generated/Seq";
 import type { StepId } from "../wire/generated/StepId";
 import type { TurnId } from "../wire/generated/TurnId";
@@ -152,16 +152,33 @@ function RailTick({ glyph }: { readonly glyph: RailGlyph }): ReactElement | null
 const ROW_SHELL = "flex items-baseline gap-2 py-1 leading-4";
 /** A 12px row: the message text, the tool call, the compaction sentence. */
 const ROW_TEXT = `${ROW_SHELL} text-[12px]`;
-/** An 11px muted row: a note that is not content (the turn's end). */
+/** Muted turn endings and routine provider diagnostics. */
 const ROW_NOTE = `${ROW_SHELL} text-[11px] text-muted`;
 
 type RowRenderers = { readonly [K in TraceRow["kind"]]: (row: Extract<TraceRow, { kind: K }>) => ReactElement };
 
 const ROW_RENDERERS: RowRenderers = {
+  recovery: (row) => (
+    <div role="listitem" data-trace-row="recovery" data-seq={row.seq} className={ROW_NOTE}>
+      <span className="shrink-0">Recovery</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{row.detail}</span>
+    </div>
+  ),
+  compatibility: (row) => (
+    <div role="listitem" data-trace-row="compatibility" data-seq={row.seq} className={ROW_NOTE}>
+      <span className="shrink-0">Provider compatibility</span>
+      <span className="min-w-0 [overflow-wrap:anywhere]">{row.detail}</span>
+    </div>
+  ),
   input: (row) => (
     <div role="listitem" data-trace-row="input" data-seq={row.seq} className={ROW_TEXT}>
       <span className="text-[11px] text-muted">{originLabel(row.origin)}</span>
-      <span className="min-w-0 flex-1 truncate text-body">{row.text}</span>
+      {row.setup ? (
+        <details className="min-w-0 flex-1" data-trace-setup="">
+          <summary className="cursor-pointer">{row.setup.label}</summary>
+          <pre className="mt-1 whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">{row.setup.body}</pre>
+        </details>
+      ) : <span className="min-w-0 flex-1 truncate text-body">{row.text}</span>}
     </div>
   ),
   assistant: (row) => (
@@ -174,16 +191,23 @@ const ROW_RENDERERS: RowRenderers = {
     const fields = toolRowFields(row);
     const isBad = row.failed || row.skipped;
     return (
-      <div role="listitem" data-trace-row="tool" data-seq={row.seq} data-tool-state={row.skipped ? "skipped" : row.failed ? "failed" : "ok"} className={ROW_TEXT}>
+      <div role="listitem" data-trace-row="tool" data-seq={row.seq} data-tool-state={row.waitingApproval ? "waiting" : row.skipped ? "skipped" : row.failed ? "failed" : row.resultPreview === null ? "running" : "ok"} className={ROW_TEXT}>
         {/* The tool's own name, as the log spelled it: an identifier, so it stays lowercase and
             monospaced rather than being sentence-cased into a word it is not. */}
         <span className={`rounded-[5px] bg-surface-field px-1.5 font-mono text-[11px] ${isBad ? "text-danger" : "text-muted"}`}>{fields.name}</span>
         <span className="min-w-0 flex-1 truncate text-muted">
           {fields.args}
           <span aria-hidden="true"> → </span>
-          <span className={isBad ? "text-danger" : "text-body"}>{fields.result}</span>
+          <span className={isBad ? "text-danger" : "text-body"}>{row.waitingApproval ? "Waiting for approval" : fields.result}</span>
         </span>
-        {row.durationMs !== null ? <span className="tnum shrink-0 text-[11px] text-muted">{formatDuration(row.durationMs)}</span> : null}
+        <details className="max-w-[30%] text-[11px] text-muted" data-trace-call="">
+          <summary className="cursor-pointer">Call details</summary>
+          <code className="[overflow-wrap:anywhere]">{sanitize(row.call, "strict").text}</code>
+          {row.approvalId !== undefined ? <div>Approval {row.approvalId}</div> : null}
+          {row.decision ? <div>{decisionLabel(row.decision)}</div> : null}
+        </details>
+        {row.approvalMs != null ? <span className="tnum shrink-0 text-[11px] text-muted">approval {formatDuration(row.approvalMs)}</span> : null}
+        {row.durationMs !== null && !row.skipped ? <span className="tnum shrink-0 text-[11px] text-muted">run {formatDuration(row.durationMs)}</span> : null}
       </div>
     );
   },
@@ -247,7 +271,7 @@ export function TraceSteps({
     <div role="list" aria-label="trace steps" className="flex flex-col">
       {items.map((item) => {
         if (item.kind === "step-dot") {
-          const label = `step ${item.step.step} of turn ${item.step.turn}`;
+          const label = `step ${item.step.step} of turn ${item.step.turn + 1}`;
           return (
             <div key={`dot-${item.step.turn}-${item.step.step}`} role="presentation" className="relative h-0 pl-6">
               <span aria-hidden="true" className="absolute top-0 bottom-0 left-[10px] w-px bg-rule" />
@@ -268,7 +292,7 @@ export function TraceSteps({
               <span aria-hidden="true" className="absolute top-0 bottom-0 left-[10px] w-px bg-rule" />
               <div className="tnum flex items-baseline gap-2 rounded-[6px] bg-surface-field px-2 py-1 text-[11px] leading-4 text-muted">
                 <span className="min-w-0 flex-1">
-                  Turn {item.turn} · {item.rowCount} rows
+                  Turn {item.turn + 1} · {item.rowCount} rows
                 </span>
                 {item.durationMs !== null ? <span className="shrink-0">{formatDuration(item.durationMs)}</span> : null}
               </div>

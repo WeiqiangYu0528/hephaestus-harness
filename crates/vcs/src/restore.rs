@@ -250,7 +250,7 @@ pub fn restore(
         RefUpdate::CreateOnly,
         commit_timestamp,
     ) {
-        Committed::Commit(commit) => ObjectId::new(commit),
+        Committed::Commit { commit, .. } => ObjectId::new(commit),
         Committed::Stopped(Stopped::Failed { detail }) => {
             return RestoreResult::Failed {
                 detail,

@@ -64,7 +64,12 @@ export function groupWork(items: readonly ChatItem[]): RenderUnit[] {
   };
   for (const item of items) {
     if (isGroupable(item)) {
+      // Approval acknowledgements no longer insert a transcript row.
+      // Keep each approved command independently expandable through replay.
+      const ownRow = item.card.waitingApproval || item.card.approval !== undefined;
+      if (ownRow) flush();
       run.push(item);
+      if (ownRow) flush();
       continue;
     }
     flush();
@@ -179,9 +184,15 @@ const SETTLED: WorkLabelOptions = { running: false };
  * bucket spans names. The returned text can hold a model-chosen tool name; the caller sanitizes
  * it before rendering, as it does every other string a model wrote. */
 export function workLabel(items: readonly ToolItem[], { running }: WorkLabelOptions = SETTLED): string {
+  if (items.some(({ card }) => card.waitingApproval)) return "Waiting for approval";
+  if (items.length > 0 && items.every(({ card }) => card.state.kind === "skipped")) {
+    return items.length === 1 ? (items[0]?.card.name === "bash" ? "Command" : "Tool request") : "Tool requests";
+  }
   const tense: Tense = running ? "present" : "past";
+  let partialSearch = false;
   const buckets = new Map<Bucket, { count: number; firstName: string }>();
   for (const { card } of items) {
+    if (card.state.kind === "ok" && card.state.partialSearch) partialSearch = true;
     const bucket = BUCKET_OF.get(card.name) ?? "other";
     const seen = buckets.get(bucket);
     if (seen === undefined) {
@@ -199,15 +210,14 @@ export function workLabel(items: readonly ToolItem[], { running }: WorkLabelOpti
       phrases.push(count === 1 ? one : many);
     }
   }
-  return phrases.join(", ");
+  // The individual tool card is normally collapsed when the work settles.
+  const label = phrases.join(", ");
+  return partialSearch ? `${label} · some paths were unreadable` : label;
 }
 
-/** What a group's cards add up to. `failed` and `skipped` are counts (the header says `· 2
- * failed`); `running` is a flag. There is no `awaitingApproval`: the projection has no such
- * state -- a call waiting on a human decision is still `running` (its `ToolCardState` does not
- * change until the decision lands, and `ApprovalRequested` is a hidden journal event that touches
- * only `ranUnaskedInAuto`) -- so `running` already covers "waiting on approval". */
+/** Waiting keeps a group expanded, with a static icon and a request for action. */
 export interface WorkState {
+  readonly waitingApproval?: boolean;
   readonly running: boolean;
   readonly failed: number;
   readonly skipped: number;
@@ -233,7 +243,8 @@ export function workState(items: readonly ToolItem[]): WorkState {
         break;
     }
   }
-  return { running, failed, skipped };
+  const waiting = items.some(({ card }) => card.waitingApproval);
+  return { running, failed, skipped, ...(waiting ? { waitingApproval: true } : {}) };
 }
 
 /** Whether a group opens on its own: while any call is running (which includes one waiting on

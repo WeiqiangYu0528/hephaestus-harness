@@ -1,0 +1,52 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "different",
+              "name": "bash",
+              "args": {
+                "command": "python3 -B -m unittest -v 2>&1"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [
+            "Finished."
+          ],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "exact",
+              "name": "bash",
+              "args": {
+                "command": "python3 -B -m unittest -v"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [
+            "Finished."
+          ],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

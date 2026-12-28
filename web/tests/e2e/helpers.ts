@@ -54,14 +54,12 @@ export async function submit(page: import("@playwright/test").Page, text: string
  * `turn/submit` and ignores steered text entirely), or a queued line if it is not. Either way
  * the later turn's own scripted tool calls and approvals never happen.
  *
- * Waiting for `"running"` FIRST closes it: unlike `"idle"`, `"running"` is never the value
- * already sitting in the DOM before this submit, so Playwright's auto-retry cannot pass on stale
- * content -- it has to observe the real transition. Condition-based waiting throughout; no
- * sleep, ever (Constraint 23). */
+ * A fast no-repository turn can also finish between two browser polls, so its transient
+ * "running" frame need never be observed. A fresh confirmed user message is durable proof that
+ * this turn started. Only then is it safe to wait for idle. */
 export async function submitAndAwaitIdle(page: import("@playwright/test").Page, text: string): Promise<void> {
   const root = page.locator("[data-conn]");
-  await submit(page, text);
-  await expect(root).toHaveAttribute("data-turn", "running", { timeout: 15_000 });
+  await submitAndAwaitAccepted(page, text);
   await expect(root).toHaveAttribute("data-turn", "idle", { timeout: 15_000 });
 }
 
@@ -90,9 +88,10 @@ export async function submitAndAwaitIdle(page: import("@playwright/test").Page, 
  * of `UserMessage`, so it proves the turn is genuinely RUNNING too -- not merely accepted.
  * Condition-based throughout; no sleep, ever (Constraint 23). */
 export async function submitAndAwaitAccepted(page: import("@playwright/test").Page, text: string): Promise<void> {
+  const echoes = page.locator('[data-chat-kind="user"][data-echo="confirmed"]', { hasText: text });
+  const before = await echoes.count();
   await submit(page, text);
-  const echoRow = page.locator('[data-chat-kind="user"]', { hasText: text }).last();
-  await expect(echoRow).toHaveAttribute("data-echo", "confirmed", { timeout: 15_000 });
+  await expect(echoes.nth(before)).toBeAttached({ timeout: 15_000 });
 }
 
 /** The two views of the ⋯ menu's `View` radio group (`ui/menuModel.ts`'s `TraceView`; the page

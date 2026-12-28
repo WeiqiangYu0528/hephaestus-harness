@@ -71,7 +71,8 @@ pub use discovery::{
 pub use eviction::{estimate_tokens, record_result};
 pub use hephaestus_providers::{
     CacheObservation, PrefixWitness, Provider, ProviderError, ProviderEvent, ProviderStream,
-    RequestParams, ShapedRequest, ShapingDiagnostics, Transport, Usage,
+    RequestParams, ShapedRequest, ShapingDiagnostics, Transport, TurnInterrupt, Usage, digest_json,
+    local_ollama_loaded, warm_local_ollama,
 };
 pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // mcp-plan.md Task 11 (subagents.md §8.4(a), Global Constraint 24): `catalog_with`/
@@ -99,6 +100,7 @@ pub use hooks::{HookNarrowing, NoToolHooks, ToolHooks};
 // `ThreadedUser` must construct and return these exact types, and `server` may not depend on
 // `tools` directly. `ASK_USER_TOOL_NAME` rides with them so `server` leaves the tool out of a
 // child's tool list by the one constant, not a copy of the string.
+pub use hephaestus_tools::ops::{DirEntry, FileMeta};
 pub use hephaestus_tools::{
     ASK_USER_TOOL_NAME, Answer, AskOutcome, CallOutcome, CatalogFeatures, FsOperations,
     LocalFsOperations, McpOperations, NoMcpServers, NoUser, NoWeb, Question, QuestionOption,
@@ -114,6 +116,7 @@ pub use instructions::{
 pub use mcp_approvals::{McpApproval, McpApprovals};
 // docs/design/mcp.md §15.2: the `<available_mcp_tools>` block `server` renders into a session's
 // first-turn prelude — `render_catalog`'s sibling, re-exported on the same terms.
+pub use hephaestus_tools::ops::ExecStatus;
 pub use mcp_catalog::{
     MCP_CATALOG_OPEN_TAG, McpCatalogServer, McpCatalogState, render_mcp_catalog,
 };
@@ -132,7 +135,9 @@ pub use prompt::{
 pub use recovery::{
     CONTEXT_OVERFLOW_ABORT_DETAIL, backoff, is_empty_response, recovery_for, void_batch,
 };
-pub use sandboxed::{SandboxedExec, is_runner_failure, session_sandbox_policy};
+pub use sandboxed::{
+    ExecObserver, SandboxedExec, compare_check, is_runner_failure, session_sandbox_policy,
+};
 pub use session::author_preamble;
 pub use sink::{Clock, EventSink, FixedClock, MemorySink, SinkError, StorageFailure, SystemClock};
 pub use skills::frontmatter::{Frontmatter, parse as parse_frontmatter};

@@ -6,6 +6,7 @@ import type { Capabilities } from "./Capabilities";
 import type { CompactionOutcome } from "./CompactionOutcome";
 import type { ContextView } from "./ContextView";
 import type { Event } from "./Event";
+import type { GoalView } from "./GoalView";
 import type { McpServerView } from "./McpServerView";
 import type { ModelProfileView } from "./ModelProfileView";
 import type { ObjectId } from "./ObjectId";
@@ -22,6 +23,9 @@ import type { SkillSkippedView } from "./SkillSkippedView";
 import type { SkillView } from "./SkillView";
 import type { SteerChannel } from "./SteerChannel";
 import type { SteerItemId } from "./SteerItemId";
+import type { TeamLimits } from "./TeamLimits";
+import type { TeamMode } from "./TeamMode";
+import type { TeamRunView } from "./TeamRunView";
 import type { TurnId } from "./TurnId";
 import type { WebsearchKeySource } from "./WebsearchKeySource";
 
@@ -62,6 +66,10 @@ capabilities: Capabilities,
  * predating this field, scattered across this workspace's own tests) still decodes.
  */
 workspace: string | null, 
+/**
+ * An editable suggestion from the workspace README. Never auto-execute it.
+ */
+suggested_check?: string, 
 /**
  * The build-id of the web bundle this daemon would serve (maintainer ruling
  * 2026-08-30, after peer research: openclaw's `hello.server.buildId` is the lone
@@ -168,7 +176,7 @@ item: SteerItemId,
  */
 channel: SteerChannel, } | { "type": "interrupted", 
 /**
- * The session whose running turn will abort at the next step boundary.
+ * The session that received Stop. TurnEnded reports the actual outcome.
  */
 session: SessionId, } | { "type": "approval_recorded", 
 /**
@@ -368,4 +376,72 @@ restored: RestoreSummary | null, } | { "type": "workspace_restored",
  * What this restore changed. Its `label` names the safety snapshot THIS restore took of
  * the files as they were, so a client can undo the undo.
  */
-restored: RestoreSummary, };
+restored: RestoreSummary, } | { "type": "model_warmth", 
+/**
+ * Session that requested the operation.
+ */
+session: SessionId, 
+/**
+ * True only if Ollama confirmed residency after the request.
+ */
+loaded: boolean, 
+/**
+ * True only if this client initiated a successful load.
+ */
+warmed: boolean, } | { "type": "test_comparison", 
+/**
+ * Session selected in the request.
+ */
+session: SessionId, 
+/**
+ * Source turn.
+ */
+turn: TurnId, 
+/**
+ * A named assertion failed before and the same test passed after.
+ */
+caught: boolean, 
+/**
+ * Explanation, including inconclusive results.
+ */
+detail: string, 
+/**
+ * Bounded before output, empty if no command ran.
+ */
+before: string, 
+/**
+ * Bounded after output, empty if no command ran.
+ */
+after: string, } | { "type": "goal", 
+/**
+ * Owning conversation.
+ */
+session: SessionId, 
+/**
+ * Absent after clearing or when no goal has been set.
+ */
+goal: GoalView | null, } | { "type": "team_activity", 
+/**
+ * One bounded page of team history.
+ */
+runs: Array<TeamRunView>, 
+/**
+ * Supply to team/activity to see older runs.
+ */
+next: number | null, } | { "type": "team_mode", 
+/**
+ * Hybrid until a user chooses otherwise.
+ */
+mode: TeamMode, 
+/**
+ * Saved model limits for team runs.
+ */
+limits: TeamLimits, } | { "type": "session_matches", 
+/**
+ * Literal query for correlating responses.
+ */
+query: string, 
+/**
+ * Session ID, matched source (prompt or path), and excerpt.
+ */
+matches: Array<[SessionId, string, string]>, };

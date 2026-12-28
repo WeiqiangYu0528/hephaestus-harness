@@ -240,6 +240,48 @@ describe("update", () => {
     expect(state.pendingIntent).toBeNull();
   });
 
+  it("binds a team turn to the acknowledged mode and ignores stale preference replies", () => {
+    const [reading, effects] = update(readyState(), { type: "team_mode", mode: null });
+    expect(effects).toEqual([{ type: "send_control", body: { method: "team/mode", params: { mode: null } } }]);
+    const lookup = reading.teamModePending;
+    if (!lookup) throw new Error("missing team preference request");
+    const limits = { max_calls: 48, slots: 1, max_seconds: null, max_tokens: null };
+    const reply = { type: "control_reply", lookup, method: "team/mode",
+      outcome: { ok: true, value: { type: "team_mode", mode: "hybrid", limits } },
+    } as const;
+    const [ready] = update(reading, reply);
+    expect(ready.teamMode).toBe("hybrid");
+    const [saving] = update(ready, { type: "team_mode", mode: "swarm" });
+    const save = saving.teamModePending;
+    if (!save) throw new Error("missing team preference update");
+    expect(update(saving, reply)[0].teamModePending).toBe(save);
+    const [saved] = update(saving, { ...reply, lookup: save, outcome: { ok: true, value: { type: "team_mode", mode: "swarm", limits } } });
+    const [running, commands] = update(saved, { type: "submit_turn", text: "Two views", team: "swarm" });
+    expect(commands).toEqual([{ type: "send_request", body: {
+      method: "team/submit", params: { session: sessionId("s1"), mode: "swarm", goal: "Two views", effort: null },
+    } }]);
+    expect(running.awaitingTurnStart).toBe(sessionId("s1"));
+    expect(running.chat.tailIsPendingEcho("Two views")).toBe(true);
+  });
+
+  it("never turns a blocked team run into a steer, queued solo chat or shell check", () => {
+    const team = { type: "submit_turn", text: "Discuss", team: "hybrid" } as const;
+    for (const state of [
+      initialState(),
+      { ...readyState(), teamMode: "swarm" as const },
+      { ...readyState(), teamMode: "hybrid" as const, turn: "running" as const },
+    ]) {
+      const [after, effects] = update(state, team);
+      expect(effects).toEqual([]);
+      expect(after.queuedBeforeReady).toBeNull();
+      expect(after.queuedSubmit).toBeNull();
+      expect(after.chat.tailIsPendingEcho(team.text)).toBe(false);
+    }
+    const [blocked, effects] = update({ ...readyState(), teamMode: "hybrid" }, { ...team, checks: ["cargo test"] });
+    expect(effects).toEqual([]);
+    expect(blocked.chat.tailIsPendingEcho(team.text)).toBe(false);
+  });
+
   it("submit_turn while ready pushes a pending echo immediately and sends turn/submit", () => {
     const [state, effects] = update(readyState(), { type: "submit_turn", text: "hello" });
     expect(state.chat.items()).toEqual([{ kind: "user", text: "hello", echo: "pending", images: [] }]);
@@ -596,7 +638,7 @@ describe("approval_request / approval_resolved_notification (Global Constraint 2
     // hostile caller tried to dispatch.
     const decisions: ApprovalDecision[] = ["allow_once", "allow_always", "deny", "cancelled", "timed_out"];
     for (const decision of decisions) {
-      const [, decideEffects] = update(state, { type: "approval_decide", decision });
+      const [, decideEffects] = update(state, { type: "approval_decide", card: state.approvals[0], decision });
       expect(decideEffects, `decision ${decision} must produce no effect against an empty queue`).toEqual([]);
     }
   });
@@ -623,7 +665,7 @@ describe("approval_request / approval_resolved_notification (Global Constraint 2
     expect(afterSecond.approvals[1]?.approval).toBe(1);
 
     // ...and opens (becomes index 0) once the first is answered.
-    const [afterAnswer, decideEffects] = update(afterSecond, { type: "approval_decide", decision: "allow_once" });
+    const [afterAnswer, decideEffects] = update(afterSecond, { type: "approval_decide", card: afterSecond.approvals[0], decision: "allow_once" });
     expect(afterAnswer.approvals).toHaveLength(1);
     expect(afterAnswer.approvals[0]?.approval).toBe(1);
     expect(decideEffects).toEqual([
@@ -706,7 +748,7 @@ describe("capability downgrade on reconnect does not leave an armed approval tak
     // reducer with an approval decision, it must produce NO `send_control` effect -- proven
     // directly against the post-downgrade state, so this assertion stands on its own even if
     // step 2's clearing were somehow incomplete (defense in depth, the fix's second half).
-    const [, decideEffects] = update(afterDowngrade, { type: "approval_decide", decision: "allow_once" });
+    const [, decideEffects] = update(afterDowngrade, { type: "approval_decide", card: afterDowngrade.approvals[0], decision: "allow_once" });
     expect(decideEffects).toEqual([]);
   });
 
@@ -719,7 +761,7 @@ describe("capability downgrade on reconnect does not leave an armed approval tak
       ...readyState(), // base fixture: `connected()` does NOT serve Approvals.
       approvals: [{ approval: 0 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt() }],
     };
-    const [state, effects] = update(seeded, { type: "approval_decide", decision: "allow_once" });
+    const [state, effects] = update(seeded, { type: "approval_decide", card: seeded.approvals[0], decision: "allow_once" });
     expect(effects).toEqual([]);
     const said = state.chat.items().map((i) => (i.kind === "warning" ? i.text : "")).join(" ");
     expect(said).toContain("Approvals");
@@ -754,7 +796,7 @@ describe("approval_decide (the control path, off the slot)", () => {
       turn: "running",
       approvals: [{ approval: 7 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt() }],
     };
-    const [state, effects] = update(running, { type: "approval_decide", decision });
+    const [state, effects] = update(running, { type: "approval_decide", card: running.approvals[0], decision });
     expect(effects).toEqual([
       { type: "send_control", body: { method: "approval/respond", params: { approval: 7, decision } } },
     ]);
@@ -828,15 +870,31 @@ describe("stream_event carrying an ApprovalDecided journal event (spec §7.5's c
 // Task 13's "two clients, one approval": the `ApprovalRecorded` control reply names the decision
 // this client itself sent (`answered_approvals`'s own bookkeeping, `app.rs:1023-1028`).
 describe("control_reply for approval/respond", () => {
-  it("names the decision in a chat notice once ApprovalRecorded answers it", () => {
+  it("never answers a background session or a replacement prompt, even with matching tool IDs", () => {
+    const background = { approval: 2 as ApprovalId, session: sessionId("s2"), prompt: approvalPrompt() };
+    const shown = { ...background, session: sessionId("s1"), approval: 3 as ApprovalId };
+    const next = { ...shown, approval: 4 as ApprovalId, prompt: approvalPrompt({ call: "later" as ToolCallId }) };
+    const state = { ...readyState(), connected: connectedWithControls(), approvals: [background, shown, next] };
+    const answer = { type: "approval_decide", card: shown, decision: "allow_once" } as const;
+    expect(update(state, { ...answer, card: background })[1]).toEqual([]);
+    expect(update(state, { ...answer, card: next })[1]).toEqual([]);
+    const [updated, effects] = update(state, answer);
+    expect(effects).toEqual([{ type: "send_control", body: { method: "approval/respond", params: { approval: 3, decision: "allow_once" } } }]);
+    expect(updated.approvals).toEqual([background, next]);
+    expect(update(updated, answer)[1]).toEqual([]);
+    const [otherClient] = update(state, { type: "stream_event", event: approvalDecidedEvent(String(shown.prompt.call), "deny") });
+    expect(otherClient.approvals).toEqual([background, next]);
+  });
+
+  it("retires an approval reply without duplicating the journal decision in chat", () => {
     const running: AppState = {
       ...readyState(),
       connected: connectedWithControls(),
       turn: "running",
       approvals: [{ approval: 3 as ApprovalId, session: sessionId("s1"), prompt: approvalPrompt() }],
     };
-    const [afterDecide] = update(running, { type: "approval_decide", decision: "allow_always" });
-    expect(afterDecide.answeredApprovals).toEqual([[3, "allow_always"]]);
+    const [afterDecide] = update(running, { type: "approval_decide", card: running.approvals[0], decision: "allow_always" });
+    expect(afterDecide.answeredApprovals).toEqual([[3, "allow_always", "s1"]]);
 
     const [state, effects] = update(afterDecide, {
       type: "control_reply",
@@ -846,7 +904,7 @@ describe("control_reply for approval/respond", () => {
     expect(effects).toEqual([]);
     expect(state.answeredApprovals).toEqual([]);
     const said = state.chat.items().map((i) => (i.kind === "notice" ? i.text : "")).join(" ");
-    expect(said).toContain("allowed always");
+    expect(said).toBe("");
   });
 });
 
@@ -930,14 +988,16 @@ describe("App::submit_line's three-way branch, ported (Task 14)", () => {
 // pinned in `steering.test.ts`'s `escapeIntent` coverage instead, since it touches no reducer
 // state at all).
 describe("interrupt_turn (App::interrupt_turn, app.rs:1001-1021, ported)", () => {
-  it("running and Steering served: sends turn/interrupt on the control path and notices 'interrupting…'", () => {
+  it("running and Steering served: sends turn/interrupt on the control path with transient feedback", () => {
     const running: AppState = { ...readyState(), connected: connectedWithControls(), turn: "running" };
     const [state, effects] = update(running, { type: "interrupt_turn" });
     expect(effects).toEqual([
       { type: "send_control", body: { method: "turn/interrupt", params: { session: sessionId("s1") } } },
     ]);
     expect(state.turn).toBe("running"); // untouched -- the interrupt is a CONTROL frame.
-    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("interrupting"))).toBe(true);
+    expect(state.stopping).toBe(sessionId("s1"));
+    expect(update(state, { type: "interrupt_turn" })[1]).toEqual([]);
+    expect(state.chat.items().some((i) => i.kind === "notice")).toBe(false);
   });
 
   it("running and Steering unserved: sends nothing and says so honestly", () => {
@@ -956,7 +1016,7 @@ describe("interrupt_turn (App::interrupt_turn, app.rs:1001-1021, ported)", () =>
     expect(state.chat.length()).toBe(itemsBefore);
   });
 
-  it("the ack renders a distinct 'next step boundary' notice once the control reply lands", () => {
+  it("the ack stays transient until the one terminal event", () => {
     const running: AppState = { ...readyState(), connected: connectedWithControls(), turn: "running" };
     const [afterSend] = update(running, { type: "interrupt_turn" });
     const [state, effects] = update(afterSend, {
@@ -965,7 +1025,38 @@ describe("interrupt_turn (App::interrupt_turn, app.rs:1001-1021, ported)", () =>
       outcome: { ok: true, value: { type: "interrupted", session: sessionId("s1") } },
     });
     expect(effects).toEqual([]);
-    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("next step boundary"))).toBe(true);
+    expect(state.stopping).toBe(sessionId("s1"));
+    const [ended] = update(state, { type: "stream_event", event: turnEndedEvent(2, "aborted") });
+    expect(ended.stopping).toBeNull();
+    expect(ended.chat.items().map((i) => i.kind)).toEqual(["turn_note"]);
+  });
+
+  it("keeps late Stop errors in their own session and releases the control on rejection", () => {
+    const running: AppState = { ...readyState(), connected: connectedWithControls(), turn: "running" };
+    const [sent] = update(running, { type: "interrupt_turn" });
+    const rejected = {
+      type: "control_reply", method: "turn/interrupt",
+      outcome: { ok: false, error: { code: -1, message: "Stop refused", data: null } },
+    } as const;
+    const [late] = update(sent, { ...rejected, interruptSession: sessionId("elsewhere") });
+    expect(late.stopping).toBe(sessionId("s1"));
+    expect(late.chat.items()).toEqual([]);
+    const [failed] = update(late, { ...rejected, interruptSession: sessionId("s1") });
+    expect(failed.stopping).toBeNull();
+    expect(failed.chat.items()).toEqual([{ kind: "error", error: rejected.outcome.error }]);
+    expect(update(failed, { type: "interrupt_turn" })[1]).toHaveLength(1);
+  });
+
+  it("reports completion winning the race once, even with a late acknowledgment", () => {
+    const running: AppState = { ...readyState(), connected: connectedWithControls(), turn: "running" };
+    const [sent] = update(running, { type: "interrupt_turn" });
+    const [ended] = update(sent, { type: "stream_event", event: turnEndedEvent(2) });
+    const [late] = update(ended, {
+      type: "control_reply", method: "turn/interrupt",
+      outcome: { ok: true, value: { type: "interrupted", session: sessionId("s1") } },
+    });
+    expect(late.stopping).toBeNull();
+    expect(late.chat.items()).toEqual([{ kind: "notice", text: "The response finished before Stop took effect." }]);
   });
 });
 
@@ -1012,14 +1103,14 @@ describe("control_reply for turn/steer (a refused steer fails the MATCHING echo)
   });
 });
 
-// Test (7): TurnEndReason::Aborted renders "you stopped it" and Interrupted renders "the harness
+// Test (7): TurnEndReason::Aborted renders "Stopped" and Interrupted renders "the harness
 // stopped between steps" -- the two must not share wording (spec §8.3).
 describe("turnNoteText (spec §8.3: Aborted and Interrupted must not share wording)", () => {
   it("gives Aborted and Interrupted distinct sentences", () => {
     const aborted = turnNoteText("aborted");
     const interrupted = turnNoteText("interrupted");
     expect(aborted).not.toBe(interrupted);
-    expect(aborted).toContain("you stopped it");
+    expect(aborted).toContain("Stopped");
     expect(interrupted).toContain("harness stopped between steps");
   });
 
@@ -1203,7 +1294,9 @@ describe("turnIsRunning / turnRunning (F9: derived from TurnStarted/TurnEnded, n
     expect(effects).toEqual([
       { type: "send_control", body: { method: "turn/interrupt", params: { session: sessionId("s1") } } },
     ]);
-    expect(state.chat.items().some((i) => i.kind === "notice" && i.text.includes("interrupting"))).toBe(true);
+    expect(state.stopping).toBe(sessionId("s1"));
+    expect(update(state, { type: "interrupt_turn" })[1]).toEqual([]);
+    expect(state.chat.items().some((i) => i.kind === "notice")).toBe(false);
   });
 
   it("a submit that queued because ANOTHER client's turn was running drains on TurnEnded, not on our own rpc_reply", () => {
@@ -2408,7 +2501,9 @@ describe("sessionStatus (spec §6.2, t3code's resolution order verbatim)", () =>
     ["working alone (own slot)", working(), "working"],
     ["working alone (bystander, event-sourced)", bystanderWorking(), "working"],
     ["working outranks a stale failed reason", { ...working(), lastTurnEndReason: "error" }, "working"],
-    ["failed: the last turn ended non-Completed", failedTurn(), "failed"],
+    ["a voluntary Stop leaves the session ready", { ...base, lastTurnEndReason: "aborted" }, "ready"],
+    ["an aborted provider request with a terminal error still failed", { ...base, lastTurnEndReason: "aborted", lastRequestFailed: true }, "failed"],
+    ["failed: the last turn ended in an error", failedTurn(), "failed"],
     ["failed: the last request errored", failedRequest(), "failed"],
     // Task 10's own two new cases: `monitoring` slots below `working` and above `ready`, and a
     // FAILED session outranks lingering background liveness (t3code's own `:486-487` comment,
@@ -4500,5 +4595,83 @@ describe("a dropped connection and the question queue", () => {
     const [back] = update(lost, { type: "question_request", question: 3 as QuestionId, session: sessionId("s1"), questions: [questionPrompt()] });
     expect(back.questions).toHaveLength(1);
     expect(back.questions[0]).toMatchObject({ question: 3, sending: false, error: null });
+  });
+});
+
+describe("local model and snapshot actions", () => {
+  const session = sessionId("s1");
+  const warm = (unload = false, id = session): AppEvent => ({
+    type: "local_action", body: { method: "models/warm", params: { session: id, unload } },
+  });
+  const comparison: AppEvent = { type: "local_action", body: { method: "turn/compare", params: {
+    session, turn: 1 as never, command: "cargo test", path: "tests/check.rs", test: "examples",
+  } } };
+
+  it("sends one request at a time and requires ownership to request a release", () => {
+    const state = readyState();
+    expect(update(state, warm(true))).toEqual([state, []]);
+    expect(update(state, warm(false, sessionId("other")))).toEqual([state, []]);
+    const [loading, effects] = update(state, warm());
+    expect(effects).toHaveLength(1);
+    expect(loading.warmth?.pending).toBe(true);
+    expect(update(loading, comparison)).toEqual([loading, []]);
+    expect(update(loading, warm())).toEqual([loading, []]);
+    const [loaded] = update(loading, { type: "control_reply", method: "models/warm",
+      outcome: { ok: true, value: { type: "model_warmth", session, loaded: true, warmed: true } } });
+    expect(loaded.warmth?.warmed).toBe(true);
+    expect(update(loaded, warm(true))[1]).toHaveLength(1);
+  });
+
+  it("clears in-flight state after a disconnect and ignores late success", () => {
+    const [loading] = update(readyState(), warm());
+    const [lost] = update(loading, { type: "connection_status", status: { type: "connecting" } });
+    expect(lost.warmth).toBeNull();
+    const [late] = update(lost, { type: "control_reply", method: "models/warm",
+      outcome: { ok: true, value: { type: "model_warmth", session, loaded: true, warmed: true } } });
+    expect(late.warmth).toBeNull();
+  });
+
+  it("refuses inconsistent or mismatched success replies", () => {
+    const [loading] = update(readyState(), warm());
+    const [failed] = update(loading, { type: "control_reply", method: "models/warm",
+      outcome: { ok: true, value: { type: "model_warmth", session, loaded: false, warmed: true } } });
+    expect(failed.warmth).toMatchObject({ pending: false, warmed: false, message: "Could not confirm model state." });
+    const [checking] = update(failed, comparison);
+    const [wrong] = update(checking, { type: "control_reply", method: "turn/compare",
+      outcome: { ok: true, value: { type: "test_comparison", session, turn: 2 as never, caught: true,
+        detail: "unrelated", before: "wrong", after: "wrong" } } });
+    expect(wrong.comparison).toMatchObject({ pending: false, caught: false, before: "", after: "" });
+  });
+});
+
+describe("Trace request history", () => {
+  const marker: Event = {
+    ...approvalDecidedEvent("c", "deny", 2),
+    body: {journal: {type: "request_started", step: {turn: 1 as never, step:0},
+      model: "qwen", prefix_digest: "recorded", params_digest: "settings"}},
+  };
+  function opened() {
+    const ready = readyState();
+    ready.trace.pushEvent(marker);
+    return update(ready,{type:"inspect_request",seq:marker.seq})[0];
+  }
+  function reply(events: Event[]): AppEvent {
+    return {type:"rpc_reply",outcome:{ok:true,value:{type:"events",events,next_seq:3 as never}}};
+  }
+  it("refuses gaps and cross-session records instead of showing plausible partial input", () => {
+    for (const events of [[marker],[{...marker, session:sessionId("elsewhere"),seq:0 as never}]]) {
+      const [state,effects] = update(opened(), reply(events));
+      expect(state.inspected?.view).toBeNull();
+      expect(state.inspected?.error).toContain("Incomplete history");
+      expect(state.pendingIntent).toBeNull();
+      expect(effects).toEqual([]);
+    }
+  });
+  it("drops a late page after dismissal without issuing another read", () => {
+    const [dismissed] = update(opened(), {type:"dismiss_context"});
+    const [state,effects] = update(dismissed,reply([{...marker,seq:0 as never}]));
+    expect(state.inspected).toBeNull();
+    expect(state.pendingIntent).toBeNull();
+    expect(effects).toEqual([]);
   });
 });

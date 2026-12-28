@@ -1182,6 +1182,7 @@ impl<W: Write> App<W> {
                 session,
                 content: vec![ContentBlock::text(text)],
                 effort: None,
+                checks: None,
                 skills: vec![],
             })]
         } else {
@@ -1241,6 +1242,7 @@ impl<W: Write> App<W> {
             session,
             content: vec![],
             effort: None,
+            checks: None,
             skills: vec![SkillInvocation { name, arguments }],
         })]
     }
@@ -1383,6 +1385,8 @@ impl<W: Write> App<W> {
             }
             // `session` is unchecked for the same reason `ApprovalResolved`'s is: the id alone
             // names the entry, and a `resolved` may name one this screen never queued.
+            // The TUI continues to use the durable snapshot.
+            Notification::TurnProgress { .. } => {}
             Notification::QuestionResolved {
                 question,
                 session: _,
@@ -1915,7 +1919,13 @@ impl<W: Write> App<W> {
             // client ever issues, in the same pre-thread, pre-App-loop window as `initialize`
             // — `App::models` is already populated by `App::new`'s constructor argument by
             // the time this match is ever reachable.
-            Response::Models { .. } => {}
+            Response::Models { .. }
+            | Response::ModelWarmth { .. }
+            | Response::Goal { .. }
+            | Response::TeamActivity { .. }
+            | Response::TeamMode { .. }
+            | Response::SessionMatches { .. }
+            | Response::TestComparison { .. } => {}
             // The §6.4 control-frame answers (server-crate.md §6.4.7), all three thin by
             // ruling — the durable evidence travels on the event stream, not in a second
             // copy here. Each arrives through the CONTROL path of §3.1-narrowed, typically

@@ -1,0 +1,30 @@
+{
+  "turns": [
+    {
+      "steps": [{ "blocks": ["Ready."], "stop_reason": "end_turn" }],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "tool_calls": [{ "id": "change", "name": "write", "args": { "path": "test.txt", "content": "changed\n" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "tool_calls": [{ "id": "ordinary", "name": "bash", "args": { "command": "false" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "tool_calls": [{ "id": "passed", "name": "bash", "args": { "command": "true" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "tool_calls": [{ "id": "failed", "name": "bash", "args": { "command": "python3 -B -c 'raise SystemExit(7)'" } }],
+          "stop_reason": "tool_use"
+        },
+        { "blocks": ["Both checks ran successfully."], "stop_reason": "end_turn" }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

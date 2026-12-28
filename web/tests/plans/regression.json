@@ -1,0 +1,56 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "test",
+              "name": "write",
+              "args": {
+                "path": "test_guests.py",
+                "content": "import unittest\nfrom guests import unique\n\nclass Guests(unittest.TestCase):\n    def test_duplicates(self):\n        self.assertEqual(unique(['A', 'A']), ['A'])\n    def test_empty(self):\n        self.assertEqual(unique([]), [])\n"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "fix",
+              "name": "write",
+              "args": {
+                "path": "guests.py",
+                "content": "def unique(items):\n    return list(dict.fromkeys(items))\n"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [],
+          "tool_calls": [
+            {
+              "id": "run",
+              "name": "bash",
+              "args": {
+                "command": "python3 -B -m unittest -v"
+              }
+            }
+          ],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": [
+            "Finished."
+          ],
+          "stop_reason": "end_turn"
+        }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

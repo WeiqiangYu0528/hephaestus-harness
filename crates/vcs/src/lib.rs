@@ -42,6 +42,8 @@
 //! built return channels — `server` (Tasks 7 and 9) is what reads them into the
 //! `WorkspaceSnapshotted` event body and the `turn/diff` response respectively.
 
+mod comparison;
+pub use comparison::Comparison;
 mod config;
 mod git;
 mod manifest;
@@ -53,7 +55,7 @@ mod status;
 pub use manifest::{ChangeStatus, FileChange, ManifestResult};
 pub use render::RenderResult;
 pub use restore::{RestoreResult, SnapshotLookup};
-pub use snapshot::{CaptureResult, ProbeResult};
+pub use snapshot::{CaptureResult, ProbeResult, worktree_tree};
 pub use status::{ObjectId, Stage, VcsStatus};
 
 /// `git rev-parse --show-toplevel` (diffs.md §2.5 step 1): the repository root for `root`, or

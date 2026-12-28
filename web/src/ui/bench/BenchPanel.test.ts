@@ -92,16 +92,16 @@ describe("BenchPanel -- the container and its title row", () => {
     expect(renderBench().match(/<aside[^>]*>/)?.[0]).not.toMatch(/\bborder/);
   });
 
-  it("opens with a 44px drag-region row holding the word 'Bench' in 13px semibold strong ink, and nothing else", () => {
+  it("opens with a 56px drag-region row holding the word 'Bench' in 15px semibold strong ink, and nothing else", () => {
     const markup = renderBench();
-    expect(markup).toMatch(/<div class="drag-region[^"]*h-\[44px\][^"]*"><h2 class="text-\[13px\] font-semibold text-strong">Bench<\/h2><\/div>/);
+    expect(markup).toMatch(/<div class="drag-region[^"]*h-\[56px\][^"]*"><h2 class="text-\[15px\] font-semibold text-strong">Bench<\/h2><\/div>/);
   });
 
   it("`titled={false}` drops the title row for a host that already titles the Bench (the narrow-width sheet), keeping every section", () => {
     const markup = renderBench({ titled: false });
     expect(markup).not.toContain("drag-region");
     expect(markup).not.toContain(">Bench<");
-    expect([...markup.matchAll(/data-bench-panel="(\w+)"/g)].map((m) => m[1])).toEqual(["plan", "changes", "skills", "mcp", "children"]);
+    expect([...markup.matchAll(/data-bench-panel="(\w+)"/g)].map((m) => m[1])).toEqual(["changes", "plan", "skills", "mcp", "children"]);
     expect(markup).toContain("data-bench");
     // The host's own header rule sits right above, so the first section's top hairline is dropped
     // (the first child is the Plan section, or the `data-todo-panel` wrapper around it)...
@@ -124,42 +124,42 @@ describe("BenchPanel -- the container and its title row", () => {
 });
 
 describe("BenchPanel -- the five sections", () => {
-  it("stacks Plan, Changes, Skills, MCP and Children, in that order, each carrying data-bench-panel", () => {
+  it("stacks Changes, Plan, Skills, MCP and Children, in that order, each carrying data-bench-panel", () => {
     const names = [...renderBench().matchAll(/data-bench-panel="(\w+)"/g)].map((m) => m[1]);
-    expect(names).toEqual(["plan", "changes", "skills", "mcp", "children"]);
+    expect(names).toEqual(["changes", "plan", "skills", "mcp", "children"]);
   });
 
-  it("each section sits under a `border-t border-rule` hairline with `px-[14px] py-[10px]` padding", () => {
+  it("each section sits under a `border-t border-rule` hairline with `px-[18px] py-4` padding", () => {
     const sections = renderBench().match(/<section[^>]*>/g) ?? [];
     expect(sections).toHaveLength(5);
     for (const section of sections) {
-      for (const token of ["border-t", "border-rule", "px-[14px]", "py-[10px]"]) {
+      for (const token of ["border-t", "border-rule", "px-[18px]", "py-4"]) {
         expect(section).toContain(token);
       }
     }
   });
 
-  it("each title is 11px semibold muted, in sentence case -- as written, nothing uppercased by the stylesheet", () => {
+  it("each title is 13px semibold strong, in sentence case -- as written, nothing uppercased by the stylesheet", () => {
     const titles = [...renderBench().matchAll(/<h3 class="([^"]*)">([^<]*)<\/h3>/g)];
-    expect(titles.map((m) => m[2])).toEqual(["Plan", "Changes", "Skills", "MCP", "Children"]);
+    expect(titles.map((m) => m[2])).toEqual(["Changes", "Plan", "Skills", "MCP", "Children"]);
     for (const [, className] of titles) {
-      for (const token of ["text-[11px]", "font-semibold", "text-muted"]) {
+      for (const token of ["text-[13px]", "font-semibold", "text-strong"]) {
         expect(className).toContain(token);
       }
     }
   });
 
-  it("empty sections keep their wording, in 12px text-faint", () => {
+  it("empty sections give concise guidance, in 12px text-muted", () => {
     const markup = renderBench();
     const sentences = [
-      "No plan yet — the agent writes one with the todo tool.",
-      "No changes yet — each turn reports the files it touched.",
-      "No skills listed yet — type / in the composer to list this project",
-      "No MCP servers seen yet — each configured server is reported when a tool call reaches one.",
-      "No child sessions — the task tool spawns one, and it appears here while it works.",
+      "No plan yet.",
+      "No changes yet.",
+      "Type / to see project skills.",
+      "No servers used yet.",
+      "No child sessions yet.",
     ];
     for (const sentence of sentences) {
-      expect(markup).toContain(`<p class="text-[12px] leading-[1.5] text-faint">${sentence}`);
+      expect(markup).toContain(`<p class="text-[12px] leading-[1.5] text-muted">${sentence}`);
     }
   });
 

@@ -284,6 +284,7 @@ fn submit_turn(
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))

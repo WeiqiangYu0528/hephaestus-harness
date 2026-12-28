@@ -433,6 +433,7 @@ fn label(m: &ServerMessage) -> String {
             }
         }
         ServerMessage::Notification(n) => match &n.notification {
+            Notification::TurnProgress { .. } => "progress".to_string(),
             Notification::Event { event, .. } => format!("event:{}", event.kind()),
             Notification::ApprovalRequest { approval, .. } => {
                 format!("notif:approval_request:{}", approval.0)
@@ -646,6 +647,7 @@ fn interrupt_during_a_child_ends_child_then_parent_in_pinned_order() {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -777,6 +779,7 @@ fn steer_during_a_child_never_reaches_the_child_and_lands_on_the_parent() {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -924,6 +927,7 @@ fn subscribing_to_the_child_while_it_runs_streams_its_remainder_live() {
             session: session.clone(),
             content: vec![ContentBlock::text("please delegate this")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );

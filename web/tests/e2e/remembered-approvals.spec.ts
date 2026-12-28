@@ -93,7 +93,7 @@ test.describe("remembered approvals: Allow always on a bash approval, then Setti
       // Settings: the section is the fourth, directly below MCP servers, and it lists the command.
       const sheet = await openPanel(page, "settings");
       const labels = await sheet.locator("section[aria-label]").evaluateAll((sections) => sections.map((section) => section.getAttribute("aria-label")));
-      expect(labels).toEqual(["theme settings", "web search settings", "mcp servers settings", "remembered approvals settings"]);
+      expect(labels).toEqual(["theme settings", "agent teams settings", "web search settings", "mcp servers settings", "remembered approvals settings"]);
 
       const section = sheet.getByTestId("remembered-approvals");
       await expect(section).toBeVisible();

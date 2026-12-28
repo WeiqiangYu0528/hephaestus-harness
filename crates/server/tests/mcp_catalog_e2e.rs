@@ -220,6 +220,7 @@ fn submit(server: &mut Server, id: u64, session: &SessionId, text: &str) {
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ));
@@ -695,6 +696,7 @@ fn a_refused_first_submission_still_leaves_the_catalog_for_the_first_turn_that_r
             session: session.clone(),
             content: vec![ContentBlock::text("first try")],
             effort: None,
+            checks: None,
             skills: vec![SkillInvocation {
                 name: "no-such-skill".to_string(),
                 arguments: None,

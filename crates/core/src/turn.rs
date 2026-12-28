@@ -62,7 +62,7 @@ use hephaestus_events::{
     TurnId, TurnTrigger, UserMessage, UserOrigin,
 };
 use hephaestus_providers::PrefixWitness;
-use hephaestus_providers::Provider;
+use hephaestus_providers::{Provider, TurnInterrupt};
 use hephaestus_sandbox::PolicyError;
 use hephaestus_tools::{
     LocalFsOperations, McpOperations, Tool, ToolContext, UserOperations, WebOperations,
@@ -78,10 +78,10 @@ use crate::delegate::Delegate;
 use crate::hooks::{NoToolHooks, ToolHooks};
 use crate::policy::Policy;
 use crate::recovery::{backoff, recovery_for, void_batch};
-use crate::sandboxed::{SandboxedExec, session_sandbox_policy};
+use crate::sandboxed::{ExecObserver, ObservedExec, SandboxedExec, session_sandbox_policy};
 use crate::sink::{Clock, EventSink, SinkError};
 use crate::steering::SteeringQueues;
-use crate::step::{StepError, StepOutcome, run_step};
+use crate::step::{StepError, StepOutcome, run_step_interruptible};
 
 /// Why [`Agent::run_turn`] could not run to completion at all — as distinct from
 /// [`TurnEndReason`], which is a LEGITIMATE, LOGGED way a turn ends (`TurnEnded` was appended
@@ -206,8 +206,9 @@ pub struct Agent<'a> {
     providers: Vec<Box<dyn Provider>>,
     provider_index: usize,
     tools: Vec<Box<dyn Tool>>,
-    fs: LocalFsOperations,
+    fs: Box<dyn hephaestus_tools::FsOperations>,
     exec: SandboxedExec,
+    exec_observer: Option<&'a dyn ExecObserver>,
     policy: Box<dyn Policy>,
     approver: Box<dyn Approver>,
     cfg: SessionConfig,
@@ -230,6 +231,7 @@ pub struct Agent<'a> {
     /// wired a live transport via [`Agent::set_controls`]. Polled once at the top of each step
     /// loop iteration, before `StepStarted`.
     controls: Option<&'a mut dyn TurnControls>,
+    interrupt: Option<TurnInterrupt>,
     /// The two `MetricSample::Tokens { input, .. }` counts the preventive trigger needs
     /// (compaction.md §2.3, §2.4, compaction-plan.md Task 8): the session's first observed
     /// usage (the frozen preamble's cost) and its newest. Updated wherever a step's `Usage` is
@@ -309,14 +311,16 @@ impl<'a> Agent<'a> {
             providers,
             provider_index: 0,
             tools,
-            fs: LocalFsOperations,
+            fs: Box::new(LocalFsOperations),
             exec,
+            exec_observer: None,
             policy,
             approver,
             cfg,
             queues: SteeringQueues::new(drain_mode),
             witness: None,
             controls: None,
+            interrupt: None,
             tokens: TokenHistory::default(),
             summary_breaker: SummaryBreaker::new(),
             compaction_hooks: None,
@@ -326,6 +330,25 @@ impl<'a> Agent<'a> {
             user: None,
             tool_hooks: None,
         })
+    }
+
+    /// Record evidence for commands the user selected. No effect on dispatch or permissions.
+    pub fn set_exec_observer(&mut self, observer: &'a dyn ExecObserver) {
+        self.exec_observer = Some(observer);
+    }
+
+    /// Narrow filesystem access for a turn without bypassing normal tool dispatch.
+    pub fn set_filesystem(&mut self, fs: Box<dyn hephaestus_tools::FsOperations>) {
+        self.fs = fs;
+    }
+
+    /// Wires one live turn's Stop signal into every possible provider, including
+    /// recovery fallbacks. Steers and approvals still use their ordered control queue.
+    pub fn set_interrupt(&mut self, interrupt: TurnInterrupt) {
+        for provider in &mut self.providers {
+            provider.set_interrupt(interrupt.clone());
+        }
+        self.interrupt = Some(interrupt);
     }
 
     /// Wires the turn-boundary control seam (server spec §6.4.5c, server-split-plan.md
@@ -577,7 +600,12 @@ impl<'a> Agent<'a> {
                     }
                 }
             }
-            if interrupted {
+            if interrupted
+                || self
+                    .interrupt
+                    .as_ref()
+                    .is_some_and(TurnInterrupt::requested)
+            {
                 reason = TurnEndReason::Aborted;
                 break;
             }
@@ -775,10 +803,15 @@ impl<'a> Agent<'a> {
         let mut after_transport_retry = false;
 
         loop {
+            let exec = ObservedExec {
+                sandbox: &self.exec,
+                step,
+                observer: self.exec_observer,
+            };
             let tool_ctx = ToolContext {
                 cwd: &self.cfg.cwd,
-                fs: &self.fs,
-                exec: &self.exec,
+                fs: self.fs.as_ref(),
+                exec: &exec,
                 exec_timeout: EXEC_TIMEOUT,
                 // mcp-plan.md Task 10: `self.mcp` is `None` until a caller wires a live pool
                 // via `Agent::set_mcp` (`set_controls`'s own precedent) — defaults to the
@@ -804,7 +837,7 @@ impl<'a> Agent<'a> {
                 .tool_hooks
                 .as_deref_mut()
                 .unwrap_or(&mut fallback_hooks);
-            let result = run_step(
+            let result = run_step_interruptible(
                 self.sink,
                 self.clock,
                 self.providers[provider_index].as_ref(),
@@ -818,11 +851,16 @@ impl<'a> Agent<'a> {
                 step,
                 &self.cfg,
                 &mut self.delegate,
+                self.interrupt.as_ref(),
             );
 
             let err = match result {
                 Ok(outcome) => return Ok(StepAttempt::Ran(outcome)),
                 Err(StepError::Sink(sink)) => return Err(TurnError { sink }),
+                Err(StepError::Stopped) => {
+                    self.append(EventBody::Journal(JournalEvent::StepEnded { step }))?;
+                    return Ok(StepAttempt::Aborted);
+                }
                 Err(StepError::Provider(err)) => err,
             };
 
@@ -845,7 +883,18 @@ impl<'a> Agent<'a> {
                         delay_ms: duration_ms(delay),
                         error: harness_error,
                     }))?;
-                    self.clock.sleep(delay);
+                    if let Some(interrupt) = &self.interrupt {
+                        // The Lantern early-Stop failure also applies to long Retry-After
+                        // waits. Keep their total delay while checking Stop every 50 ms.
+                        let mut remaining = delay;
+                        while !remaining.is_zero() && !interrupt.requested() {
+                            let slice = remaining.min(Duration::from_millis(50));
+                            self.clock.sleep(slice);
+                            remaining -= slice;
+                        }
+                    } else {
+                        self.clock.sleep(delay);
+                    }
                     after_transport_retry = class == ErrorClass::Transport;
                     attempt += 1;
                 }
@@ -1490,6 +1539,77 @@ mod tests {
                 )
             })
             .count()
+    }
+
+    #[test]
+    fn stop_during_approval_pairs_the_whole_batch_without_starting_more_tools() {
+        struct Ask;
+        impl Policy for Ask {
+            fn decide(&self, _call: &ToolCallRef, _cwd: &Path) -> PolicyDecision {
+                PolicyDecision::Ask {
+                    summary: "run a command".into(),
+                }
+            }
+        }
+        struct StopOnFirst(TurnInterrupt);
+        impl Approver for StopOnFirst {
+            fn request(&mut self, _prompt: crate::approver::ApprovalPrompt) -> ApprovalDecision {
+                assert!(!self.0.requested(), "a second approval must never open");
+                self.0.request();
+                // An Allow racing with Stop must not license a fresh launch.
+                ApprovalDecision::AllowOnce
+            }
+        }
+        let mut sink = sink_with_preamble();
+        let clock = FixedClock::new(0);
+        let interrupt = TurnInterrupt::default();
+        let script = vec![
+            tool_call_parsed(0, tool_call("a", 0, "bash")),
+            tool_call_parsed(1, tool_call("b", 1, "bash")),
+            finished(StopReason::ToolUse, false),
+        ];
+        let mut agent = Agent::new(
+            &mut sink,
+            &clock,
+            vec![Box::new(SequencedProvider::new(witness(), vec![script]))],
+            vec![Box::new(NoOpTool {
+                name: "bash",
+                body: "should not run".into(),
+            })],
+            Box::new(Ask),
+            Box::new(StopOnFirst(interrupt.clone())),
+            session_config(&temp_dir("stop-approval")),
+        )
+        .unwrap();
+        agent.set_interrupt(interrupt);
+        let reason = agent
+            .run_turn(
+                TurnId(0),
+                TurnTrigger::UserInput,
+                vec![],
+                vec![ContentBlock::text("two commands")],
+            )
+            .unwrap();
+        assert_eq!(reason, TurnEndReason::Aborted);
+        assert_eq!(turn_ended_count(&sink), 1);
+        let results = sink
+            .log()
+            .events()
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::Surface(SurfaceEvent::ToolResult(result)) => Some(&result.outcome),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|result| matches!(
+            result,
+            ToolOutcome::Synthetic {
+                reason: hephaestus_events::SyntheticReason::Aborted,
+                ..
+            }
+        )));
+        assert_turn_validates_clean(&sink);
     }
 
     // ---- 1: single_step_turn ----

@@ -683,6 +683,261 @@ impl SessionStore {
         })
     }
 
+    /// User preference shared by conversations in this server database. The
+    /// desktop uses an ephemeral browser partition so window storage is insufficient.
+    // Like team receipts, this is session control metadata. Replaying or forking
+    // events must never grant the authority to spend a new attempt.
+    pub(crate) fn goal(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<hephaestus_protocol::GoalView>, StoreError> {
+        use rusqlite::OptionalExtension;
+        if !self.conn.table_exists(None, "session_goals")? {
+            return Ok(None);
+        }
+        let json = self
+            .conn
+            .query_row(
+                "SELECT state FROM session_goals WHERE session = ?1",
+                [session.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub(crate) fn set_goal(
+        &mut self,
+        session: &SessionId,
+        goal: Option<&hephaestus_protocol::GoalView>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_goals (
+                session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                state TEXT NOT NULL
+             ) STRICT;",
+        )?;
+        if let Some(goal) = goal {
+            self.conn.execute(
+                "INSERT INTO session_goals(session,state) VALUES (?1,?2)
+                 ON CONFLICT(session) DO UPDATE SET state=excluded.state",
+                params![session.as_str(), serde_json::to_string(goal)?],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM session_goals WHERE session=?1",
+                [session.as_str()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn team_settings(
+        &mut self,
+        mode: Option<hephaestus_protocol::TeamMode>,
+        limits: Option<hephaestus_protocol::TeamLimits>,
+    ) -> Result<
+        (
+            hephaestus_protocol::TeamMode,
+            hephaestus_protocol::TeamLimits,
+        ),
+        StoreError,
+    > {
+        use rusqlite::OptionalExtension;
+        let tx = self.conn.transaction()?;
+        for (key, value) in [
+            ("team_mode", mode.map(|v| serde_json::to_string(&v))),
+            ("team_limits", limits.map(|v| serde_json::to_string(&v))),
+        ] {
+            if let Some(json) = value {
+                tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![key,json?])?;
+            }
+        }
+        let read = |key: &str| {
+            tx.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        };
+        let mode = read("team_mode")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let limits = read("team_limits")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        tx.commit()?;
+        Ok((mode, limits))
+    }
+
+    /// Only accepted activations can feed a subsequent turn. The immutable
+    /// header (ordinal zero) records the mode/access before any report, so a
+    /// stop during the first participant is also recoverable.
+    pub(crate) fn team_checkpoint(
+        &self,
+        session: &SessionId,
+        link: hephaestus_protocol::TeamLink,
+    ) -> Result<Option<crate::team::Checkpoint>, StoreError> {
+        use rusqlite::OptionalExtension;
+        if !self.conn.table_exists(None, "team_receipts")? {
+            return Ok(None);
+        }
+        let header:Option<(String,String,String,bool)>=self.conn.query_row(
+            "SELECT r.mode,r.step,json_extract(e.body,'$.surface.content[0].text'),
+                EXISTS(SELECT 1 FROM events x WHERE x.session=r.session AND x.kind='turn_ended'
+                   AND json_extract(x.body,'$.journal.turn')=r.turn AND json_extract(x.body,'$.journal.reason')='completed')
+             FROM team_receipts r JOIN events e ON e.session=r.session AND e.turn=r.turn
+             WHERE r.session=?1 AND r.turn=?2 AND r.ordinal=0 AND e.kind='user_message'
+                AND json_extract(e.body,'$.surface.origin')='human' ORDER BY e.seq LIMIT 1",
+            params![session.as_str(),link.turn],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
+        ).optional()?;
+        let Some((mode, first, goal, completed)) = header else {
+            return Ok(None);
+        };
+        let first: hephaestus_protocol::TeamStep = serde_json::from_str(&first)?;
+        let mut stmt=self.conn.prepare("SELECT ordinal,step FROM team_receipts WHERE session=?1 AND turn=?2 AND ordinal>0 ORDER BY ordinal")?;
+        let mut rows = stmt.query(params![session.as_str(), link.turn])?;
+        let mut steps = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get::<_, usize>(0)? != steps.len() + 1 {
+                return Ok(None);
+            }
+            steps.push(serde_json::from_str(&row.get::<_, String>(1)?)?);
+        }
+        Ok(Some(crate::team::Checkpoint {
+            link,
+            mode: serde_json::from_str(&mode)?,
+            goal,
+            completed,
+            access: first.work.map(|w| w.access),
+            steps,
+        }))
+    }
+
+    /// Optional UI history. This table has no role in session replay and can be
+    /// absent in older projects. Only the server's scheduler writes to it.
+    pub(crate) fn observe_team(
+        &mut self,
+        session: &SessionId,
+        turn: hephaestus_events::TurnId,
+        progress: &hephaestus_protocol::TurnProgress,
+    ) -> Result<(), StoreError> {
+        let hephaestus_protocol::TurnProgress::Team { mode, steps } = progress else {
+            return Ok(());
+        };
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS team_activity (
+               id INTEGER PRIMARY KEY,
+               session TEXT NOT NULL REFERENCES sessions(id),
+               turn INTEGER NOT NULL,
+               mode TEXT NOT NULL,
+               steps TEXT NOT NULL,
+               UNIQUE(session, turn)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS team_receipts (
+               session TEXT NOT NULL REFERENCES sessions(id),
+               turn INTEGER NOT NULL,
+               ordinal INTEGER NOT NULL,
+               mode TEXT NOT NULL,
+               step TEXT NOT NULL,
+               PRIMARY KEY(session,turn,ordinal)
+             ) STRICT;",
+        )?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO team_activity(session, turn, mode, steps) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session, turn) DO UPDATE SET steps = excluded.steps",
+            params![
+                session.as_str(),
+                turn.0,
+                serde_json::to_string(mode)?,
+                serde_json::to_string(steps)?
+            ],
+        )?;
+        if let Some(current) = steps.last().filter(|s| s.stats.is_some()) {
+            let insert = |index: usize,
+                          step: &hephaestus_protocol::TeamStep|
+             -> Result<(), StoreError> {
+                tx.execute("INSERT INTO team_receipts(session,turn,ordinal,mode,step) VALUES(?1,?2,?3,?4,?5)
+                    ON CONFLICT(session,turn,ordinal) DO NOTHING",
+                    params![session.as_str(),turn.0,index,serde_json::to_string(mode)?,serde_json::to_string(step)?])?;
+                Ok(())
+            };
+            // Restored steps are copied once when a resumed turn first publishes.
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM team_receipts WHERE session=?1 AND turn=?2 AND ordinal=0)",params![session.as_str(),turn.0],|r|r.get::<_,bool>(0))? {
+                insert(0,current)?;
+                for (i,step) in steps.iter().enumerate().take_while(|(_,s)|s.report.is_some()) { insert(i+1,step)?; }
+            }
+            if current.report.is_some() {
+                insert(steps.len(), current)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read in stable insertion order. Reconcile with the parent journal so a
+    /// stopped, failed or recovered turn cannot look like a completed team.
+    pub(crate) fn team_activity(
+        &self,
+        before: Option<u32>,
+        include_hidden: bool,
+        live: impl Fn(&SessionId, hephaestus_events::TurnId) -> bool,
+    ) -> Result<(Vec<hephaestus_protocol::TeamRunView>, Option<u32>), StoreError> {
+        use hephaestus_protocol::{TeamRunStatus, TeamRunView};
+        if !self.conn.table_exists(None, "team_activity")? {
+            return Ok((Vec::new(), None));
+        }
+        // events.turn indexes surface nodes only. Journal events carry their
+        // owning turn in the JSON payload, including nested request step IDs.
+        // Four runs × eight desktop activations × two 8 KiB strings per
+        // activation bounds the page before escaping. Fetch one lookahead.
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.session, a.turn, a.mode, a.steps,
+              (SELECT substr(json_extract(body, '$.surface.content[0].text'), 1, 240)
+                 FROM events WHERE session=a.session AND turn=a.turn AND kind='user_message'
+                  AND json_extract(body, '$.surface.origin')='human' ORDER BY seq LIMIT 1),
+              (SELECT json_extract(body, '$.journal.reason') FROM events
+                 WHERE session=a.session AND kind='turn_ended' AND json_extract(body, '$.journal.turn')=a.turn ORDER BY seq DESC LIMIT 1),
+              EXISTS(SELECT 1 FROM events
+                 WHERE session=a.session AND kind='request_failed' AND json_extract(body, '$.journal.step.turn')=a.turn)
+             FROM team_activity a JOIN sessions s ON s.id=a.session
+             WHERE a.id < coalesce(?1, 4294967296) AND (?2 OR s.hidden_at IS NULL)
+             ORDER BY a.id DESC LIMIT 5"
+        )?;
+        let mut rows = stmt.query(params![before, include_hidden])?;
+        let mut runs: Vec<TeamRunView> = Vec::new();
+        while let Some(row) = rows.next()? {
+            if runs.len() == 4 {
+                let next = runs.last().map(|r| r.id);
+                return Ok((runs, next));
+            }
+            let session = SessionId::new(row.get::<_, String>(1)?);
+            let turn = hephaestus_events::TurnId(row.get(2)?);
+            let reason: Option<String> = row.get(6)?;
+            let status = match reason.as_deref() {
+                Some("completed") => TeamRunStatus::Completed,
+                Some("error" | "max_steps") => TeamRunStatus::Failed,
+                Some("aborted") if row.get::<_, bool>(7)? => TeamRunStatus::Failed,
+                None if live(&session, turn) => TeamRunStatus::Running,
+                _ => TeamRunStatus::Stopped,
+            };
+            runs.push(TeamRunView {
+                id: row.get(0)?,
+                session,
+                turn,
+                status,
+                mode: serde_json::from_str(&row.get::<_, String>(3)?)?,
+                steps: serde_json::from_str(&row.get::<_, String>(4)?)?,
+                goal: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            });
+        }
+        Ok((runs, None))
+    }
+
     /// Mints a fresh session id from the clock plus a monotonic per-process counter:
     /// `format!("{now_ms:013}-{counter:06}")`. No `uuid` dependency — ids need to be unique
     /// within one operator's machine, not globally, and the zero-padded decimal format
@@ -1958,6 +2213,86 @@ impl SessionStore {
         Ok(None)
     }
 
+    /// Read only human messages and captured paths, including for unopened sessions.
+    pub(crate) fn search_sessions(
+        &self,
+        query: &str,
+        sessions: &[SessionId],
+    ) -> Result<Vec<(SessionId, String, String)>, StoreError> {
+        let needle = query.trim().to_lowercase();
+        let excerpt = |s: &str| {
+            let pos = s.to_lowercase().find(&needle)?;
+            // Lowercasing can change UTF-8 length. Map the offset back before slicing.
+            let mut bytes = 0;
+            let at = s
+                .chars()
+                .take_while(|c| {
+                    if bytes >= pos {
+                        return false;
+                    }
+                    bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    true
+                })
+                .count();
+            let skip = at.saturating_sub(42);
+            let mut chars = s.chars().skip(skip);
+            let mut snippet = if skip > 0 {
+                String::from("…")
+            } else {
+                String::new()
+            };
+            snippet.extend(chars.by_ref().take(100 + needle.chars().count()));
+            if chars.next().is_some() {
+                snippet.push('…');
+            }
+            Some(snippet)
+        };
+        let mut paths = self.conn.prepare(
+            "SELECT json_extract(f.value, '$.path'), json_extract(f.value, '$.previous_path')
+             FROM events AS e INDEXED BY events_kind, json_each(e.body, '$.journal.files') AS f
+             WHERE e.session = ?1 AND e.kind = 'workspace_snapshotted' ORDER BY e.seq DESC",
+        )?;
+        let mut results = Vec::new();
+        for session in sessions {
+            // If the user supplied a file name, show its actual changed path even
+            // when the prompt mentioned it too. For prose, prefer the prompt.
+            let prompt = self.find_human_message(session, |blocks| {
+                blocks.into_iter().find_map(|block| match block {
+                    ContentBlock::Text { text } => excerpt(&text),
+                    _ => None,
+                })
+            })?;
+            let mut file = None;
+            if prompt.is_none() || needle.contains(['/', '.']) {
+                let mut rows = paths.query(params![session.as_str()])?;
+                'paths: while let Some(row) = rows.next()? {
+                    for index in 0..=1 {
+                        let Some(path) = row.get::<_, Option<String>>(index)? else {
+                            continue;
+                        };
+                        if let Some(text) = excerpt(&path) {
+                            let lower = path.to_lowercase();
+                            if lower == needle || lower.rsplit('/').next() == Some(needle.as_str())
+                            {
+                                file = Some(text);
+                                break 'paths;
+                            }
+                            if file.is_none() && prompt.is_none() {
+                                file = Some(text);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(text) = file {
+                results.push((session.clone(), "path".into(), text));
+            } else if let Some(text) = prompt {
+                results.push((session.clone(), "prompt".into(), text));
+            }
+        }
+        Ok(results)
+    }
+
     /// Resolves specific seqs against the loaded log — provenance, `source_deltas`,
     /// `SteeringDrained.into`. Uses `EventLog::get`. A `Seq` with nothing at that position is
     /// omitted rather than erred: every caller in this design derives `seqs` from provenance
@@ -2580,6 +2915,167 @@ mod tests {
     }
 
     #[test]
+    fn team_receipts_survive_reopen_and_do_not_trust_the_activity_view() {
+        use hephaestus_protocol::{TeamLink, TeamMode, TeamStats, TeamStep, TurnProgress};
+        let path = temp_db_path();
+        let open = || SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let mut store = open();
+        let (owner, _) = store.create_session("/repo", "model", None, None).unwrap();
+        let (other, _) = store.create_session("/repo", "model", None, None).unwrap();
+        store
+            .append(
+                &owner,
+                &[
+                    preamble_draft(1),
+                    turn_started_draft(2, 0),
+                    step_started_draft(3, StepId::new(0, 0)),
+                    user_message_draft(4, StepId::new(0, 0), 0),
+                ],
+            )
+            .unwrap();
+        let link = TeamLink {
+            turn: 0,
+            resume: true,
+        };
+        let progress = |report: Option<String>| TurnProgress::Team {
+            mode: TeamMode::Swarm,
+            steps: vec![TeamStep {
+                stats: Some(TeamStats {
+                    limits: Default::default(),
+                    calls: 1,
+                    tools: 0,
+                    tokens: None,
+                    active_ms: 0,
+                    waiting: false,
+                    blocked: None,
+                    continuation: None,
+                }),
+                work: None,
+                member: "analyst".into(),
+                phase: "work".into(),
+                report,
+                sent: vec![],
+            }],
+        };
+        store
+            .observe_team(&owner, TurnId(0), &progress(None))
+            .unwrap();
+        assert!(
+            store
+                .team_checkpoint(&owner, link)
+                .unwrap()
+                .unwrap()
+                .steps
+                .is_empty()
+        );
+        store
+            .observe_team(&owner, TurnId(0), &progress(Some("accepted".into())))
+            .unwrap();
+        store
+            .observe_team(&owner, TurnId(0), &progress(Some("new UI text".into())))
+            .unwrap();
+        drop(store);
+        let store = open();
+        let saved = store.team_checkpoint(&owner, link).unwrap().unwrap();
+        assert_eq!(saved.goal, "hi");
+        assert_eq!(saved.steps.len(), 1);
+        assert_eq!(saved.steps[0].report.as_deref(), Some("accepted"));
+        assert!(saved.validate(TeamMode::Swarm, None).is_ok());
+        assert!(saved.validate(TeamMode::Hybrid, None).is_err());
+        assert!(
+            saved
+                .validate(TeamMode::Swarm, Some(hephaestus_protocol::TeamAccess::Edit))
+                .is_err()
+        );
+        assert!(store.team_checkpoint(&other, link).unwrap().is_none());
+    }
+
+    #[test]
+    fn team_activity_pages_survive_reopen_and_respect_hidden_sessions() {
+        use hephaestus_protocol::{TeamMode, TeamRunStatus, TeamStep, TurnProgress};
+        let path = temp_db_path();
+        let open = || SessionStore::open(&path, Box::new(FixedClock::new(1_000))).unwrap();
+        let mut store = open();
+        assert!(
+            store
+                .team_activity(None, false, |_, _| false)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let (session, _) = store.create_session("/repo", "claude", None, None).unwrap();
+        store.append(&session, &[preamble_draft(2)]).unwrap();
+        for turn in 0..5 {
+            let progress = |report| TurnProgress::Team {
+                mode: TeamMode::Swarm,
+                steps: vec![TeamStep {
+                    stats: None,
+                    work: None,
+                    member: "reviewer".into(),
+                    phase: "work".into(),
+                    report,
+                    sent: vec![("analyst".into(), "Check the units".into())],
+                }],
+            };
+            store
+                .append(&session, &[turn_started_draft(3, turn)])
+                .unwrap();
+            store
+                .observe_team(&session, TurnId(turn), &progress(None))
+                .unwrap();
+            assert_eq!(
+                store
+                    .team_activity(None, false, |s, t| s == &session && t == TurnId(turn))
+                    .unwrap()
+                    .0[0]
+                    .status,
+                TeamRunStatus::Running
+            );
+            store
+                .observe_team(
+                    &session,
+                    TurnId(turn),
+                    &progress(Some(format!("answer {turn}"))),
+                )
+                .unwrap();
+            let reason = if turn == 4 {
+                TurnEndReason::Aborted
+            } else {
+                TurnEndReason::Completed
+            };
+            store
+                .append(&session, &[turn_ended_draft(4, turn, reason)])
+                .unwrap();
+        }
+        drop(store);
+        let mut store = open();
+        let (runs, cursor) = store.team_activity(None, false, |_, _| false).unwrap();
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].status, TeamRunStatus::Stopped);
+        assert_eq!(runs[1].status, TeamRunStatus::Completed);
+        assert_eq!(runs[1].steps[0].report.as_deref(), Some("answer 3"));
+        assert_eq!(runs[1].steps[0].sent[0].1, "Check the units");
+        let (rest, end) = store.team_activity(cursor, false, |_, _| false).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].turn, TurnId(0));
+        assert_eq!(end, None);
+        store.hide_session(&session).unwrap();
+        assert!(
+            store
+                .team_activity(None, false, |_, _| false)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            store.team_activity(None, true, |_, _| false).unwrap().0,
+            runs
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn create_session_is_atomic() {
         let mut store = open_memory_store(1_000);
 
@@ -2789,6 +3285,12 @@ mod tests {
         };
 
         let fresh_store = SessionStore::open(&path, Box::new(FixedClock::new(2_000))).unwrap();
+        assert_eq!(
+            fresh_store
+                .search_sessions("HI", std::slice::from_ref(&session))
+                .unwrap(),
+            vec![(session.clone(), "prompt".into(), "hi".into())]
+        );
         let content = fresh_store
             .find_human_message(&session, Some)
             .unwrap()

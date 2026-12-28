@@ -50,6 +50,7 @@
 // listed, picks it (the sugar fill `/code-review `, `SkillMenu.tsx`'s own `fillTextFor` --
 // `code-review` collides with no built-in verb), and completes the submission through that
 // picked, un-prefixed form.
+import { selectView } from "./helpers";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -141,22 +142,9 @@ test.describe("skills: a real SKILL.md, expanded and submitted, against a real d
       const afterFirstSubmit = readMethodLog(daemon);
       expect(afterFirstSubmit.filter((m) => m === "turn/submit")).toHaveLength(1);
 
-      // THE PRELUDE, collapsed: `UserOrigin::Skill` projects as `origin_note` (`projection/
-      // chat.ts`), never as an ordinary `user` bubble (reserved for `human`/`steer`,
-      // `chat.ts`'s own `applySurface`), and renders through the dedicated, collapsed
-      // `SkillOriginNote` component (`ui/Transcript.tsx`). TWO `[data-origin="skill"]` items
-      // appear here, not one -- a real, verified finding, not an assumption: this is the
-      // session's FIRST turn against a workspace with a non-empty skill index, so skills.md
-      // §4.4's table puts BOTH the frozen `<available_skills>` CATALOG (slot M) and the
-      // EXPANDED skill body (slot M+1) in the prelude, and both share `origin:
-      // UserOrigin::Skill` -- `SkillOriginNote`'s own `skillNoteLabel` tells them apart by
-      // their collapsed label alone (`skillNameFromWrapper` finds no `<skill name=…>` in the
-      // catalog's `<available_skills>` wrapper, so it falls back to "skill catalog (…)"; the
-      // expansion's label is "skill: code-review (…)"), so this spec narrows to the
-      // EXPANSION specifically rather than asserting `[data-origin="skill"]` resolves to one.
+      // The frozen catalog is in Trace. The invoked skill stays in chat.
       const items = page.locator('[role="listitem"]');
-      const catalogItem = page.locator('[data-origin="skill"]', { hasText: "skill catalog" });
-      await expect(catalogItem).toBeVisible();
+      await expect(page.getByRole("list", { name: "transcript" })).not.toContainText("skill catalog");
       const skillItem = page.locator('[data-origin="skill"]', { hasText: "skill: code-review" });
       await expect(skillItem).toBeVisible();
       // Collapsed: the label names the skill, the wrapped body is NOT in the DOM's visible
@@ -165,23 +153,15 @@ test.describe("skills: a real SKILL.md, expanded and submitted, against a real d
       await expect(skillItem).not.toContainText(MARKER);
       await expect(skillItem).not.toContainText("<skill name=");
 
-      // Slot ordering (skills.md §4.4): the catalog, then the skill expansion, then the
-      // assistant's reply -- asserted on DOM order (each `role="listitem"` sits inside its own
-      // `Transcript.tsx` keyed wrapper `<div>`, `ui/Transcript.tsx`'s own `items.map`, so the
-      // ORDER of the `[role="listitem"]` locator's matches -- not a shared-parent `children`
-      // index -- is the thing that actually carries transcript order here). Checked BEFORE
-      // expanding: the collapsed label is present in the DOM either way, and ordering must not
-      // depend on interaction.
+      // The expansion still precedes the assistant reply.
       const assistantItem = page.locator('[data-chat-kind="assistant"]', { hasText: ASSISTANT_REPLY });
       await expect(assistantItem).toBeVisible();
       const itemMeta = await items.evaluateAll((nodes) =>
         nodes.map((n) => ({ origin: n.getAttribute("data-origin"), kind: n.getAttribute("data-chat-kind"), text: n.textContent ?? "" })),
       );
-      const catalogIndex = itemMeta.findIndex((m) => m.origin === "skill" && m.text.includes("skill catalog"));
       const skillIndex = itemMeta.findIndex((m) => m.origin === "skill" && m.text.includes("skill: code-review"));
       const assistantIndex = itemMeta.findIndex((m) => m.kind === "assistant" && m.text.includes(ASSISTANT_REPLY));
-      expect(catalogIndex).toBeGreaterThanOrEqual(0);
-      expect(skillIndex).toBeGreaterThan(catalogIndex);
+      expect(skillIndex).toBeGreaterThanOrEqual(0);
       expect(assistantIndex).toBeGreaterThan(skillIndex);
 
       // Now expand it: the toggle button's own `aria-label` names the same collapsed summary.
@@ -195,6 +175,12 @@ test.describe("skills: a real SKILL.md, expanded and submitted, against a real d
       await expect(skillItem).toContainText(`Review the following target: ${ARGUMENTS_TEXT}`);
       await expect(skillItem).not.toContainText("$ARGUMENTS");
 
+      await selectView(page, "trace");
+      const catalog = page.locator("[data-trace-setup]").filter({ hasText: "Skill catalog" });
+      await catalog.locator("summary").click();
+      await expect(catalog.locator("pre")).toContainText("<available_skills>");
+      await expect(catalog.locator("pre")).toContainText("code-review");
+      await selectView(page, "transcript");
       const itemCountAfterFirstTurn = await items.count();
 
       // --- The unknown-skill refusal (skills.md §5.3 item 1: the whole submission fails,
@@ -276,6 +262,13 @@ test.describe("skills: a real SKILL.md, expanded and submitted, against a real d
       await expect(skillItem).toContainText('<skill name="code-review" path="');
       await expect(skillItem).toContainText(MARKER);
       await expect(skillItem).toContainText(`Review the following target: ${ARGUMENTS_TEXT}`);
+      await selectView(page,"trace");
+      await page.getByRole("button",{name:"Context",exact:true}).click();
+      const inspector = page.getByRole("dialog",{name:"Model input"});
+      await inspector.locator("summary").filter({hasText:"Skill · code-review"}).click();
+      await expect(inspector).toContainText(MARKER);
+      await expect(inspector).toContainText("SHA-256");
+      await expect(inspector).toContainText(ARGUMENTS_TEXT);
     } finally {
       await daemon.stop();
       rmSync(workspaceDir, { recursive: true, force: true });

@@ -431,6 +431,7 @@ fn submit_turn(
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))
@@ -1271,6 +1272,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
             session: session.clone(),
             content: vec![ContentBlock::text("run sleep")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1341,6 +1343,7 @@ fn mid_turn_set_mode_is_pending_and_applies_at_the_next_turns_capture() {
             session: session.clone(),
             content: vec![ContentBlock::text("go again")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1426,6 +1429,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
                 session: session.clone(),
                 content: vec![ContentBlock::text("run sleep")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -1470,6 +1474,7 @@ fn a_pending_approval_outlives_a_mode_change_and_the_gate_sequence_is_byte_ident
                 session: session.clone(),
                 content: vec![ContentBlock::text("run sleep")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             },
         );
@@ -1550,6 +1555,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
             session: session.clone(),
             content: vec![ContentBlock::text("run sleep")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1615,6 +1621,7 @@ fn a_cancelled_pending_mode_change_leaves_the_next_turn_in_ask() {
             session: session.clone(),
             content: vec![ContentBlock::text("write it")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -1703,6 +1710,7 @@ fn a_child_spawned_after_a_mid_turn_set_mode_inherits_the_parents_captured_mode(
             session: session.clone(),
             content: vec![ContentBlock::text("wait, then delegate")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );

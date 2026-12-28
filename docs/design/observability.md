@@ -1,5 +1,50 @@
 # Observability — the trace tab
 
+> **December 2026 update for web and desktop.** The [worker measurements](verification.md#command-results-and-timing)
+> supersede the original dispatch-to-result estimate in §0.1, §3.2 and §3.3.
+> Trace uses the union of `ToolCallFinished` worker intervals for tool time.
+> The hover shows the sum across concurrent calls. Approval has a separate
+> duration, measured from the request to the decision. Inline calls without
+> worker measurements use the elapsed interval after approval, or after
+> dispatch if no approval was required. Skipped calls contribute no tool time.
+> Step and turn totals still include waiting. A failed process marks its
+> command failed even when the tool delivered its output successfully.
+
+## Desktop request activity and diagnostics
+
+The transcript measures elapsed time from `RequestStarted`. The first streamed
+text, thinking or tool argument ends the wait. Human approval has its own
+status. For a local Ollama profile on port 11434 the server samples
+[Ollama's list of running models](https://docs.ollama.com/api/ps) during turn
+setup and while waiting. An absent model yields “Waiting for Ollama to load
+the model”. A resident model can still be preparing a response. An unknown
+state gets the ordinary provider wait label. There is no percentage or ETA.
+The observer uses a fixed loopback endpoint, sends no credentials, does not
+follow redirects and runs independently of the provider request.
+
+Protocol 32 carries temporary `turn/progress` observations. A model observation
+applies only to its session, turn and request sequence, including retries of
+the same step. Reconnecting clients receive current observations after the
+event range. The [live file preview](diffs.md#desktop-amendment--live-workspace-preview)
+uses this channel too. Durable timings still come from the event stream.
+
+Trace indexes the full sanitized details of failed attempts, retry delays,
+provider compatibility changes and recovery actions. The transcript uses
+one temporary retry status and preserves terminal errors, missing-image
+warnings and failed preview saves. Preview punctuation comes from the UI.
+Character warnings use the original command and output, including omitted
+lines. Opening a long result reveals its end without issuing another command.
+
+The skill catalog and automatic verification instructions appear as searchable,
+expandable setup rows in Trace. The projection identifies each by its origin and
+prefix. Explicitly invoked skills, human messages and unfamiliar notices stay
+in chat. Trace also holds tool call IDs and any approval IDs observed live.
+Chat shows the decision in words. A decision applies only to the card still
+at the front of the active session when the user answers. A delayed click on a
+replaced card cannot authorize its successor.
+
+## Original design
+
 A second view beside the transcript that reads the session as *timing* rather than as prose: a
 three-lane timeline strip over a chronological step list, with a footer stats line. Written
 2026-09-04 against the maintainer's ask, verbatim:

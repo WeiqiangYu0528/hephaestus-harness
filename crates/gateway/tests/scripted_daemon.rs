@@ -558,6 +558,7 @@ fn a_scripted_date_turn_produces_a_real_approval_request_and_runs_after_allow_on
             session: session.clone(),
             content: vec![ContentBlock::text("run date")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -683,6 +684,7 @@ fn keep_polling_plus_turn_interrupt_ends_the_turn_aborted_never_max_steps() {
             session: session.clone(),
             content: vec![ContentBlock::text("keep going")],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     );
@@ -789,6 +791,7 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
                 capabilities: plain_caps,
                 workspace: plain_workspace,
                 build_id: plain_build_id,
+                suggested_check: _,
             },
             Response::Initialized {
                 protocol_version: over_pv,
@@ -797,6 +800,7 @@ fn protocol_version_override_changes_only_what_initialize_reports() {
                 capabilities: over_caps,
                 workspace: over_workspace,
                 build_id: over_build_id,
+                suggested_check: _,
             },
         ) => {
             assert_eq!(plain_pv, hephaestus_protocol::PROTOCOL_VERSION);

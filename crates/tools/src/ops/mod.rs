@@ -127,3 +127,13 @@ pub enum ExecStatus {
     /// The child outlived its timeout and was killed.
     TimedOut,
 }
+
+impl From<ExecStatus> for hephaestus_events::CheckProcess {
+    fn from(status: ExecStatus) -> Self {
+        match status {
+            ExecStatus::Exited { code } => Self::Exited { code },
+            ExecStatus::Signalled { signal } => Self::Signalled { signal },
+            ExecStatus::TimedOut => Self::TimedOut,
+        }
+    }
+}

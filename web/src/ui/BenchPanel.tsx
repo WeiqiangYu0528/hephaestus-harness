@@ -49,13 +49,18 @@ import {
   changesFigure,
   mcpHealth,
 } from "./bench/selectors";
-import { DiffPanel } from "./DiffPanel";
+import type { LivePreview } from "../projection/liveChanges";
+import { DiffPanel, fileList } from "./DiffPanel";
 import { ICON_STROKE, IconCheck, IconClose, IconWarning } from "./icons";
 import { TodoPanel, todoPanelVisible } from "./TodoPanel";
+import { TestComparison } from "./TestComparison";
 import type { DiffRenderContext } from "./Transcript";
 import { mcpStatusText } from "./Transcript";
 
 export interface BenchProps extends BenchData {
+  readonly onReview?: ((path: string) => void) | undefined;
+  readonly liveChanges?: LivePreview | null;
+  readonly changesPending?: boolean;
   /** The SAME lookup/dispatch pair `ui/Transcript.tsx` already receives (`ui/App.tsx` builds it
    * once): the Changes section mounts the existing `ui/DiffPanel.tsx` with it, so "View diff"
    * here and "View diff" in the transcript are one control against one deduped store, not two. */
@@ -135,7 +140,7 @@ function safe(text: string): string {
 function SkillsBody({ skills }: { readonly skills: BenchSkills }): ReactElement {
   switch (skills.kind) {
     case "none":
-      return <BenchEmpty>No skills listed yet — type / in the composer to list this project's skills.</BenchEmpty>;
+      return <BenchEmpty>Type / to see project skills.</BenchEmpty>;
     case "frozen":
       return (
         <BenchEmpty>
@@ -184,7 +189,7 @@ function SkillsBody({ skills }: { readonly skills: BenchSkills }): ReactElement 
  * as a ROW the moment the daemon actually says so. */
 function McpBody({ rows }: { readonly rows: readonly BenchMcpRow[] }): ReactElement {
   if (rows.length === 0) {
-    return <BenchEmpty>No MCP servers seen yet — each configured server is reported when a tool call reaches one.</BenchEmpty>;
+    return <BenchEmpty>No servers used yet.</BenchEmpty>;
   }
   return (
     <ul className="flex flex-col gap-2">
@@ -230,7 +235,7 @@ function ChildrenBody({
   readonly onWatchChild: (session: SessionId) => void;
 }): ReactElement {
   if (rows.length === 0) {
-    return <BenchEmpty>No child sessions — the task tool spawns one, and it appears here while it works.</BenchEmpty>;
+    return <BenchEmpty>No child sessions yet.</BenchEmpty>;
   }
   return (
     <ul className="flex flex-col gap-2">
@@ -269,6 +274,9 @@ function ChildrenBody({
 export function BenchPanel({
   todos,
   changes,
+  changesPending = false,
+  liveChanges = null,
+  onReview,
   skills,
   mcp,
   childSessions,
@@ -276,60 +284,88 @@ export function BenchPanel({
   onWatchChild,
   titled = true,
 }: BenchProps): ReactElement {
+  const hasChanges = changesPending
+    ? !!liveChanges && (liveChanges.files.length + liveChanges.writes.length + liveChanges.omitted > 0)
+    : !!changes && (changes.files.length > 0 || changes.truncated || !!changes.verification);
+  const changesPanel = (
+    <BenchSection name="changes" label="Changes" figure={changesPending ? (liveChanges ? "Live preview" : null) : changesFigure(changes)}>
+      {changesPending ? (
+        <div className="flex flex-col gap-1.5 text-[12px] text-muted" role="status">
+          {liveChanges === null ? "Updating changes…" : (
+            <div data-live-changes="" title="Workspace changes since the turn began" className="flex flex-col gap-1.5">
+              {liveChanges.files.length > 0 ? fileList(liveChanges.files, onReview) : null}
+              {liveChanges.writes.map((path) => (
+                <button key={path} type="button" disabled={!onReview} onClick={() => onReview?.(path)}
+                  className="text-left font-mono text-body [overflow-wrap:anywhere] enabled:hover:underline">
+                  {sanitize(path, "strict").text} <span className="text-muted">written</span>
+                </button>
+              ))}
+              {liveChanges.omitted > 0 ? <span>{liveChanges.omitted} more files</span> : null}
+              {liveChanges.files.length + liveChanges.writes.length + liveChanges.omitted === 0
+                ? <span>No net changes so far</span> : null}
+            </div>
+          )}
+        </div>
+      ) : changes === null ? (
+        <BenchEmpty>No changes yet.</BenchEmpty>
+      ) : (
+        <>
+          <DiffPanel
+            key={changes.turn}
+            item={changes}
+            comparison={diffContext.comparison} onReuseChecks={diffContext.onReuseChecks}
+            diffState={diffContext.diffFor(changes.turn)}
+            onViewDiff={() => diffContext.onFetchDiff(changes.turn)}
+          />
+          <TestComparison context={diffContext} key={changes.turn} item={changes} control={diffContext.comparison} />
+        </>
+      )}
+    </BenchSection>
+  );
+  const skillsPanel = (
+    <BenchSection name="skills" label="Skills" figure={benchSkillsFigure(skills)}>
+      <SkillsBody skills={skills} />
+    </BenchSection>
+  );
+  const mcpPanel = (
+    <BenchSection name="mcp" label="MCP" figure={benchMcpFigure(mcp)}>
+      <McpBody rows={mcp} />
+    </BenchSection>
+  );
+  const childrenPanel = (
+    <BenchSection name="children" label="Children" figure={benchChildrenFigure(childSessions)}>
+      <ChildrenBody rows={childSessions} onWatchChild={onWatchChild} />
+    </BenchSection>
+  );
+  const planPanel = todoPanelVisible(todos) ? <TodoPanel todos={todos} /> : (
+    <BenchSection name="plan" label="Plan" figure={null}><BenchEmpty>No plan yet.</BenchEmpty></BenchSection>
+  );
+  const panels = [
+    { key: "changes", visible: hasChanges, panel: changesPanel },
+    { key: "plan", visible: todoPanelVisible(todos), panel: planPanel },
+    { key: "skills", visible: skills.kind === "catalog" ? !!(skills.listed.length || skills.skipped.length)
+        : skills.kind === "frozen" && !!(skills.listed || skills.omitted), panel: skillsPanel },
+    { key: "mcp", visible: mcp.length > 0, panel: mcpPanel },
+    { key: "children", visible: childSessions.length > 0, panel: childrenPanel },
+  ];
   return (
     <aside data-bench aria-label="Session bench" className="flex h-full w-full min-w-0 flex-col bg-surface-page">
       {titled ? (
-        <div className="drag-region flex h-[44px] shrink-0 items-center px-[14px]">
-          <h2 className="text-[13px] font-semibold text-strong">Bench</h2>
+        <div className="drag-region flex h-[56px] shrink-0 items-center px-[18px]">
+          <h2 className="text-[15px] font-semibold text-strong">Bench</h2>
         </div>
       ) : null}
-      {/* Untitled, the first section's top hairline would sit directly under the host's own header
-          rule. The first child is the Plan section itself, or -- with a live list -- the
-          `data-todo-panel` wrapper around it, hence the two selectors. */}
-      <div
-        className={
-          "slim-scroll min-h-0 flex-1 overflow-y-auto" + (titled ? "" : " [&>:first-child]:border-t-0 [&>:first-child>section]:border-t-0")
-        }
-      >
-        {/* PLAN. `TodoPanel` draws its own section frame when it has a live list and renders
-            nothing at all otherwise (todo.md §6.2 item 1, asserted by `tests/e2e/todo.spec.ts`)
-            -- so this slot asks the SAME predicate and supplies the empty state in the other
-            branch, rather than duplicating the liveness rule or letting the slot go silently
-            blank. */}
-        {todoPanelVisible(todos) ? (
-          <TodoPanel todos={todos} />
-        ) : (
-          <BenchSection name="plan" label="Plan" figure={null}>
-            <BenchEmpty>No plan yet — the agent writes one with the todo tool.</BenchEmpty>
-          </BenchSection>
+      <div className={"slim-scroll min-h-0 flex-1 overflow-y-auto" +
+        (titled ? "" : " [&>:first-child]:border-t-0 [&>:first-child>section]:border-t-0 [&>:first-child>div>section]:border-t-0")}>
+        {panels.filter((p) => p.visible).map(({ key, panel }) => <div key={key}>{panel}</div>)}
+        {panels.some((p) => !p.visible) && (
+          <details className="border-t border-rule">
+            <summary className="cursor-pointer px-[18px] py-3 text-[12px] text-muted hover:text-body">
+              {panels.some((p) => p.visible) ? "Other sections" : "All sections"}
+            </summary>
+            {panels.filter((p) => !p.visible).map(({ key, panel }) => <div key={key}>{panel}</div>)}
+          </details>
         )}
-
-        {/* CHANGES. The newest turn's snapshot, mounted as the EXISTING `ui/DiffPanel.tsx` --
-            one diff renderer in this client, not a second one that would drift from it. It
-            renders collapsed (its own default) and issues nothing until a person opens it. */}
-        <BenchSection name="changes" label="Changes" figure={changesFigure(changes)}>
-          {changes === null ? (
-            <BenchEmpty>No changes yet — each turn reports the files it touched.</BenchEmpty>
-          ) : (
-            <DiffPanel
-              item={changes}
-              diffState={diffContext.diffFor(changes.turn)}
-              onViewDiff={() => diffContext.onFetchDiff(changes.turn)}
-            />
-          )}
-        </BenchSection>
-
-        <BenchSection name="skills" label="Skills" figure={benchSkillsFigure(skills)}>
-          <SkillsBody skills={skills} />
-        </BenchSection>
-
-        <BenchSection name="mcp" label="MCP" figure={benchMcpFigure(mcp)}>
-          <McpBody rows={mcp} />
-        </BenchSection>
-
-        <BenchSection name="children" label="Children" figure={benchChildrenFigure(childSessions)}>
-          <ChildrenBody rows={childSessions} onWatchChild={onWatchChild} />
-        </BenchSection>
       </div>
     </aside>
   );

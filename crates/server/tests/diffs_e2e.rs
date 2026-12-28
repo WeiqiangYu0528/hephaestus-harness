@@ -352,6 +352,7 @@ fn submit_turn(
             session: session.clone(),
             content: vec![ContentBlock::text(text)],
             effort: None,
+            checks: None,
             skills: vec![],
         },
     ))
@@ -1113,4 +1114,217 @@ fn a_bare_server_new_serves_turn_diff() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn bash_step(id: &str, command: &str) -> StepScript {
+    vec![
+        Ok(ProviderEvent::ToolCallParsed {
+            block: 0,
+            call: ToolCallRef {
+                id: ToolCallId::new(id),
+                slot: 0,
+                name: "bash".into(),
+                args: serde_json::json!({ "command": command }),
+            },
+        }),
+        Ok(ProviderEvent::Finished {
+            stop_reason: StopReason::ToolUse,
+            usage: usage(),
+            cache: cache(),
+        }),
+    ]
+}
+
+fn run_checked(
+    script: TurnScript,
+    commands: &[&str],
+    repo: bool,
+) -> hephaestus_events::Verification {
+    let dir = unique_temp_dir("verification");
+    if repo {
+        init_repo(&dir);
+    }
+    let mut server = server_with_turns(vec![script]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+    let out = server.handle(msg(
+        3,
+        Request::SubmitTurn {
+            session: session.clone(),
+            content: vec![ContentBlock::text("make the change")],
+            effort: None,
+            checks: Some(commands.iter().map(|c| c.to_string()).collect()),
+            skills: vec![],
+        },
+    ));
+    assert!(matches!(
+        expect_response(&out),
+        Response::TurnSubmitted { .. }
+    ));
+    let events = all_events(&mut server, 4, &session);
+    assert_eq!(
+        last_turn_ended_reason(&events),
+        hephaestus_events::TurnEndReason::Completed
+    );
+    let messages: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::Surface(hephaestus_events::SurfaceEvent::UserMessage(m)) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        messages.last().unwrap().content,
+        vec![ContentBlock::text("make the change")]
+    );
+    assert!(messages.iter().any(|m| m.origin == hephaestus_events::UserOrigin::Synthetic &&
+        matches!(m.content.as_slice(), [ContentBlock::Text { text }] if text.contains(&commands.join("\n")))));
+    let EventBody::Journal(JournalEvent::WorkspaceSnapshotted {
+        verification: Some(v),
+        ..
+    }) = &workspace_snapshots(&events)[0].body
+    else {
+        panic!("no evidence")
+    };
+    assert_eq!(
+        Path::new(&v.cwd).canonicalize().unwrap(),
+        dir.canonicalize().unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    *v.clone()
+}
+
+#[test]
+fn ordinary_commands_record_process_evidence_before_their_tool_results() {
+    use hephaestus_events::{CheckProcess, SurfaceEvent, ToolOutcome};
+
+    let dir = unique_temp_dir("ordinary-commands");
+    let mut script = vec![
+        bash_step("spoof", "echo '[exit 7]'"),
+        bash_step("fail", "false"),
+    ];
+    script.extend(plain_end_turn_script());
+    let mut server = server_with_turns(vec![script]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+    submit_turn(
+        &mut server,
+        3,
+        &session,
+        "run commands without selected checks",
+    );
+    let events = all_events(&mut server, 4, &session);
+    let mut exits = vec![];
+    for pair in events.windows(2) {
+        let EventBody::Journal(JournalEvent::ToolCallFinished { call, process, .. }) =
+            &pair[0].body
+        else {
+            continue;
+        };
+        let EventBody::Surface(SurfaceEvent::ToolResult(result)) = &pair[1].body else {
+            panic!("worker evidence must be adjacent to the matching result");
+        };
+        assert_eq!(call, &result.call);
+        assert!(matches!(result.outcome, ToolOutcome::Ok { .. }));
+        exits.push(*process);
+    }
+    assert_eq!(
+        exits,
+        [
+            Some(CheckProcess::Exited { code: 0 }),
+            Some(CheckProcess::Exited { code: 1 })
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn verification_measures_shell_status_instead_of_parsing_output_or_trusting_a_tool_success() {
+    use hephaestus_events::{CheckProcess, CheckUnavailable, CheckVerdict};
+    let spoof = "echo '[exit 7]'";
+    let mut script = vec![
+        bash_step("pass", spoof),
+        bash_step("fail", "false"),
+        bash_step("other", "pwd"),
+    ];
+    script.extend(plain_end_turn_script());
+    let v = run_checked(script, &["false", spoof, "pwd -P"], true);
+    assert_eq!(v.checks.len(), 3);
+    assert_eq!(v.checks[0].process, CheckProcess::Exited { code: 1 });
+    assert_eq!(v.checks[0].verdict, CheckVerdict::Failed);
+    assert_eq!(v.checks[1].process, CheckProcess::Exited { code: 0 });
+    assert_eq!(v.checks[1].verdict, CheckVerdict::Passed);
+    assert!(v.head_tree.is_some());
+    assert_eq!(v.checks[1].before, v.head_tree);
+    assert_eq!(v.checks[1].after, v.head_tree);
+    assert_eq!(
+        v.checks[2].verdict,
+        CheckVerdict::Unavailable {
+            reason: CheckUnavailable::NotRun
+        }
+    );
+}
+
+#[test]
+fn verification_becomes_stale_on_a_later_edit_and_only_an_exact_rerun_refreshes_it() {
+    use hephaestus_events::CheckVerdict;
+    let mut script = vec![bash_step("first", "true"), bash_step("second", "pwd")];
+    script.push(write_turn_script("edit", "new.txt", "new content").remove(0));
+    script.push(bash_step("rerun", "pwd"));
+    script.extend(plain_end_turn_script());
+    let v = run_checked(script, &["true", "pwd"], true);
+    assert_eq!(v.checks[0].verdict, CheckVerdict::Stale);
+    assert_ne!(v.checks[0].after, v.head_tree);
+    assert_eq!(v.checks[1].verdict, CheckVerdict::Passed);
+    assert_eq!(v.checks[1].after, v.head_tree);
+}
+
+#[test]
+fn verification_never_credits_a_missing_repository_or_a_denied_command() {
+    use hephaestus_events::{CheckProcess, CheckUnavailable, CheckVerdict};
+    let mut script = vec![
+        bash_step("ok", "true"),
+        bash_step("denied", "touch disallowed"),
+    ];
+    script.extend(plain_end_turn_script());
+    let v = run_checked(script, &["true", "touch disallowed"], false);
+    assert_eq!(v.checks[0].process, CheckProcess::Exited { code: 0 });
+    assert_eq!(
+        v.checks[0].verdict,
+        CheckVerdict::Unavailable {
+            reason: CheckUnavailable::MissingSnapshot
+        }
+    );
+    assert_eq!(v.checks[1].process, CheckProcess::NotRun);
+    assert_eq!(
+        v.checks[1].verdict,
+        CheckVerdict::Unavailable {
+            reason: CheckUnavailable::NotRun
+        }
+    );
+}
+
+#[test]
+fn verification_invalid_selection_does_not_start_a_turn_or_append_events() {
+    let dir = unique_temp_dir("invalid-check");
+    let mut server = server_with_turns(vec![]);
+    server.handle(initialize_msg(1));
+    let session = create_session_at(&mut server, 2, &dir);
+    let before = all_events(&mut server, 3, &session);
+    let out = server.handle(msg(
+        4,
+        Request::SubmitTurn {
+            session: session.clone(),
+            content: vec![ContentBlock::text("edit")],
+            effort: None,
+            checks: Some(vec!["true\nfalse".into()]),
+            skills: vec![],
+        },
+    ));
+    let Some(ServerMessage::Response(response)) = out.last() else {
+        panic!("expected refusal")
+    };
+    assert!(matches!(&response.outcome, Outcome::Error(e) if e.code == -32602));
+    assert_eq!(before, all_events(&mut server, 5, &session));
+    std::fs::remove_dir_all(dir).unwrap();
 }

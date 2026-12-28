@@ -1,8 +1,7 @@
 // The model picker (gui.md's own follow-up finding: `/model <name>` and the roster both already
 // existed -- `runtime/commands.ts`'s `resolveModel`, `runtime/entry.ts`'s `models/list` step --
 // but nothing in the web client ever SURFACED either; restyled by docs/plans/ui-mac-native-plan.md
-// T6). It is a borderless chip in the composer's bottom row -- a provider monogram, the current
-// model's name in semibold, a chevron -- that opens an upward popover listing the roster, a check
+// T6). The toolbar shows the model and a chevron. Its menu opens below it, listing the roster, a check
 // beside the active row. Picking the ALREADY-active model just closes it, picking a DIFFERENT one
 // stages an inline confirm strip, and only the confirm button's own click ever touches the store.
 //
@@ -22,7 +21,8 @@
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
-import type { Store } from "../runtime/store";
+import type { AppState, Store } from "../runtime/store";
+import { sanitize } from "../runtime/store";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import { ICON_SIZE, ICON_STROKE, IconCheck, IconChevronDown } from "./icons";
 import { MENU_KEYDOWN_LISTENER_OPTIONS, nextMenuIndex } from "./menuModel";
@@ -63,12 +63,12 @@ export interface ModelChipFacts {
    * `entry.ts`'s own gate is in place. */
   readonly visible: boolean;
   readonly currentName: string;
-  /** The one letter in the chip's round provider glyph -- see {@link providerMonogram}. */
+  /** The one letter in the menu's round provider glyph -- see {@link providerMonogram}. */
   readonly currentMonogram: string;
   readonly rows: readonly ModelRowFacts[];
 }
 
-/** The letter inside the chip's provider glyph: the first character of the current model's
+/** The letter inside the menu's provider glyph: the first character of the current model's
  * dialect (`openai (ollama)` -> `O`, `anthropic` -> `A`), upper-cased. The roster carries a
  * dialect per model and nothing like a logo, so a monogram is the honest glyph -- it names the
  * provider family without this client shipping an icon set for providers it cannot enumerate.
@@ -177,7 +177,20 @@ export function closeModelMenu(): ModelMenuState {
   return initialModelMenuState();
 }
 
+interface WarmControl {
+  readonly status: AppState["warmth"];
+  readonly disabled: boolean;
+  readonly onWarm: (unload: boolean) => void;
+}
+
+export function canWarm(profile: ModelProfileView | undefined): boolean {
+  return !!profile && ["openai", "openai (ollama)"].includes(profile.dialect) &&
+    ["http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434"].includes(profile.base_url.replace(/\/+$/, "")) &&
+    !/[:-]cloud$/.test(profile.model_tag);
+}
+
 export interface ModelChipProps {
+  readonly warm?: WarmControl | undefined;
   readonly models: readonly ModelProfileView[];
   /** `state.entry.summary.model` verbatim (Constraint 10: no invented/re-derived value) --
    * `ui/App.tsx`'s one job for this component is threading that string through unchanged. */
@@ -199,6 +212,7 @@ export function modelChipHandlers(store: Store): Pick<ModelChipProps, "onSwitchM
 }
 
 export interface ModelMenuProps {
+  readonly warm?: WarmControl | undefined;
   readonly facts: ModelChipFacts;
   readonly menu: ModelMenuState;
   /** A row's click -- the caller applies {@link pickModelRow} to its own state. */
@@ -232,7 +246,7 @@ export interface ModelMenuProps {
  * popover itself, so everything the e2e suite reads is still inside it; `data-model-row`,
  * `data-model-current`, `data-model-confirm` and the visible "current"/"default" badge text are
  * unchanged. */
-export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: ModelMenuProps): ReactElement {
+export function ModelMenu({ facts, warm, menu, onPickRow, onConfirm, onCancel }: ModelMenuProps): ReactElement {
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
   // The row that was current at the moment the menu opened. A ref, not a dependency: focus moves
   // ONCE, on open, and a later change of `facts` (a roster refresh) must not pull focus back.
@@ -255,9 +269,12 @@ export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: Model
   return (
     <div
       data-model-menu
-      className="absolute bottom-full left-0 z-20 mb-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-[10px] border border-rule bg-surface-page shadow-popover"
+      className="absolute top-full z-20 mt-1 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-[10px] border border-rule bg-surface-page shadow-popover"
     >
-      <div className="px-3 pt-2 pb-1 text-[11px] leading-[14px] text-muted">model — fixed per session</div>
+      <div className="flex items-center gap-2 px-3 pt-2 pb-1 text-[12px] text-muted">
+        <span aria-hidden="true" className="flex size-4 items-center justify-center rounded-full border border-rule-strong text-[10px] font-semibold">{facts.currentMonogram}</span>
+        Model for this session
+      </div>
       <div role="menu" aria-label="model" onKeyDown={handleMenuKeyDown} className="px-1 pb-1">
         {facts.rows.map((row, index) => {
           const badge = modelRowBadge(row);
@@ -291,6 +308,17 @@ export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: Model
           );
         })}
       </div>
+      {warm && menu.pending === null && (
+        <div className="border-t border-rule px-3 py-2 text-[12px]">
+          <button type="button" disabled={warm.disabled} className="text-accent hover:underline disabled:text-muted"
+            onClick={() => warm.onWarm(warm.status?.warmed === true)}>
+            {warm.status?.warmed ? "Release warmed model" : "Warm model"}
+          </button>
+          <p role="status" className="mt-0.5 text-muted [overflow-wrap:anywhere]">
+            {warm.status ? sanitize(warm.status.message, "strict").text : "Load locally for five minutes. Uses available memory."}
+          </p>
+        </div>
+      )}
       {menu.pending !== null ? (
         <div data-model-confirm className="flex flex-col gap-2 border-t border-rule bg-surface-well px-3 py-2.5">
           <p className="text-[12px] leading-[17px] text-muted">
@@ -321,7 +349,7 @@ export function ModelMenu({ facts, menu, onPickRow, onConfirm, onCancel }: Model
   );
 }
 
-export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChipProps): ReactElement | null {
+export function ModelChip({ models, currentModelName, onSwitchModel, warm }: ModelChipProps): ReactElement | null {
   const facts = modelChipFacts(models, currentModelName);
   const [menu, setMenu] = useState<ModelMenuState>(initialModelMenuState);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -400,38 +428,23 @@ export function ModelChip({ models, currentModelName, onSwitchModel }: ModelChip
         // Said once, here, instead of in permanent text beside the chip: the model is fixed for
         // the life of a session, and choosing another starts a new one.
         title="model — fixed for this session; switching starts a new session"
-        // The borderless chip look it shares with `ui/ModeChip.tsx`'s trigger: 28px, fully round,
-        // 12px, filling on hover (and while open). `max-w-full` + the name's `truncate` keep a long
-        // model tag from pushing the rest of the row out of the card.
         className={
-          "flex h-[28px] max-w-full items-center gap-1.5 rounded-full px-2 text-[12px] transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected " +
+          "flex h-8 max-w-full items-center gap-1.5 rounded-lg px-2 text-[14px] transition-colors duration-(--dur-fast) ease-(--ease) hover:bg-surface-selected " +
           (menu.open ? "bg-surface-selected" : "")
         }
       >
-        {/* The provider glyph: a 16px ring around the dialect's first letter -- the very glyph the
-            sidebar's session cards draw (`ui/Sidebar.tsx`: 16px, `--rule-strong`, 10px semibold),
-            so the two read as one; only the ink differs (`text-body` here, beside the name; muted
-            on a card). `aria-hidden` -- the model's name beside it is the button's accessible
-            name, and a stray "O" in front of it would be read as part of it. */}
-        <span
-          aria-hidden="true"
-          className="flex h-[16px] w-[16px] shrink-0 items-center justify-center rounded-full border border-rule-strong text-[10px] leading-none font-semibold text-body"
-        >
-          {facts.currentMonogram}
-        </span>
         <span className="min-w-0 truncate font-semibold text-strong">{facts.currentName}</span>
         <IconChevronDown
           size={12}
           strokeWidth={ICON_STROKE}
           aria-hidden="true"
-          // Flips to point back down at an open, upward popover: a state change, not a hover scale.
           className={"shrink-0 text-muted transition-transform duration-(--dur-fast) ease-(--ease) " + (menu.open ? "rotate-180" : "")}
         />
       </button>
       {/* After the trigger in DOM order, so Tab from the chip walks into the rows; it is
-          absolutely positioned above the chip either way. */}
+          absolutely positioned below the chip either way. */}
       {menu.open ? (
-        <ModelMenu facts={facts} menu={menu} onPickRow={handlePickRow} onConfirm={handleConfirm} onCancel={() => setMenu(cancelModelSwitch(menu))} />
+        <ModelMenu facts={facts} warm={warm} menu={menu} onPickRow={handlePickRow} onConfirm={handleConfirm} onCancel={() => setMenu(cancelModelSwitch(menu))} />
       ) : null}
     </div>
   );

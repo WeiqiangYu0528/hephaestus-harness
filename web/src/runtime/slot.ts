@@ -10,11 +10,16 @@ import type { ClientMessage } from "../wire/generated/ClientMessage";
 import type { JsonRpcResponse } from "../wire/generated/JsonRpcResponse";
 import type { RequestId } from "../wire/generated/RequestId";
 import type { Response } from "../wire/generated/Response";
+import type { SessionId } from "../wire/generated/SessionId";
 import type { RpcError } from "../wire/generated/RpcError";
 
 /** The wire method of the request occupying the slot (`client.rs:96-106`'s `Pending`). */
 export interface Pending {
   readonly method: string;
+  /** Correlate a late Stop error even after switching the active session. */
+  readonly interruptSession?: SessionId;
+  /** Only these read requests can be superseded while still in flight. */
+  readonly lookup?: RequestBody;
 }
 
 /** `Result<Response, RpcError>`, spelled as a tagged object -- Rust's `Result` has no TS
@@ -46,7 +51,7 @@ export type RoutableFrame = Exclude<DecodedFrame, BadFrame>;
  * missing here would have its answer mistaken for the one the ordinary slot is waiting on. The
  * list is `runtime/methods.ts`'s `CONTROL`, and `slot.test.ts` holds the two equal. */
 export function isControlMethod(method: string): boolean {
-  return method === "approval/respond" || method === "question/respond" || method === "turn/steer" || method === "turn/interrupt";
+  return method === "goal/control" || method === "team/activity" || method === "team/mode" || method === "turn/preview" || method === "session/search" || method === "models/warm" || method === "turn/compare" || method === "approval/respond" || method === "question/respond" || method === "turn/steer" || method === "turn/interrupt";
 }
 
 /** `client.rs:182-193`'s refusal: thrown by `Slot.send` when the slot is occupied. Carries both
@@ -134,7 +139,13 @@ export class Slot {
    * Constraint 7's narrowing). */
   sendControl<T extends RequestBody>(request: T): RequestId {
     const { id, method } = this.writeRequest(request);
-    this.control.push({ id, pending: { method } });
+    const params = request.params;
+    const pending = method === "turn/interrupt" && params && "session" in params
+      ? { method, interruptSession: params.session }
+      : method === "goal/control" || method === "team/activity" || method === "team/mode" || method === "turn/preview" || method === "session/search"
+        ? { method, lookup: request }
+        : { method };
+    this.control.push({ id, pending });
     return id;
   }
 

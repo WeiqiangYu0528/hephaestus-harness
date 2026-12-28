@@ -71,17 +71,17 @@ function tooltipFor(span: TraceSpan): string {
   const kindLabel = SPAN_KIND_LABEL[span.kind];
   const start = formatClockTime(span.startAt);
   const end = span.endAt !== null ? formatClockTime(span.endAt) : "in progress";
-  const total = span.endAt !== null ? ` · ${formatDuration(span.endAt - span.startAt)}` : "";
+  const total = span.endAt !== null && span.approvalRequestedAt === null ? ` · ${formatDuration(span.endAt - span.startAt)}` : "";
   const ttft =
     span.kind === "model" && span.firstDeltaAt !== null && span.endAt !== null
       ? ` · TTFT ${formatDuration(span.firstDeltaAt - span.startAt)} · decode ${formatDuration(span.endAt - span.firstDeltaAt)}`
       : "";
-  const wait =
-    span.kind === "tool" && span.approvalRequestedAt !== null && span.approvalDecidedAt !== null
-      ? ` · wait ${formatDuration(span.approvalDecidedAt - span.approvalRequestedAt)} · execute ${formatDuration(span.endAt !== null ? span.endAt - span.approvalDecidedAt : 0)}`
-      : "";
+  const wait = span.kind !== "tool" || span.approvalRequestedAt === null ? ""
+    : span.approvalDecidedAt === null ? " · Waiting for approval"
+    : ` · approval ${formatDuration(Math.max(0, span.approvalDecidedAt - span.approvalRequestedAt))}`
+      + (span.executionMs != null ? ` · run ${formatDuration(span.executionMs)}` : span.live ? " · Running" : "");
   const skip = span.skipped && span.skipReason !== null ? ` · skipped (${span.skipReason})` : "";
-  const failed = span.failed ? " · failed" : "";
+  const failed = span.stopped ? " · stopped" : span.failed ? " · failed" : "";
   return `${kindLabel} · ${start} → ${end}${total}${ttft}${wait}${skip}${failed}`;
 }
 
@@ -168,7 +168,7 @@ export function TraceTimeline({ timeline, axis, matchedSeqs = null, selectedSeq 
                     // In the band above the lanes, to the right of its line. The line itself stays
                     // inside the lanes: the band is the label's alone.
                     <span className="tnum absolute left-1 text-[11px] leading-[14px] whitespace-nowrap text-muted" style={{ top: -TRACE_TURN_LABEL_BAND_PX }}>
-                      Turn {boundary.turn}
+                      Turn {boundary.turn + 1}
                     </span>
                   ) : null}
                 </div>

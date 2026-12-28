@@ -8,6 +8,15 @@ function model(overrides: Partial<ModelProfileView> = {}): ModelProfileView {
 }
 
 describe("parseCommand", () => {
+  it("reserves goal controls and retains the full objective, even with a skill named goal", () => {
+    expect(parseCommand("/goal")).toEqual({ kind: "goal", argument: "" });
+    expect(parseCommand("/goal PAUSE")).toEqual({ kind: "goal", argument: "pause" });
+    expect(resolveSlashLine("/goal Resume the Parser", BUILTIN_SLASH_VERBS, ["goal"]))
+      .toEqual({ kind: "goal", argument: "Resume the Parser" });
+    expect(resolveSlashLine("/skill goal", BUILTIN_SLASH_VERBS, ["goal"]))
+      .toEqual({ kind: "skill", name: "goal", arguments: null });
+  });
+
   it("plain text is not a command", () => {
     expect(parseCommand("run the tests")).toEqual({ kind: "not_a_command" });
     expect(parseCommand("")).toEqual({ kind: "not_a_command" });

@@ -1,0 +1,15 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {"blocks":["{\"report\":\"Inspect the greeting\",\"tasks\":[\"Locate the greeting\",\"Confirm its value\"]}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"tool\":\"glob\",\"args\":{\"pattern\":\"**/*.txt\"}}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"tool\":\"grep\",\"args\":{\"pattern\":\"hello\",\"path\":\".\"}}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"report\":\"Found greeting.txt\"}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"tool\":\"read\",\"args\":{\"path\":\"greeting.txt\"}}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"report\":\"It says hello\"}"],"stop_reason":"end_turn"},
+        {"blocks":["{\"report\":\"The greeting is hello\"}"],"stop_reason":"end_turn"}
+      ]
+    }
+  ]
+}

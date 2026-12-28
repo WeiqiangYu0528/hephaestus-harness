@@ -50,14 +50,12 @@ describe("the approval panel's props (Task 12 attack table item 8, against Task 
       // empty-array trick the old `argumentLines: []` field used (which type-checked only
       // because an empty array has no element to check against `Sanitized`). F4's fix replaced
       // the wrapped-lines array with a single field, so this fixture needs one genuine
-      // `Sanitized` string to prove the OTHER four fields are what actually fail to compile.
+      // `Sanitized` string to prove the OTHER three fields are what actually fail to compile.
       argumentText: sanitize("", "strict").text,
       // @ts-expect-error -- same brand, same reasoning: `summary` accepts no raw string either.
       summary: "run `date`",
       // @ts-expect-error -- and neither does `policy`.
       policy: "tool-policy",
-      // @ts-expect-error -- nor `callId`.
-      callId: "toolu_9",
       queuedCount: 0,
       escapedNotice: null,
       nonAsciiWarning: false,
@@ -543,21 +541,21 @@ describe("ApprovalTakeover -- the hooks that must survive the restyle", () => {
   it("is a dialog named `approval required`, open, in the composer's own slot", () => {
     expect(markup).toMatch(/<section role="dialog" aria-modal="true" aria-label="approval required" data-approval-open="true"/);
     // the outer wrapper is the composer's own (`mx-auto max-w-[800px] px-[26px] ...`), so the swap moves nothing
-    expect(markup).toMatch(/^<div class="mx-auto w-full max-w-\[800px\] shrink-0 px-\[26px\] pt-\[6px\] pb-\[15px\]">/);
+    expect(markup).toMatch(/^<div class="mx-auto w-full max-w-\[800px\] shrink-0 px-\[26px\] pt-\[6px\] pb-\[22px\] max-sm:px-4">/);
   });
 
-  it("keeps every data-approval-role the e2e suite reads: tool-name, arguments, policy, call-id", () => {
-    for (const role of ["tool-name", "arguments", "policy", "call-id"]) {
+  it("keeps every data-approval-role the e2e suite reads: tool-name, arguments and policy", () => {
+    for (const role of ["tool-name", "arguments", "policy"]) {
       expect(markup.match(new RegExp(`data-approval-role="${role}"`, "g"))).toHaveLength(1);
     }
     expect(markup).toContain('data-approval-title="true"');
   });
 
-  it("renders the tool name, the policy summary and label, and the call id", () => {
+  it("shows the policy and tool while keeping the internal call ID in Trace", () => {
     expect(markup).toMatch(/data-approval-role="tool-name"[^>]*>bash<\/p>/);
     expect(markup).toContain("run `rm -rf build`");
     expect(markup).toContain("<em>(tool-policy)</em>");
-    expect(markup).toMatch(/data-approval-role="call-id"[^>]*>toolu_9<\/p>/);
+    expect(markup).not.toContain("toolu_9");
   });
 
   it("the policy reason keeps its accessible name", () => {
@@ -654,16 +652,16 @@ describe("DecisionRow -- the disarmed look (review B finding 1)", () => {
 describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () => {
   const markup = renderTakeover();
 
-  it("is the composer's card: 16px radius, surface-card, hairline border, composer shadow, with 14px padding", () => {
+  it("is the composer's card: 20px radius, raised surface, hairline border, composer shadow, with 18px padding", () => {
     const section = markup.match(/<section[^>]*>/)?.[0] ?? "";
-    for (const token of ["rounded-composer", "border", "border-rule-strong", "bg-surface-card", "shadow-composer", "p-[14px]"]) {
+    for (const token of ["rounded-composer", "border", "border-rule-strong", "bg-surface-raised", "shadow-composer", "p-[18px]"]) {
       expect(section).toContain(token);
     }
   });
 
-  it("the header row: a 15px accent warning glyph, `Approval needed` at 13px semibold, and the tool name in muted mono", () => {
+  it("the header row: a 15px accent warning glyph, `Approval needed` at 15px semibold, and the tool name in muted mono", () => {
     expect(markup).toMatch(/<svg[^>]*width="15"[^>]*class="[^"]*text-accent[^"]*"[^>]*aria-hidden="true"/);
-    expect(markup).toMatch(/<h2 data-approval-title="true" class="[^"]*text-\[13px\][^"]*font-semibold[^"]*">Approval needed<\/h2>/);
+    expect(markup).toMatch(/<h2 data-approval-title="true" class="[^"]*text-\[15px\][^"]*font-semibold[^"]*">Approval needed<\/h2>/);
     expect(markup).toMatch(/data-approval-role="tool-name" class="[^"]*font-mono[^"]*text-muted[^"]*"/);
   });
 
@@ -689,8 +687,8 @@ describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () =>
     expect(markup).toContain(">rm -rf build &amp;&amp; cargo test --workspace</pre>");
   });
 
-  it("every code surface is mono: the arguments, the tool name and the call id -- and nothing uses the label font", () => {
-    expect(markup.match(/data-approval-role="(?:arguments|tool-name|call-id)"[^>]*class="[^"]*font-mono/g)).toHaveLength(3);
+  it("every code surface is mono: the arguments and tool name -- and nothing uses the label font", () => {
+    expect(markup.match(/data-approval-role="(?:arguments|tool-name)"[^>]*class="[^"]*font-mono/g)).toHaveLength(2);
     expect(markup).not.toContain("font-label");
   });
 
@@ -698,9 +696,9 @@ describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () =>
     expect(markup).toMatch(/data-approval-role="policy"[^>]*class="[^"]*text-\[12px\][^"]*text-muted/);
   });
 
-  it("Allow once is the ONE accent-filled primary: a 28px round pill with a `a` key hint in on-accent at 70%", () => {
+  it("Allow once is the ONE accent-filled primary: a 34px round pill with a `a` key hint in on-accent at 70%", () => {
     const [allowOnce = "", allowAlways = "", deny = ""] = decisionButtons(markup);
-    for (const token of ["rounded-full", "bg-accent", "text-on-accent", "h-[28px]", "px-3", "text-[12px]", "font-medium"]) {
+    for (const token of ["rounded-full", "bg-accent", "text-on-accent", "h-[34px]", "px-3.5", "text-[13px]", "font-medium"]) {
       expect(allowOnce).toContain(token);
     }
     expect(allowOnce).toContain(">Allow once<kbd");
@@ -714,7 +712,7 @@ describe("ApprovalTakeover -- the card's look (ui-mac-native-plan.md T6)", () =>
     for (const button of [allowAlways, deny]) {
       expect(button).toContain("rounded-full");
       expect(button).toContain("border border-rule-strong");
-      expect(button).toContain("h-[28px]");
+      expect(button).toContain("h-[34px]");
     }
     expect(allowAlways).toContain(">Allow always<kbd");
     expect(allowAlways).toContain(">⇧A</kbd>");
@@ -764,7 +762,6 @@ describe("ApprovalPanel -- the honesty warnings", () => {
         argumentText: sanitize("ls", "strict").text,
         summary: sanitize("why", "strict").text,
         policy: sanitize("p", "strict").text,
-        callId: sanitize("c1", "strict").text,
         queuedCount: 0,
         escapedNotice: null,
         nonAsciiWarning: false,

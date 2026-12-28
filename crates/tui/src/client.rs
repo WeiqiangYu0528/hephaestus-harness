@@ -341,6 +341,7 @@ impl<W: Write> Client<W> {
                         // same reason `Connected` never widened for a field a client legitimately
                         // does not need.
                         build_id: _,
+                        suggested_check: _,
                     }),
                 ..
             } => Ok(Connected {
@@ -544,6 +545,7 @@ mod tests {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             })
             .expect("the submit fills the empty slot");
@@ -585,6 +587,7 @@ mod tests {
                 session: SessionId::new("s1"),
                 content: vec![hephaestus_events::ContentBlock::text("run date")],
                 effort: None,
+                checks: None,
                 skills: vec![],
             })
             .expect("id 1: the submit");

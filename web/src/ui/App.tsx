@@ -18,10 +18,10 @@
 // territory (`web/tests/e2e/entry.spec.ts`, `chat.spec.ts`, `approvals.spec.ts`,
 // `steering.spec.ts`).
 import type { ReactElement, ReactNode } from "react";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { DATA_ATTRIBUTES } from "../constants";
-import type { AppState, ChatItem, ParsedCommand, Store } from "../runtime/store";
+import type { AppState, ChatItem, ChildInfo, ParsedCommand, Store } from "../runtime/store";
 import {
   approvalsForActiveSession,
   attemptsOf,
@@ -41,10 +41,12 @@ import {
   rememberedApprovalsBusy,
   resolveSlashLine,
   restoreBusy,
+  sanitize,
   sessionStatus,
   sessionStatusFor,
   sessionTurnState,
   thinkingViewFor,
+  sessionCaughtUpToReady,
   turnIsRunning,
   webSearchKeyBusy,
 } from "../runtime/store";
@@ -53,20 +55,25 @@ import type { BlobHash } from "../wire/generated/BlobHash";
 import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
+import { LiveReview } from "./LiveReview";
 import { ApprovalTakeover, isEditableTarget } from "./ApprovalTakeover";
 import { attachmentStripStateFor } from "./attachment";
 import { BenchPanel } from "./BenchPanel";
 import { benchDataFor } from "./bench/selectors";
 import { BuildStampBanner } from "./BuildStampBanner";
-import { createDraftStore, DraftComposer } from "./Composer";
+import { MODE_GUIDE, SessionHeading, SessionStart } from "./SessionStart";
+import { createDraftStore, DraftComposer, type DraftStore } from "./Composer";
+import { GoalBar } from "./GoalBar";
 import { ConnectionBanner } from "./ConnectionBanner";
 import { EmptyState } from "./EmptyState";
 import { Header } from "./Header";
 import { ICON_SIZE, ICON_STROKE, IconClose } from "./icons";
 import { headerCopyFor } from "./menuModel";
 import type { MenuPanel, TraceView } from "./menuModel";
-import { modelChipHandlers } from "./ModelChip";
+import { providerForRequest, TurnElapsed } from "./ModelActivity";
+import { canWarm, ModelChip, modelChipHandlers } from "./ModelChip";
 import type { ProjectMenuPoint } from "./ProjectButton";
+import { projectName } from "./projectName";
 import { QuestionTakeover } from "./QuestionTakeover";
 import { RestoreBanner } from "./RestoreBanner";
 import { capturedRoots, forkDividerText, forkSessionAction, rewindScopeLine } from "./rewindModel";
@@ -77,7 +84,11 @@ import { Sidebar, sidebarHandlers } from "./Sidebar";
 import { forkedFromName } from "./sessionCard";
 import { StatusPopover } from "./StatusPopover";
 import { applyTheme, loadTheme, saveTheme } from "./theme";
+import type { TeamRunView } from "../wire/generated/TeamRunView";
+import type { TeamAccess } from "../wire/generated/TeamAccess";
+import type { TeamMode } from "../wire/generated/TeamMode";
 import type { ThemeChoice } from "./theme";
+import { ThinkingChip } from "./ThinkingChip";
 import { loadEffort, saveEffort } from "./thinkingModel";
 import { TracePane } from "./TracePane";
 import type { SessionLogState } from "./TracePane";
@@ -116,14 +127,9 @@ const SIDEBAR_MIN_WIDTH_PX = 900;
  * already carries for flexbox: without it a long unbroken line in the transcript widens the whole
  * page instead of scrolling inside its own column.
  *
- * PROVENANCE: docs/plans/ui-mac-native-plan.md's Layout section ("Sidebar is `clamp(260px, 24vw,
- * 340px)`"), measured ~263px at a 950px window -- where 24vw is only 228px, so the 260px floor
- * is the term that applies and reproduces the measurement to within a few pixels. */
-const SIDEBAR_COLUMN = "clamp(260px, 24vw, 340px)";
-/** See {@link SIDEBAR_COLUMN}.
- *
- * PROVENANCE: the same Layout section ("The inspector is 360px"). */
-const BENCH_COLUMN = "360px";
+ * Keep the navigation list readable at 900px and leave room for code at larger widths. */
+const SIDEBAR_COLUMN = "clamp(240px, 20vw, 280px)";
+const BENCH_COLUMN = "332px";
 
 /** Whether the bench is open when the human has not asked either way: never -- in a wide window
  * as much as a narrow one. The bench is a hidden inspector now (ui-mac-native-plan.md decision
@@ -439,17 +445,15 @@ export function titleOfSession(sessions: readonly SessionSummary[], id: SessionI
  * of rows whose `parent` is the active session, because the roster can lag a `task` call
  * (docs/plans/ui-mac-native-plan.md D9). */
 export function childSessionIdsOf(items: readonly ChatItem[]): readonly SessionId[] {
-  const ids: SessionId[] = [];
+  return [...childInfoOf(items).keys()];
+}
+
+function childInfoOf(items: readonly ChatItem[]): Map<SessionId, ChildInfo> {
+  const children = new Map<SessionId, ChildInfo>();
   for (const item of items) {
-    if (item.kind !== "tool" || item.card.child === null) {
-      continue;
-    }
-    const id = item.card.child.session;
-    if (!ids.includes(id)) {
-      ids.push(id);
-    }
+    if (item.kind === "tool" && item.card.child) children.set(item.card.child.session, item.card.child);
   }
-  return ids;
+  return children;
 }
 
 /** The wire dialect (`"openai"` / `"anthropic"`) of the roster profile a session's `model` names,
@@ -565,7 +569,7 @@ export interface AppProps {
  * the rows in the header's ⋯ menu, `ui/Menu.tsx`) is presentation state, not application state a
  * layer-1 test over the wire needs to see. Every OTHER kind becomes exactly one `AppEvent`, so
  * `runtime/reducer.ts` stays the one place a chat item is ever pushed (Global Constraint 20). */
-function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel: "status" | "help") => void): void {
+function dispatchCommand(parsed: Exclude<ParsedCommand, { kind: "goal" }>, store: Store, openPanel: (panel: "status" | "help") => void): void {
   switch (parsed.kind) {
     case "not_a_command":
       return; // unreachable from `handleSubmit` below -- kept exhaustive regardless.
@@ -602,6 +606,24 @@ function dispatchCommand(parsed: ParsedCommand, store: Store, openPanel: (panel:
   }
 }
 
+function newDrafts(): { message: DraftStore; checks: DraftStore } {
+  return { message: createDraftStore(), checks: createDraftStore() };
+}
+
+// Keep both inputs above the approval takeover. Only DraftComposer subscribes to
+// keystrokes. A pending first connection may already have text typed into it.
+function useSessionDrafts(session: SessionId | null): ReturnType<typeof newDrafts> {
+  const [drafts, setDrafts] = useState(() => new Map([[session, newDrafts()]]));
+  const saved = drafts.get(session);
+  if (saved) return saved;
+  const pair = drafts.get(null) ?? newDrafts();
+  const next = new Map(drafts);
+  next.delete(null);
+  next.set(session, pair);
+  setDrafts(next);
+  return pair;
+}
+
 export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProps): ReactElement {
   const state = useStore(store);
   const entryNotice = entryNoticeFor(state.entry);
@@ -629,12 +651,14 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // 13's DOM-before-paint requirement), so this is state for the Settings sheet to READ and
   // OFFER back, not the thing that first paints the theme.
   const [theme, setTheme] = useState<ThemeChoice>(() => loadTheme());
-  // The composer's draft (adversarial review B, 2026-10-01): created HERE and kept for the life of the
-  // app, because the composer itself does not live that long -- the approval takeover replaces it
-  // while an approval is pending (below), and the text typed before it arrived used to go with it.
-  // A store, not `useState`: a keystroke must not re-render this component and the whole transcript
-  // under it (`createDraftStore`'s doc has the numbers). `DraftComposer` is what subscribes.
-  const [draftStore] = useState(createDraftStore);
+  // Read the preference only when needed. Ordinary sessions have no extra
+  // startup request. Reopening Settings refreshes changes made in another window.
+  useEffect(() => {
+    if (activePanel === "settings" && state.connected && state.connection.type === "connected") {
+      store.dispatch({ type: "team_mode", mode: null });
+    }
+  }, [store, activePanel, state.connected, state.connection.type]);
+  const messageRef = useRef<HTMLTextAreaElement>(null);
 
   // ui-product-pass.md U2, as amended by docs/plans/ui-mac-native-plan.md T3 -- THE SHELL'S
   // LAYOUT, in three values and no more.
@@ -650,14 +674,16 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // `ShellSheet`.
   const benchRegimeIsColumn = useMediaQuery(`(min-width: ${BENCH_MIN_WIDTH_PX}px)`);
   const sidebarRegimeIsColumn = useMediaQuery(`(min-width: ${SIDEBAR_MIN_WIDTH_PX}px)`);
-  const [benchShown, setBenchShown] = useState<boolean | null>(null);
+  const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
+  const [benchOwner, setBenchOwner] = useState<{ session: SessionId | null } | null>(null);
+  const benchShown = benchOwner?.session === activeId ? true : null;
   const [sidebarShown, setSidebarShown] = useState<boolean | null>(null);
   const layout = shellLayoutFor({ benchShown, sidebarShown }, { benchRegimeIsColumn, sidebarRegimeIsColumn });
   const { benchOpen, sidebarOpen, benchIsColumn, sidebarIsColumn, benchIsSheet, sidebarIsSheet, anySheetOpen, benchTitled } = layout;
   /** The header's bench icon and the application menu's "Toggle Bench" (`[data-bench-toggle]`).
    * The regime default is the bench's own (closed), not its regime's, so a closed bench stays
    * unpinned and an opened one is a real `true` that survives a resize. */
-  const toggleBench = () => setBenchShown(panelPreference(!benchOpen, BENCH_DEFAULT_OPEN));
+  const toggleBench = () => setBenchOwner(benchOpen ? null : { session: activeId });
   /** The sidebar's own top-strip toggle (T4) AND the header's "show sessions" button, one
    * handler: at a wide width it hides/shows the column (hiding stores a real `false`), below the
    * breakpoint it opens/closes the sheet (closing lands back on the unpinned default). */
@@ -691,7 +717,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
       return undefined;
     }
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key !== "Escape" || event.defaultPrevented) {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[data-diff-review][open]")) {
         return;
       }
       const closure = escapeClosureFor(
@@ -709,7 +735,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
       }
       // Only the sheets -- never a seated column, which Escape has no business collapsing.
       if (closure.benchSheet) {
-        setBenchShown(null);
+        setBenchOwner(null);
       }
       if (closure.sidebarSheet) {
         setSidebarShown(null);
@@ -750,7 +776,33 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
     }
   }
 
-  const activeId = state.entry.kind === "ready" ? state.entry.summary.id : null;
+  const { message: draftStore, checks: checkStore } = useSessionDrafts(activeId);
+  const [priorTeam, setPriorTeam] = useState<TeamRunView | null>(null);
+  // Discard the armed follow-up before rendering another conversation.
+  if (priorTeam && priorTeam.session !== activeId) setPriorTeam(null);
+  const continuation = priorTeam?.session === activeId ? priorTeam : null;
+  useEffect(() => {
+    if (continuation) messageRef.current?.focus();
+  }, [continuation]);
+  const canSelectChecks = sessionCaughtUpToReady(state) && !turnIsRunning(state);
+  const goalState = state.goal?.session === activeId ? state.goal : null;
+  const goal = goalState?.view;
+  const goalSignal = state.goalSignal?.session === activeId && sessionCaughtUpToReady(state)
+    ? state.goalSignal : null;
+  useEffect(() => {
+    if (goalSignal && state.connection.type === "connected") {
+      store.dispatch({ type: "goal_control", action: { kind: "get" } });
+    }
+  }, [goalSignal, state.connection.type, store]);
+
+  function goalAction(action: "pause" | "resume" | "clear"): void {
+    if (!goal) return;
+    if (action === "resume") {
+      store.dispatch({ type: "resume_goal", turn: goal.turn });
+    } else {
+      store.dispatch({ type: "goal_control", action: { kind: action, start: goal.start } });
+    }
+  }
   // A fork cut before a message seeds its composer with that message's text (the T1c brief), once the
   // fork is the session on screen. The draft belongs to the page (`draftStore`), which the reducer
   // cannot reach, so the reducer leaves the text in `AppState.forks.draftSeed` and this is the one place
@@ -843,7 +895,33 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // shape it actually needs. `activeId === null` (no ready session) makes both members honest
   // no-ops rather than throwing, the same defensive shape `imageContext.getObjectUrl` already
   // has for a hash that has not resolved.
+  function stageChecks(commands: string[]): void {
+    const existing = checkStore.get().split("\n").map((line) => line.trim()).filter(Boolean);
+    checkStore.set([...new Set([...existing, ...commands])].join("\n"));
+  }
+
+  function declineAndStage(): void {
+    // A different client may have answered or changed the session since render.
+    const latest = store.getSnapshot();
+    if (!pending?.prompt.check_mismatch || approvalsForActiveSession(latest)[0] !== pending) return;
+    decide("deny");
+    stageChecks(pending.prompt.check_mismatch.commands);
+  }
+
+  const localBusy = !!(state.warmth?.pending || state.comparison?.pending);
+  const localDisabled = localBusy || !canSelectChecks || state.connection.type !== "connected";
+  const warm = activeId && canWarm(models.find((m) => m.name === currentModelName)) ? {
+    status: state.warmth?.params.session === activeId ? state.warmth : null,
+    disabled: localDisabled,
+    onWarm: (unload: boolean) => store.dispatch({ type: "local_action", body: { method: "models/warm", params: { session: activeId, unload } } }),
+  } : undefined;
   const diffContext: DiffRenderContext = {
+    comparison: activeId && !activeSummary?.parent && activeSummary?.mode !== "plan" ? {
+      disabled: localDisabled,
+      result: state.comparison?.params.session === activeId ? state.comparison : null,
+      run: (params) => store.dispatch({ type: "local_action", body: { method: "turn/compare", params: { ...params, session: activeId } } }),
+    } : undefined,
+    onReuseChecks: canSelectChecks ? stageChecks : undefined,
     diffFor: (turn) => (activeId !== null ? state.diffs.get(diffKey(activeId, turn)) : undefined),
     onFetchDiff: (turn) => {
       if (activeId !== null) {
@@ -892,7 +970,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   const restoreMemory = activeId === null ? undefined : state.forks.restores.get(activeId);
 
   function decide(decision: ApprovalDecision): void {
-    store.dispatch({ type: "approval_decide", decision });
+    store.dispatch({ type: "approval_decide", card: pending, decision });
   }
 
   /** Returns whether `text` was actually accepted (coordinator addendum item 11, batch W8) --
@@ -904,7 +982,15 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
    * reducer (the module doc on `AppState.chat`: "the object identity changes only via a fresh
    * ChatLog"), so checking it immediately after the synchronous `dispatch` call above sees
    * the reducer's own decision for exactly this text, with no extra store API needed. */
-  function handleSubmit(text: string): boolean {
+  function handleSubmit(text: string, checks: readonly string[] = [], team?: TeamMode, access?: TeamAccess, maxAttempts?: number): boolean {
+    if (team) {
+      store.dispatch({ type: "submit_turn", text, team, checks, ...(access && { access }),
+        ...(continuation && { continuation: { session: continuation.session, turn: continuation.turn, resume: false } }),
+      });
+      const accepted = state.chat.tailIsPendingEcho(text);
+      if (accepted) setPriorTeam(null);
+      return accepted;
+    }
     // skills.md §10.1 (skills-plan.md Task 16): `resolveSlashLine`, not bare `parseCommand` --
     // the `/name` sugar needs the live `skill/list` catalog (`state.skills?.listed`, `null`
     // before the composer's own `/` menu has ever opened this session, in which case the sugar
@@ -913,8 +999,27 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
     // `builtins`-first ordering).
     const knownSkills = state.skills?.listed.map((s) => s.name) ?? [];
     const parsed = resolveSlashLine(text, BUILTIN_SLASH_VERBS, knownSkills);
+    if (parsed.kind === "goal") {
+      const argument = parsed.argument;
+      if (!argument || argument === "status") {
+        store.dispatch({ type: "goal_control", action: { kind: "get" } });
+        if (!goal) store.dispatch({ type: "command_rejected", text: "Type /goal followed by an objective. You can add checks and choose an attempt limit." });
+        return true;
+      }
+      if (argument === "pause" || argument === "resume" || argument === "clear") {
+        if (!goal) {
+          store.dispatch({ type: "command_rejected", text: "There is no goal in this conversation." });
+        } else {
+          goalAction(argument);
+        }
+        return true;
+      }
+      if (maxAttempts === undefined) return false;
+      store.dispatch({ type: "submit_goal", objective: argument, checks, maxAttempts });
+      return state.turn === "idle" && store.getSnapshot().turn === "running";
+    }
     if (parsed.kind === "not_a_command") {
-      store.dispatch({ type: "submit_turn", text });
+      store.dispatch({ type: "submit_turn", text, checks });
       // UI fix-up (2026-09-03, items 1+2): a submit deferred into `queuedBeforeReady` (the
       // session not ready yet, or ready but not yet caught up to its own backlog) pushes no
       // pending echo -- `tailIsPendingEcho` alone would read this as refused and leave the
@@ -943,6 +1048,13 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // ui-product-pass.md U4: the bench's own data, computed ONCE per render from state this shell
   // already holds -- `benchDataFor` is pure and issues nothing (`ui/bench/selectors.ts`).
   const bench = benchDataFor(state);
+  const turnTiming = state.trace.turnTiming();
+  const changesPending = turnRunning || state.chat.awaitingSnapshot();
+  const liveChanges = changesPending ? state.chat.liveChanges.current() : null;
+  const firstPath = liveChanges?.files[0]?.path ?? liveChanges?.writes[0];
+  const reviewEdits = firstPath !== undefined && state.chat.liveChanges.currentTurn() !== null
+    ? (path: string | null) => store.dispatch({ type: "preview_turn", path }) : undefined;
+  const pathCount = liveChanges ? liveChanges.files.length + liveChanges.writes.length + liveChanges.omitted : 0;
 
   // ui-product-pass.md U2 (Signature item 2): everything the composer's heat gauge reads, decided
   // HERE because this is the one component that holds `AppState` (Constraint 14) -- `ui/heat.ts`
@@ -990,6 +1102,14 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // `justCompacted` is real and computable today: the chat projection's newest item being a
   // `compacted` row is exactly "a compaction is the most recent thing that happened".
   const chatItems = state.chat.items();
+  const fresh = canSelectChecks && state.connected !== null && state.entry.kind === "ready"
+    && state.entry.summary.last_turn === null && state.entry.summary.forked_from === null
+    && state.entry.summary.parent === null && state.mode !== null
+    && chatItems.every((item) => item.kind === "session_start" || item.kind === "permission_mode_changed");
+  const welcome = fresh && view === "transcript";
+  const starters = welcome && state.mode !== null
+    ? <SessionStart draft={draftStore} mode={state.mode} focus={() => messageRef.current?.focus()} />
+    : null;
   // observability.md §4.1: "the pane below it renders `Transcript` or `TracePane`. Nothing else
   // in the shell branches" -- computed once, here, and reused at both places `<Transcript>` used
   // to render alone (the terminal-entry-state branch and the ordinary one below), so the two can
@@ -1028,16 +1148,22 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // paragraph above) only ever needed ITS key to change when the session did, never to match its
   // sibling's.
   const trace = traceDataFor(state);
+  const request = activeStatus === "working" && view === "transcript" && state.connected !== null
+    ? trace.traceLog.modelActivity()
+    : null;
   const middleKeys = sessionKeysFor(activeId);
   const middleBody = (
     <>
       <Transcript
         key={middleKeys.transcript}
         items={chatItems}
+        introduction={welcome ? <SessionHeading /> : null}
         imageContext={imageContext}
         diffContext={diffContext}
         onWatch={onWatchChild}
         running={turnRunning}
+        retrying={activeStatus === "working" && trace.traceLog.isRetrying()}
+        activity={request && { request, provider: providerForRequest(models, currentModelName, request.model) }}
         titleFor={titleFor}
         hidden={view !== "transcript"}
         messageActions={messageActions}
@@ -1048,9 +1174,28 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
         traceLog={trace.traceLog}
         tokens={trace.tokens}
         sessionLog={trace.sessionLog}
+        inspector={{
+          state: state.inspected,
+          busy: isOrdinarySlotBusy(state) || state.connection.type !== "connected" || state.entry.kind !== "ready",
+          select: (seq) => store.dispatch({ type: "inspect_request", seq }),
+          dismiss: () => store.dispatch({ type: "dismiss_context" }),
+        }}
         onExportSessionLog={() => store.dispatch({ type: "export_session_log" })}
         hidden={view !== "trace"}
       />
+      {state.editPreview && (
+        <LiveReview preview={state.editPreview} pending={pending} excerpts={state.chat.liveChanges.excerpts()}
+          dismiss={() => store.dispatch({ type: "close_preview" })} />
+      )}
+      {!benchOpen && firstPath !== undefined ? (
+        <button type="button" data-review-live-changes="" onClick={() => reviewEdits ? reviewEdits(firstPath) : toggleBench()} title="Review live workspace changes"
+          className="mx-auto mb-1 flex w-full min-w-0 max-w-[800px] items-center gap-2 px-[26px] py-1 text-[12px] text-muted hover:text-body">
+          <span className="shrink-0">Live changes</span>
+          <span className="truncate font-mono text-body">{sanitize(firstPath, "strict").text}</span>
+          {pathCount > 1 ? <span className="shrink-0">+{pathCount - 1} more</span> : null}
+          <span aria-hidden="true">›</span>
+        </button>
+      ) : null}
     </>
   );
   const latestTokens = state.latestTokens;
@@ -1067,21 +1212,35 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
           PLAN panel (`ui/BenchPanel.tsx`), which is the right-hand column todo-plan.md Task 7's
           own placement note said did not exist yet. Same component, same auto-hide, same hooks
           -- one mount, in its new home. */}
+      {goal && <GoalBar goal={goal} busy={!!goalState?.pending && goalState.pending.params.action.kind !== "get"}
+        canResume={canSelectChecks && !isOrdinarySlotBusy(state)} onAction={goalAction} />}
+      {goalState?.error && <p role="alert" className="mx-auto px-4 text-[12px] text-danger">{goalState.error}</p>}
       <DraftComposer
+        key={`${activeId}/${continuation?.id ?? "fresh"}`}
         draftStore={draftStore}
+        messageRef={messageRef}
+        showGuide={welcome}
+        checkStore={checkStore}
+        suggestedCheck={activeSummary && activeSummary.cwd === state.connected?.workspace ? state.connected.suggestedCheck : undefined}
+        canSelectChecks={canSelectChecks}
+        stopping={activeId !== null && state.stopping === activeId}
         running={turnIsRunning(state)}
         canStop={canStopButton(state)}
         onSubmit={handleSubmit}
+        teamMode={continuation?.mode ?? state.teamMode}
+        continuedTurn={continuation ? continuation.turn + 1 : null}
+        onClearContinuation={() => setPriorTeam(null)}
+        teamPending={state.teamModePending !== null}
+        teamActivity={state.teamActivity?.session === activeId && turnRunning ? state.teamActivity : null}
+        onSelectTeam={() => {
+          if (!state.teamMode) store.dispatch({ type: "team_mode", mode: null });
+        }}
+        onTeamSettings={() => openPanel("settings")}
         onInterrupt={() => store.dispatch({ type: "interrupt_turn" })}
         onAttachImage={(image) => store.dispatch({ type: "paste_image", ...image })}
         attachment={attachment}
         imageContext={imageContext}
         onRemoveAttachment={(localId) => store.dispatch({ type: "discard_pending_attachment", localId })}
-        models={models}
-        currentModelName={currentModelName}
-        onSwitchModel={modelChip.onSwitchModel}
-        thinking={thinking}
-        onSetEffort={handleSetEffort}
         mode={state.mode}
         modePendingTo={state.modePendingTo}
         modeChipDisabled={isOrdinarySlotBusy(state)}
@@ -1091,6 +1250,17 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
         onOpenSkillMenu={() => store.dispatch({ type: "open_skill_menu" })}
         heat={heat}
       />
+      {starters && <div className="start-actions">{starters}</div>}
+      {welcome && state.mode !== null ? (
+        <p id="permission-guide" className="mx-auto max-w-xl px-4 pb-5 text-center text-[12px] leading-[17px] text-muted">
+          {!sidebarIsColumn && state.connected?.workspace ? (
+            <strong className="mr-2 inline-block max-w-full truncate align-bottom font-medium" title={state.connected.workspace}>
+              {projectName(state.connected.workspace)}
+            </strong>
+          ) : null}
+          {MODE_GUIDE[state.mode]}
+        </p>
+      ) : null}
     </>
   );
 
@@ -1107,8 +1277,35 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
   // The last three are the project button's (`ui/ProjectButton.tsx`): the project folder this tab is
   // on -- the daemon's own cwd from `initialize`, `null` until the handshake -- and the two things
   // the Mac app's native menu needs, which arrive as `App`'s own props (see `AppProps`).
+  const searchSessions = useCallback((query: string) => store.dispatch({ type: "search_sessions", query }), [store]);
+  const readTeams = useCallback((before: number | null) => store.dispatch({ type: "team_history", before }), [store]);
+  const clearTeams = useCallback(() => store.dispatch({ type: "close_team_history" }), [store]);
+  const childInfo = childInfoOf(chatItems);
   const sidebar_ = (
     <Sidebar
+      agents={{
+        history: state.teamHistory,
+        live: state.teamActivity?.session === activeId && turnRunning ? state.teamActivity : null,
+        read: state.connection.type === "connected" ? readTeams : undefined,
+        clear: clearTeams,
+        activeSession: activeId,
+        openSession: onWatchChild,
+        startTeam: canSelectChecks && !isOrdinarySlotBusy(state) && !state.teamModePending &&
+          state.connection.type === "connected" && attachment.kind === "empty" ? (run, resume) => {
+            if (run.session !== activeId) return;
+            setView("transcript");
+            if (resume) {
+              const access = run.steps.at(-1)?.work?.access;
+              store.dispatch({ type: "submit_turn", team: run.mode, text: run.goal,
+                ...(access && { access }), continuation: { turn: run.turn, session: run.session, resume: true } });
+              setPriorTeam(null);
+            } else {
+              setPriorTeam(run);
+            }
+          } : undefined,
+      }}
+      search={state.sessionSearch}
+      onSearch={state.connection.type === "connected" ? searchSessions : undefined}
       sessions={state.sessions}
       activeId={activeId}
       activeStatus={activeStatus}
@@ -1120,17 +1317,25 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
       onOpenShortcuts={() => setActivePanel("help")}
       turnSinceFor={turnSinceFor}
       dialectFor={dialectFor}
-      activeChildIds={childSessionIdsOf(chatItems)}
+      activeChildIds={[...childInfo.keys()]}
+      childInfo={childInfo}
       workspace={state.connected?.workspace ?? null}
       projectMenuOffered={projectMenuOffered}
       onRequestProjectMenu={onRequestProjectMenu}
       {...sidebar}
+      onNew={() => {
+        sidebar.onNew();
+        if (sidebarIsSheet) setSidebarShown(null);
+        setView("transcript");
+        // The controlled composer usually stays mounted across sessions.
+        messageRef.current?.focus();
+      }}
     />
   );
   // `titled={benchTitled}`: the same one render of the Bench is seated as a column (which draws its
   // own "Bench" title row) or floated in a `ShellSheet` (which already prints "Bench" and a close
   // button above it) -- `ShellLayout.benchTitled` is what keeps the word from appearing twice.
-  const bench_ = <BenchPanel {...bench} diffContext={diffContext} onWatchChild={onWatchChild} titled={benchTitled} />;
+  const bench_ = <BenchPanel onReview={reviewEdits} key={activeId} {...bench} changesPending={changesPending} liveChanges={liveChanges} diffContext={diffContext} onWatchChild={onWatchChild} titled={benchTitled} />;
 
   return (
     // THE SHELL (docs/plans/ui-mac-native-plan.md's Layout, over ui-product-pass.md's): a
@@ -1147,15 +1352,23 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
     // unique on the page at every width.
     <div {...dataAttributesFor(state, view)} className="flex h-dvh flex-col bg-surface-page font-body text-body">
       <div className="grid min-h-0 flex-1" style={{ gridTemplateColumns: gridTemplateColumnsFor(layout) }}>
-        {sidebarIsColumn ? <div className="min-h-0 min-w-0 border-r border-rule bg-surface-sidebar">{sidebar_}</div> : null}
+        {sidebarIsColumn ? sidebar_ : null}
         {/* The main column stacks the header over the banners over the scrolling workbench, so the
             header itself never scrolls with the transcript beneath it. The two banners live HERE,
             under the header, not across the top of the page: a full-width banner would run under
             the inset traffic lights. */}
-        <div className="flex min-h-0 min-w-0 flex-col bg-surface-page">
+        <div className="conversation flex min-h-0 min-w-0 flex-col bg-surface-page">
           <Header
-            title={headerCopy.title}
-            subtitle={headerCopy.subtitle}
+            timer={turnTiming && <TurnElapsed timing={turnTiming} />}
+            title={welcome ? "New session" : headerCopy.title}
+            welcome={welcome}
+            modelControls={models.length > 0 && pending === undefined && pendingQuestion === undefined && noComposerNotice === null ? (
+              <>
+                <ModelChip warm={warm} models={models} currentModelName={currentModelName} onSwitchModel={modelChip.onSwitchModel} />
+                <ThinkingChip view={thinking} onSelect={handleSetEffort} />
+              </>
+            ) : null}
+            subtitle={welcome && sidebarIsColumn ? headerCopyFor(null, state.connection).subtitle : headerCopy.subtitle}
             status={activeId !== null ? activeStatus : null}
             awaitingQuestion={asking}
             sidebarIsColumn={sidebarIsColumn}
@@ -1176,6 +1389,14 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
             <SettingsSheet
               theme={theme}
               onThemeChange={handleThemeChange}
+              team={{
+                mode: state.teamMode,
+                limits: state.teamLimits,
+                onLimits: (limits) => store.dispatch({ type: "team_mode", mode: null, limits }),
+                pending: state.teamModePending !== null,
+                error: state.teamModeError,
+                onChange: (mode) => store.dispatch({ type: "team_mode", mode }),
+              }}
               // The "Web search" row: the daemon's last answer about the key, the sheet's own
               // failure notice, and the reducer's own "would a request be refused right now"
               // predicate (so Save is greyed exactly then). The key a person types is handed to
@@ -1267,7 +1488,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
                 // second before a key can answer it (`ApprovalTakeover`'s arming rule starts at
                 // mount) -- without it the second approval would inherit the first one's clock and
                 // a keystroke typed as it appeared could answer it unseen.
-                <ApprovalTakeover key={pending.approval} pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} />
+                <ApprovalTakeover onReview={reviewEdits && (() => reviewEdits(null))} key={pending.approval} pending={pending} queuedCount={activeApprovals.length - 1} onDecide={decide} onDeclineAndStage={declineAndStage} />
               ) : pendingQuestion !== undefined ? (
                 // The model's question takes the same slot, behind any approval: one card at a
                 // time, the composer gone for as long as it is up. `key`: one mount PER QUESTION,
@@ -1305,7 +1526,7 @@ export function App({ store, projectMenuOffered, onRequestProjectMenu }: AppProp
         </ShellSheet>
       ) : null}
       {benchIsSheet ? (
-        <ShellSheet side="right" label="Bench" onClose={() => setBenchShown(null)}>
+        <ShellSheet side="right" label="Bench" onClose={() => setBenchOwner(null)}>
           {bench_}
         </ShellSheet>
       ) : null}

@@ -208,6 +208,7 @@ mod tests {
             files: vec![],
             truncated: false,
             omitted_files: 0,
+            verification: None,
         }
     }
 
@@ -486,6 +487,7 @@ mod tests {
                 files: vec![],
                 truncated: false,
                 omitted_files: 0,
+                verification: None,
             },
         ]);
         assert_eq!(

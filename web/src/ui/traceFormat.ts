@@ -112,6 +112,9 @@ export function traceStatsLine(stats: TraceStats, tokens: TraceTokenTotals | nul
   if (stats.llmMs > 0) {
     durations.push(`LLM ${formatDuration(stats.llmMs)}`);
   }
+  if (stats.approvalMs > 0) {
+    durations.push(`approval ${formatDuration(stats.approvalMs)}`);
+  }
   if (stats.toolUnionMs > 0) {
     durations.push(`tools ${formatDuration(stats.toolUnionMs)}`);
   }
@@ -153,7 +156,7 @@ export function traceStatsLine(stats: TraceStats, tokens: TraceTokenTotals | nul
 // accumulates `TraceStats.clockSkew` in `projection/trace.ts`, but nothing in `ui/` ever turned
 // the count into words, so `TraceStats.tsx` rendered nothing for it). A sibling to
 // `traceFigureProvenance` rather than a tenth member of its switch -- `TraceFigure`'s own
-// nine-element closed set is asserted literally by this file's own test
+// closed set is asserted literally by this file's own test
 // (`traceFormat.test.ts`'s "every figure's sentence ends with the exact provenance phrase"), and
 // this sentence is not one of `traceStatsLine`'s five independently-gated GROUPS: it is a fact
 // about the FOLD itself (a clamped, non-monotonic interval), not a measured duration/count/rate,
@@ -179,7 +182,7 @@ export function traceClockSkewSentence(stats: TraceStats): string | null {
 /** Every figure `traceStatsLine` can print, naming which hover sentence
  * {@link traceFigureProvenance} builds -- a closed, client-invented set (Constraint 6's "no
  * census" branch: nothing on the wire enumerates footer figures). */
-export type TraceFigure = "turns" | "steps" | "stepMs" | "llmMs" | "toolUnionMs" | "ttft" | "tokPerSec" | "cache" | "tokens";
+export type TraceFigure = "turns" | "steps" | "stepMs" | "llmMs" | "toolUnionMs" | "approvalMs" | "ttft" | "tokPerSec" | "cache" | "tokens";
 
 /** One honest sentence per figure -- the sample count, the exclusions THIS FILE CAN ACTUALLY
  * NAME from `TraceStats`'s own fields (never a fabricated exclusion count `TraceStats` does not
@@ -195,8 +198,10 @@ export function traceFigureProvenance(figure: TraceFigure, stats: TraceStats): s
       return `the whole step across ${stats.steps} step${stats.steps === 1 ? "" : "s"} — tools, approvals and hooks included — measured by the harness, from the event log`;
     case "llmMs":
       return `the model interval only, summed across every request that completed — measured by the harness, from the event log`;
+    case "approvalMs":
+      return "time waiting for approval decisions, excluded from tool time — measured by the harness, from the event log";
     case "toolUnionMs":
-      return `the union of every tool call's own interval (${formatDuration(stats.toolSumMs)} summed across concurrent calls, ${formatDuration(stats.toolUnionMs)} of actual elapsed time) — measured by the harness, from the event log`;
+      return `the union of tool execution intervals, excluding approvals (${formatDuration(stats.toolSumMs)} summed across concurrent calls, ${formatDuration(stats.toolUnionMs)} of actual elapsed time) — measured by the harness, from the event log`;
     case "ttft":
       return `${stats.ttftSamples} request${stats.ttftSamples === 1 ? "" : "s"} that streamed a first token — measured by the harness, from the event log`;
     case "tokPerSec":

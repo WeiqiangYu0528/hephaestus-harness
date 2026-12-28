@@ -291,3 +291,19 @@ describe("thinkingViewFor -- what the picker is shown", () => {
     expect(thinkingViewFor(ready("plain", roster))).toBeNull();
   });
 });
+
+describe("checks on turn submission", () => {
+  it("carries user-selected commands with effort without rewriting the draft or attaching them to later steers", () => {
+    const state = apply(ready("qwen"), { type: "set_effort", session: S1, level: "low" });
+    const checks = ["cargo test", "cargo fmt --check"];
+    const [running, effects] = update(state, { type: "submit_turn", text: "Fix it", checks });
+    expect(submitParams(effects)).toEqual([{
+      session: S1, content: [{ type: "text", text: "Fix it" }], effort: "low", checks,
+    }]);
+    expect(running.chat.tailIsPendingEcho("Fix it")).toBe(true);
+    const [refused, actions] = update(running, { type: "submit_turn", text: "Change criteria", checks: ["true"] });
+    expect(actions).toEqual([]);
+    expect(refused.queuedSubmit).toBeNull();
+    expect(refused.chat.tailIsPendingEcho("Change criteria")).toBe(false);
+  });
+});

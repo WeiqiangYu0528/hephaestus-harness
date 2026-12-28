@@ -65,6 +65,8 @@ export type RailGlyph = "hollow" | "solid" | "dashed" | "none";
  * union, no `kinds.ts` census -- `tsc` catches a missing or extra key on this object literal,
  * which is the whole mechanism). */
 export const RAIL_GLYPH: Record<TraceRow["kind"], RailGlyph> = {
+  compatibility: "none",
+  recovery: "none",
   input: "hollow",
   assistant: "solid",
   tool: "solid",

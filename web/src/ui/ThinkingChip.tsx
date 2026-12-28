@@ -1,5 +1,5 @@
 // The thinking-level picker (the T4b brief; user ruling 2026-10-06): a borderless chip in the
-// composer's bottom row, directly after the model picker, reading "Thinking" or "Thinking: Low",
+// window toolbar, directly after the model picker, reading "Thinking" or "Thinking: Low",
 // that opens a small menu of the levels the session's model reports -- Default first, then each
 // level in the roster's own order. It is the model picker's neighbour for a reason: the levels
 // belong to the model, so it is drawn only when the active session's model lists some
@@ -107,7 +107,7 @@ export function ThinkingMenu({ options, anchorRef, onPick, onClose }: ThinkingMe
       onKeyDown={handleMenuKeyDown}
       // Opens UPWARD, like every other popover anchored in the composer's bottom row: the row hugs the
       // bottom of the window. Narrower than the permission menu's 272px -- a row here is one word.
-      className="absolute bottom-full left-0 z-20 mb-2 w-[208px] max-w-[calc(100vw-2rem)] rounded-[10px] border border-rule bg-surface-page p-1 shadow-popover"
+      className="absolute top-full z-20 mt-1 w-[208px] max-w-[calc(100vw-2rem)] rounded-[10px] border border-rule bg-surface-page p-1 shadow-popover"
     >
       {options.map((option, index) => {
         // The label and the hint are wired through `aria-labelledby`/`aria-describedby`, so a row's
@@ -235,7 +235,6 @@ export function ThinkingChip({ view, onSelect }: ThinkingChipProps): ReactElemen
           size={12}
           strokeWidth={ICON_STROKE}
           aria-hidden="true"
-          // Flips to point back down at an open, upward menu: a state change, not a hover scale.
           className={"shrink-0 text-muted transition-transform duration-(--dur-fast) ease-(--ease) " + (open ? "rotate-180" : "")}
         />
       </button>

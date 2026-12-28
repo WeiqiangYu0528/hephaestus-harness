@@ -150,6 +150,7 @@ describe("Slot", () => {
       throw new Error("expected a reply");
     }
     expect(routed.pending.method).toBe("turn/interrupt");
+    expect(routed.pending.interruptSession).toBe(sessionId("s1"));
     expect(slot.controlInFlight()).toBe(0);
     // The load-bearing assertion (this task's own test (7), and the other half of the deadlock
     // test): NO slot-freed bookkeeping ran off a control reply -- the main slot survived its

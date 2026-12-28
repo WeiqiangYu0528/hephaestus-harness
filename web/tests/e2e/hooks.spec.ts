@@ -81,7 +81,9 @@ test.describe("hooks: a PreToolUse Deny renders the hook row, its ⚠ reason, an
       const card = page.locator('[data-tool-name="bash"]');
       await expect(card).toBeVisible();
       await expect(card).toHaveAttribute("data-tool-state", "skipped");
-      await expect(card).toContainText("denied");
+      await expect(card.locator('[data-action-outcome="denied"]')).toHaveText("Blocked");
+      await card.getByText("Reason", { exact: true }).click();
+      await expect(card.getByText("blocked by the `block` fixture hook")).toBeVisible();
 
       // ---- the hook_settled row: one META listitem, its own status attribute, the outcome
       // sentence on the first line (Transcript.tsx's hookOutcomeSentence/hookDecisionText).

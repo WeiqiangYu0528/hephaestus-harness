@@ -31,7 +31,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { turnRunningPlaceholder } from "../runtime/store";
-import type { ModelProfileView } from "../wire/generated/ModelProfileView";
 import type { AttachmentStripItem, AttachmentStripState } from "./attachment";
 import {
   AttachmentStrip,
@@ -45,6 +44,7 @@ import {
   createDraftStore,
   decideEnterAction,
   isFileDrop,
+  parseChecks,
   placeholderFor,
 } from "./Composer";
 import type { ComposerHeat, ComposerProps, DraftComposerProps } from "./Composer";
@@ -104,8 +104,8 @@ describe("isFileDrop -- only a file drag is intercepted, a text drag falls throu
 });
 
 describe("placeholderFor -- the idle sentence, and the running one that says typing steers", () => {
-  it("idle: 'Ask the agent to build, fix, or explain…'", () => {
-    expect(IDLE_PLACEHOLDER).toBe("Ask the agent to build, fix, or explain…");
+  it("idle: 'Message Hephaestus…'", () => {
+    expect(IDLE_PLACEHOLDER).toBe("Message Hephaestus…");
     expect(placeholderFor(false)).toBe(IDLE_PLACEHOLDER);
   });
 
@@ -461,7 +461,6 @@ describe("StopButton -- a round red button with a small white square", () => {
 // The whole composer, statically rendered
 // ---------------------------------------------------------------------------------------------
 
-const MODEL: ModelProfileView = { name: "scripted-daemon", model_tag: "scripted-daemon", dialect: "anthropic", base_url: "http://127.0.0.1:1", efforts: [], default_effort: null };
 const NO_HEAT: ComposerHeat = { bodyTokens: null, bodyBudget: null, justCompacted: false, sessionTokens: null };
 
 function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
@@ -476,11 +475,6 @@ function composerProps(overrides: Partial<ComposerProps> = {}): ComposerProps {
     attachment: { kind: "empty" },
     imageContext: NO_OBJECT_URLS,
     onRemoveAttachment: () => {},
-    models: [MODEL],
-    currentModelName: "scripted-daemon",
-    onSwitchModel: () => {},
-    thinking: null,
-    onSetEffort: () => {},
     mode: "ask",
     modePendingTo: null,
     modeChipDisabled: false,
@@ -502,37 +496,37 @@ describe("Composer -- the card's anatomy", () => {
 
   it("the form is the named `composer`, in the transcript's own 800px column with 26px side padding", () => {
     expect(markup).toMatch(/^<form aria-label="composer"/);
-    for (const token of ["mx-auto", "w-full", "max-w-[800px]", "px-[26px]", "pt-[6px]", "pb-[15px]", "shrink-0"]) {
+    for (const token of ["mx-auto", "w-full", "max-w-[800px]", "px-[26px]", "pt-[6px]", "pb-[22px]", "shrink-0"]) {
       expect(markup.slice(0, markup.indexOf(">"))).toContain(token);
     }
   });
 
-  it("the card is 16px-radius surface-card with a hairline border and the composer shadow -- not clipped, so the `/` menu can hang above it", () => {
-    for (const token of ["rounded-composer", "border", "border-rule-strong", "bg-surface-card", "shadow-composer", "relative"]) {
+  it("the card is a rounded raised surface with a hairline border and the composer shadow -- not clipped, so the `/` menu can hang above it", () => {
+    for (const token of ["rounded-composer", "border", "border-rule", "bg-surface-raised", "shadow-composer", "relative"]) {
       expect(markup).toContain(token);
     }
     expect(markup).not.toContain("overflow-hidden");
   });
 
-  it("focus shows on the CARD, as an accent-tinted border (focus-within), and the textarea draws no ring of its own", () => {
-    expect(markup).toContain("focus-within:border-accent/60");
+  it("focus shows on the CARD, as a stronger border (focus-within), and the textarea draws no ring of its own", () => {
+    expect(markup).toContain("focus-within:border-rule-strong");
     const textarea = markup.match(/<textarea[^>]*>/)?.[0] ?? "";
     expect(textarea).toContain("outline-none");
     expect(textarea).toContain("bg-transparent");
     expect(textarea).not.toMatch(/\bborder\b/);
   });
 
-  it("the textarea is 13px/18px with the 14px/12px padding, two rows minimum, growing with its text up to the old 160px cap", () => {
+  it("the textarea grows from one line to 160px and can shrink beside the actions", () => {
     const textarea = markup.match(/<textarea[^>]*>/)?.[0] ?? "";
-    for (const token of ["text-[13px]", "leading-[18px]", "px-[14px]", "pt-[12px]", "min-h-[52px]", "max-h-40", "field-sizing-content", "resize-none"]) {
+    for (const token of ["text-[15px]", "leading-[22px]", "min-w-0", "flex-1", "min-h-[34px]", "max-h-40", "field-sizing-content", "resize-none"]) {
       expect(textarea).toContain(token);
     }
-    expect(textarea).toContain('rows="2"');
+    expect(textarea).toContain('rows="1"');
   });
 
-  it("the bottom row is `flex items-center gap-1 px-[8px] pb-[8px] pt-[2px]`", () => {
+  it("the controls align with the last line of the draft", () => {
     const row = markup.match(/<div data-composer-strip="true" class="([^"]*)"/)?.[1] ?? "";
-    for (const token of ["flex", "items-center", "gap-1", "px-[8px]", "pb-[8px]", "pt-[2px]"]) {
+    for (const token of ["flex", "items-end", "gap-1", "p-3"]) {
       expect(row).toContain(token);
     }
   });
@@ -550,10 +544,10 @@ describe("Composer -- the accessible names and hooks that must survive", () => {
     expect(markup.match(/aria-label="message"/g)).toHaveLength(1);
   });
 
-  it("the `+` is a 28px muted round button named `attach image`, with the data hook", () => {
+  it("the `+` is a 32px round button named `attach image`, with the data hook", () => {
     expect(markup).toMatch(/<button type="button" data-attach-image="true" aria-label="attach image" title="attach image"/);
     const attach = markup.match(/<button[^>]*data-attach-image[^>]*>/)?.[0] ?? "";
-    for (const token of ["h-[28px]", "w-[28px]", "rounded-full", "text-muted", "hover:bg-surface-selected"]) {
+    for (const token of ["size-8", "rounded-full", "text-body", "hover:bg-surface-selected"]) {
       expect(attach).toContain(token);
     }
   });
@@ -566,8 +560,7 @@ describe("Composer -- the accessible names and hooks that must survive", () => {
     expect(markup).toMatch(/<button type="submit" aria-label="send message"/);
   });
 
-  it("carries the chip and ring hooks: data-model-chip, data-mode-chip (with data-mode / data-mode-pending), data-heat-gauge / data-heat-state", () => {
-    expect(markup).toContain("data-model-chip");
+  it("carries the chip and ring hooks: data-mode-chip (with data-mode / data-mode-pending), data-heat-gauge / data-heat-state", () => {
     expect(markup).toMatch(/<button[^>]*data-mode-chip="true"[^>]*data-mode="ask"[^>]*data-mode-pending="false"/);
     expect(markup).toMatch(/data-heat-gauge="true" data-heat-state="unknown"/);
   });
@@ -578,34 +571,33 @@ describe("Composer -- the accessible names and hooks that must survive", () => {
   });
 });
 
-describe("Composer -- the bottom row's order: + , model, permission, ring, then the actions", () => {
-  it("idle: attach, model picker, permission dropdown, context ring, Send", () => {
+describe("Composer controls for the current turn", () => {
+  it("idle order of attachment, message, permissions, context ring and send", () => {
     const markup = renderComposer();
-    const order = ["data-attach-image", "data-model-chip", "data-mode-chip", "data-heat-gauge", 'aria-label="send message"'].map((needle) => markup.indexOf(needle));
+    const order = ["data-attach-image", 'aria-label="message"', "data-mode-chip", "data-heat-gauge", 'aria-label="send message"'].map((needle) => markup.indexOf(needle));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
 
-  it("a model that lists levels puts the thinking chip directly after the model picker (T4b); one that lists none draws no chip", () => {
-    const withLevels = renderComposer({ thinking: { efforts: ["none", "low", "medium", "xhigh"], defaultEffort: "medium", chosen: null } });
-    const order = ["data-attach-image", "data-model-chip", "data-thinking-chip", "data-mode-chip", "data-heat-gauge", 'aria-label="send message"'].map((needle) =>
-      withLevels.indexOf(needle),
-    );
-    expect(order.every((position) => position >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(renderComposer({ thinking: null })).not.toContain("data-thinking-chip");
+  it("keeps session controls out of the message field and connects new drafts to the permission guide", () => {
+    const first = renderComposer({ showGuide: true });
+    expect(first).not.toContain("data-model-chip");
+    expect(first).not.toContain("data-thinking-chip");
+    expect(first).toContain('aria-describedby="permission-guide"');
+    expect(first).not.toContain("data-heat-gauge");
+    expect(renderComposer()).not.toContain('aria-describedby="permission-guide"');
   });
 
   it("running with Stop offered: the same, with Stop last (the far right); and no Send/Steer with nothing typed", () => {
     const markup = renderComposer({ running: true, canStop: true });
-    const order = ["data-attach-image", "data-model-chip", "data-mode-chip", "data-heat-gauge", 'aria-label="stop"'].map((needle) => markup.indexOf(needle));
+    const order = ["data-attach-image", 'aria-label="message"', "data-mode-chip", "data-heat-gauge", 'aria-label="stop"'].map((needle) => markup.indexOf(needle));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(markup).not.toContain('aria-label="send message"');
   });
 
-  it("an unloaded mode renders no permission chip, an empty roster no model chip -- and the ring stays", () => {
-    const markup = renderComposer({ mode: null, models: [] });
+  it("an unloaded mode omits the permission chip and keeps the ring", () => {
+    const markup = renderComposer({ mode: null });
     expect(markup).not.toContain("data-mode-chip");
     expect(markup).not.toContain("data-model-chip");
     expect(markup).toContain("data-heat-gauge");
@@ -619,7 +611,7 @@ describe("Composer -- Send, Steer and Stop, as rendered", () => {
     const send = markup.match(/<button type="submit"[^>]*>/)?.[0] ?? "";
     expect(send).toContain('disabled=""');
     expect(send).toContain('title="Send"');
-    for (const token of ["h-[28px]", "w-[28px]", "rounded-full", "bg-surface-field", "text-faint"]) {
+    for (const token of ["size-[34px]", "rounded-full", "bg-surface-field", "text-faint"]) {
       expect(send).toContain(token);
     }
     expect(send).not.toContain("bg-accent");
@@ -794,5 +786,21 @@ describe("Composer -- the retired identity is gone from the markup", () => {
   it("no bar gauge: no `Heat` label and no data-heat-fill", () => {
     expect(markup).not.toContain("data-heat-fill");
     expect(markup).not.toContain(">Heat<");
+  });
+});
+
+describe("verification checks in the composer", () => {
+  it("keeps shell arguments intact, skips blank lines and rejects duplicate or oversized checks", () => {
+    expect(parseChecks("  cargo test  \n\necho 'a   b'")).toEqual({ commands: ["cargo test", "echo 'a   b'"], problem: null });
+    expect(parseChecks("true\ntrue").problem).not.toBeNull();
+    expect(parseChecks("a\0b").problem).not.toBeNull();
+    expect(parseChecks("é".repeat(513)).problem).not.toBeNull();
+    expect(parseChecks(Array.from({ length: 9 }, (_, i) => String(i)).join("\n")).problem).not.toBeNull();
+  });
+
+  it("keeps a visible staged list out of slash commands", () => {
+    const html = renderComposer({ checkStore: createDraftStore("cargo test"), draft: "/compact" });
+    expect(html).toContain("Remove them before sending a slash command");
+    expect(html).toContain("cargo test");
   });
 });

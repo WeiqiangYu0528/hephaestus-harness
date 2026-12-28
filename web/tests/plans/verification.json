@@ -1,0 +1,31 @@
+{
+  "turns": [
+    {
+      "steps": [
+        {
+          "blocks": ["Checking the old tree."],
+          "tool_calls": [{ "id": "before", "name": "bash", "args": { "command": "true" } }],
+          "stop_reason": "tool_use"
+        },
+        {
+          "blocks": ["Updating the file."],
+          "tool_calls": [{ "id": "edit", "name": "write", "args": { "path": "example.txt", "content": "new contents\n" } }],
+          "stop_reason": "tool_use"
+        },
+        { "blocks": ["Updated."], "stop_reason": "end_turn" }
+      ],
+      "when_exhausted": "panic"
+    },
+    {
+      "steps": [
+        {
+          "blocks": ["Rerunning the selected check."],
+          "tool_calls": [{ "id": "after", "name": "bash", "args": { "command": "true" } }],
+          "stop_reason": "tool_use"
+        },
+        { "blocks": ["Checked."], "stop_reason": "end_turn" }
+      ],
+      "when_exhausted": "panic"
+    }
+  ]
+}

@@ -25,9 +25,11 @@
 // by it; the same status is on the card's `<li>` as `data-session-status`, which is what the e2e
 // suite and Electron's badge read.
 import type { ReactElement, ReactNode } from "react";
-import { useState, useSyncExternalStore } from "react";
+import { scheduleSessionSearch, type SessionSearch } from "../runtime/store";
+import { sanitize } from "../projection/sanitize";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
-import type { SessionStatus, Store } from "../runtime/store";
+import type { ChildInfo, SessionStatus, Store } from "../runtime/store";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { SessionSummary } from "../wire/generated/SessionSummary";
 import {
@@ -37,6 +39,8 @@ import {
   IconChevronDown,
   IconClose,
   IconCompose,
+  IconConversation,
+  IconTrash,
   IconFolder,
   IconFork,
   IconHidden,
@@ -47,6 +51,7 @@ import {
   IconSidebar,
   IconSpinner,
 } from "./icons";
+import { AgentActivity, type AgentActivityProps } from "./AgentActivity";
 import { ProjectButton } from "./ProjectButton";
 import type { ProjectMenuPoint } from "./ProjectButton";
 import type { CardStatus } from "./sessionCard";
@@ -109,6 +114,9 @@ export function useNowMs(): number {
  * no renderer (Global Constraint 13; `ToolCard.test.ts`'s own header doc states the identical
  * reasoning for the identical shape). */
 export interface SidebarRowProps {
+  readonly child?: ChildInfo | undefined;
+  readonly excerpt?: string | undefined;
+  readonly currentProject?: boolean;
   readonly summary: SessionSummary;
   readonly active: boolean;
   /** The FULL six-state vocabulary for the active row (`Sidebar`'s own `activeStatus`), or the
@@ -169,10 +177,8 @@ export function focusOnMount(element: HTMLElement | null): void {
   element?.focus();
 }
 
-/** The two pills in the top strip (the new-session pill is 54px wide, the sidebar toggle 28px):
- * a hairline ring and a white fill on the grey sidebar, with the one shadow the sidebar has. */
-const STRIP_PILL_CLASS =
-  "flex h-[28px] shrink-0 items-center justify-center rounded-full border border-rule bg-surface-page text-body shadow-sm transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] hover:bg-surface-field";
+const STRIP_BUTTON_CLASS =
+  "flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-field hover:text-strong";
 
 /** A card's hover-revealed actions (close, delete): `opacity-0` until the pointer is on the card
  * (`group-hover`) or the keyboard is on the control itself (`focus-visible`). Playwright treats an
@@ -228,6 +234,8 @@ function statusNode(status: CardStatus, yieldsToActions: boolean): ReactNode {
 }
 
 export function SidebarRow({
+  child, excerpt,
+  currentProject = false,
   summary,
   active,
   status,
@@ -246,9 +254,23 @@ export function SidebarRow({
 }: SidebarRowProps): ReactElement {
   const fields = sidebarRowFields(summary, nowMs);
   const letter = monogram(dialect);
+  const withDetails = !currentProject || confirmingDelete || fields.parentShortId !== null || childCount > 0 || forkedFrom !== null;
   // A closed session is settled whatever status this client last saw for it, so its label is its
   // age; `data-session-status` below still reports the status as given.
   const card = cardStatusFor(fields.closed ? null : status, nowMs, turnSince, summary.updated_at, awaitsQuestion);
+  // Keep the accessible name distinct from the New session command.
+  const label = (
+    <span className={"block min-w-0 truncate text-[13px] leading-5 text-strong" + (active ? " font-medium" : "") + (currentProject && card.kind === "age" ? " group-hover:pr-5 group-has-[[data-card-action]:focus-visible]:pr-5" : "")}>
+      {child?.description ? sanitize(child.description, "strict").text : fields.title !== null ? (
+        fields.title
+      ) : (
+        <>
+          <span aria-hidden="true">{UNTITLED_SESSION_LABEL}</span>
+          <span className="sr-only">untitled session</span>
+        </>
+      )}
+    </span>
+  );
   return (
     // THE CARD (D9). The `<li>` carries every `data-*` hook the e2e suite and Electron read
     // (`data-session-row`/`-active`/`-status`/`-parent`) and nothing visual; the `<div>` inside is
@@ -267,6 +289,7 @@ export function SidebarRow({
     <li
       role="listitem"
       data-session-row={summary.id}
+      data-current-project={currentProject || undefined}
       data-session-active={active ? "true" : "false"}
       data-session-status={status !== null ? status : undefined}
       data-session-parent={fields.parentShortId ?? undefined}
@@ -274,7 +297,7 @@ export function SidebarRow({
     >
       <div
         className={
-          "group relative rounded-card transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
+          "group relative rounded-control transition-colors duration-[var(--dur-fast)] ease-[var(--ease)] " +
           (active ? "bg-surface-selected" : "hover:bg-surface-selected/60") +
           // gui.md §8 item 8's UI half: a hidden row (only ever present at all when the footer's
           // "show hidden" toggle is on -- `session/list`'s own default excludes them) is DIMMED,
@@ -296,17 +319,15 @@ export function SidebarRow({
           onClick={onSwitch}
           aria-current={active ? "true" : undefined}
           title={cardTooltip(fields, forkedFrom)}
-          className="block w-full min-w-0 rounded-card px-[12px] py-[8px] text-left"
+          className="block w-full min-w-0 rounded-control px-3 py-2 text-left"
         >
-          {/* Row 1: the project -- a 14px accent square holding a folder, then the cwd's basename
-              -- and, pushed right by the status node's own `ml-auto`, the status. The line height
-              is set on every row: left to inherit, the body's 18px would make three rows 54px
-              of leading before any padding. */}
-          <span className="flex items-center gap-1.5 text-[11px] leading-[14px]">
-            <span aria-hidden="true" className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] bg-accent text-on-accent">
-              <IconFolder size={10} strokeWidth={ICON_STROKE} />
-            </span>
-            <span className="min-w-0 truncate text-muted">{fields.cwd}</span>
+          <span className="flex min-w-0 items-center gap-2 text-[11px] leading-5">
+            {currentProject ? (
+              <IconConversation size={15} aria-hidden="true" strokeWidth={ICON_STROKE} className={active ? "shrink-0 text-accent" : "shrink-0 text-muted"} />
+            ) : (
+              <IconFolder size={15} aria-hidden="true" strokeWidth={ICON_STROKE} className="shrink-0 text-muted" />
+            )}
+            {currentProject ? <span className="sr-only">{fields.cwd}</span> : <span className="min-w-0 truncate text-muted">{fields.cwd}</span>}
             {/* The e2e suite finds a closed card by the literal text "(closed)"
                 (`li:has-text('(closed)')`); on screen the Settled group already says it. */}
             {fields.closed ? <span className="sr-only">(closed)</span> : null}
@@ -317,33 +338,15 @@ export function SidebarRow({
                 hidden
               </span>
             ) : null}
+            {currentProject ? label : null}
             {statusNode(card, !confirmingDelete)}
           </span>
-          {/* Row 2: the title. It is the first human prompt (server-derived, `SessionSummary.title`)
-              and, for a child session, the one the parent MODEL wrote -- so `sidebarRowFields`
-              sanitizes it. An untitled session reads "New session" for sighted users and "untitled
-              session" for assistive tech: the placeholder is `aria-hidden` on purpose. The
-              new-session pill is named "new session" and the e2e suite looks it up with
-              `getByRole("button", { name: "new session" })`, a case-insensitive SUBSTRING match, so a
-              card whose accessible name contained the placeholder would make that lookup ambiguous. */}
-          <span className="mt-[2px] block truncate text-[13px] leading-[16px] text-strong">
-            {fields.title !== null ? (
-              fields.title
-            ) : (
-              <>
-                <span aria-hidden="true">{UNTITLED_SESSION_LABEL}</span>
-                <span className="sr-only">untitled session</span>
-              </>
-            )}
-          </span>
-          {/* Row 3, always present so a card is the same height with or without children: the
-              parent's short id for a child, "N agents" for a parent, and the provider monogram,
-              right-aligned. While the delete is armed the row is EMPTY -- the confirm/cancel pair
-              below sits over it (a button cannot live inside this button). The row is as tall as
-              the monogram (16px): a shorter row would have the glyph overflow it. */}
-          <span className="mt-[3px] flex h-[16px] items-center gap-2 text-[11px] leading-[14px] text-faint">
+          {!currentProject ? label : null}
+          {excerpt && <span data-search-excerpt className="mt-1 line-clamp-3 break-words text-[11px] leading-4 text-muted">{sanitize(excerpt, "strict").text}</span>}
+          {withDetails && <span className="mt-[3px] flex h-[16px] items-center gap-2 text-[11px] leading-[14px] text-faint">
             {confirmingDelete ? null : (
               <>
+                {child && <span className="shrink-0 capitalize text-muted" data-agent-task-status={child.status}>{child.status}</span>}
                 {fields.parentShortId !== null ? <span className="min-w-0 truncate">{`child of ${fields.parentShortId}`}</span> : null}
                 {childCount > 0 ? (
                   <span data-session-agents={childCount} className="flex shrink-0 items-center gap-1">
@@ -383,7 +386,7 @@ export function SidebarRow({
                 ) : null}
               </>
             )}
-          </span>
+          </span>}
         </button>
         {/* The card's secondary actions. ABSOLUTELY positioned, not flex siblings: an invisible
             (`opacity-0`) control still occupies its track in the layout, and these would steal the
@@ -422,7 +425,7 @@ export function SidebarRow({
             </button>
           </div>
         ) : (
-          <div className="absolute top-[4px] right-[8px] flex items-center gap-[2px]">
+          <div className="absolute top-2 right-2 flex items-center gap-[2px] rounded-lg group-hover:bg-surface-selected">
             {!fields.closed ? (
               <button
                 type="button"
@@ -442,9 +445,9 @@ export function SidebarRow({
               aria-label={`delete session ${fields.shortId}`}
               title="Delete session"
               onClick={onRequestDelete}
-              className={CARD_ACTION_CLASS + " px-1.5"}
+              className={CARD_ACTION_CLASS + " w-[22px] hover:text-danger"}
             >
-              delete
+              <IconTrash size={13} strokeWidth={ICON_STROKE} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -454,6 +457,9 @@ export function SidebarRow({
 }
 
 export interface SidebarProps {
+  readonly agents?: AgentActivityProps;
+  readonly search?: SessionSearch | null;
+  readonly onSearch?: ((query: string) => void) | undefined;
   readonly sessions: readonly SessionSummary[];
   readonly activeId: SessionId | null;
   /** Precomputed by `ui/App.tsx` (`sessionStatus(state)`) -- `null` before any session is
@@ -524,6 +530,7 @@ export interface SidebarProps {
    * card's "N agents" count is the larger of this length and the roster's own count of rows whose
    * `parent` is the active session, because the roster can lag a `task` call mid-turn. */
   readonly activeChildIds?: readonly SessionId[];
+  readonly childInfo?: ReadonlyMap<SessionId, ChildInfo>;
   // The three props below are the project button's (`ui/ProjectButton.tsx`; web-client.md §6.2,
   // electron-shell.md §5.2 amended 2026-10-04). All OPTIONAL: with no `workspace` the button is
   // simply not drawn.
@@ -552,6 +559,7 @@ function footerButtonClass(pressed: boolean): string {
 }
 
 export function Sidebar({
+  agents, search, onSearch,
   sessions,
   activeId,
   activeStatus,
@@ -569,7 +577,7 @@ export function Sidebar({
   onOpenShortcuts,
   turnSinceFor,
   dialectFor,
-  activeChildIds,
+  activeChildIds, childInfo,
   workspace,
   projectMenuOffered,
   onRequestProjectMenu,
@@ -588,7 +596,7 @@ export function Sidebar({
   // the identical reason `showChildren` is: a display-only interaction over data the store
   // already has, cleared (never persisted) on a row switching away or disappearing.
   const [confirmDeleteId, setConfirmDeleteId] = useState<SessionId | null>(null);
-  // D9: the search box filters the roster on the client, titles and cwd -- local state, no request.
+  // Titles and project names filter immediately. Saved prompt and path matches follow.
   const [query, setQuery] = useState("");
   // Whether the HUMAN (or a close) has opened the Settled group. The group is also forced open
   // while a search has settled matches (`settledForcedOpen` below), which is derived, not stored:
@@ -598,11 +606,24 @@ export function Sidebar({
   // The one place that knows which row is the active one: it has the FULL status vocabulary, every
   // other row only `working | monitoring` (`rowStatusFor`).
   const statusFor = (id: SessionId): SessionStatus | null => (id === activeId ? activeStatus : rowStatusFor(id));
-  const groups = groupSessions(sessions, statusFor, query, showChildren);
+  const term = query.trim();
+  useEffect(() => {
+    if (!onSearch) return;
+    return scheduleSessionSearch(term, onSearch);
+  }, [term, sessions, onSearch]);
+  const result = term && search?.query === term ? search : null;
+  const loading = !!onSearch && !!term && (!result || !!result.pending);
+  const excerpts = new Map(result?.matches.map(([id, kind, text]) =>
+    [id, `${kind === "path" ? "File" : "Prompt"} · ${text}`]));
+  const matches = groupSessions(sessions, statusFor, query, showChildren, new Set(excerpts.keys()));
+  const delegated = showChildren ? [...matches.live, ...matches.idle, ...matches.settled].filter((s) => s.parent !== null) : [];
+  const parent = (s: SessionSummary) => s.parent === null;
+  const groups = showChildren ? { live: matches.live.filter(parent), idle: matches.idle.filter(parent),
+    settled: matches.settled.filter(parent) } : matches;
   const settledForcedOpen = searchOpensSettled(query, groups.settled.length);
   const settledOpen = settledToggled || settledForcedOpen;
   const searching = query.trim() !== "";
-  const noMatches = searching && groups.live.length + groups.idle.length + groups.settled.length === 0;
+  const noMatches = searching && delegated.length === 0 && !loading && !result?.failed && groups.live.length + groups.idle.length + groups.settled.length === 0;
 
   /** One card. Not a component, so the closure over this render's `groups`/state stays plain. */
   const renderCard = (summary: SessionSummary): ReactElement => {
@@ -611,6 +632,9 @@ export function Sidebar({
     return (
       <SidebarRow
         key={summary.id}
+        excerpt={excerpts.get(summary.id)}
+        child={childInfo?.get(summary.id)}
+        currentProject={workspace === summary.cwd}
         summary={summary}
         active={isActive}
         status={statusFor(summary.id)}
@@ -639,11 +663,7 @@ export function Sidebar({
   };
 
   return (
-    // THE SIDEBAR COLUMN. It fills the grey `--surface-sidebar` and is sized by the SHELL, not by
-    // itself: `ui/App.tsx` owns the grid and the two breakpoints (and the hairline between this
-    // column and the transcript), so this component is `h-full w-full` and fits whatever cell it is
-    // given, whether that is the grid's own column or the below-900px sheet.
-    <nav aria-label="sessions" data-testid="sidebar" className="flex h-full w-full min-w-0 flex-col bg-surface-sidebar">
+    <nav aria-label="sessions" data-testid="sidebar" className="flex h-full w-full min-h-0 min-w-0 flex-col bg-surface-sidebar">
       {/* THE TOP STRIP: 44px, the window's drag area (the buttons inside stay clickable through
           `index.css`'s base `no-drag` rule). Under Electron's hidden-inset title bar the traffic
           lights sit at this strip's LEFT, so its left padding is the Window Controls Overlay
@@ -653,19 +673,17 @@ export function Sidebar({
           just below it, and that reads only the launch flag, never the host (electron-shell.md
           §5.2, amended 2026-10-04). */}
       <div
-        className="drag-region flex h-[44px] shrink-0 items-center justify-end gap-2 px-[10px]"
+        className="drag-region flex h-[44px] shrink-0 items-center justify-end gap-1 px-[10px]"
         style={{ paddingLeft: "max(10px, env(titlebar-area-x, 0px))" }}
       >
-        {/* The name is load-bearing: the e2e suite clicks `getByRole("button", { name: "new
-            session" })` ten times. */}
-        <button type="button" aria-label="new session" title="New session" onClick={onNew} className={STRIP_PILL_CLASS + " w-[54px]"}>
-          <IconCompose size={15} strokeWidth={ICON_STROKE} aria-hidden="true" />
-        </button>
         {onToggleSidebar !== undefined ? (
-          <button type="button" aria-label="hide sessions" title="Hide sessions" onClick={onToggleSidebar} className={STRIP_PILL_CLASS + " w-[28px]"}>
-            <IconSidebar size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+          <button type="button" aria-label="hide sessions" title="Hide sessions" onClick={onToggleSidebar} className={STRIP_BUTTON_CLASS}>
+            <IconSidebar size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
         ) : null}
+        <button type="button" aria-label="new session" title="New session" onClick={onNew} className={STRIP_BUTTON_CLASS}>
+          <IconCompose size={18} strokeWidth={ICON_STROKE} aria-hidden="true" />
+        </button>
       </div>
       {/* THE PROJECT BUTTON: which project this tab is on. It sits below the strip, so it is not
           part of the drag region, and outside every list, so it is not a card -- the one-`<li>`-
@@ -691,12 +709,13 @@ export function Sidebar({
           key typed into a text field to that field (`isEditableTarget`), so searching during an
           approval can no longer grant a permission by accident. This input used to be `disabled`
           for exactly that reason. */}
-      <label className="mx-[10px] mb-[8px] flex h-[26px] shrink-0 items-center gap-1.5 rounded-[7px] bg-surface-field px-2 focus-within:ring-2 focus-within:ring-accent">
-        <IconSearch size={13} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-faint" />
+      <label className="mx-3 mb-6 flex h-8 shrink-0 items-center gap-2 rounded-[9px] bg-surface-field px-2.5 focus-within:ring-2 focus-within:ring-accent/40">
+        <IconSearch size={15} strokeWidth={ICON_STROKE} aria-hidden="true" className="shrink-0 text-faint" />
         <input
           type="search"
           aria-label="search sessions"
-          placeholder="Search"
+          placeholder="Search sessions and files"
+          maxLength={128}
           value={query}
           autoComplete="off"
           spellCheck={false}
@@ -711,13 +730,36 @@ export function Sidebar({
           className="min-w-0 flex-1 bg-transparent text-[13px] text-body outline-none placeholder:text-faint"
         />
       </label>
+      {searching && <p role="status" className="mx-4 mb-2 text-[11px] text-muted">
+        {!onSearch || result?.failed ? "Prompt and file search unavailable" : loading ? "Searching prompts and files…" : "Titles, projects, prompts and changed paths"}
+      </p>}
       {/* THE CARDS. One scrolling column holding up to three lists, never one `<ul>` with a divider
           and a button inside it: a list may only contain `<li>`, and the e2e suite counts
           `sidebar.locator("li")` -- exactly ONE per card, so the divider, the Settled row and the
           empty-search line below are not list items. The lists come in DOM order live -> idle ->
           settled, so `li.first()` is the first card on screen. Cards are flush; the hover and
           selected fills carry the separation. */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[6px]">
+      {showChildren && (
+        <section aria-label="Agents" data-agents-panel className="mx-[10px] mb-3 flex max-h-[46%] min-h-0 shrink-0 flex-col border-b border-rule pb-2">
+          <div className="flex items-center justify-between px-3 pb-1">
+            <h2 className="text-[12px] font-medium text-muted">Agents</h2>
+            <button type="button" aria-label="Hide agents" className="rounded-md p-1 text-muted hover:bg-surface-selected"
+              onClick={() => setShowChildren(false)}><IconClose size={13} aria-hidden="true" /></button>
+          </div>
+          <div className="slim-scroll min-h-0 overflow-y-auto">
+            {agents && !searching && <AgentActivity key={String(hiddenShown)} {...agents} delegated={delegated.length > 0} />}
+            {delegated.length > 0 && (
+              <>
+                <h3 className="px-3 pt-2 pb-1 text-[11px] font-medium text-muted">Delegated tasks</h3>
+                <ul role="list" aria-label="Delegated tasks">{delegated.map(renderCard)}</ul>
+              </>
+            )}
+            {searching && !delegated.length && <p className="px-3 py-1 text-[12px] text-muted">Clear search to see teams.</p>}
+          </div>
+        </section>
+      )}
+      <h2 className="mx-[22px] mb-2 text-[12px] font-medium text-muted">Sessions</h2>
+      <div className="slim-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-[10px]">
         {groups.live.length > 0 ? (
           <ul role="list" aria-label="live sessions" className="flex flex-col">
             {groups.live.map(renderCard)}
@@ -770,17 +812,13 @@ export function Sidebar({
           </div>
         ) : null}
       </div>
-      {/* THE FOOTER: 40px of 28px icon buttons. Settings and shortcuts open the shell's panels
-          (given only when `ui/App.tsx` wires them); the two toggles sit apart, on the right.
-          "Show children" is subagents.md §10.1 item 4's toggle, "show hidden" is gui.md §8 item
-          8's UI half -- both keep their `data-sidebar-show-*` hook and their behaviour, as icon
-          buttons now. Their accessible names stay constant ("show children", "show hidden"):
-          `aria-pressed` carries the state, and a name that flipped with it would read as a
-          different control. */}
-      <div className="flex h-[40px] shrink-0 items-center gap-1 px-[8px]">
+      {/* Agents opens both kinds of agent work. The eye independently
+          controls whether hidden conversations and their runs are included. */}
+      <div className="mx-2 flex h-14 shrink-0 items-center gap-0.5">
         {onOpenSettings !== undefined ? (
-          <button type="button" aria-label="settings" title="Settings" onClick={onOpenSettings} className={footerButtonClass(false)}>
+          <button type="button" aria-label="settings" title="Settings" onClick={onOpenSettings} className="flex h-8 items-center gap-2 rounded-lg px-2 font-medium text-body hover:bg-surface-field">
             <IconSettings size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            Settings
           </button>
         ) : null}
         {onOpenShortcuts !== undefined ? (
@@ -788,12 +826,12 @@ export function Sidebar({
             <IconShortcuts size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
           </button>
         ) : null}
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex items-center gap-0.5">
           <button
             type="button"
-            aria-label="show children"
+            aria-label="Agents"
             aria-pressed={showChildren}
-            title={showChildren ? "Hide child sessions" : "Show child sessions"}
+            title={showChildren ? "Hide agents" : "Show teams and delegated tasks"}
             data-sidebar-show-children={showChildren ? "true" : "false"}
             onClick={() => {
               // Turning ON asks for the roster first ({@link SidebarProps.onRevealChildren}); the
@@ -804,9 +842,10 @@ export function Sidebar({
               }
               setShowChildren((v) => !v);
             }}
-            className={footerButtonClass(showChildren)}
+            className={footerButtonClass(showChildren) + " !w-auto gap-1 px-1.5 text-[12px] font-medium"}
           >
             <IconAgents size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />
+            Agents
           </button>
           {/* The glyph shows the STATE: an open eye while hidden sessions are listed. This one
               re-issues a real `session/list` (unlike `showChildren`'s pure client-side filter) since a

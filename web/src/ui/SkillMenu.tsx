@@ -59,7 +59,9 @@ function builtinMenuEntries(): readonly SkillMenuEntry[] {
 function allMenuEntries(skills: SkillsCatalog | null): readonly SkillMenuEntry[] {
   const skillRows: SkillMenuEntry[] = (skills?.listed ?? []).map((s) => ({ kind: "skill" as const, name: s.name, description: s.description }));
   const skippedRows: SkillMenuEntry[] = (skills?.skipped ?? []).map((s) => ({ kind: "skipped" as const, name: s.name, reason: s.reason }));
-  return [...builtinMenuEntries(), ...skillRows, ...skippedRows];
+  // Goal is a web/desktop command, outside the legacy TUI porting census.
+  return [...builtinMenuEntries(), { kind: "builtin", command: "goal",
+    description: "Work toward an objective across multiple attempts" }, ...skillRows, ...skippedRows];
 }
 
 /** One entry's own filter key -- its command name, with no leading `/`. */

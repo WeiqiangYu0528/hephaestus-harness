@@ -50,14 +50,17 @@ import type { ShadowCause } from "../wire/generated/ShadowCause";
 import type { TurnId } from "../wire/generated/TurnId";
 import type { UserOrigin } from "../wire/generated/UserOrigin";
 import { agentMessageLabel, knownChildIdsOf, outcomeSuffix, parseChildResults } from "./agentMessage";
-import { DiffPanel } from "./DiffPanel";
+import { DiffPanel, type WorkspaceSnapshottedItem } from "./DiffPanel";
+import { TestComparison, type ComparisonControl } from "./TestComparison";
+import { VerificationCard } from "./VerificationCard";
 import { ICON_SIZE, ICON_STROKE, IconAgents, IconChevronDown, IconChevronRight, IconClose, IconSpinner, IconWarning, IconWork } from "./icons";
 import { Markdown } from "./Markdown";
 import { MessageActions } from "./MessageActions";
 import { capturedRoots, forkDividerIndex, messageActionsFor } from "./rewindModel";
 import type { MessageActionStates } from "./rewindModel";
-import { followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
+import { historyStart, followDecision, isNearBottom, shouldShowJumpToLatest, transcriptContentSignal } from "./scrollFollow";
 import { ToolCard } from "./ToolCard";
+import { ModelActivityLine, type ActivityLineProps } from "./ModelActivity";
 import { failedSuffix, groupWork, resolveOpen, showThinkingIndicator, workLabel, workState } from "./workGroups";
 import type { WorkState } from "./workGroups";
 
@@ -115,18 +118,16 @@ function AssistantProseText({ text }: { readonly text: string }): ReactElement {
   );
 }
 
-/** Assistant prose (assistant + streaming): plain text on the page, no card -- the 13px/18px body
- * type of docs/plans/ui-mac-native-plan.md, start-aligned (`--prose-align`). */
-const PROSE = "text-[13px] leading-[18px] text-body [text-align:var(--prose-align)]";
+/** Give narrative text more breathing room than metadata and command output. */
+const PROSE = "text-[15px] leading-[1.55] text-body [text-align:var(--prose-align)] [overflow-wrap:anywhere]";
 
 /** One system or meta row (session start, turn note, notice, compaction, hook, mode change, MCP
  * server): a fact, not speech -- one muted 12px line, tabular figures (`tnum`, the named utility
  * `index.css` defines for exactly this) so counts read as figures. */
 const NOTE = "text-[12px] leading-[18px] text-muted tnum";
 
-/** The user's own message minus its alignment: a blue pill with white text (`--on-accent`). The text
- * is what was typed, so it wraps exactly as typed. */
-const USER_BUBBLE_SHAPE = "max-w-[75%] rounded-bubble bg-accent px-[14px] py-[5px] text-on-accent whitespace-pre-wrap";
+/** A light tint distinguishes the user without a large area of saturated blue. */
+const USER_BUBBLE_SHAPE = "max-w-[80%] rounded-bubble bg-surface-selected px-4 py-2.5 text-[14px] leading-[21px] text-strong whitespace-pre-wrap [overflow-wrap:anywhere]";
 
 /** The user's own message: {@link USER_BUBBLE_SHAPE}, right-aligned by an auto left margin. */
 const USER_BUBBLE = `ml-auto ${USER_BUBBLE_SHAPE}`;
@@ -242,8 +243,10 @@ export function AnsiText({ text }: { readonly text: string }): ReactElement {
  * turn nothing has ever fetched (`runtime/diffs.ts`'s own idle state, "absence not a fourth enum
  * member") -- including, harmlessly, when no session is active at all. */
 export interface DiffRenderContext {
+  readonly comparison?: ComparisonControl | undefined;
   readonly diffFor: (turn: TurnId) => DiffFetchState | undefined;
   readonly onFetchDiff: (turn: TurnId) => void;
+  readonly onReuseChecks?: ((commands: string[]) => void) | undefined;
 }
 
 /** What a human message's action control does (the T1c brief): `ui/App.tsx` supplies both, as the
@@ -587,7 +590,7 @@ export function WorkGroupView({ id, label, state, open, onToggle, children }: Wo
       {workRowHeader({
         open,
         onToggle,
-        icon: state.running ? runningIcon() : workIcon(),
+        icon: state.running && !state.waitingApproval ? runningIcon() : workIcon(),
         label: (
           <>
             {label}
@@ -620,6 +623,8 @@ export interface ThinkingRowViewProps {
   /** True while the thought is still arriving: the line reads "Thinking…" with a spinner. Once
    * the answer has begun or the message has landed it reads "Thought". */
   readonly streaming: boolean;
+  /** The live request clock, separate from the expandable thought and its accessible name. */
+  readonly timing?: ReactElement | null;
   readonly open: boolean;
   readonly onToggle: () => void;
 }
@@ -632,10 +637,15 @@ export interface ThinkingRowViewProps {
  * hold `thinking` text and nothing else, and there is no per-block timestamp pair to subtract),
  * so the label says "Thought", not "Thought for 12s": it degrades to what is true rather than
  * inventing the figure. */
-export function ThinkingRowView({ text, streaming, open, onToggle }: ThinkingRowViewProps): ReactElement {
+export function ThinkingRowView({ text, streaming, timing, open, onToggle }: ThinkingRowViewProps): ReactElement {
   return (
     <div data-thinking-block={streaming ? "streaming" : "done"} data-thinking-open={open}>
-      {workRowHeader({ open, onToggle, icon: streaming ? runningIcon() : workIcon(), label: streaming ? "Thinking…" : "Thought" })}
+      <div className="flex flex-wrap items-center gap-x-3">
+        <div className="min-w-[120px] flex-1">
+          {workRowHeader({ open, onToggle, icon: streaming ? runningIcon() : workIcon(), label: streaming ? "Thinking…" : "Thought" })}
+        </div>
+        {timing}
+      </div>
       {open ? (
         <div className="mt-1 pl-7 text-[12px] leading-[18px] text-muted">
           <AssistantProseText text={text} />
@@ -645,9 +655,9 @@ export function ThinkingRowView({ text, streaming, open, onToggle }: ThinkingRow
   );
 }
 
-function ThinkingRow({ text, streaming }: Pick<ThinkingRowViewProps, "text" | "streaming">): ReactElement {
+function ThinkingRow(props: Pick<ThinkingRowViewProps, "text" | "streaming" | "timing">): ReactElement {
   const [open, setOpen] = useState(false);
-  return <ThinkingRowView text={text} streaming={streaming} open={open} onToggle={() => setOpen((prev) => !prev)} />;
+  return <ThinkingRowView {...props} open={open} onToggle={() => setOpen((prev) => !prev)} />;
 }
 
 /** The collapsed note both origin notes that collapse share: a muted button `> <label>` and, once
@@ -804,7 +814,19 @@ function buildRenderers(
   onWatch: (session: SessionId) => void,
   agent: AgentLabelContext,
   messages: MessageActionsRender | undefined,
+  activity: ActivityLineProps | null,
 ): Renderers {
+  // Join by turn, never by proximity. Retain the snapshot row and its original
+  // sequence coordinate, including when a turn stopped without a final answer.
+  const answers = new Map<TurnId, ChatItem>();
+  const evidence = new Map<ChatItem, NonNullable<WorkspaceSnapshottedItem["verification"]>>();
+  for (const row of agent.items) {
+    if (row.kind === "assistant" && row.answerTurn !== undefined) answers.set(row.answerTurn, row);
+    if (row.kind === "workspace_snapshotted" && row.verification) {
+      const answer = answers.get(row.turn);
+      if (answer) evidence.set(answer, row.verification);
+    }
+  }
   return {
     user: (item) => {
       // FORK AND REWIND (the T1c brief): only a message that opened a turn carries `turn` -- a
@@ -913,22 +935,37 @@ function buildRenderers(
         </div>
       );
     },
-    assistant: (item) => (
-      <div role="listitem" data-chat-kind="assistant" className="flex flex-col gap-2">
-        {item.thinking.length > 0 ? <ThinkingRow text={item.thinking} streaming={false} /> : null}
-        {item.text.length > 0 ? (
-          <div className={PROSE}>
-            <AssistantProseText text={item.text} />
-          </div>
-        ) : null}
-        <ChatImages images={item.images} context={context} />
-      </div>
-    ),
+    assistant: (item) => {
+      const verification = evidence.get(item);
+      return (
+        <div role="listitem" data-chat-kind="assistant" data-partial={item.partial} className="flex flex-col gap-2">
+          {verification ? (
+            <>
+              <VerificationCard evidence={verification} onReuse={diffContext.onReuseChecks} />
+              <span className="text-[11px] font-medium text-muted">Model response</span>
+            </>
+          ) : null}
+          {item.thinking.length > 0 ? <ThinkingRow text={item.thinking} streaming={false} /> : null}
+          {item.text.length > 0 ? (
+            <div className={PROSE}>
+              <AssistantProseText text={item.text} />
+            </div>
+          ) : null}
+          <ChatImages images={item.images} context={context} />
+        </div>
+      );
+    },
     streaming: (item) => (
       // An empty placeholder (no thinking, no text yet) is hidden by its row wrapper
       // (`isEmptyStreaming`); once thinking or text arrives it becomes a real row.
       <div role="listitem" data-chat-kind="streaming" aria-busy="true" className="flex flex-col gap-2">
-        {item.thinking.length > 0 ? <ThinkingRow text={item.thinking} streaming={item.text.length === 0} /> : null}
+        {item.thinking.length > 0 ? (
+          <ThinkingRow
+            text={item.thinking}
+            streaming={item.text.length === 0 && activity?.request.phase !== "tool_args"}
+            timing={item === agent.items.at(-1) && activity?.request.phase === "thinking" ? <ModelActivityLine {...activity} /> : null}
+          />
+        ) : null}
         {item.text.length > 0 ? (
           <div className={PROSE}>
             <AssistantProseText text={item.text} />
@@ -994,7 +1031,8 @@ function buildRenderers(
     ),
     workspace_snapshotted: (item) => (
       <div role="listitem">
-        <DiffPanel item={item} diffState={diffContext.diffFor(item.turn)} onViewDiff={() => diffContext.onFetchDiff(item.turn)} />
+        <DiffPanel item={item} showVerification={!answers.has(item.turn)} comparison={diffContext.comparison} onReuseChecks={diffContext.onReuseChecks} diffState={diffContext.diffFor(item.turn)} onViewDiff={() => diffContext.onFetchDiff(item.turn)} />
+        <TestComparison context={diffContext} item={item} control={diffContext.comparison} />
       </div>
     ),
     // mcp-plan.md Task 15 (mcp.md §5.3, §8.3, Constraint 20): the same muted-line idiom as
@@ -1082,6 +1120,7 @@ function buildRenderers(
 }
 
 export interface TranscriptProps {
+  readonly introduction?: ReactElement | null;
   readonly items: readonly ChatItem[];
   /** gui.md §8 item 7 (batch G2): `ui/App.tsx` precomputes this from `state.connected`/
    * `state.blobObjectUrls` (Constraint 14: this component never imports `Connected`/
@@ -1103,6 +1142,8 @@ export interface TranscriptProps {
    * The muted "Thinking…" line closes the column while it is true and nothing on screen already
    * says what the turn is doing (`workGroups.ts`'s `showThinkingIndicator`). */
   readonly running?: boolean;
+  readonly retrying?: boolean;
+  readonly activity?: ActivityLineProps | null;
   /** The roster title of the given session, or `null` while the server has none
    * (`SessionSummary.title`, T1; `ui/App.tsx` reads `AppState.sessions`). The agent-message
    * card's label falls back to it, after the matching `task` card's own description (D7). */
@@ -1164,6 +1205,8 @@ function isEmptyStreaming(item: ChatItem): boolean {
  * "the wrapper owns state, the leaf only renders it" split `ui/Transcript.tsx`'s own
  * `ImageRenderContext`/`DiffRenderContext` already establish for `ui/App.tsx` one layer up. */
 export interface TranscriptListProps extends TranscriptProps {
+  readonly firstItem?: number;
+  readonly showEarlier?: () => void;
   /** The scroll container's own DOM node. `undefined` in a layer-1 test (`rows()` in
    * `Transcript.test.ts`) -- React accepts `ref={undefined}` on a host element exactly as
    * happily as it accepts a real `RefObject`, so no test needs to fabricate one. */
@@ -1188,10 +1231,15 @@ export interface TranscriptListProps extends TranscriptProps {
  * {@link Transcript} below, which supplies the three scroll props from real hooks. */
 export function TranscriptList({
   items,
+  firstItem = 0,
+  showEarlier,
   imageContext,
   diffContext,
   onWatch,
+  introduction,
   running = false,
+  retrying = false,
+  activity,
   titleFor,
   scrollContainerRef,
   onScroll,
@@ -1211,7 +1259,10 @@ export function TranscriptList({
           onFork: messageActions.onFork,
           onRewind: messageActions.onRewind,
         };
-  const renderTable = buildRenderers(imageContext, diffContext, onWatch, { items, titleFor }, messages);
+  const live = running && !hidden ? activity ?? null : null;
+  const last = items.at(-1);
+  const inlineTiming = live?.request.phase === "thinking" && last?.kind === "streaming" && last.thinking.length > 0;
+  const renderTable = buildRenderers(imageContext, diffContext, onWatch, { items, titleFor }, messages, live);
 
   /** One row: a wrapper carrying the coordinate attributes, around the item's own markup. The
    * cast narrows `renderTable`'s per-key handler back to the general shape TypeScript can call
@@ -1225,9 +1276,14 @@ export function TranscriptList({
    * anonymous generics rather than its items. */
   const renderRow = (item: ChatItem, key: string): ReactElement => {
     const render = renderTable[item.kind] as (i: ChatItem) => ReactElement;
+    // A fresh session can contain several permission choices. Keep only the
+    // latest next to the first draft. All rows return with the first turn.
+    const olderChoice = !!introduction && item.kind === "permission_mode_changed" && item !== items.at(-1);
     return (
-      <div key={key} role="presentation" data-seq={item.seq} data-live={isInFlight(item) ? "true" : undefined} hidden={isEmptyStreaming(item)}>
-        {render(item)}
+      <div key={key} role="presentation" data-seq={item.seq} data-live={isInFlight(item) ? "true" : undefined} hidden={isEmptyStreaming(item) || olderChoice}>
+        {item.kind === "session_start" && introduction
+          ? <div role="listitem" data-chat-kind="session_start">{introduction}</div>
+          : render(item)}
       </div>
     );
   };
@@ -1236,14 +1292,14 @@ export function TranscriptList({
   // POSITION, not a generated key): a lone item is keyed by its index in `items`, a group by its
   // first call's id, which does not move while the group grows at its tail.
   const rows: ReactElement[] = [];
-  let position = 0;
+  let position = firstItem;
   // THE FORK DIVIDER (the T1c brief): one thin muted line after the last row copied from the source
   // session, drawn once the first unit that reaches it has been pushed -- after a whole work group
   // rather than inside one, which a cut at a turn boundary never asks for anyway. A `role="listitem"`
   // inside the same presentation wrapper every row has, so the list's ownership stays intact; it has
   // no `data-seq` and no `data-chat-kind` (it is not a `ChatItem`), `data-fork-divider` is its hook.
   const dividerAt = forkMark === undefined || forkMark === null ? null : forkDividerIndex(items, forkMark.at);
-  let dividerDrawn = false;
+  let dividerDrawn = dividerAt !== null && dividerAt < firstItem;
   const pushDividerIfReached = (): void => {
     if (dividerDrawn || dividerAt === null || forkMark === undefined || forkMark === null || position < dividerAt) {
       return;
@@ -1261,7 +1317,17 @@ export function TranscriptList({
       </div>,
     );
   };
-  for (const unit of groupWork(items)) {
+  if (firstItem > 0) {
+    rows.push(
+      <div key="earlier" role="listitem" className="text-center">
+        <button type="button" className="text-[13px] text-muted hover:text-body hover:underline" onClick={showEarlier}>
+          Show earlier messages
+        </button>
+      </div>,
+    );
+    pushDividerIfReached();
+  }
+  for (const unit of groupWork(items.slice(firstItem))) {
     if (unit.kind === "item") {
       rows.push(renderRow(unit.item, `item-${position}`));
       position += 1;
@@ -1273,12 +1339,12 @@ export function TranscriptList({
     const state = workState(unit.items);
     rows.push(
       <WorkGroup
-        key={`work-${unit.id}`}
+        key={`work-${unit.items[0]?.seq ?? position}-${unit.id}`}
         id={unit.id}
         label={sanitize(workLabel(unit.items, { running: state.running }), "strict").text}
         state={state}
       >
-        {unit.items.map((item) => renderRow(item, item.card.call))}
+        {unit.items.map((item) => renderRow(item, `${item.seq ?? position}-${item.card.call}`))}
       </WorkGroup>,
     );
     position += unit.items.length;
@@ -1294,11 +1360,13 @@ export function TranscriptList({
       hidden={hidden}
       className="slim-scroll flex-1 overflow-y-auto bg-surface-page"
     >
-      <div className="mx-auto flex w-full max-w-[800px] flex-col gap-[14px] px-[26px] pt-[8px] pb-[24px]">
+      <div className={"mx-auto flex w-full max-w-[800px] flex-col gap-[18px] px-[26px] pt-5 pb-6 max-sm:px-4" +
+        (introduction ? " min-h-full justify-end text-center" : "")}>
         {rows}
-        {showThinkingIndicator(items, running) ? (
+        {live && !inlineTiming ? <ModelActivityLine {...live} /> : null}
+        {!live && showThinkingIndicator(items, running) ? (
           <div data-thinking-indicator className="text-[13px] leading-[18px] text-muted motion-safe:animate-pulse">
-            Thinking…
+            {retrying ? "Retrying…" : "Thinking…"}
           </div>
         ) : null}
       </div>
@@ -1353,6 +1421,12 @@ export function Transcript(props: TranscriptProps): ReactElement {
   // `onOpenSkillMenu`'s effect). Fresh `true`/`false` on EVERY MOUNT is exactly "on session
   // switch / first load, start at the bottom" (the plan's own words) -- `ui/App.tsx`'s `key`
   // prop on `<Transcript>` is what makes that a fresh mount rather than a prop update.
+  // Page by whole turns so a check never becomes separated from its answer.
+  // Freeze the start while the reader is away from the live end.
+  const [pages, setPages] = useState(1);
+  const [pinned, setPinned] = useState<number | null>(null);
+  const firstItem = Math.min(pinned ?? historyStart(items, pages), items.length);
+  const anchor = useRef<{ height: number; top: number } | null>(null);
   const scrollRef = useRef<HTMLElement | null>(null);
   const atBottomRef = useRef(true);
   const userScrolledUpRef = useRef(false);
@@ -1379,8 +1453,9 @@ export function Transcript(props: TranscriptProps): ReactElement {
     // `followDecision`'s own doc on why it re-derives the "atBottom wins" precedence rather than
     // trusting a caller to have cleared this first.
     userScrolledUpRef.current = !atBottom;
+    setPinned(atBottom ? null : firstItem);
     setShowJumpToLatest(shouldShowJumpToLatest({ atBottom, userScrolledUp: userScrolledUpRef.current }));
-  }, []);
+  }, [firstItem]);
 
   /** Jumps to the live edge -- the jump-to-latest button's own click handler AND the mechanism
    * `followDecision === "scroll_to_bottom"` drives below. `behavior: "auto"` (an unconditional
@@ -1418,6 +1493,22 @@ export function Transcript(props: TranscriptProps): ReactElement {
   // refs' own comment above for why) -- on the very first run (mount), the fresh-mount defaults
   // above make `followDecision` answer `"scroll_to_bottom"`, which is what makes "start at the
   // bottom" a consequence of this ONE effect rather than a second, special-cased mount effect.
+  function showEarlier(): void {
+    const el = scrollRef.current;
+    if (!el || firstItem === 0) return;
+    anchor.current = { height: el.scrollHeight, top: el.scrollTop };
+    setPages((value) => value + 1);
+    setPinned(historyStart(items.slice(0, firstItem), 1));
+  }
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const before = anchor.current;
+    if (!el || !before) return;
+    el.scrollTop = before.top + el.scrollHeight - before.height;
+    anchor.current = null;
+    measureScroll();
+  }, [firstItem, measureScroll]);
+
   const contentSignal = transcriptContentSignal(items);
   useLayoutEffect(() => {
     const decision = followDecision({
@@ -1441,6 +1532,8 @@ export function Transcript(props: TranscriptProps): ReactElement {
     <TranscriptList
       {...props}
       scrollContainerRef={scrollRef}
+      firstItem={firstItem}
+      showEarlier={showEarlier}
       onScroll={measureScroll}
       jumpToLatest={{ visible: showJumpToLatest, onClick: scrollToBottom }}
     />

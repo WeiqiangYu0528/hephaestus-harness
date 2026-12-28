@@ -150,7 +150,12 @@ pub enum JournalEvent {
     ToolCallFinished {
         /// The call that finished.
         call: ToolCallId,
-        /// Wall-clock duration of the call, in milliseconds.
+        /// When the worker entered the tool, after approval. Speculative reads can
+        /// start before their dispatch is logged.
+        started_at: crate::Timestamp,
+        /// Actual shell status. Absent when the tool did not invoke the executor.
+        process: Option<CheckProcess>,
+        /// Time inside the tool, excluding approval and waiting for other slots.
         ///
         /// `#[ts(type = "number")]` (bigint settlement, web-client-plan.md Task 10/11
         /// coordinator addendum): a tool call's wall-clock duration is bounded by
@@ -288,6 +293,10 @@ pub enum JournalEvent {
         truncated: bool,
         /// How many files the manifest could not carry. `0` unless `truncated`.
         omitted_files: u32,
+        /// Evidence for the user's exact commands, measured against this turn's head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        verification: Option<Box<Verification>>,
     },
 
     /// The todo list as the `todo` tool ACCEPTED it (docs/design/todo.md §4). Appended by
@@ -733,6 +742,89 @@ pub enum TurnEndReason {
     Interrupted,
 }
 
+/// Historical evidence. A later edit can invalidate a pass, even outside the harness.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct Verification {
+    /// Working directory of the shell, which can be a subdirectory of the repository.
+    pub cwd: String,
+    /// Git tree of this turn's head snapshot. Unlike commit ids, trees compare by content.
+    pub head_tree: Option<ObjectId>,
+    /// In the order chosen by the user, including commands that never ran.
+    pub checks: Vec<CheckEvidence>,
+}
+
+/// The latest attempt to run one requested command in this turn.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+pub struct CheckEvidence {
+    /// The exact command requested.
+    pub command: String,
+    /// The executing step, absent if there was no matching shell invocation.
+    pub step: Option<StepId>,
+    /// Process outcome before the tool renders or truncates any output.
+    pub process: CheckProcess,
+    /// Workspace contents just before execution.
+    pub before: Option<ObjectId>,
+    /// Workspace contents just after execution.
+    pub after: Option<ObjectId>,
+    /// Whether that result applies to the patch at turn end.
+    pub verdict: CheckVerdict,
+}
+
+/// Deliberately distinct from the tool's success or failure.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckProcess {
+    /// No matching process was observed.
+    NotRun,
+    /// The executor could not obtain a process result.
+    ExecutionError,
+    /// The shell returned a numeric exit code.
+    Exited {
+        /// Shell exit code.
+        code: i32,
+    },
+    /// The shell was terminated by a signal.
+    Signalled {
+        /// Signal number.
+        signal: i32,
+    },
+    /// The process exceeded the shell deadline.
+    TimedOut,
+}
+
+/// Applicability is separate from the immutable process result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CheckVerdict {
+    /// The command exited zero on this tree.
+    Passed,
+    /// The command failed on this tree.
+    Failed,
+    /// The workspace changed between the check and the end of the turn.
+    Stale,
+    /// No result can be attributed to one stable revision.
+    Unavailable {
+        /// The source of the uncertainty.
+        reason: CheckUnavailable,
+    },
+}
+
+/// Why a check cannot support a claim about this patch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckUnavailable {
+    /// A requested command was skipped, changed, or refused.
+    NotRun,
+    /// No reliable outcome was obtained.
+    ExecutionError,
+    /// At least one required Git observation is missing.
+    MissingSnapshot,
+    /// The before and after trees differ.
+    ChangedDuringCheck,
+    /// Another turn or tool could write to the same workspace.
+    ConcurrentWork,
+}
+
 /// Why a session ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -1069,6 +1161,8 @@ mod tests {
             },
             JournalEvent::ToolCallFinished {
                 call: ToolCallId::new("t1"),
+                started_at: crate::Timestamp(1),
+                process: Some(crate::CheckProcess::Exited { code: 7 }),
                 duration_ms: 120,
             },
             JournalEvent::ApprovalRequested {
@@ -1144,6 +1238,7 @@ mod tests {
                 }],
                 truncated: false,
                 omitted_files: 0,
+                verification: None,
             },
             JournalEvent::TodoUpdated {
                 call: ToolCallId::new("t1"),
@@ -2039,6 +2134,7 @@ mod tests {
                 }],
                 truncated: true,
                 omitted_files: 7,
+                verification: None,
             };
             let json = serde_json::to_string(&event).unwrap();
             let round_tripped: JournalEvent = serde_json::from_str(&json).unwrap();
@@ -2084,6 +2180,7 @@ mod tests {
                     files: vec![],
                     truncated: false,
                     omitted_files: 0,
+                    verification: None,
                 }),
             )
             .unwrap();
@@ -2106,6 +2203,7 @@ mod tests {
                     files: vec![],
                     truncated: false,
                     omitted_files: 0,
+                    verification: None,
                 }),
             )
             .unwrap();

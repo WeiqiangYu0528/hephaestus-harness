@@ -330,12 +330,16 @@ impl Tool for Grep {
         // per-file counts rather than a head/tail of the match list, which would describe two
         // directories out of four hundred (§11.4's own phrasing). `execute` already computed
         // exactly this — `hits: Vec<FileHit>` — and carried it here through `hint` (core spec
-        // §7's ruling on tools §12 Q5); `full` is never read. Mode-independent, and therefore
-        // no longer dispatches on `args["mode"]` at all: `execute` builds `hint` identically
+        // §7's ruling on tools §12 Q5). Only the scan warning needs the original body.
+        // The summary never dispatches on `args["mode"]` at all: `execute` builds `hint` identically
         // regardless of which of the three output shapes `body` took, so `files` mode now gets
         // the same exact counts `content`/`count` mode always did, rather than the honest but
         // strictly weaker "N files, no counts" the old text parse was limited to.
-        let advice = "[narrow with path or glob, or use mode=\"files\"]";
+        let advice = if crate::walk::partial_scan(full) {
+            "[partial search — some paths were unreadable. Narrow with path or glob.]"
+        } else {
+            "[narrow with path or glob, or use mode=\"files\"]"
+        };
 
         let Some(mut counts) = hint.and_then(parse_hint).filter(|c| !c.is_empty()) else {
             // No hint (a tool bug that skipped recording one, a non-hint-writing code path, or
@@ -385,6 +389,9 @@ impl Tool for Grep {
 
     fn render_result(&self, args: &serde_json::Value, result: ResultView<'_>) -> String {
         match result {
+            ResultView::Ok { body } if crate::walk::partial_scan(body) => {
+                "Partial search · some paths were unreadable".to_string()
+            }
             ResultView::Ok { body } => {
                 let mode = args
                     .get("mode")
@@ -1314,6 +1321,26 @@ mod tests {
             "the total must saturate at u64::MAX rather than panicking or silently wrapping: \
              {body}"
         );
+    }
+
+    #[test]
+    fn evicted_search_keeps_the_partial_scan_warning() {
+        let body = Grep.evicted_body(
+            &serde_json::json!({"pattern":"x"}),
+            "a:1:x\n[skipped 1 unreadable files]",
+            Some(&serde_json::json!([{"path":"a","matches":1}])),
+            &Eviction {
+                path: "output.txt".into(),
+                bytes: 100,
+                tokens: 10,
+            },
+            PreviewBudget {
+                head_lines: 0,
+                tail_lines: 0,
+                max_bytes: 500,
+            },
+        );
+        assert!(body.contains("some paths were unreadable"));
     }
 
     #[test]

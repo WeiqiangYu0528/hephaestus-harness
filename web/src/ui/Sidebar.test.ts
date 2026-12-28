@@ -467,7 +467,7 @@ describe("SidebarRow -- the session card (ui-mac-native-plan.md T4)", () => {
       for (const active of [true, false]) {
         const markup = rowMarkup({ status: "approval", active });
         expect(markup, String(active)).not.toMatch(/\btext-accent\b/);
-        expect(markup.match(/\bbg-accent\b/g)?.length, String(active)).toBe(2); // the folder square and the dot
+        expect(markup.match(/\bbg-accent\b/g)?.length, String(active)).toBe(1); // the approval dot
       }
     });
 
@@ -787,7 +787,7 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
       expect(strip).toContain("padding-left:max(10px, env(titlebar-area-x, 0px))");
     });
 
-    it("always carries the 'new session' pill -- the accessible name ten e2e lookups use", () => {
+    it("always offers the 'new session' command -- the accessible name ten e2e lookups use", () => {
       const markup = markupOf();
       expect(markup).toMatch(/<button[^>]*aria-label="new session"/);
       expect(count(markup, /aria-label="new session"/g)).toBe(1);
@@ -803,7 +803,7 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
     it("is a labelled type=search input with the 'Search' placeholder and NO autofocus", () => {
       const input = tagWith(markupOf(), "input", 'type="search"');
       expect(input).toContain('aria-label="search sessions"');
-      expect(input).toContain('placeholder="Search"');
+      expect(input).toContain('placeholder="Search sessions and files"');
       expect(input).not.toMatch(/autofocus/i);
       expect(input).not.toMatch(DISABLED_ATTRIBUTE);
     });
@@ -843,7 +843,8 @@ describe("Sidebar -- the column (ui-mac-native-plan.md T4)", () => {
       const toggle = tagWith(markupOf(), "button", "data-sidebar-show-children");
       expect(toggle).toContain('data-sidebar-show-children="false"');
       expect(toggle).toContain('aria-pressed="false"');
-      expect(toggle).toContain('aria-label="show children"');
+      expect(toggle).toContain('aria-label="Agents"');
+      expect(toggle).toContain('title="Show teams and delegated tasks"');
     });
 
     it("keeps the show-hidden toggle's hook and reflects hiddenShown", () => {

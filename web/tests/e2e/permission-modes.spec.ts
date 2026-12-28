@@ -191,7 +191,8 @@ test("a write call is denied once the session is in Plan mode, with no approval 
     const card = page.locator('[data-tool-name="write"]');
     await expect(card).toBeVisible();
     await expect(card).toHaveAttribute("data-tool-state", "skipped");
-    await expect(card).toContainText("denied");
+    await expect(card.locator('[data-action-outcome="denied"]')).toHaveText("Blocked");
+    await card.getByText("Reason", { exact: true }).click();
     await expect(card).toContainText(
       '"write" is refused: this session is in plan mode, which may not change the world. The human leaves plan mode, not the model.',
     );

@@ -120,7 +120,7 @@ export const REQUEST_DEADLINE_MS = 30_000;
  * apply to it. A plain array, not a `Set` (Global Constraint 9): this is checked with
  * `.includes`, never iterated to produce an order, so a `Set`'s own determinism question never
  * arises here -- the array form is simpler and equally correct. */
-export const REQUEST_DEADLINE_EXEMPT_METHODS: readonly string[] = ["turn/submit"];
+export const REQUEST_DEADLINE_EXEMPT_METHODS: readonly string[] = ["turn/submit", "team/submit", "goal/submit"];
 
 // ---------------------------------------------------------------------------------------
 // Task 13: the approval takeover's own numeric/threshold and structural constants (F8 fix,

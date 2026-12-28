@@ -172,6 +172,11 @@ pub enum Request {
         /// refuses such a client at `initialize`.
         #[serde(default)]
         effort: Option<String>,
+        /// Exact shell commands the user requests as evidence for this turn only.
+        /// No implicit execution or approval. Omitted for an ordinary turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        checks: Option<Vec<String>>,
     },
     /// Steers a running turn, or queues a follow-up.
     #[serde(rename = "turn/steer")]
@@ -413,6 +418,204 @@ pub enum Request {
         /// Which safety snapshot of that session to restore: `RestoreSummary::label`.
         label: String,
     },
+    /// Explicit, bounded preload or release of the session's local Ollama model.
+    #[serde(rename = "models/warm")]
+    WarmModel {
+        /// The server resolves both model tag and origin.
+        session: SessionId,
+        /// Release a warmed model on explicit user request.
+        unload: bool,
+    },
+    /// Run one previously verified test on disposable copies of a captured turn.
+    #[serde(rename = "turn/compare")]
+    CompareTest {
+        /// Session owning the snapshots.
+        session: SessionId,
+        /// Turn whose base and head to compare.
+        turn: TurnId,
+        /// Exact previously passed command, confirmed by the user.
+        command: String,
+        /// One changed test file to overlay on the base.
+        path: String,
+        /// Named test whose assertion must fail before and pass after.
+        test: String,
+    },
+    /// One read-only comparison against the running turn's original worktree.
+    #[serde(rename = "turn/preview")]
+    PreviewTurn {
+        /// Session that owns the live turn.
+        session: SessionId,
+        /// Never substitute a newer turn for the one on screen.
+        turn: TurnId,
+    },
+    /// Search human prompts and changed paths in the sidebar's listed sessions.
+    #[serde(rename = "session/search")]
+    SearchSessions {
+        /// Literal text to find.
+        query: String,
+        /// Visible roster, at most one page.
+        sessions: Vec<SessionId>,
+    },
+    /// Start or explicitly resume a bounded goal. Acknowledged with TurnSubmitted.
+    #[serde(rename = "goal/submit")]
+    SubmitGoal {
+        /// Conversation that owns this objective.
+        session: SessionId,
+        /// New objective or an exact reference to a paused attempt.
+        request: GoalRequest,
+    },
+    /// Inspect or stop a goal without waiting for its turn to return.
+    #[serde(rename = "goal/control")]
+    ControlGoal {
+        /// Conversation that owns the goal.
+        session: SessionId,
+        /// Never stop a replacement goal because of a stale button.
+        action: GoalAction,
+    },
+    /// Page the agent inspector without opening participant sessions.
+    #[serde(rename = "team/activity")]
+    TeamActivity {
+        /// Cursor from the previous page, or null for the newest runs.
+        before: Option<u32>,
+        /// Include runs owned by hidden sessions when the sidebar shows them.
+        include_hidden: bool,
+    },
+    /// Read the saved team preference or replace it for subsequent runs.
+    #[serde(rename = "team/mode")]
+    TeamMode {
+        /// Omit to read.
+        #[serde(default)]
+        mode: Option<TeamMode>,
+        /// Update the project limits independently of the routing preference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limits: Option<TeamLimits>,
+    },
+    /// A discussion or a workspace team, submitted like a normal user turn.
+    #[serde(rename = "team/submit")]
+    SubmitTeam {
+        /// Parent conversation for the goal and result.
+        session: SessionId,
+        /// Frozen when the user sends the goal.
+        mode: TeamMode,
+        /// The shared goal. Prior parent chat is excluded.
+        goal: String,
+        /// Absent for a discussion. Workspace access applies to this turn only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        access: Option<TeamAccess>,
+        /// Explicitly reuse a team checkpoint belonging to this conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        continuation: Option<TeamLink>,
+        /// Exact user-selected verification commands, in edit mode only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        checks: Option<Vec<String>>,
+        /// Optional reasoning effort for each participant.
+        #[serde(default)]
+        effort: Option<String>,
+    },
+}
+
+/// Explicit authorization for a finite number of ordinary turns.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoalRequest {
+    /// Start with a new attempt budget.
+    Start {
+        /// What the user wants to accomplish.
+        objective: String,
+        /// Total turns, including the first.
+        max_attempts: u8,
+        /// Exact commands selected by the user.
+        checks: Vec<String>,
+        /// Reasoning effort for each attempt.
+        effort: Option<String>,
+    },
+    /// Spend the remaining attempts of the displayed goal.
+    Resume {
+        /// Most recent attempt seen by the user.
+        turn: TurnId,
+    },
+}
+
+/// The initial turn identifies the goal even when an attempt advances during a click.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoalAction {
+    /// Read the latest status.
+    Get,
+    /// Stop the current attempt and keep the objective.
+    Pause {
+        /// First turn of this goal.
+        start: TurnId,
+    },
+    /// Disarm the goal and remove it from the active conversation view.
+    Clear {
+        /// First turn of this goal.
+        start: TurnId,
+    },
+}
+
+/// A turn number is meaningful only within the submitting parent session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TeamLink {
+    /// Prior team turn in this session.
+    pub turn: u32,
+    /// Restore the unfinished read-only schedule instead of starting a fresh goal.
+    pub resume: bool,
+}
+
+/// Per-run resource policy. Model slots are shared across active teams.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct TeamLimits {
+    /// Maximum participant requests including format corrections.
+    pub max_calls: u32,
+    /// Optional input plus output threshold checked between calls.
+    pub max_tokens: Option<u32>,
+    /// Optional model time threshold, excluding time waiting for approvals or slots.
+    pub max_seconds: Option<u32>,
+    /// Concurrent team participants for one model on this server.
+    pub slots: u32,
+}
+
+impl Default for TeamLimits {
+    fn default() -> Self {
+        // Eight activations, each with four operations, a report and one possible
+        // format correction. Keep the previous per-turn ceiling and one local slot.
+        Self {
+            max_calls: 48,
+            max_tokens: None,
+            max_seconds: None,
+            slots: 1,
+        }
+    }
+}
+
+/// Who can communicate and who owns the final answer.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamMode {
+    /// A lead assigns work and synthesizes independent reports.
+    Centralized,
+    /// Peers communicate directly and return individual reports.
+    Swarm,
+    /// A lead coordinates and peers can also exchange messages.
+    #[default]
+    Hybrid,
+}
+
+/// Workspace capabilities requested for one team turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamAccess {
+    /// Workers can search and read project files.
+    Inspect,
+    /// One implementer may edit previously read files. The reviewer is read-only.
+    Edit,
 }
 
 /// Which sessions `session/list` returns, with respect to `session/delete` (Task 12; the
@@ -616,6 +819,7 @@ impl Request {
             Request::CreateSession { .. }
             | Request::ResumeSession { .. }
             | Request::ListSessions { .. }
+            | Request::SearchSessions { .. }
             | Request::CloseSession { .. }
             | Request::DeleteSession { .. }
             | Request::SetMode { .. }
@@ -633,14 +837,23 @@ impl Request {
             // a capability arm docs/design/websearch.md does not name. `mcp/servers` is the
             // same kind of method (daemon-level MCP configuration, no session) and joins it
             // for the same reason.
-            Request::ListModels {} | Request::WebsearchKey(_) | Request::McpServers(_) => {
-                Some(Capability::Models)
-            }
-            Request::SubmitTurn { .. } => Some(Capability::TurnExecution),
+            Request::ListModels {}
+            | Request::WarmModel { .. }
+            | Request::WebsearchKey(_)
+            | Request::McpServers(_) => Some(Capability::Models),
+            Request::SubmitTurn { .. }
+            | Request::SubmitGoal { .. }
+            | Request::ControlGoal { .. }
+            | Request::SubmitTeam { .. }
+            | Request::TeamMode { .. }
+            | Request::TeamActivity { .. } => Some(Capability::TurnExecution),
             Request::Steer { .. } | Request::Interrupt { .. } => Some(Capability::Steering),
             // `workspace/undoRestore` is the other half of the workspace-snapshot surface
             // `turn/diff` reads — it drives the same `vcs` crate — so it joins that arm.
-            Request::TurnDiff { .. } | Request::UndoRestore { .. } => Some(Capability::Diffs),
+            Request::TurnDiff { .. }
+            | Request::PreviewTurn { .. }
+            | Request::CompareTest { .. }
+            | Request::UndoRestore { .. } => Some(Capability::Diffs),
             Request::Compact { .. } => Some(Capability::Compaction),
             // `question/respond` is `approval/respond`'s sibling — the human answering something
             // a blocked turn asked — and joins its arm: no capability the spec does not name.
@@ -672,7 +885,10 @@ impl Request {
             Request::Initialize { .. } => None,
             Request::CreateSession { .. } => None,
             Request::ResumeSession { session } => Some(session),
-            Request::ListSessions { .. } => None,
+            Request::ListSessions { .. }
+            | Request::SearchSessions { .. }
+            | Request::TeamMode { .. }
+            | Request::TeamActivity { .. } => None,
             Request::CloseSession { session, .. } => Some(session),
             Request::DeleteSession { session } => Some(session),
             Request::Append { session, .. } => Some(session),
@@ -682,7 +898,15 @@ impl Request {
             Request::Subscribe { session, .. } => Some(session),
             Request::Unsubscribe { session } => Some(session),
             Request::ListModels {} => None,
-            Request::SubmitTurn { session, .. } => Some(session),
+            Request::WarmModel { session, .. }
+            | Request::PreviewTurn { session, .. }
+            | Request::CompareTest { session, .. } => Some(session),
+            Request::SubmitGoal { session, .. } | Request::ControlGoal { session, .. } => {
+                Some(session)
+            }
+            Request::SubmitTurn { session, .. } | Request::SubmitTeam { session, .. } => {
+                Some(session)
+            }
             Request::Steer { session, .. } => Some(session),
             Request::Interrupt { session } => Some(session),
             Request::TurnDiff { session, .. } => Some(session),
@@ -728,6 +952,15 @@ impl Request {
             Request::Subscribe { .. } => "stream/subscribe",
             Request::Unsubscribe { .. } => "stream/unsubscribe",
             Request::ListModels {} => "models/list",
+            Request::WarmModel { .. } => "models/warm",
+            Request::CompareTest { .. } => "turn/compare",
+            Request::PreviewTurn { .. } => "turn/preview",
+            Request::SearchSessions { .. } => "session/search",
+            Request::SubmitGoal { .. } => "goal/submit",
+            Request::ControlGoal { .. } => "goal/control",
+            Request::SubmitTeam { .. } => "team/submit",
+            Request::TeamActivity { .. } => "team/activity",
+            Request::TeamMode { .. } => "team/mode",
             Request::SubmitTurn { .. } => "turn/submit",
             Request::Steer { .. } => "turn/steer",
             Request::Interrupt { .. } => "turn/interrupt",
@@ -781,6 +1014,15 @@ impl Request {
         "approval/remembered",
         "session/fork",
         "workspace/undoRestore",
+        "models/warm",
+        "turn/compare",
+        "turn/preview",
+        "team/activity",
+        "team/mode",
+        "team/submit",
+        "goal/submit",
+        "goal/control",
+        "session/search",
     ];
 
     /// Membership in [`Request::METHODS`]. Transport uses this to tell `-32601` (no such
@@ -900,10 +1142,51 @@ mod tests {
             ),
             (Request::ListModels {}, "models/list"),
             (
+                Request::SubmitGoal {
+                    session: SessionId::new("s1"),
+                    request: GoalRequest::Resume { turn: TurnId(0) },
+                },
+                "goal/submit",
+            ),
+            (
+                Request::ControlGoal {
+                    session: SessionId::new("s1"),
+                    action: GoalAction::Get,
+                },
+                "goal/control",
+            ),
+            (
+                Request::TeamActivity {
+                    before: None,
+                    include_hidden: false,
+                },
+                "team/activity",
+            ),
+            (
+                Request::TeamMode {
+                    mode: Some(crate::TeamMode::Swarm),
+                    limits: None,
+                },
+                "team/mode",
+            ),
+            (
+                Request::SubmitTeam {
+                    session: SessionId::new("s1"),
+                    mode: crate::TeamMode::Hybrid,
+                    continuation: None,
+                    access: None,
+                    checks: None,
+                    goal: "hi".into(),
+                    effort: None,
+                },
+                "team/submit",
+            ),
+            (
                 Request::SubmitTurn {
                     session: SessionId::new("s1"),
                     content: vec![ContentBlock::text("hi")],
                     effort: None,
+                    checks: None,
                     skills: vec![SkillInvocation {
                         name: "code-review".to_string(),
                         arguments: Some("--strict".to_string()),
@@ -1030,13 +1313,44 @@ mod tests {
                 },
                 "workspace/undoRestore",
             ),
+            (
+                Request::WarmModel {
+                    session: SessionId::new("s1"),
+                    unload: false,
+                },
+                "models/warm",
+            ),
+            (
+                Request::CompareTest {
+                    session: SessionId::new("s1"),
+                    turn: TurnId(1),
+                    command: "python3 -B -m unittest -v".into(),
+                    path: "test_example.py".into(),
+                    test: "test_case".into(),
+                },
+                "turn/compare",
+            ),
+            (
+                Request::PreviewTurn {
+                    session: SessionId::new("s1"),
+                    turn: TurnId(1),
+                },
+                "turn/preview",
+            ),
+            (
+                Request::SearchSessions {
+                    query: "noon".into(),
+                    sessions: vec![SessionId::new("s1")],
+                },
+                "session/search",
+            ),
         ]
     }
 
     #[test]
     fn every_request_variant_round_trips() {
         let variants = all_variants();
-        assert_eq!(variants.len(), 29, "Request has 29 variants");
+        assert_eq!(variants.len(), 38, "Request has 38 variants");
         let requests: Vec<Request> = variants.into_iter().map(|(r, _)| r).collect();
         let json = serde_json::to_string(&requests).unwrap();
         let round_tripped: Vec<Request> = serde_json::from_str(&json).unwrap();
@@ -1085,6 +1399,7 @@ mod tests {
                 session: SessionId::new("s1"),
                 content: vec![],
                 effort: None,
+                checks: None,
                 skills: vec![],
             }
             .capability(),
@@ -1261,6 +1576,11 @@ mod tests {
             let is_not_yet_served = matches!(
                 method,
                 "turn/submit"
+                    | "goal/submit"
+                    | "goal/control"
+                    | "team/submit"
+                    | "team/activity"
+                    | "team/mode"
                     | "turn/steer"
                     | "turn/interrupt"
                     | "turn/compact"
@@ -2035,6 +2355,9 @@ mod tests {
             "websearch/key",
             // Daemon-level: the user-scope server file belongs to the daemon too.
             "mcp/servers",
+            "session/search",
+            "team/mode",
+            "team/activity",
             // Daemon-level: what "Allow always" remembered belongs to the state directory.
             "approval/remembered",
         ]
@@ -2115,6 +2438,7 @@ mod tests {
                 session: SessionId::new("s1"),
                 content: vec![],
                 effort: None,
+                checks: None,
                 skills: vec![],
             }
         );
@@ -2129,6 +2453,7 @@ mod tests {
             session: SessionId::new("s1"),
             content: vec![ContentBlock::text("hi")],
             effort: None,
+            checks: None,
             skills: vec![
                 SkillInvocation {
                     name: "code-review".to_string(),

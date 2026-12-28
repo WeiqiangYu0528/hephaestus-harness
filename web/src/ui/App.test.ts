@@ -436,16 +436,16 @@ describe("gridTemplateColumnsFor -- the plan's track list", () => {
     expect(gridTemplateColumnsFor({ sidebarIsColumn: false, benchIsColumn: false })).toBe("minmax(0, 1fr)");
   });
 
-  it("a sidebar column is `clamp(260px, 24vw, 340px)`", () => {
-    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: false })).toBe("clamp(260px, 24vw, 340px) minmax(0, 1fr)");
+  it("a sidebar column is `clamp(240px, 20vw, 280px)`", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: false })).toBe("clamp(240px, 20vw, 280px) minmax(0, 1fr)");
   });
 
-  it("a bench column is 360px", () => {
-    expect(gridTemplateColumnsFor({ sidebarIsColumn: false, benchIsColumn: true })).toBe("minmax(0, 1fr) 360px");
+  it("a bench column is 332px", () => {
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: false, benchIsColumn: true })).toBe("minmax(0, 1fr) 332px");
   });
 
   it("both, in DOM order: sidebar | main | bench", () => {
-    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: true })).toBe("clamp(260px, 24vw, 340px) minmax(0, 1fr) 360px");
+    expect(gridTemplateColumnsFor({ sidebarIsColumn: true, benchIsColumn: true })).toBe("clamp(240px, 20vw, 280px) minmax(0, 1fr) 332px");
   });
 });
 
@@ -720,21 +720,21 @@ function renderHeader(overrides: Partial<HeaderProps> = {}): string {
   );
 }
 
-describe("Header -- the 44px strip", () => {
-  it("is the window drag region: 44px tall, 26px side padding, page surface, no bottom border", () => {
+describe("Header -- the 56px strip", () => {
+  it("is the window drag region: 56px tall, 26px side padding, page surface, no bottom border", () => {
     const markup = renderHeader();
-    for (const token of ["drag-region", "h-[44px]", "px-[26px]", "bg-surface-page", "items-center", "gap-3", "shrink-0"]) {
+    for (const token of ["drag-region", "h-[56px]", "px-[26px]", "bg-surface-page", "items-center", "gap-3", "shrink-0"]) {
       expect(markup).toContain(token);
     }
     expect(markup).not.toContain("border-b");
   });
 
-  it("shows the title (bold, 13px) over the subtitle (grey, 11px)", () => {
+  it("shows the title (bold, 15px) over the subtitle (grey, 12px)", () => {
     const markup = renderHeader();
     expect(markup).toContain(">Cloudflare in project<");
     expect(markup).toContain(">commander · Connected<");
-    expect(markup).toMatch(/<h1[^>]*text-\[13px\][^>]*font-semibold[^>]*text-strong[^>]*>/);
-    expect(markup).toMatch(/<p[^>]*text-\[11px\][^>]*text-muted[^>]*>/);
+    expect(markup).toMatch(/<h1[^>]*text-\[15px\][^>]*font-semibold[^>]*text-strong[^>]*>/);
+    expect(markup).toMatch(/<p[^>]*text-\[12px\][^>]*text-muted[^>]*>/);
   });
 
   it("THE BENCH TOGGLE is the one element on the page carrying data-bench-toggle (Electron's ⌘B clicks it), reading `closed`", () => {
@@ -757,12 +757,12 @@ describe("Header -- the 44px strip", () => {
     expect(markup).not.toContain('role="menu"');
   });
 
-  it("both right-hand buttons are 28px round hairline buttons with 16px icons", () => {
+  it("both right-hand buttons are 32px toolbar targets with distinct icons", () => {
     const markup = renderHeader();
-    expect(markup.match(/h-\[28px\] w-\[28px\]/g)?.length).toBe(2);
-    expect(markup.match(/rounded-full border border-rule/g)?.length).toBe(2);
+    expect(markup.match(/size-8/g)?.length).toBe(2);
+    expect(markup.match(/rounded-lg/g)?.length).toBe(2);
     expect(markup.match(/hover:bg-surface-field/g)?.length).toBe(2);
-    expect(markup.match(/width="16"/g)?.length).toBe(2);
+    expect(markup.match(/<svg[^>]*width="1[89]"/g)?.length).toBe(2);
   });
 
   it("with the sidebar seated as a column the strip has no spacer and no `show sessions` toggle", () => {

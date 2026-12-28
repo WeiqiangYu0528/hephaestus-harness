@@ -187,6 +187,11 @@ describe("workLabel -- one verb phrase per kind of work, in order of first appea
     expect(label("bash", "bash", "bash")).toBe("Ran commands");
   });
 
+  it("keeps incomplete search results visible on a collapsed group", () => {
+    const partial = tool("glob", { kind: "ok", preview: ["a", "b", "c"], partialSearch: true });
+    expect(workLabel([partial, tool("grep")])).toBe("Searched · some paths were unreadable");
+  });
+
   it("grep and glob are both 'Searched', alone or together", () => {
     expect(label("grep")).toBe("Searched");
     expect(label("glob")).toBe("Searched");

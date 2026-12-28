@@ -29,6 +29,7 @@ export interface Connected {
   readonly schemaVersion: number;
   readonly serverVersion: string;
   readonly workspace: string | null;
+  readonly suggestedCheck?: string;
   /** The daemon's own report of the web bundle build-id it would serve (maintainer ruling
    * 2026-08-30, replacing the retired first-observed-`server_version` heuristic) --
    * `runtime/supervisor.ts`'s `checkBuildId` is the one place this is compared against
@@ -359,6 +360,7 @@ export class ConnectionRuntime {
         schemaVersion: response.schema_version,
         serverVersion: response.server_version,
         workspace: response.workspace,
+        ...(typeof response.suggested_check === "string" ? { suggestedCheck: response.suggested_check } : {}),
         buildId: response.build_id,
       },
     });

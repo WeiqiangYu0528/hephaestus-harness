@@ -468,6 +468,9 @@ test.describe("flow 3g: a draft survives the takeover replacing the composer (re
       await expect(composer).toBeVisible();
       const draft = "Actually, do not run that";
       await composer.fill(draft);
+      await page.getByRole("button", { name: "Verification checks" }).click();
+      const checks = page.getByRole("textbox", { name: "Verification checks" });
+      await checks.fill("git diff --check");
       await expect(composer).toHaveValue(draft);
 
       // Back to session A: its pending approval takes the composer's place -- the composer is GONE.
@@ -480,6 +483,7 @@ test.describe("flow 3g: a draft survives the takeover replacing the composer (re
       await sidebar.locator('li[data-session-active="false"] button').first().click();
       await expect(root).toHaveAttribute("data-approval", "none");
       await expect(page.getByRole("textbox", { name: "message" })).toHaveValue(draft);
+      await expect(checks).toHaveValue("git diff --check");
     } finally {
       await daemon.stop();
     }

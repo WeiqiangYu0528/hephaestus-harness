@@ -40,12 +40,16 @@ test.describe("flow 6: interrupt", () => {
 
       // `ControlEvent::Interrupt` ends the turn as `TurnEndReason::Aborted`, NEVER
       // `Interrupted` (`crates/core/src/controls.rs`'s own doc: `Interrupted` is
-      // crash-recovery-only) -- rendered with its own distinct wording, "you stopped it"
+      // crash-recovery-only) -- rendered with its own distinct wording, "Stopped"
       // (`runtime/reducer.ts`'s `turnNoteText`), never sharing text with `Interrupted`.
       await expect(root).toHaveAttribute("data-turn", "idle");
       const turnNote = page.locator('[data-chat-kind="turn_note"]').last();
-      await expect(turnNote).toContainText("you stopped it");
+      await expect(turnNote).toContainText("Stopped");
       await expect(turnNote).toHaveAttribute("data-turn-end-reason", "aborted");
+      await expect(root).toHaveAttribute("data-session-status", "ready");
+      await expect(page.locator('[data-chat-kind="turn_note"]')).toHaveCount(1);
+      await expect(page.getByText(/interrupting…|next step boundary|Stopping…/)).toHaveCount(0);
+      await expect(page.locator('[data-chat-kind="streaming"]')).toHaveCount(0);
 
       // The composer is live again -- unaffected, still the same element, still accepting text.
       await expect(composer).toBeVisible();
@@ -292,7 +296,7 @@ test.describe("flow: a second browser context observes another client's turn (F9
       await expect(root2).toHaveAttribute("data-turn", "idle");
       await expect(root1).toHaveAttribute("data-turn", "idle");
       const turnNote1 = page.locator('[data-chat-kind="turn_note"]').last();
-      await expect(turnNote1).toContainText("you stopped it");
+      await expect(turnNote1).toContainText("Stopped");
     } finally {
       await context2.close();
       await daemon.stop();

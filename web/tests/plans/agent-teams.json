@@ -1,0 +1,45 @@
+{
+  "turns": [
+    {
+      "steps": [
+        { "blocks": ["{\"report\":\"Hybrid brief\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Initial analysis\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Review\",\"send\":[{\"to\":\"analyst\",\"text\":\"Private peer challenge\"}]}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Updated analysis\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Combined after review\"}"], "stop_reason": "end_turn" }
+      ]
+    },
+    {
+      "steps": [
+        { "blocks": ["{\"report\":\"First peer\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Second peer\"}"], "stop_reason": "end_turn" }
+      ]
+    },
+    {
+      "steps": [
+        { "blocks": ["{\"report\":\"Independent assignments\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"One finding\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Another finding\"}"], "stop_reason": "end_turn" },
+        { "blocks": ["{\"report\":\"Combined independent results\"}"], "stop_reason": "end_turn" }
+      ]
+    },
+    {
+      "steps": [
+        { "blocks": ["Ordinary reply"], "stop_reason": "end_turn" }
+      ]
+    },
+    {
+      "steps": [
+        {
+          "tool_calls": [
+            { "id": "task-1", "name": "task", "args": { "description": "Review the estimate", "prompt": "Check the estimate." } }
+          ],
+          "stop_reason": "tool_use"
+        },
+        { "blocks": ["Received the audit"], "stop_reason": "end_turn" }
+      ]
+    },
+    { "steps": [{ "blocks": ["Validation only"], "stop_reason": "end_turn" }] },
+    { "steps": [{ "blocks": ["The estimate is consistent."], "stop_reason": "end_turn" }] }
+  ]
+}

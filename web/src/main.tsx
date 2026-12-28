@@ -141,6 +141,9 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
             case "stream/event":
               store.dispatch({ type: "stream_event", event: routed.value.params.event });
               return;
+            case "turn/progress":
+              store.dispatch({ type: "turn_progress", ...routed.value.params });
+              return;
             case "approval/request":
               store.dispatch({
                 type: "approval_request",
@@ -187,7 +190,7 @@ function connectAttempt(sessionSecret: string): ConnectAttempt {
           // `question/respond`), already ported to `runtime/slot.ts` for `Slot` itself to use
           // the same way.
           if (isControlMethod(routed.pending.method)) {
-            store.dispatch({ type: "control_reply", method: routed.pending.method, outcome: routed.outcome });
+            store.dispatch({ type: "control_reply", ...routed.pending, outcome: routed.outcome });
           } else {
             store.dispatch({ type: "rpc_reply", outcome: routed.outcome });
           }

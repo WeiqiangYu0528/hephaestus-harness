@@ -46,11 +46,11 @@ test.describe("flow: the sidebar (spec §6.2)", () => {
     // which also carry this attribute for their own reasons.
     await expect(page.locator("[data-conn]")).toHaveAttribute("data-session-status", "ready");
 
-    // A draft nobody has sent yet -- `ui/Composer.tsx`'s own local React state, never part of
-    // `AppState` (Task 15 test 10, and this task's packet's own ruling: "switching a session
-    // resets turn, queue, transcript, chat, tokens and scroll -- but not the composer draft").
     const composer = page.getByRole("textbox", { name: "message" });
     await composer.fill("a draft nobody sent yet");
+    const checks = page.getByRole("textbox", { name: "Verification checks" });
+    await page.getByRole("button", { name: "Verification checks" }).click();
+    await checks.fill("python3 -B -m unittest -v\ngit diff --check");
 
     await sidebar.getByRole("button", { name: "new session" }).click();
 
@@ -63,8 +63,12 @@ test.describe("flow: the sidebar (spec §6.2)", () => {
     const activeRow = sidebar.locator('li[data-session-active="true"]');
     await expect(activeRow).toHaveAttribute("data-session-status", "ready");
 
-    // THE DRAFT SURVIVED THE SWITCH -- untouched, byte for byte.
-    await expect(composer).toHaveValue("a draft nobody sent yet");
+    await expect(composer).toHaveValue("");
+    await expect(checks).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "send message" })).toBeDisabled();
+    await composer.fill("separate workshop task");
+    await page.getByRole("button", { name: "Verification checks" }).click();
+    await checks.fill("npm test");
 
     // Switching BACK to the original session (a real `stream/unsubscribe` -> `session/resume`
     // -> `stream/subscribe` chain, sequential) also preserves it. The row's FIRST button is
@@ -72,6 +76,13 @@ test.describe("flow: the sidebar (spec §6.2)", () => {
     await inactiveRow.locator("button").first().click();
     await expect(page.locator('li[data-session-active="true"]')).toHaveCount(1);
     await expect(composer).toHaveValue("a draft nobody sent yet");
+    await expect(checks).toHaveValue("python3 -B -m unittest -v\ngit diff --check");
+    await inactiveRow.locator("button").first().click();
+    await expect(composer).toHaveValue("separate workshop task");
+    await expect(checks).toHaveValue("npm test");
+    await inactiveRow.locator("button").first().click();
+    await expect(composer).toHaveValue("a draft nobody sent yet");
+    await expect(checks).toHaveValue("python3 -B -m unittest -v\ngit diff --check");
 
     // Closing the (now inactive, other) session keeps the sidebar open and refreshes it in
     // place -- never navigating away from whatever is on screen.

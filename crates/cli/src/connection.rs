@@ -492,6 +492,7 @@ mod tests {
             schema_version: 0,
             capabilities: Capabilities::v1_without_loop(),
             workspace: None,
+            suggested_check: None,
             build_id: None,
         }
     }
@@ -620,7 +621,9 @@ mod tests {
                 Notification::ApprovalResolved { .. } => {
                     panic!("unexpected resolved notification")
                 }
-                Notification::QuestionRequest { .. } | Notification::QuestionResolved { .. } => {
+                Notification::QuestionRequest { .. }
+                | Notification::QuestionResolved { .. }
+                | Notification::TurnProgress { .. } => {
                     panic!("unexpected question notification")
                 }
             })
@@ -857,7 +860,8 @@ mod tests {
                         panic!("unexpected resolved notification")
                     }
                     Notification::QuestionRequest { .. }
-                    | Notification::QuestionResolved { .. } => {
+                    | Notification::QuestionResolved { .. }
+                    | Notification::TurnProgress { .. } => {
                         panic!("unexpected question notification")
                     }
                 },

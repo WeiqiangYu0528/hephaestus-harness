@@ -12,6 +12,11 @@
 //
 // Pure, no React, no IO (Global Constraint 14's `projection/` row) -- `ui/Transcript.tsx` is
 // the one place a `ChatItem[]` becomes JSX.
+import { setupLabel } from "./setup";
+import { LiveChanges } from "./liveChanges";
+import { processFailed, toolTiming, type ToolTiming } from "./toolExecution";
+import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
+import type { CheckProcess } from "../wire/generated/CheckProcess";
 import { assertNever } from "../wire/assertNever";
 import { census } from "../wire/census";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
@@ -41,8 +46,11 @@ import type { ToolResult } from "../wire/generated/ToolResult";
 import type { TurnEndReason } from "../wire/generated/TurnEndReason";
 import type { TurnId } from "../wire/generated/TurnId";
 import type { UserOrigin } from "../wire/generated/UserOrigin";
+import type { Verification } from "../wire/generated/Verification";
 import type { VcsStatus } from "../wire/generated/VcsStatus";
-import { argsSummary, isRecord, previewOf, textOf, truncateSummary } from "./tools";
+import { recoveryWarning } from "./recovery";
+import { cardSummary, isRecord, partialSearch, previewOf, splitOutput, textOf, type OutputRemainder } from "./tools";
+import type { SanitizeFlags } from "./sanitize";
 
 // ---------------------------------------------------------------------------------------
 // ChatImage (chat.rs's `ChatImage`) -- mime + pixel dimensions, PLUS the hash (gui.md §8 item 7,
@@ -89,7 +97,7 @@ function thinkingOf(blocks: readonly ContentBlock[]): string {
 
 export type ToolCardState =
   | { readonly kind: "running" }
-  | { readonly kind: "ok"; readonly preview: readonly string[] }
+  | { readonly kind: "ok"; readonly preview: readonly string[]; readonly partialSearch?: true }
   | { readonly kind: "failed"; readonly message: string }
   | { readonly kind: "skipped"; readonly reason: SyntheticReason; readonly message: string };
 
@@ -118,8 +126,14 @@ export interface ChildInfo {
 
 export interface ToolCard {
   readonly call: ToolCallId;
+  readonly step?: StepId;
+  readonly slot?: number;
+  readonly approval?: ApprovalDecision;
+  readonly decidedElsewhere?: boolean;
   readonly name: string;
   readonly summary: string;
+  readonly summaryFlags?: SanitizeFlags;
+  readonly moreOutput?: OutputRemainder;
   readonly state: ToolCardState;
   /** 1-based ordinal among the tool calls dispatched within THIS card's turn, in dispatch
    * order -- resets to 1 at the first call declared by each new `TurnId` (the mockup's `01 —
@@ -128,24 +142,12 @@ export interface ToolCard {
    * -- the same order `ChatLog` already pushes the cards in, so this is a label on an ordering
    * the log already had, not a new one. */
   readonly index: number;
-  /** Wall-clock milliseconds between this call's own `ToolCallDispatched` journal entry and the
-   * `ToolResult` that resolved it, both read from their EVENT ENVELOPE's `at` (never a client
-   * clock) -- `null` while the card is still `running`, and `null` (never a lied-about `0`) if
-   * the dispatch timestamp genuinely never reached this log (e.g. a session resumed from a point
-   * after the dispatch already happened). See `ChatLog`'s `dispatchedAt`/`consumeDurationMs` for
-   * why `ToolCallDispatched` -- not the shared `AssistantMessage` -- is the anchor: it is the one
-   * event stamped per-call, at the moment the harness actually appended THIS call's dispatch
-   * (`crates/core/src/step.rs`'s per-call `clock.now()` in the post-`AssistantMessage` flush
-   * loop), rather than one timestamp shared by every call the step declared. Honesty note: for
-   * the three speculation-safe tools (`read`/`grep`/`glob`), physical execution can start before
-   * `ToolCallDispatched` is even appended (core spec: dispatch logging is deferred until after
-   * the `AssistantMessage` lands) -- this duration is therefore a lower bound on wall time for
-   * those three, not a lie, just the latest the log can honestly claim to know. */
+  /** Tool execution only. Approval is reported independently. */
   readonly durationMs: number | null;
-  /** The call's exit code, when the wire genuinely carries one as a STRUCTURED field -- see
-   * {@link exitCodeOf}'s own doc for the investigation. It never does today (`ToolOutcome` has
-   * exactly `Ok{content}` / `Failed{class,message}` / `Synthetic{reason,message}`, none of which
-   * has an exit-code field), so this is always `null`, never a fabricated `0`. */
+  readonly waitingApproval?: boolean;
+  readonly approvalMs?: number | null;
+  readonly process?: CheckProcess | null;
+  /** Derived only from an observed process exit, never command output. */
   readonly exitCode: number | null;
   /** `null` for every card except a `task` call that has seen its own `ChildSpawned` (subagents.md
    * §10.1 item 1) -- set once, by `applyJournal`'s `child_spawned` case, and updated in place
@@ -239,6 +241,9 @@ export type ChatItem = Stamped<
     }
   | {
       readonly kind: "assistant";
+      readonly answerTurn?: TurnId;
+      /** Journal deltas kept for reading after Stop. No committed assistant message. */
+      readonly partial?: true;
       readonly thinking: string;
       readonly text: string;
       readonly images: readonly ChatImage[];
@@ -282,6 +287,12 @@ export type ChatItem = Stamped<
    * module's own doc comment states the same separation from the other direction). */
   | {
       readonly kind: "workspace_snapshotted";
+      /** Outputs only from a failed exact check in this snapshot. */
+      readonly failures?: readonly string[];
+      readonly verification?: Verification & {
+        readonly end: TurnEndReason | null;
+        readonly historical: boolean;
+      };
       readonly turn: TurnId;
       readonly status: VcsStatus;
       readonly files: readonly FileChange[];
@@ -383,46 +394,28 @@ function isUser(item: ChatItem): item is Extract<ChatItem, { kind: "user" }> {
   return item.kind === "user";
 }
 
-/** `ToolOutcome` -> `ToolCardState` (chat.rs's own `match &result.outcome` inside
- * `resolve_tool`). A free function, not inlined into `resolveTool`, specifically so every
- * branch can `return` -- Task 11's own "Done" criterion bans a `default` arm on a closed set
- * in this file, and TypeScript only narrows a discriminant to `never` after an exhaustive
- * switch with no `default` when every case actually exits (`return`/`throw`), not merely
- * `break`s out of a shared assignment. */
-function toolCardStateFrom(name: string, outcome: ToolOutcome): ToolCardState {
+/** Keep previews and omitted lines separate from command status. A process
+ * failure still has normal output, and timeouts can have partial output. */
+function toolCardResult(name: string, outcome: ToolOutcome, process: CheckProcess | null): Pick<ToolCard, "state" | "moreOutput"> {
   switch (outcome.status) {
-    case "ok":
-      return { kind: "ok", preview: previewOf(name, outcome.content) };
-    case "failed":
-      return { kind: "failed", message: outcome.message };
+    case "ok": {
+      if (name === "read") return { state: { kind: "ok", preview: previewOf(name, outcome.content) } };
+      const text = textOf(outcome.content);
+      const { preview, ...rest } = splitOutput(text);
+      if (partialSearch(name, text)) {
+        return { ...rest, state: { kind: "ok", preview, partialSearch: true } };
+      }
+      return processFailed(process)
+        ? { ...rest, state: { kind: "failed", message: preview.join("\n") } }
+        : { ...rest, state: { kind: "ok", preview } };
+    }
+    case "failed": {
+      if (name !== "bash") return { state: { kind: "failed", message: outcome.message } };
+      const { preview, ...rest } = splitOutput(outcome.message);
+      return { ...rest, state: { kind: "failed", message: preview.join("\n") } };
+    }
     case "synthetic":
-      return { kind: "skipped", reason: outcome.reason, message: outcome.message };
-  }
-  return assertNever(outcome);
-}
-
-/** `ToolOutcome` -> exit code, honestly. INVESTIGATION (task brief's own instruction to
- * investigate before plumbing anything): `crates/events/src/surface.rs`'s `ToolOutcome` has
- * exactly three variants -- `Ok { content: Vec<ContentBlock> }`, `Failed { class, message }`,
- * `Synthetic { reason, message }` -- and NONE carries a structured exit-code field. `bash`
- * (`crates/tools/src/tools/bash.rs::assemble_body`) embeds a call's exit status as a TRAILING
- * TEXT LINE inside the `Ok` outcome's own `ContentBlock::Text` body -- `"[exit N]"`,
- * `"[no output; exit 0]"`, or `"[killed by signal N]"` -- which is genuinely present in the log,
- * but only as prose the model reads, not as a field the wire types expose. This function
- * deliberately does NOT text-mine that convention: another tool's own output could coincidentally
- * end in a bracketed line of the same shape, so parsing it here would be inventing structure the
- * wire never promised, not reporting a fact it did. Until `ToolOutcome::Ok` (or a bash-specific
- * variant) grows a real field, this returns `null` for every outcome -- proven by this module's
- * own test (`exitCodeOf never returns non-null for any current ToolOutcome variant`) so the
- * absence is asserted, not merely assumed. The switch (not a lookup table) matches
- * `toolCardStateFrom`'s own style for the same closed union, immediately above.
- */
-export function exitCodeOf(outcome: ToolOutcome): number | null {
-  switch (outcome.status) {
-    case "ok":
-    case "failed":
-    case "synthetic":
-      return null;
+      return { state: { kind: "skipped", reason: outcome.reason, message: outcome.message } };
   }
   return assertNever(outcome);
 }
@@ -446,18 +439,10 @@ function strategyOf(cause: ShadowCause): CompactionStrategy | null {
   return assertNever(cause);
 }
 
-/** `task` call args (subagents.md §7.2: `{ description, prompt, model? }`) -> the `description`
- * field alone, bounded the same way `argsSummary` bounds every other server-authored args field
- * (`truncateSummary`) -- a model-controlled string reaching a card is not exempt from the bound
- * just because this path skips `argsSummary` itself (that function's `bash`/`read`/`write`/
- * `edit` arms don't know about `task`, and adding a fifth arm there for a field this module
- * consumes at a completely different TIME -- dispatch, stashed, then read back at `ChildSpawned`
- * -- would be a worse fit than a small sibling function here). `""` for anything that is not a
- * record with a string `description` (a malformed or absent args value), never a thrown error --
- * the same honest-empty shape `exitCodeOf`'s `null` and `consumeDurationMs`'s `null` already
- * use for "the wire genuinely does not carry this," not a fabricated placeholder. */
+/** Preserve the original description for strict validation before the card
+ * adds a truncation marker. */
 function descriptionOf(args: unknown): string {
-  return isRecord(args) && typeof args.description === "string" ? truncateSummary(args.description) : "";
+  return isRecord(args) && typeof args.description === "string" ? args.description : "";
 }
 
 // ---------------------------------------------------------------------------------------
@@ -574,7 +559,7 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
   steering_drained: "hidden",
   steering_dropped: "hidden",
   error_occurred: "shown",
-  retry_scheduled: "shown",
+  retry_scheduled: "hidden", // transient status in the transcript, permanent details in Trace
   recovery_applied: "shown",
   // compaction-plan.md Task 12 (compaction.md §9.1 item 3): `compaction_started` now pushes the
   // "compacting" item, so it moves "hidden" -> "shown"; `compaction_rejected` now pushes a
@@ -628,7 +613,7 @@ const JOURNAL_TABLE: { readonly [K in JournalEvent["type"]]: "hidden" | "shown" 
 };
 census(JOURNAL_TABLE, JOURNAL_KINDS, "chat.ts JOURNAL_TABLE");
 
-/** The count `JOURNAL_TABLE` actually carries -- exported so a test can assert `22` without
+/** The count `JOURNAL_TABLE` actually carries -- exported so a test can assert `23` without
  * re-deriving it by hand (mirroring how the Rust side derives its own count from
  * `JournalEvent::VARIANTS`/`NAMES` rather than a hand-typed literal).
  *
@@ -645,7 +630,17 @@ export const SHOWN_JOURNAL_COUNT = Object.values(JOURNAL_TABLE).filter((v) => v 
 // ---------------------------------------------------------------------------------------
 
 export class ChatLog {
+  readonly liveChanges = new LiveChanges();
   private itemsArr: ChatItem[] = [];
+  private pendingSnapshot: TurnId | null = null;
+
+  /** TurnEnded can precede the workspace capture. Never reuse the previous
+   * manifest during that gap. */
+  awaitingSnapshot(): boolean {
+    return this.pendingSnapshot !== null;
+  }
+
+  private lastEnd: { turn: TurnId; reason: TurnEndReason } | null = null;
   /** Positions into `itemsArr` of `User` items still `pending`, oldest first (chat.rs:194's
    * `Vec<usize>`, ported as an index array on purpose -- not the "porting hazard" the packet
    * names (see `removeStreaming` below), which is specifically about `remove_streaming` having
@@ -693,12 +688,13 @@ export class ChatLog {
   private nextToolIndex = 1;
 
   /** `call` -> the envelope `at` its own `ToolCallDispatched` journal entry carried, held only
-   * until the matching `ToolResult` consumes it (`consumeDurationMs`) -- or forever, for a call
+   * until the matching `ToolResult` consumes it (`resolveTool`) -- or forever, for a call
    * whose result never arrives, bounded by the session's total call count, never growing inside
    * one open call. A plain array, not a `Map` (Global Constraint 9's array-based convention
    * through this whole file, e.g. `findStreaming`'s own comment) -- linear scan is fine at the
    * scale of concurrently open tool calls. */
-  private dispatchedAt: Array<{ readonly call: ToolCallId; readonly at: Timestamp }> = [];
+  private failedCommands = new Map<string, string>();
+  private dispatchedAt: Array<ToolTiming & { readonly call: ToolCallId; readonly step: StepId; readonly slot: number }> = [];
 
   /** `call` -> that `task` call's own `args`, held only until its `ChildSpawned` consumes it
    * (`consumeTaskDescription`, subagents.md §10.1 item 1) -- the same "consume, don't merely
@@ -989,31 +985,19 @@ export class ChatLog {
     return undefined;
   }
 
-  /** Consumes (removes) `call`'s recorded `ToolCallDispatched` timestamp, if any, returning the
-   * elapsed milliseconds to `resolvedAt` -- or `null` if this log never saw that call's dispatch
-   * (a genuinely missing timestamp, e.g. a session resumed mid-log), never a fabricated `0`.
-   * "Consumes" (splices out) rather than merely reads, so `dispatchedAt` cannot grow across a
-   * long session by retaining entries for calls that already resolved. */
-  private consumeDurationMs(call: ToolCallId, resolvedAt: Timestamp): number | null {
-    const index = this.dispatchedAt.findIndex((entry) => entry.call === call);
-    if (index === -1) {
-      return null;
-    }
-    const [dispatched] = this.dispatchedAt.splice(index, 1);
-    return dispatched === undefined ? null : resolvedAt - dispatched.at;
-  }
-
-  /** Resolve the card for `result.call` in place -- a reverse scan for the newest still-running
-   * card with that id (chat.rs's `resolve_tool`). A result whose call was never declared
-   * becomes a `notice`, never a dropped frame. `at` is the resolving `ToolResult` event's own
-   * envelope timestamp -- paired against `consumeDurationMs`'s recorded dispatch time to fill
-   * the card's `durationMs`, and `exitCodeOf` fills `exitCode` (always `null` today; see its own
-   * doc). */
+  /** Match the newest still-open card. Do not infer a shell exit from its text. */
+  /** A ChatLog belongs to one session. The provider can reuse call IDs on
+   * later turns. Only an unresolved card in the same step owns a result. */
   private resolveTool(result: ToolResult, at: Timestamp): void {
+    const pending = this.dispatchedAt.findIndex((entry) => entry.call === result.call &&
+      entry.step.turn === result.step.turn && entry.step.step === result.step.step && entry.slot === result.slot);
+    const dispatch = pending < 0 ? undefined : this.dispatchedAt.splice(pending, 1)[0];
     let foundIndex = -1;
     for (let i = this.itemsArr.length - 1; i >= 0; i--) {
       const item = this.itemsArr[i];
-      if (item !== undefined && item.kind === "tool" && item.card.call === result.call && item.card.state.kind === "running") {
+      if (item !== undefined && item.kind === "tool" && item.card.call === result.call &&
+          item.card.step?.turn === result.step.turn && item.card.step.step === result.step.step &&
+          item.card.slot === result.slot && item.card.state.kind === "running") {
         foundIndex = i;
         break;
       }
@@ -1026,16 +1010,24 @@ export class ChatLog {
     if (item === undefined || item.kind !== "tool") {
       return; // unreachable: `foundIndex` was only ever set from a `kind === "tool"` match.
     }
-    const state = toolCardStateFrom(item.card.name, result.outcome);
-    const durationMs = this.consumeDurationMs(result.call, at);
-    const exitCode = exitCodeOf(result.outcome);
-    this.itemsArr[foundIndex] = { ...item, card: { ...item.card, state, durationMs, exitCode } };
+    const timing = dispatch && toolTiming(dispatch, at, result.outcome.status === "synthetic");
+    const process = dispatch?.finished?.process ?? null;
+    const output = toolCardResult(item.card.name, result.outcome, process);
+    if (item.card.name === "bash" && process?.kind === "exited" && process.code !== 0 && result.outcome.status === "ok") {
+      this.failedCommands.set(`${result.step.turn}/${result.step.step}`, textOf(result.outcome.content));
+    }
+    const durationMs = timing?.run?.ms ?? null;
+    const approvalMs = timing?.approvalMs ?? null;
+    const exitCode = process?.kind === "exited" ? process.code : null;
+    this.itemsArr[foundIndex] = { ...item, card: {
+      ...item.card, ...output, durationMs, approvalMs, waitingApproval: false, process, exitCode,
+    } };
   }
 
   /** Consumes (removes) `call`'s stashed `task` args, if any, returning the extracted
    * `description` -- or `""` if this log never saw that call's own dispatch (subagents.md §13
    * Q10's crash scenario: a `ChildSpawned` surviving without the `AssistantMessage` that declared
-   * its call). Mirrors `consumeDurationMs`'s splice-not-read shape, immediately above. */
+   * its call). Mirrors `resolveTool`'s splice-not-read shape, immediately above. */
   private consumeTaskDescription(call: ToolCallId): string {
     const index = this.pendingTaskArgs.findIndex((entry) => entry.call === call);
     if (index === -1) {
@@ -1059,6 +1051,17 @@ export class ChatLog {
       }
     }
     return undefined;
+  }
+
+  /** Approval notifications can precede or follow the journal decision.
+   * Never add a second action to the transcript for an existing tool. */
+  markDecidedElsewhere(call: ToolCallId): boolean {
+    const index = this.findToolCard(call);
+    if (index === undefined) return false;
+    const item = this.itemsArr[index];
+    if (item?.kind !== "tool") return false;
+    this.itemsArr[index] = { ...item, card: { ...item.card, decidedElsewhere: true, waitingApproval: false } };
+    return true;
   }
 
   /** The index of the tool card currently tracking `session` as its child, if any -- a reverse
@@ -1090,6 +1093,7 @@ export class ChatLog {
       return;
     }
     this.highWaterSeq = event.seq;
+    this.liveChanges.apply(event);
     // The seq rail's coordinate, in scope for exactly as long as this one event is being
     // projected -- `finally`, not a trailing assignment, so a throwing arm (`assertNever`'s own
     // `throw`, on a variant this build does not know) cannot leave a stale seq to be stamped
@@ -1114,6 +1118,7 @@ export class ChatLog {
       case "user_message": {
         const text = textOf(surface.content);
         const images = imagesOf(surface.content);
+        if (!images?.length && setupLabel(surface.origin, text)) return;
         // `Steer` joins `Human` (server-crate.md §6.4.5b): a mid-turn steer is the human's own
         // typed line, so it reconciles against the echo the composer already put on screen. Only
         // a `Human` message OPENS a turn (`crates/core/src/turn.rs`'s `origin_for_trigger` stamps
@@ -1130,6 +1135,7 @@ export class ChatLog {
         const text = textOf(surface.content);
         const images = imagesOf(surface.content);
         const streaming = this.findStreaming(surface.step);
+        const answer = surface.calls.length === 0 ? { answerTurn: surface.step.turn } : {};
         if (thinking.length > 0 || text.length > 0 || images.length > 0) {
           if (streaming !== undefined) {
             // Filled in where the streaming item already sat, KEEPING that item's own seq (see
@@ -1138,9 +1144,9 @@ export class ChatLog {
             // order as the transcript itself. The reply's tick therefore marks where the reply
             // BEGAN in the log, not where it finished -- which is also the coordinate a reader
             // scrolling back would use to find it.
-            this.itemsArr[streaming] = { kind: "assistant", thinking, text, images, seq: this.itemsArr[streaming]?.seq };
+            this.itemsArr[streaming] = { kind: "assistant", ...answer, thinking, text, images, seq: this.itemsArr[streaming]?.seq };
           } else {
-            this.push({ kind: "assistant", thinking, text, images });
+            this.push({ kind: "assistant", ...answer, thinking, text, images });
           }
         } else if (streaming !== undefined) {
           // A call-only message never yields an empty Assistant item; a leftover streaming
@@ -1159,8 +1165,10 @@ export class ChatLog {
             kind: "tool",
             card: {
               call: call.id,
+              step: surface.step,
+              slot: call.slot,
               name: call.name,
-              summary: argsSummary(call.name, call.args),
+              ...cardSummary(call.name, call.args),
               state: { kind: "running" },
               index: this.nextToolIndex++,
               durationMs: null,
@@ -1229,7 +1237,36 @@ export class ChatLog {
 
   private applyJournal(journal: JournalEvent, at: Timestamp): void {
     switch (journal.type) {
+      case "turn_started":
+        this.pendingSnapshot = journal.turn;
+        // A past pass is evidence about a specific tree. Stop highlighting it
+        // as soon as a new turn starts, even if that turn never gets a snapshot.
+        for (let i = this.itemsArr.length - 1; i >= 0; i--) {
+          const row = this.itemsArr[i];
+          if (row?.kind === "workspace_snapshotted") {
+            if (row.verification !== undefined && !row.verification.historical) {
+              this.itemsArr[i] = { ...row, verification: { ...row.verification, historical: true } };
+            }
+            break;
+          }
+        }
+        this.failedCommands.clear();
+        this.lastEnd = null;
+        return;
       case "turn_ended":
+        if (journal.reason === "aborted" || journal.reason === "interrupted") {
+          // Freeze the unfinished text on both live delivery and replay. Never give
+          // a partial answer a verification anchor or keep a thinking spinner alive.
+          const index = this.itemsArr.findLastIndex((row) => row.kind === "streaming" && row.step.turn === journal.turn);
+          const row = this.itemsArr[index];
+          if (row?.kind === "streaming") {
+            if (!row.thinking && !row.text) this.removeStreaming(row.step);
+            else this.itemsArr[index] = {
+              kind: "assistant", partial: true, seq: row.seq, text: row.text, thinking: row.thinking, images: [],
+            };
+          }
+        }
+        this.lastEnd = { turn: journal.turn, reason: journal.reason };
         if (journal.reason !== "completed") {
           this.push({ kind: "turn_note", turn: journal.turn, reason: journal.reason });
         }
@@ -1238,14 +1275,12 @@ export class ChatLog {
         this.push({ kind: "warning", text: journal.error.message });
         return;
       case "retry_scheduled":
-        this.push({
-          kind: "warning",
-          text: `retry ${journal.attempt} in ${journal.delay_ms} ms — ${journal.error.message}`,
-        });
         return;
-      case "recovery_applied":
-        this.push({ kind: "warning", text: `recovery: ${journal.detail}` });
+      case "recovery_applied": {
+        const text = recoveryWarning(journal);
+        if (text !== null) this.push({ kind: "warning", text });
         return;
+      }
       case "stream_delta": {
         const delta = journal.delta;
         switch (delta.type) {
@@ -1268,20 +1303,37 @@ export class ChatLog {
         }
         return;
       case "request_failed":
-        // A retry re-streams the response from its beginning, so keeping the partial text
-        // would double it; the warning below is what remains on screen.
+        // Retries stream from the beginning. Only a terminal failure belongs
+        // in the conversation. Every attempt and backoff is recorded in Trace.
         this.removeStreaming(journal.step);
-        this.push({ kind: "warning", text: `request failed: ${journal.error.message}` });
+        if (journal.error.recovery === "abort") {
+          this.push({ kind: "warning", text: `request failed: ${journal.error.message}` });
+        }
         return;
       case "workspace_snapshotted": {
         // diffs.md §6.1 item 1: one item, at the turn's end, with no request -- `files: []` and
         // `Captured` still pushes an item (Task 11's own "Tests first" item 2: "the 'no file
         // changes' state, not an absent item"), because `push` only ever DEDUPES a `notice`
         // whose text repeats the tail, never a `workspace_snapshotted` item.
+        if (this.pendingSnapshot === journal.turn) this.pendingSnapshot = null;
         const { added, removed } = aggregateOf(journal.files);
+        const failures = journal.verification?.checks.flatMap(({ step, verdict }) => {
+          if (!step || step.turn !== journal.turn || verdict.status !== "failed") return [];
+          const text = this.failedCommands.get(`${step.turn}/${step.step}`);
+          return text ? [text] : [];
+        });
+        this.failedCommands.clear();
         this.push({
           kind: "workspace_snapshotted",
+          ...(failures?.length ? { failures } : {}),
           turn: journal.turn,
+          ...(journal.verification === undefined ? {} : {
+            verification: {
+              ...journal.verification,
+              end: this.lastEnd?.turn === journal.turn ? this.lastEnd.reason : null,
+              historical: false,
+            },
+          }),
           status: journal.status,
           files: journal.files,
           truncated: journal.truncated,
@@ -1342,7 +1394,7 @@ export class ChatLog {
       // shared no-op arm below. See `ToolCard.durationMs`'s own doc for why THIS event, not
       // `AssistantMessage`, is the anchor.
       case "tool_call_dispatched": {
-        this.dispatchedAt.push({ call: journal.call, at });
+        this.dispatchedAt.push({ call: journal.call, step: journal.step, slot: journal.slot, startAt: at, approvalRequestedAt: null, approvalDecidedAt: null });
         // auto-mode-plan.md Task 9: the per-card "ran unasked" tag -- `bash` only, tentatively
         // set from the mode IN FORCE right now (this fold's `currentMode`, never
         // `AppState.mode`'s own copy). `approval_requested` below corrects this back to `false`
@@ -1361,22 +1413,28 @@ export class ChatLog {
         }
         return;
       }
-      // auto-mode-plan.md Task 9: still hidden from the chat view (no `ChatItem` renders for it,
-      // exactly like `tool_call_dispatched` above) -- but it is the correction half of the "ran
-      // unasked" tag: a bash call in Auto that still needed a human (the sandbox unenforced) DID
-      // ask, so its card's tag flips back to `false` here, undoing `tool_call_dispatched`'s own
-      // tentative `true`. No matching card is a defensive no-op, the same shape `child_settled`'s
-      // own doc names for "nothing here to correct."
-      case "approval_requested": {
-        const cardIndex = this.findToolCard(journal.call);
-        if (cardIndex === undefined) {
-          return;
+      case "tool_call_finished": {
+        const pending = this.dispatchedAt.find((entry) => entry.call === journal.call);
+        if (pending !== undefined) pending.finished = journal;
+        return;
+      }
+      case "approval_requested":
+      case "approval_decided": {
+        const pending = this.dispatchedAt.find((entry) => entry.call === journal.call);
+        const waitingApproval = journal.type === "approval_requested";
+        if (pending !== undefined) {
+          if (waitingApproval) pending.approvalRequestedAt = at;
+          else pending.approvalDecidedAt = at;
         }
-        const item = this.itemsArr[cardIndex];
-        if (item === undefined || item.kind !== "tool") {
-          return;
-        }
-        this.itemsArr[cardIndex] = { ...item, card: { ...item.card, ranUnaskedInAuto: false } };
+        const index = this.findToolCard(journal.call);
+        if (index === undefined) return;
+        const item = this.itemsArr[index];
+        if (item?.kind !== "tool") return;
+        if (waitingApproval && item.card.state.kind !== "running") return;
+        this.itemsArr[index] = { ...item, card: {
+          ...item.card, waitingApproval, ranUnaskedInAuto: false,
+          ...(journal.type === "approval_decided" ? { approval: journal.decision } : {}),
+        } };
         return;
       }
       // todo-plan.md Task 1 (docs/design/todo.md §6.2): a named no-op, beside
@@ -1531,14 +1589,11 @@ export class ChatLog {
       case "session_started":
       case "session_ended":
       case "session_hidden":
-      case "turn_started":
       case "step_started":
       case "step_ended":
       case "request_finished":
       case "tool_call_skipped":
       case "tool_progress":
-      case "tool_call_finished":
-      case "approval_decided":
       case "steering_enqueued":
       case "steering_drained":
       case "steering_dropped":

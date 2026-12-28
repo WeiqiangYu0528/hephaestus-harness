@@ -1597,6 +1597,10 @@ impl QueueIngredients {
 }
 
 impl AgentIngredients for QueueIngredients {
+    // A diagnostic has no model turn and must not consume a scripted step.
+    fn comparison_policy(&self, _: &Path, _: &str) -> Result<Box<dyn Policy>, String> {
+        Ok(Box::new(AllowlistPolicy::v1()))
+    }
     #[allow(clippy::type_complexity)]
     fn build(
         &self,

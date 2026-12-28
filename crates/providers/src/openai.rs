@@ -25,6 +25,10 @@ impl<T: Transport> OpenAiProvider<T> {
 }
 
 impl<T: Transport> Provider for OpenAiProvider<T> {
+    fn set_interrupt(&mut self, interrupt: crate::TurnInterrupt) {
+        self.transport.set_interrupt(interrupt);
+    }
+
     fn name(&self) -> &str {
         &self.config.name
     }

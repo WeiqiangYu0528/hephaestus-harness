@@ -29,11 +29,17 @@
 //   5. `toolUnionMs` is a real interval union (`addToolInterval`), `toolSumMs` a plain sum, kept
 //      side by side.
 //   6. Every duration is clamped at zero and counted, never negative (`clampNonNegative`).
+import type { ApprovalId } from "../wire/generated/ApprovalId";
+import type { ApprovalDecision } from "../wire/generated/ApprovalDecision";
+import { setupLabel } from "./setup";
+import { isThinkingCompatibility } from "./recovery";
+import { processFailed, processText, toolTiming, type ToolTiming } from "./toolExecution";
 import { assertNever } from "../wire/assertNever";
 import { census } from "../wire/census";
 import { JOURNAL_KINDS } from "../wire/generated/kinds";
 import type { CacheBreakReason } from "../wire/generated/CacheBreakReason";
 import type { Event } from "../wire/generated/Event";
+import type { RequestMarker } from "./requestContext";
 import type { JournalEvent } from "../wire/generated/JournalEvent";
 import type { LatencyPhase } from "../wire/generated/LatencyPhase";
 import type { MetricSample } from "../wire/generated/MetricSample";
@@ -73,10 +79,11 @@ export interface TraceStats {
   readonly stepMs: number;
   /** §3.2 "LLM time": `Σ [RequestStarted.at, AssistantMessage.at]`, excluding failed requests. */
   readonly llmMs: number;
-  /** §3.2's ruling: the union of `[ToolCallDispatched.at, ToolResult.at]` intervals. */
+  /** Union of measured tool execution intervals. Approval is independent. */
   readonly toolUnionMs: number;
   /** The same intervals, plain-summed -- the hover reading, "summed across concurrent calls". */
   readonly toolSumMs: number;
+  readonly approvalMs: number;
   /** `Σ Metric{Latency{TimeToFirstToken}}.ms`, over requests that streamed. */
   readonly ttftMs: number;
   readonly ttftSamples: number;
@@ -143,7 +150,9 @@ export interface TraceStep {
  * every other card uses, not a second one) -- `ui/` renders these strings, it never builds or
  * escapes them (§1.3's ruling, this file's own header). */
 export type TraceRow =
-  | { readonly kind: "input"; readonly seq: Seq; readonly turn: TurnId; readonly step: StepId; readonly origin: UserOrigin; readonly text: Sanitized }
+  | { readonly kind: "recovery"; readonly seq: Seq; readonly turn: TurnId | null; readonly detail: Sanitized }
+  | { readonly kind: "compatibility"; readonly seq: Seq; readonly turn: TurnId | null; readonly detail: Sanitized }
+  | { readonly kind: "input"; readonly seq: Seq; readonly turn: TurnId; readonly step: StepId; readonly origin: UserOrigin; readonly text: Sanitized; readonly setup?: { readonly label: string; readonly body: Sanitized } }
   /** `text` is `null` only when the reply carried no thinking/text at all (a call-only message)
    * -- honestly absent, never an empty string standing in for "(tool call only)": that sentence
    * is `ui/traceRows.ts`'s presentation decision for a `null` cell (§4.4), not a fact this file
@@ -161,9 +170,11 @@ export type TraceRow =
       readonly argsSummary: Sanitized | null;
       /** `null` until the matching `ToolResult` resolves this row. */
       readonly resultPreview: Sanitized | null;
-      /** `ToolResult.at − ToolCallDispatched.at` (§0.1 exception 1's substitution) -- `null`
-       * while still running, `0` for a skipped call (never dispatched, never a lie about a
-       * negative or fabricated span). */
+      /** Worker time, separate from waiting for the approval decision. */
+      readonly approvalMs?: number | null;
+      readonly waitingApproval?: boolean;
+      readonly approvalId?: ApprovalId;
+      readonly decision?: ApprovalDecision;
       readonly durationMs: number | null;
       readonly failed: boolean;
       readonly skipped: boolean;
@@ -188,6 +199,8 @@ export type TraceSpanKind = "input" | "model" | "tool" | "compaction";
  * this file's; this module hands over the timestamps and flags those decisions need and nothing
  * already rendered. */
 export interface TraceSpan {
+  /** Open model interval ended without a committed response or a provider error. */
+  readonly stopped?: boolean;
   readonly kind: TraceSpanKind;
   readonly seq: Seq;
   /** `null` only for a span with no single owning turn (none exist yet in this fold; kept
@@ -205,6 +218,7 @@ export interface TraceSpan {
   /** Model spans only: the first `StreamDelta{step}.at` inside this span's own interval -- the
    * TTFT split's real axis point (§3.2, §0.1 exception 2), never a ratio of two latency samples. */
   readonly firstDeltaAt: Timestamp | null;
+  readonly executionMs?: number | null;
   /** Tool spans only: the wait/execute split's two endpoints. */
   readonly approvalRequestedAt: Timestamp | null;
   readonly approvalDecidedAt: Timestamp | null;
@@ -272,15 +286,15 @@ const JOURNAL_ROLE: { readonly [K in JournalEvent["type"]]: JournalRole } = {
   tool_progress: "ignored",
   // Declared but never appended in production (§0.1 exception 1) -- `ToolResult.at −
   // ToolCallDispatched.at` is the substitute this fold actually uses.
-  tool_call_finished: "ignored",
+  tool_call_finished: "tool",
   approval_requested: "tool",
   approval_decided: "tool",
   steering_enqueued: "ignored",
   steering_drained: "ignored",
   steering_dropped: "ignored",
   error_occurred: "ignored",
-  retry_scheduled: "ignored",
-  recovery_applied: "ignored",
+  retry_scheduled: "request",
+  recovery_applied: "request",
   compaction_started: "compaction",
   compaction_completed: "compaction",
   compaction_rejected: "compaction",
@@ -328,6 +342,7 @@ interface MutableStats {
   llmMs: number;
   toolUnionMs: number;
   toolSumMs: number;
+  approvalMs: number;
   ttftMs: number;
   ttftSamples: number;
   decodeMs: number;
@@ -352,6 +367,7 @@ function zeroStats(): MutableStats {
     llmMs: 0,
     toolUnionMs: 0,
     toolSumMs: 0,
+    approvalMs: 0,
     ttftMs: 0,
     ttftSamples: 0,
     decodeMs: 0,
@@ -376,30 +392,37 @@ interface OpenStepTokens {
   readonly cache_write: number;
 }
 
+/** The same live request that drives the model span in Trace. No loading inference. */
+export interface ModelActivity {
+  readonly loaded?: boolean;
+  readonly model: string;
+  readonly startedAt: Timestamp;
+  readonly firstDeltaAt: Timestamp | null;
+  readonly phase: "waiting" | "thinking" | "text" | "tool_args";
+}
+
 /** The currently open model request, session-wide -- ONE slot, not one per step, because
  * `step.rs` issues at most one request at a time (§3.2's own LLM-time row: "step.rs issues one
  * request at a time"), which is exactly what makes SEQUENTIAL pairing within a step bracket
  * correct without tracking `StepId` at all (§3.2's own ruling: "never by `StepId` alone"). */
-interface OpenRequest {
+interface OpenRequest extends ModelActivity {
+  readonly seq: Seq;
   readonly step: StepId;
-  readonly startedAt: Timestamp;
-  readonly firstDeltaAt: Timestamp | null;
   readonly spanIndex: number;
 }
 
 /** One dispatched-but-unresolved tool call, held until its `ToolResult` (or, in principle, the
  * end of the log) -- the array-not-Map convention `chat.ts`'s `dispatchedAt` already sets
  * (Global Constraint 9). */
-interface OpenToolCall {
+interface OpenToolCall extends ToolTiming {
+  readonly step: StepId;
+  readonly slot: number;
   readonly call: ToolCallId;
   /** The tool's own name, RAW (not yet sanitized) -- `previewOf`'s dispatch-on-name logic
    * (`"read"` -> `"N lines"`) needs the real name, and the row already carries a sanitized copy
    * under `TraceRow`'s own `name` field; keeping this one raw avoids sanitizing twice or reading
    * the sanitized copy back out of `rowsArr` at resolve time. */
   readonly name: string;
-  readonly startAt: Timestamp;
-  approvalRequestedAt: Timestamp | null;
-  approvalDecidedAt: Timestamp | null;
   readonly spanIndex: number;
   readonly rowIndex: number;
 }
@@ -408,7 +431,42 @@ interface OpenToolCall {
 // TraceLog
 // ---------------------------------------------------------------------------------------
 
+export interface TurnTiming {
+  readonly started: number;
+  readonly ended: number | null;
+  readonly waitingSince: number | null;
+  readonly waited: number;
+}
+
 export class TraceLog {
+  private timing: TurnTiming | null = null;
+  private waitingFor = new Set<string>();
+
+  turnTiming(): TurnTiming | null { return this.timing; }
+
+  // Count overlapping approvals or questions once, even on a replayed session.
+  private waitFor(id: string, at: Timestamp): void {
+    if (!this.timing || this.timing.ended !== null) return;
+    if (!this.waitingFor.size) this.timing = { ...this.timing, waitingSince: at };
+    this.waitingFor.add(id);
+  }
+
+  private answered(id: string, at: Timestamp): void {
+    if (!this.waitingFor.delete(id) || this.waitingFor.size || !this.timing) return;
+    this.finishWaiting(at);
+  }
+
+  private finishWaiting(at: Timestamp): void {
+    this.waitingFor.clear();
+    const t = this.timing;
+    if (t && t.waitingSince !== null) {
+      this.timing = { ...t, waited: t.waited + Math.max(0, at - t.waitingSince), waitingSince: null };
+    }
+  }
+
+  // Store just the markers. The potentially large input is fetched on demand.
+  private readonly requests: RequestMarker[] = [];
+  modelRequests(): readonly RequestMarker[] { return this.requests; }
   private highWaterSeq: Seq | null = null;
 
   private turnsArr: TraceTurn[] = [];
@@ -423,6 +481,7 @@ export class TraceLog {
    * log -- deliberately NOT cleared by `turn_ended`, because `core` appends `Latency{TurnTotal}`
    * after `TurnEnded` on every single turn (`turn.rs:698-705`); a `TurnEnded`-closed bracket
    * would never hold one. */
+  private retrying = false;
   private openTurnForMetrics: TurnId | null = null;
 
   /** §3.3's step-attribution window: `StepStarted` … `StepEnded`, used by every `Latency`
@@ -474,6 +533,30 @@ export class TraceLog {
     return this.stepsArr;
   }
 
+  /** Approval IDs are connection-local. Only attach one when the matching
+   * dispatched call is still open. The decision itself is durable. */
+  observeApproval(call: ToolCallId, approvalId: ApprovalId): void {
+    const entry = this.openToolCalls.find((tool) => tool.call === call);
+    if (!entry) return;
+    const row = this.rowsArr[entry.rowIndex];
+    if (row?.kind === "tool") this.rowsArr[entry.rowIndex] = { ...row, approvalId };
+  }
+
+  observeResidency(turn: TurnId, request: Seq, loaded: boolean): boolean {
+    const current = this.currentRequest;
+    if (!current || current.step.turn !== turn || current.seq !== request || current.phase !== "waiting") return false;
+    this.currentRequest = { ...current, loaded };
+    return true;
+  }
+
+  isRetrying(): boolean {
+    return this.retrying;
+  }
+
+  modelActivity(): ModelActivity | null {
+    return this.currentRequest;
+  }
+
   rows(): readonly TraceRow[] {
     return this.rowsArr;
   }
@@ -491,6 +574,7 @@ export class TraceLog {
       llmMs: acc.llmMs,
       toolUnionMs: acc.toolUnionMs,
       toolSumMs: acc.toolSumMs,
+      approvalMs: acc.approvalMs,
       ttftMs: acc.ttftMs,
       ttftSamples: acc.ttftSamples,
       decodeMs: acc.decodeMs,
@@ -600,9 +684,13 @@ export class TraceLog {
         // decision for Task 3/4 rather than silently guessed at.
         return;
       case "user_message": {
-        const { text: sanitized } = sanitize(truncateSummary(textOf(surface.content)), "strict");
-        this.rowsArr.push({ kind: "input", seq, turn: surface.step.turn, step: surface.step, origin: surface.origin, text: sanitized });
-        this.pushSearchText(seq, `turn ${surface.step.turn} step ${surface.step.step} input ${surface.origin} ${sanitized}`);
+        const raw = textOf(surface.content);
+        const label = setupLabel(surface.origin, raw);
+        const text = sanitize(truncateSummary(raw), "strict").text;
+        const setup = label ? { label, body: sanitize(raw, "strict").text } : undefined;
+        this.rowsArr.push({ kind: "input", seq, turn: surface.step.turn, step: surface.step, origin: surface.origin, text,
+          ...(setup ? { setup } : {}) });
+        this.pushSearchText(seq, `turn ${surface.step.turn + 1} step ${surface.step.step} input ${surface.origin} ${setup ? setup.label + " " + setup.body : text}`);
         this.spansArr.push(this.markerSpan("input", seq, surface.step.turn, surface.step, at));
         return;
       }
@@ -616,7 +704,7 @@ export class TraceLog {
         // deliberately excludes assistant prose ("we do not [index full assistant prose]... an
         // index over every byte of every message is a retention decision this tab has no
         // business making on its own"). `text` stays on the ROW (rendered, not searched).
-        this.pushSearchText(seq, `turn ${surface.step.turn} step ${surface.step.step} assistant`);
+        this.pushSearchText(seq, `turn ${surface.step.turn + 1} step ${surface.step.step} assistant`);
         // Stash every declared call's own name (`ToolCallRef`) against the day a
         // `ToolCallSkipped` needs it -- that event carries no `name` of its own (this file's own
         // `pendingCallNames` doc). `ToolCallDispatched` carries its own `name`/`args`, so a
@@ -628,6 +716,7 @@ export class TraceLog {
         return;
       }
       case "tool_result":
+        this.answered(`question/${surface.call}`, at);
         this.resolveToolCall(surface, at);
         return;
       case "shadow":
@@ -667,14 +756,28 @@ export class TraceLog {
   // dispatch mechanism `JOURNAL_ROLE`'s census above documents and proves is exhaustive).
   // -----------------------------------------------------------------------------------
 
+  private recordRecovery(seq: Seq, text: string, turn: TurnId | null, compatibility = false): void {
+    const detail = sanitize(text, "strict").text;
+    const kind = compatibility ? "compatibility" : "recovery";
+    this.rowsArr.push({ kind, seq, turn, detail });
+    this.pushSearchText(seq, `${compatibility ? "provider compatibility" : "recovery"} ${detail}`);
+  }
+
   private applyJournal(journal: JournalEvent, at: Timestamp, seq: Seq): void {
     switch (journal.type) {
       case "turn_started":
+        this.waitingFor.clear();
+        this.timing = { started: at, ended: null, waitingSince: null, waited: 0 };
+        this.retrying = false;
         this.openTurnForMetrics = journal.turn;
         this.turnsArr.push({ turn: journal.turn, trigger: journal.trigger, startSeq: seq, startAt: at, endReason: null, durationMs: null });
         this.statsAcc.turns += 1;
         return;
       case "turn_ended": {
+        this.finishWaiting(at);
+        if (this.timing) this.timing = { ...this.timing, ended: at };
+        this.retrying = false;
+        if (this.currentRequest?.step.turn === journal.turn) this.interruptRequest(at, journal.reason === "aborted");
         const idx = this.findTurnIndex(journal.turn);
         if (idx !== undefined) {
           const turn = this.turnsArr[idx];
@@ -683,7 +786,7 @@ export class TraceLog {
           }
         }
         this.rowsArr.push({ kind: "turn_end", seq, turn: journal.turn, reason: journal.reason, durationMs: null });
-        this.pushSearchText(seq, `turn ${journal.turn} turn_end ${journal.reason}`);
+        this.pushSearchText(seq, `turn ${journal.turn + 1} turn_end ${journal.reason}`);
         return;
       }
       case "step_started":
@@ -694,6 +797,8 @@ export class TraceLog {
         this.statsAcc.steps += 1;
         return;
       case "step_ended": {
+        this.retrying = false;
+        if (this.matchesRequest(journal.step)) this.interruptRequest(at, true);
         // §3.3's "two Tokens samples in one step bracket" ruling: pair whatever qualifying
         // decode interval this step produced with the LAST Tokens sample it saw, if both exist.
         if (this.openStepDecodeMs !== null && this.openStepTokens !== null) {
@@ -728,6 +833,8 @@ export class TraceLog {
         return;
       }
       case "request_started": {
+        this.requests.push({ ...journal, seq });
+        this.retrying = false;
         const spanIndex = this.spansArr.length;
         this.spansArr.push({
           kind: "model",
@@ -745,39 +852,28 @@ export class TraceLog {
           approvalRequestedAt: null,
           approvalDecidedAt: null,
         });
-        this.currentRequest = { step: journal.step, startedAt: at, firstDeltaAt: null, spanIndex };
+        this.currentRequest = { seq, step: journal.step, model: journal.model, phase: "waiting", startedAt: at, firstDeltaAt: null, spanIndex };
         return;
       }
-      case "stream_delta":
-        // The first StreamDelta of ANY block kind counts (§3.2's own ruling: "thinking
-        // included, because that is exactly what first_delta_at counts").
-        if (this.currentRequest !== null && this.currentRequest.firstDeltaAt === null) {
-          this.currentRequest = { ...this.currentRequest, firstDeltaAt: at };
-          const span = this.spansArr[this.currentRequest.spanIndex];
-          if (span !== undefined) {
-            this.spansArr[this.currentRequest.spanIndex] = { ...span, firstDeltaAt: at };
-          }
+      case "stream_delta": {
+        const req = this.currentRequest;
+        if (req === null || !this.matchesRequest(journal.step)) return;
+        // Any first fragment counts, including reasoning and partial tool arguments.
+        if (req.firstDeltaAt === null) {
+          const span = this.spansArr[req.spanIndex];
+          if (span !== undefined) this.spansArr[req.spanIndex] = { ...span, firstDeltaAt: at };
         }
-        return;
-      case "request_failed": {
-        if (this.currentRequest !== null) {
-          const rawDuration = at - this.currentRequest.startedAt;
-          if (rawDuration < 0) {
-            this.statsAcc.clockSkew += 1;
-          }
-          const endAt = this.currentRequest.startedAt + clampNonNegative(rawDuration);
-          const span = this.spansArr[this.currentRequest.spanIndex];
-          if (span !== undefined) {
-            this.spansArr[this.currentRequest.spanIndex] = { ...span, endAt, live: false, failed: true };
-          }
-          // Excluded from `llmMs` (§3.2's own row: "excluded from this Σ") -- the span is
-          // still drawn, bounded by this event's own `at` (clamped to zero width on a backwards
-          // clock, Global Constraint 12, the same as every other span this file closes).
-          this.currentRequest = null;
+        if (req.phase !== journal.delta.type) {
+          this.currentRequest = { ...req, phase: journal.delta.type, firstDeltaAt: req.firstDeltaAt ?? at };
         }
         return;
       }
+      case "request_failed":
+        this.recordRecovery(seq, `Request failed (${journal.error.class}, ${journal.error.recovery}) · ${journal.error.message}`, journal.step.turn);
+        if (this.matchesRequest(journal.step)) this.interruptRequest(at);
+        return;
       case "tool_call_dispatched": {
+        if (journal.name === "ask_user") this.waitFor(`question/${journal.call}`, at);
         const nameIdx = this.pendingCallNames.findIndex((e) => e.call === journal.call);
         if (nameIdx !== -1) {
           this.pendingCallNames.splice(nameIdx, 1);
@@ -799,7 +895,7 @@ export class TraceLog {
           skipped: false,
           skipReason: null,
         });
-        this.pushSearchText(seq, `turn ${journal.step.turn} step ${journal.step.step} tool ${journal.call} ${name} ${JSON.stringify(journal.args) ?? ""}`);
+        this.pushSearchText(seq, `turn ${journal.step.turn + 1} step ${journal.step.step} tool ${journal.call} ${name} ${JSON.stringify(journal.args) ?? ""}`);
         const spanIndex = this.spansArr.length;
         this.spansArr.push({
           kind: "tool",
@@ -817,7 +913,7 @@ export class TraceLog {
           approvalRequestedAt: null,
           approvalDecidedAt: null,
         });
-        this.openToolCalls.push({ call: journal.call, name: journal.name, startAt: at, approvalRequestedAt: null, approvalDecidedAt: null, spanIndex, rowIndex });
+        this.openToolCalls.push({ call: journal.call, step: journal.step, slot: journal.slot, name: journal.name, startAt: at, approvalRequestedAt: null, approvalDecidedAt: null, spanIndex, rowIndex });
         return;
       }
       case "tool_call_skipped": {
@@ -838,7 +934,7 @@ export class TraceLog {
           skipped: true,
           skipReason: journal.reason,
         });
-        this.pushSearchText(seq, `turn ${journal.step.turn} step ${journal.step.step} tool ${journal.call} ${journal.reason} ${name ?? ""}`);
+        this.pushSearchText(seq, `turn ${journal.step.turn + 1} step ${journal.step.step} tool ${journal.call} ${journal.reason} ${name ?? ""}`);
         this.spansArr.push({
           kind: "tool",
           seq,
@@ -857,10 +953,18 @@ export class TraceLog {
         });
         return;
       }
+      case "tool_call_finished": {
+        const entry = this.openToolCalls.find((e) => e.call === journal.call);
+        if (entry !== undefined) entry.finished = journal;
+        return;
+      }
       case "approval_requested": {
+        this.waitFor(`approval/${journal.call}`, at);
         const entry = this.openToolCalls.find((e) => e.call === journal.call);
         if (entry !== undefined) {
           entry.approvalRequestedAt = at;
+          const row = this.rowsArr[entry.rowIndex];
+          if (row?.kind === "tool") this.rowsArr[entry.rowIndex] = { ...row, waitingApproval: true };
           const span = this.spansArr[entry.spanIndex];
           if (span !== undefined) {
             this.spansArr[entry.spanIndex] = { ...span, approvalRequestedAt: at };
@@ -869,9 +973,12 @@ export class TraceLog {
         return;
       }
       case "approval_decided": {
+        this.answered(`approval/${journal.call}`, at);
         const entry = this.openToolCalls.find((e) => e.call === journal.call);
         if (entry !== undefined) {
           entry.approvalDecidedAt = at;
+          const row = this.rowsArr[entry.rowIndex];
+          if (row?.kind === "tool") this.rowsArr[entry.rowIndex] = { ...row, waitingApproval: false, decision: journal.decision };
           const span = this.spansArr[entry.spanIndex];
           if (span !== undefined) {
             this.spansArr[entry.spanIndex] = { ...span, approvalDecidedAt: at };
@@ -906,6 +1013,13 @@ export class TraceLog {
       case "compaction_rejected":
         this.closeCompactionSpan(at, true);
         return;
+      case "retry_scheduled":
+        this.retrying = true;
+        this.recordRecovery(seq, `Retry ${journal.attempt} in ${journal.delay_ms} ms · ${journal.error.message}`, this.openStep?.turn ?? this.openTurnForMetrics);
+        return;
+      case "recovery_applied":
+        this.recordRecovery(seq, journal.detail, this.currentRequest?.step.turn ?? this.openStep?.turn ?? this.openTurnForMetrics, isThinkingCompatibility(journal));
+        return;
       case "metric":
         this.applyMetric(journal.sample);
         return;
@@ -921,13 +1035,10 @@ export class TraceLog {
       case "session_hidden":
       case "request_finished":
       case "tool_progress":
-      case "tool_call_finished":
       case "steering_enqueued":
       case "steering_drained":
       case "steering_dropped":
       case "error_occurred":
-      case "retry_scheduled":
-      case "recovery_applied":
       case "child_spawned":
       case "child_settled":
       case "workspace_snapshotted":
@@ -944,6 +1055,22 @@ export class TraceLog {
     // No `default` arm: every case above returns, so `journal` narrows to `never` here; a
     // thirty-ninth `JournalEvent` variant is a compile error at this call.
     assertNever(journal);
+  }
+
+  private matchesRequest(step: StepId): boolean {
+    return this.currentRequest?.step.turn === step.turn && this.currentRequest.step.step === step.step;
+  }
+
+  /** Failed/cancelled attempts end the wait without contributing to successful model time. */
+  private interruptRequest(at: Timestamp, stopped = false): void {
+    const req = this.currentRequest;
+    if (req === null) return;
+    if (at < req.startedAt) this.statsAcc.clockSkew += 1;
+    const span = this.spansArr[req.spanIndex];
+    if (span !== undefined) {
+      this.spansArr[req.spanIndex] = { ...span, endAt: Math.max(at, req.startedAt), live: false, failed: !stopped, stopped };
+    }
+    this.currentRequest = null;
   }
 
   /** `AssistantMessage`'s own close of the currently open model request (§3.2, §0.1 exception
@@ -986,7 +1113,8 @@ export class TraceLog {
   }
 
   private resolveToolCall(result: Extract<SurfaceEvent, { type: "tool_result" }>, at: Timestamp): void {
-    const idx = this.openToolCalls.findIndex((e) => e.call === result.call);
+    const idx = this.openToolCalls.findIndex((e) => e.call === result.call &&
+      e.step.turn === result.step.turn && e.step.step === result.step.step && e.slot === result.slot);
     if (idx === -1) {
       // A result for a call this fold never saw dispatched -- the same "declared but never
       // rendered" honesty `chat.ts`'s own `resolveTool` establishes for the identical shape.
@@ -996,19 +1124,25 @@ export class TraceLog {
     if (entry === undefined) {
       return;
     }
-    const rawDuration = at - entry.startAt;
-    const duration = clampNonNegative(rawDuration);
-    if (rawDuration < 0) {
+    if (at < entry.startAt || (entry.approvalRequestedAt !== null &&
+        (entry.approvalDecidedAt ?? at) < entry.approvalRequestedAt)) {
       this.statsAcc.clockSkew += 1;
     }
-    this.statsAcc.toolSumMs += duration;
-    this.addToolInterval(entry.startAt, entry.startAt + duration);
-
-    const failed = result.outcome.status === "failed";
+    const skipped = result.outcome.status === "synthetic";
+    const { run, approvalMs, waitStart, waitEnd } = toolTiming(entry, at, skipped);
+    if (run !== null) {
+      this.statsAcc.toolSumMs += run.ms;
+      this.addToolInterval(run.start, run.start + run.ms);
+    }
+    // Approval prompts are serialized by the session's gate.
+    this.statsAcc.approvalMs += approvalMs ?? 0;
+    const process = entry.finished?.process ?? null;
+    const failed = result.outcome.status === "failed" || processFailed(process);
     let preview: Sanitized;
     switch (result.outcome.status) {
       case "ok":
-        preview = sanitize(firstPreviewLine(previewOf(entry.name, result.outcome.content)), "strict").text;
+        preview = sanitize([process && processText(process), firstPreviewLine(previewOf(entry.name, result.outcome.content))]
+          .filter(Boolean).join(" · "), "strict").text;
         break;
       case "failed":
         preview = sanitize(truncateSummary(result.outcome.message), "strict").text;
@@ -1024,18 +1158,24 @@ export class TraceLog {
     if (span !== undefined) {
       this.spansArr[entry.spanIndex] = {
         ...span,
-        // Clamped to `entry.startAt + duration` (Global Constraint 12), not the raw `at`, so a
-        // backwards clock never produces a span whose end precedes its start.
-        endAt: entry.startAt + duration,
+        startAt: waitStart ?? run?.start ?? entry.startAt,
+        endAt: Math.max(waitEnd ?? 0, run === null ? entry.startAt : run.start + run.ms),
+        executionMs: run?.ms ?? null,
         live: false,
         failed,
-        approvalRequestedAt: entry.approvalRequestedAt,
-        approvalDecidedAt: entry.approvalDecidedAt,
+        skipped,
+        skipReason: result.outcome.status === "synthetic" ? result.outcome.reason : null,
+        approvalRequestedAt: waitStart,
+        approvalDecidedAt: waitEnd,
       };
     }
     const row = this.rowsArr[entry.rowIndex];
     if (row !== undefined && row.kind === "tool") {
-      this.rowsArr[entry.rowIndex] = { ...row, resultPreview: preview, durationMs: duration, failed };
+      this.rowsArr[entry.rowIndex] = {
+        ...row, resultPreview: preview, durationMs: run?.ms ?? null, approvalMs,
+        waitingApproval: false, failed, skipped,
+        skipReason: result.outcome.status === "synthetic" ? result.outcome.reason : null,
+      };
       // Extends the ROW's own search text (the call's dispatch, name + args) rather than
       // indexing a second entry -- a search match highlights the one "tool" row the step list
       // ever renders for this call, not the later `ToolResult` event, which has no row of its

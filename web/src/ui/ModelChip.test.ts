@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import {
   ModelChip,
   ModelMenu,
+  canWarm,
   cancelModelSwitch,
   closeModelMenu,
   confirmModelSwitch,
@@ -212,38 +213,20 @@ describe("ModelChip -- the closed chip's markup", () => {
     expect(markup).not.toContain("data-model-menu");
   });
 
-  it("is a borderless 28px round chip at 12px, filling on hover", () => {
+  it("is a borderless 32px toolbar button with a hover state", () => {
     const trigger = renderChip().match(/<button[^>]*>/)?.[0] ?? "";
-    for (const token of ["h-[28px]", "rounded-full", "px-2", "text-[12px]", "hover:bg-surface-selected"]) {
+    for (const token of ["h-8", "rounded-lg", "px-2", "text-[14px]", "hover:bg-surface-selected"]) {
       expect(trigger).toContain(token);
     }
     expect(trigger).not.toMatch(/\bborder\b/);
   });
 
-  it("holds the provider monogram (a 16px ring on the stronger hairline, 10px semibold, decorative), the model name in bold strong ink, and a 12px chevron", () => {
+  it("shows the selected name and a chevron, with provider details reserved for the menu", () => {
     const markup = renderChip();
-    expect(markup).toMatch(
-      /<span aria-hidden="true" class="[^"]*h-\[16px\] w-\[16px\][^"]*rounded-full border border-rule-strong text-\[10px\][^"]*font-semibold[^"]*">A<\/span>/,
-    );
     expect(markup).toMatch(/<span class="[^"]*font-semibold text-strong">scripted-daemon<\/span>/);
     expect(markup).toMatch(/<svg[^>]*width="12"[^>]*aria-hidden="true"/);
-  });
-
-  it("the monogram is the same 16px glyph the sidebar's session cards draw -- one size, one hairline, one type size -- so the two read as one", () => {
-    const glyph = renderChip().match(/<span aria-hidden="true" class="[^"]*">A<\/span>/)?.[0] ?? "";
-    for (const token of ["h-[16px]", "w-[16px]", "rounded-full", "border-rule-strong", "text-[10px]", "font-semibold"]) {
-      expect(glyph).toContain(token);
-    }
-    // the old, nearly invisible 14px / 9px / `--rule` glyph is gone
-    expect(glyph).not.toContain("14px");
-    expect(glyph).not.toContain("9px");
-    expect(glyph).not.toMatch(/border-rule(?!-)/);
-  });
-
-  it("the monogram follows the current model's dialect, and the name follows currentModelName", () => {
-    const markup = renderChip({ currentModelName: "local" });
-    expect(markup).toMatch(/text-\[10px\][^>]*>O<\/span>/);
-    expect(markup).toContain(">local<");
+    expect(markup).not.toContain(">A</span>");
+    expect(renderChip({ currentModelName: "local" })).toContain(">local<");
   });
 
   it("says once, in its tooltip, that the model is fixed for the session -- the sentence the old permanent label carried", () => {
@@ -313,15 +296,16 @@ describe("ModelMenu -- the open popover's markup", () => {
     expect(markup.match(/role="menu"/g)).toHaveLength(1);
   });
 
-  it("is the popover look: page surface, hairline border, 10px radius, popover shadow, opening upward", () => {
+  it("is the popover look: page surface, hairline border, 10px radius, popover shadow, opening below the toolbar", () => {
     const menu = markup.match(/^<div[^>]*>/)?.[0] ?? "";
-    for (const token of ["bg-surface-page", "border", "border-rule", "rounded-[10px]", "shadow-popover", "absolute", "bottom-full"]) {
+    for (const token of ["bg-surface-page", "border", "border-rule", "rounded-[10px]", "shadow-popover", "absolute", "top-full"]) {
       expect(menu).toContain(token);
     }
   });
 
-  it("says the model is fixed per session in its header", () => {
-    expect(markup).toContain("model — fixed per session");
+  it("names the session model and shows the current provider in the menu header", () => {
+    expect(markup).toContain("Model for this session");
+    expect(markup).toMatch(/<span aria-hidden="true"[^>]*>A<\/span>/);
   });
 
   it("renders one row per roster entry carrying data-model-row and data-model-current -- the hooks entry.spec.ts reads", () => {
@@ -357,7 +341,7 @@ describe("ModelMenu -- the open popover's markup", () => {
     }
     expect(menu).not.toContain("data-model-confirm");
     expect(menu).not.toMatch(/<p[\s>]/);
-    expect(menu).not.toContain("model — fixed per session");
+    expect(menu).not.toContain("Model for this session");
     // ...but all of it is still inside the popover (`[data-model-menu]`), after the rows
     expect(staged).toContain("data-model-confirm");
     expect(staged.indexOf("data-model-confirm")).toBeGreaterThan(staged.indexOf(menu) + menu.length - 1);
@@ -438,4 +422,16 @@ describe("ModelMenu -- the open popover's markup", () => {
     expect(staged).not.toContain("steel");
     expect(staged).not.toContain("btn-primary");
   });
+});
+
+it("offers preloading only for a compatible local Ollama endpoint and model", () => {
+  expect(canWarm(model())).toBe(true);
+  expect(canWarm(model({ dialect: "openai", base_url: "http://localhost:11434/" }))).toBe(true);
+  expect(canWarm(model({ base_url: "http://[::1]:11434" }))).toBe(true);
+  expect(canWarm(undefined)).toBe(false);
+  expect(canWarm(model({ model_tag: "qwen:cloud" }))).toBe(false);
+  expect(canWarm(model({ dialect: "anthropic" }))).toBe(false);
+  for (const base_url of ["http://localhost:11434.example.org", "http://127.0.0.1:9000", "http://localhost:11434/api"]) {
+    expect(canWarm(model({ base_url }))).toBe(false);
+  }
 });

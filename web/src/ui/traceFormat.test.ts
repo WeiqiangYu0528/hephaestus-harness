@@ -17,6 +17,7 @@ function stats(overrides: Partial<TraceStats> = {}): TraceStats {
     llmMs: 0,
     toolUnionMs: 0,
     toolSumMs: 0,
+    approvalMs: 0,
     ttftMs: 0,
     ttftSamples: 0,
     decodeMs: 0,
@@ -191,7 +192,7 @@ describe("traceFigureProvenance", () => {
   });
 
   it("every figure's sentence ends with the exact provenance phrase", () => {
-    const figures = ["turns", "steps", "stepMs", "llmMs", "toolUnionMs", "ttft", "tokPerSec", "cache", "tokens"] as const;
+    const figures = ["turns", "steps", "stepMs", "llmMs", "toolUnionMs", "approvalMs", "ttft", "tokPerSec", "cache", "tokens"] as const;
     for (const figure of figures) {
       expect(traceFigureProvenance(figure, stats())).toContain("measured by the harness, from the event log");
     }

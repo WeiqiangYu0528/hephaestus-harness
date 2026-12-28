@@ -22,6 +22,11 @@ export const ICON_STROKE = 1.75;
 
 export {
   Search as IconSearch,
+  MessageSquare as IconConversation,
+  Monitor as IconSystem,
+  Sun as IconLight,
+  Moon as IconDark,
+  Trash2 as IconTrash,
   SquarePen as IconCompose,
   PanelLeft as IconSidebar,
   PanelRight as IconBench,
@@ -44,6 +49,8 @@ export {
   Sparkles as IconSkill,
   Wrench as IconTool,
   Check as IconCheck,
+  UsersRound as IconTeam,
+  ListChecks as IconChecks,
   X as IconClose,
   TriangleAlert as IconWarning,
   CircleQuestionMark as IconQuestion,

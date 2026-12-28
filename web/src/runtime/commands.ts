@@ -45,6 +45,7 @@ export type ParsedCommand =
   | { readonly kind: "new" }
   | { readonly kind: "model"; readonly name: string }
   | { readonly kind: "compact" }
+  | { readonly kind: "goal"; readonly argument: string }
   | { readonly kind: "ui"; readonly target: "sessions" | "status" | "help" | "skills" }
   | { readonly kind: "dropped"; readonly name: string }
   /** skills.md §7.1/§7.2/§10.1/§10.2 (skills-plan.md Task 16): one `SkillInvocation` bound for
@@ -73,6 +74,7 @@ export const BUILTIN_SLASH_VERBS: ReadonlySet<string> = new Set([
   "new",
   "model",
   "compact",
+  "goal",
   "sessions",
   "status",
   "help",
@@ -124,6 +126,8 @@ export function parseCommand(text: string): ParsedCommand {
       // the roster) -- rendered as "unknown" rather than silently doing nothing, so the human
       // sees why nothing happened.
       return rest === undefined ? { kind: "unknown", raw: trimmed } : { kind: "model", name: rest };
+    case "goal":
+      return { kind: "goal", argument: rest && /^(pause|resume|clear|status)$/i.test(rest) ? rest.toLowerCase() : rest ?? "" };
     case "compact":
       // The inverse of `/model`'s own rule: the harness owns the cut (compaction.md §6.1 -- both
       // `range` and `strategy` are always `null` on this command's own request), so an ARGUMENT

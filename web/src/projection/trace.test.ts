@@ -13,6 +13,7 @@ import type { HookHandlerId } from "../wire/generated/HookHandlerId";
 import type { HookPoint } from "../wire/generated/HookPoint";
 import type { LatencyPhase } from "../wire/generated/LatencyPhase";
 import type { PermissionMode } from "../wire/generated/PermissionMode";
+import type { Seq } from "../wire/generated/Seq";
 import type { SessionId } from "../wire/generated/SessionId";
 import type { StepId } from "../wire/generated/StepId";
 import type { SyntheticReason } from "../wire/generated/SyntheticReason";
@@ -55,7 +56,7 @@ function requestStarted(s: StepId, seqNum: number, atMs: number, model = "m"): E
 }
 
 function requestFailed(s: StepId, seqNum: number, atMs: number): Event {
-  return evt({ journal: { type: "request_failed", step: s, error: {} as never } }, seqNum, atMs);
+  return evt({ journal: { type: "request_failed", step: s, error: { class: "timeout", recovery: "retry", message: "temporary timeout", retry_after_ms: null, source: { source: "harness" } } } }, seqNum, atMs);
 }
 
 function streamDelta(s: StepId, seqNum: number, atMs: number): Event {
@@ -229,8 +230,8 @@ describe("§3.2's fifteen figures (one canned two-turn burst)", () => {
   });
 
   it("5. tool time -- the union reading", () => {
-    // c1 [210,260], c2 [215,270] overlap -> union = 270 - 210 = 60.
-    expect(buildFixture().stats().toolUnionMs).toBe(60);
+    // c1 can run only after approval at 230. c2 runs throughout the wait.
+    expect(buildFixture().stats()).toMatchObject({ toolUnionMs: 55, toolSumMs: 85, approvalMs: 10 });
   });
 
   it("6. TTFT avg", () => {
@@ -278,7 +279,7 @@ describe("§3.2's fifteen figures (one canned two-turn burst)", () => {
   it("13. per-call tool bar", () => {
     const timeline = buildFixture().spans("time");
     const c1 = timeline?.spans.find((sp) => sp.kind === "tool" && sp.call === ("c1" as ToolCallId));
-    expect(c1?.startAt).toBe(210);
+    expect(c1?.startAt).toBe(220); // the wait begins here, after dispatch
     expect(c1?.endAt).toBe(260);
   });
 
@@ -932,6 +933,123 @@ describe("search()", () => {
     expect(row).toMatchObject({ kind: "assistant", text: "the nightjar sings at dusk" });
     // The row's own coordinates and kind word are still searchable, per §4.5's field list.
     expect(log.search("assistant")?.has(1 as never)).toBe(true);
-    expect(log.search("turn 1 step 1")?.has(1 as never)).toBe(true);
+    expect(log.search("turn 2 step 1")?.has(1 as never)).toBe(true);
   });
+});
+
+describe("measured tool execution", () => {
+  it("keeps approval, worker time and slot-order delivery distinct even for a failed shell process", () => {
+    const log = new TraceLog();
+    const s = step(1, 1);
+    const call = "slow" as ToolCallId;
+    feed(log, [toolCallDispatched(call, s, "bash", {}, 1, 10), approvalRequested(call, 2, 20)]);
+    expect(log.rows()[0]).toMatchObject({ waitingApproval: true, durationMs: null });
+    feed(log, [
+      approvalDecided(call, 3, 15020),
+      evt({ journal: { type: "tool_call_finished", call, started_at: 15021, duration_ms: 83,
+        process: { kind: "exited", code: 7 } } }, 4, 20000),
+      toolResultOk(call, s, "everything passed", 5, 20000),
+    ]);
+    expect(log.stats()).toMatchObject({ approvalMs: 15000, toolUnionMs: 83, toolSumMs: 83 });
+    expect(log.rows()[0]).toMatchObject({ failed: true, approvalMs: 15000, durationMs: 83, resultPreview: "Exit 7 · everything passed" });
+    expect(log.spans("time")?.spans[0]).toMatchObject({ startAt: 20, endAt: 15104, executionMs: 83, failed: true });
+  });
+
+  it("counts a denied approval only as wait time", () => {
+    const log = new TraceLog();
+    const s = step(1, 1);
+    const call = "deny" as ToolCallId;
+    feed(log, [
+      toolCallDispatched(call, s, "bash", {}, 1, 10),
+      approvalRequested(call, 2, 20),
+      evt({ journal: { type: "approval_decided", call, decision: "deny" } }, 3, 15020),
+      evt({ surface: { type: "tool_result", call, step: s, slot: 0, outcome: { status: "synthetic", reason: "denied", message: "no" } } }, 4, 15030),
+    ]);
+    expect(log.stats()).toMatchObject({ approvalMs: 15000, toolUnionMs: 0, toolSumMs: 0 });
+    expect(log.rows()[0]).toMatchObject({ skipped: true, durationMs: null, approvalMs: 15000 });
+  });
+});
+
+describe("live request activity", () => {
+  const s = step(1, 0);
+
+  it("tracks the first real fragment through phase changes, then hands off to approval", () => {
+    const log = new TraceLog();
+    feed(log, [turnStarted(1, 0, 100), stepStarted(s, 1, 110), requestStarted(s, 2, 120, "qwen")]);
+    expect(log.modelActivity()).toMatchObject({ model: "qwen", startedAt: 120, firstDeltaAt: null, phase: "waiting" });
+    feed(log, [streamDelta(step(0, 0), 3, 122)]);
+    expect(log.modelActivity()?.firstDeltaAt).toBeNull();
+    feed(log, [evt({ journal: { type: "stream_delta", step: s, block: 0, delta: { type: "thinking", text: "plan" } } }, 4, 12120)]);
+    expect(log.modelActivity()).toMatchObject({ phase: "thinking", firstDeltaAt: 12120 });
+    feed(log, [streamDelta(s, 5, 12130)]);
+    expect(log.modelActivity()).toMatchObject({ phase: "text", firstDeltaAt: 12120 });
+    const delta = { type: "tool_args" as const, call: "c" as ToolCallId, json_fragment: "{" };
+    feed(log, [evt({ journal: { type: "stream_delta", step: s, block: 2, delta } }, 6, 12140)]);
+    expect(log.modelActivity()).toMatchObject({ phase: "tool_args", firstDeltaAt: 12120 });
+    feed(log, [assistantMessage(s, 7, 12160), toolCallDispatched("c", s, "bash", {}, 8, 12170), approvalRequested("c", 9, 12180)]);
+    expect(log.modelActivity()).toBeNull();
+    expect(log.spans("time")?.spans.find((span) => span.kind === "model")).toMatchObject({ firstDeltaAt: 12120, endAt: 12160 });
+  });
+
+  it("resets on failure, retry and abort, even when an assistant message never arrives", () => {
+    const log = new TraceLog();
+    feed(log, [requestStarted(s, 1, 10), streamDelta(s, 2, 11), requestFailed(s, 3, 15)]);
+    expect(log.modelActivity()).toBeNull();
+    feed(log, [requestStarted(s, 4, 50)]);
+    expect(log.modelActivity()).toMatchObject({ startedAt: 50, phase: "waiting", firstDeltaAt: null });
+    feed(log, [turnEnded(1, "aborted", 5, 70)]);
+    expect(log.modelActivity()).toBeNull();
+    expect(log.stats().llmMs).toBe(0);
+    expect(log.spans("time")?.spans.at(-1)).toMatchObject({ live: false, failed: false, stopped: true, endAt: 70 });
+  });
+
+  it("accepts loading data only for the matching silent request, including on retries", () => {
+    const log = new TraceLog();
+    feed(log, [requestStarted(s, 1, 10)]);
+    expect(log.modelActivity()?.loaded).toBeUndefined();
+    expect(log.observeResidency(step(2, 0).turn, 1 as Seq, true)).toBe(false);
+    expect(log.observeResidency(s.turn, 1 as Seq, false)).toBe(true);
+    expect(log.modelActivity()?.loaded).toBe(false);
+    feed(log, [requestFailed(s, 2, 40), requestStarted(s, 3, 60)]);
+    expect(log.observeResidency(s.turn, 1 as Seq, true)).toBe(false);
+    expect(log.modelActivity()?.loaded).toBeUndefined();
+    expect(log.observeResidency(s.turn, 3 as Seq, true)).toBe(true);
+    expect(log.modelActivity()?.loaded).toBe(true);
+    feed(log, [streamDelta(s, 4, 75)]);
+    expect(log.observeResidency(s.turn, 3 as Seq, false)).toBe(false);
+    expect(log.modelActivity()?.phase).toBe("text");
+  });
+
+  it("keeps retries and recovery details searchable and ends the transient status on the next attempt", () => {
+    const log = new TraceLog();
+    feed(log, [stepStarted(s, 0, 0), requestStarted(s, 1, 10), requestFailed(s, 2, 15),
+      evt({ journal: { type: "retry_scheduled", attempt: 1, delay_ms: 2000, error: {
+        class: "timeout", recovery: "retry", message: "temporary timeout", retry_after_ms: null, source: { source: "harness" },
+      } } }, 3, 15)]);
+    expect(log.isRetrying()).toBe(true);
+    expect(log.search("timeout")?.size).toBe(2);
+    expect(log.rows().at(-1)).toMatchObject({ kind: "recovery", turn: 1, detail: "Retry 1 in 2000 ms · temporary timeout" });
+    feed(log, [requestStarted(s, 4, 2050), evt({ journal: { type: "recovery_applied", recovery: "rotate", detail: "changing provider" } }, 5, 2100)]);
+    expect(log.isRetrying()).toBe(false);
+    expect(log.search("changing provider")?.size).toBe(1);
+  });
+
+  it("keeps each routine provider notice searchable in its step", () => {
+    const log = new TraceLog();
+    const detail = "2 thinking block(s) dropped: dialect does not support thinking";
+    feed(log, [stepStarted(s, 0, 0), requestStarted(s, 1, 10), evt({ journal: { type: "recovery_applied", recovery: "fall_back", detail } }, 2, 11)]);
+    expect(log.rows()).toContainEqual({ kind: "compatibility", turn: 1, seq: 2, detail });
+    expect(log.search("compatibility thinking")?.size).toBe(1);
+  });
+});
+
+it("retains whole-turn elapsed and overlapping human waits on replay", () => {
+  const log = new TraceLog();
+  feed(log, [turnStarted(0, 1, 0), approvalRequested("a", 2, 2500), approvalRequested("b", 3, 3000),
+    approvalDecided("a", 4, 3500), approvalDecided("b", 5, 5500), approvalRequested("c", 6, 6200)]);
+  expect(log.turnTiming()).toEqual({started: 0, ended: null, waited: 3000, waitingSince: 6200});
+  feed(log, [turnEnded(0, "aborted", 7, 7000)]);
+  expect(log.turnTiming()).toEqual({started: 0, ended: 7000, waited: 3800, waitingSince: null});
+  feed(log, [turnStarted(1, 8, 10000)]);
+  expect(log.turnTiming()).toEqual({started: 10000, ended: null, waited: 0, waitingSince: null});
 });

@@ -49,8 +49,8 @@ describe("SettingsSheet's exported tables are total records over THEME_CHOICES",
   // screenshot, dark its macOS-derived twin.
   it("uses the macOS restyle's plain words for each caption", () => {
     expect(THEME_CAPTION.system).toBe("Follows macOS");
-    expect(THEME_CAPTION.light).toBe("Light grey sidebar, white page");
-    expect(THEME_CAPTION.dark).toBe("Dark grey, macOS-style");
+    expect(THEME_CAPTION.light).toBe("Always use light mode");
+    expect(THEME_CAPTION.dark).toBe("Always use dark mode");
   });
 
   it("no caption still carries the retired identity's words", () => {
@@ -81,6 +81,7 @@ function renderSheet(
     createElement(SettingsSheet, {
       theme,
       onThemeChange: () => undefined,
+      team: { mode: "hybrid", pending: false, error: null, onChange: () => undefined },
       webSearch: { status: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...webSearch },
       mcpServers: { servers: null, path: null, notice: null, busy: false, onSave: () => undefined, onRemove: () => undefined, ...mcpServers },
       rememberedApprovals: { status: "idle", items: [], path: "", error: null, busy: false, onRemove: () => undefined, ...rememberedApprovals },
@@ -126,16 +127,16 @@ describe("SettingsSheet markup -- the popover shell and the three-segment contro
     expect(markup).toContain('aria-label="theme"');
   });
 
-  it("wears the popover shell: page surface, hairline border, 12px radius, the soft popover shadow", () => {
+  it("wears the popover shell: raised surface, hairline border, 18px radius, the soft popover shadow", () => {
     const markup = renderSheet();
-    for (const token of ["bg-surface-page", "border-rule", "rounded-[12px]", "shadow-popover"]) {
+    for (const token of ["bg-surface-raised", "border-rule", "rounded-[18px]", "shadow-popover"]) {
       expect(markup).toContain(token);
     }
   });
 
-  it("titles itself in 13px semibold and closes with a 24px round button", () => {
+  it("titles itself in 17px semibold and closes with a 24px round button", () => {
     const markup = renderSheet();
-    expect(markup).toMatch(/<h2 class="[^"]*text-\[13px\][^"]*font-semibold[^"]*">Settings<\/h2>/);
+    expect(markup).toMatch(/<h2 class="[^"]*text-\[17px\][^"]*font-semibold[^"]*">Settings<\/h2>/);
     const close = buttonTags(markup).find((tag) => tag.includes('aria-label="close settings"'));
     expect(close).toBeDefined();
     expect(close).toContain("h-6");
@@ -146,7 +147,7 @@ describe("SettingsSheet markup -- the popover shell and the three-segment contro
   it("renders three radios in the order System, Light, Dark, each keeping its theme-option test id", () => {
     const ids = [...renderSheet().matchAll(/data-testid="theme-option-(\w+)"/g)].map((m) => m[1]);
     expect(ids).toEqual(["system", "light", "dark"]);
-    const labels = [...renderSheet().matchAll(/role="radio"[^>]*>([^<]+)<\/button>/g)].map((m) => m[1]);
+    const labels = [...renderSheet().matchAll(/role="radio"[^>]*>.*?<span>([^<]+)<\/span><\/button>/g)].map((m) => m[1]);
     expect(labels).toEqual(["System", "Light", "Dark"]);
   });
 
@@ -188,13 +189,13 @@ describe("SettingsSheet markup -- the popover shell and the three-segment contro
   });
 });
 
-describe("SettingsSheet markup -- the Web search group, a second group below Theme (the websearch spec)", () => {
-  it("is a second section, titled 'Web search', after the Theme section and before the MCP servers section", () => {
+describe("SettingsSheet markup -- the Web search group below Agent teams (the websearch spec)", () => {
+  it("is a section titled 'Web search' after the Agent teams section and before the MCP servers section", () => {
     const markup = renderSheet();
     const sections = [...markup.matchAll(/<section[^>]*aria-label="([^"]*)"/g)].map((m) => m[1]);
-    expect(sections).toEqual(["theme settings", "web search settings", "mcp servers settings", "remembered approvals settings"]);
+    expect(sections).toEqual(["theme settings", "agent teams settings", "web search settings", "mcp servers settings", "remembered approvals settings"]);
     const titles = [...markup.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map((m) => m[1]);
-    expect(titles).toEqual(["Theme", "Web search", "MCP servers", "Remembered approvals"]);
+    expect(titles).toEqual(["Theme", "Agent teams", "Web search", "MCP servers", "Remembered approvals"]);
   });
 
   it("keeps the Theme group exactly as it was: the radiogroup is still inside the first section", () => {
@@ -290,10 +291,10 @@ describe("SettingsSheet markup -- the MCP servers group, a third group below Web
     }
   });
 
-  it("the sheet stays inside a narrow phone: its width is capped by the viewport as well as fixed at 20rem", () => {
+  it("the sheet stays inside a narrow phone: its width is capped by the viewport as well as fixed at 376px", () => {
     const shell = renderSheet().match(/<div[^>]*data-testid="settings-sheet"[^>]*>/)?.[0];
     expect(shell).toBeDefined();
-    expect(shell).toContain("w-80");
+    expect(shell).toContain("w-[376px]");
     expect(shell).toContain("max-w-[calc(100vw-2rem)]");
     expect(shell).toContain("overflow-y-auto");
   });
